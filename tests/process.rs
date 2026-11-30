@@ -806,8 +806,17 @@ mod children {
             "x.bat.",
             "x.bat ",
             "x.cmd. . ",
+            // Spellings the system brings down to the same name.
+            "x.bat\\.",
+            "x.bat/.",
+            "sub\\..\\x.bat",
+            ".\\x.cmd\\",
         ] {
-            let file = dir.join(name.trim_end_matches(['.', ' ']));
+            let file = dir.join(if name.to_ascii_lowercase().contains("cmd") {
+                "x.cmd"
+            } else {
+                "x.bat"
+            });
             std::fs::write(&file, "@exit /b 7\r\n").unwrap();
             let program = dir.join(name);
             let error = Command::new(bytes(&program))

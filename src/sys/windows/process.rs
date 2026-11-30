@@ -340,6 +340,12 @@ mod spawn {
             template: *mut c_void,
         ) -> *mut c_void;
         fn GetExitCodeProcess(process: *mut c_void, code: *mut u32) -> i32;
+        fn GetFullPathNameW(
+            path: *const u16,
+            len: u32,
+            buf: *mut u16,
+            file_part: *mut *mut u16,
+        ) -> u32;
         fn CompareStringOrdinal(
             a: *const u16,
             a_len: i32,
@@ -652,26 +658,78 @@ mod spawn {
         pid: u32,
     }
 
-    /// Whether the system would run `program` as a batch file, with
-    /// `cmd.exe`: by its extension, once the dots and spaces that end the
-    /// name, which the system drops, are gone.
-    fn is_batch_file(program: &[u8]) -> bool {
-        let mut name = program;
-        while let [rest @ .., b'.' | b' '] = name {
+    /// Whether a name ends in `.bat` or `.cmd`, once the dots and spaces
+    /// that end it, which the system drops, are gone.
+    fn has_batch_extension(name: &[u16]) -> bool {
+        let mut name = name;
+        // And the separators: refusing `x.bat\`, which names nothing
+        // that runs, costs nothing.
+        while let [rest @ .., last] = name
+            && *last < 0x80
+            && b". \\/".contains(&(*last as u8))
+        {
             name = rest;
         }
-        name.last_chunk::<4>().is_some_and(|extension| {
-            extension.eq_ignore_ascii_case(b".bat") || extension.eq_ignore_ascii_case(b".cmd")
-        })
+        let Some(extension) = name.last_chunk::<4>() else {
+            return false;
+        };
+        let lower = extension.map(|unit| match u8::try_from(unit) {
+            Ok(byte) => byte.to_ascii_lowercase(),
+            Err(_) => 0,
+        });
+        &lower == b".bat" || &lower == b".cmd"
+    }
+
+    /// Whether the system would run `program` (NUL-terminated) as a batch
+    /// file, with `cmd.exe`: by the extension of the name as the system
+    /// understands it. `x.bat\.` and `x.bat/.` are `x.bat` to it:
+    /// `GetFullPathNameW` says what a path comes down to, as it does for
+    /// `CreateProcessW`. A path that starts with `\\?\` is taken as it
+    /// is by both.
+    fn is_batch_file(program: &[u16]) -> Result<bool> {
+        let name = &program[..program.len() - 1];
+        if has_batch_extension(name) {
+            return Ok(true);
+        }
+        let verbatim = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+        if name.starts_with(&verbatim) {
+            return Ok(false);
+        }
+        let mut full = Vec::new();
+        let mut size = name.len() + 64;
+        loop {
+            reserve(&mut full, size)?;
+            full.resize(size, 0u16);
+            // SAFETY: `program` is NUL-terminated and the buffer is
+            // writable for the length given.
+            let len = unsafe {
+                GetFullPathNameW(
+                    program.as_ptr(),
+                    full.len() as u32,
+                    full.as_mut_ptr(),
+                    ptr::null_mut(),
+                )
+            } as usize;
+            if len == 0 {
+                // A name the system cannot make sense of is not one it
+                // runs.
+                return Ok(false);
+            }
+            if len < full.len() {
+                return Ok(has_batch_extension(&full[..len]));
+            }
+            // Too small: the length needed, with its NUL.
+            size = len + 1;
+        }
     }
 
     pub(crate) fn spawn(command: &Command<'_>) -> Result<Child> {
+        let application = wide_string(command.program)?;
         // `cmd.exe` does not split its command line the way the quoting
         // done here expects: an argument could run another command.
-        if command.raw_command_line.is_none() && is_batch_file(command.program) {
+        if command.raw_command_line.is_none() && is_batch_file(&application)? {
             return Err(ErrorKind::InvalidInput.into());
         }
-        let application = wide_string(command.program)?;
         let mut line = command_line(command)?;
         let environment = environment_block(command)?;
         let directory = command.current_dir.map(wide_string).transpose()?;
