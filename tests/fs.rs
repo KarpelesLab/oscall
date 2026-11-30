@@ -2728,7 +2728,7 @@ fn allocate() {
 
     match fs::allocate(&file, LEN) {
         Ok(()) => {}
-        // Not every WASI host does it: wasmtime does not.
+        // Not every WASI host does it.
         Err(error) if cfg!(target_os = "wasi") && error.kind() == ErrorKind::Unsupported => {
             eprintln!("the host does not allocate: not tested");
             return;

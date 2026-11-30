@@ -569,9 +569,9 @@ pub fn sync_data(handle: impl AsHandle) -> Result<()> {
 ///   the file stay holes.
 /// - Windows: `SetFileInformationByHandle` (`FileAllocationInfo`, then
 ///   `FileEndOfFileInfo`). A sparse file may keep its holes.
-/// - WASI: `fd_allocate`, which hosts implement as they can: wasmtime
-///   fails with [`ErrorKind::Unsupported`], and Node only makes the file
-///   longer.
+/// - WASI: `fd_allocate`, which hosts implement as they can: one may fail
+///   with [`ErrorKind::Unsupported`], another only make the file longer
+///   without reserving anything.
 #[inline]
 pub fn allocate(handle: impl AsHandle, len: u64) -> Result<()> {
     if len > i64::MAX as u64 {
@@ -890,8 +890,10 @@ pub fn rename_at<P: AsPath + ?Sized, Q: AsPath + ?Sized>(
 }
 
 /// Copies the content of the file `from` to the file `to`, which is created
-/// if it does not exist and replaced if it does, and returns the number of
-/// bytes copied. Symbolic links are followed, in both paths.
+/// if it does not exist and overwritten if it does, and returns the number
+/// of bytes copied. Symbolic links are followed, in both paths. A file
+/// that exists is written in place: it stays the same file, and its other
+/// names see the new content.
 ///
 /// The permissions of `from` are given to `to`. What else comes along
 /// depends on the system: nothing on Linux and WASI; on macOS and Windows
