@@ -115,11 +115,13 @@ jobs:
           # Not every musl target is static and self-contained by default.
           echo "CARGO_TARGET_${target_env}_RUSTFLAGS=-C target-feature=+crt-static -C link-self-contained=yes" >> "$GITHUB_ENV"
 
+      # Doc-tests are skipped: the static linking flags do not reach rustdoc,
+      # and the native jobs run them.
       - name: Test (all features)
-        run: cargo test --all-features --target ${{ matrix.target }}
+        run: cargo test --lib --tests --all-features --target ${{ matrix.target }}
 
       - name: Test (no_std)
-        run: cargo test --no-default-features --target ${{ matrix.target }}
+        run: cargo test --lib --tests --no-default-features --target ${{ matrix.target }}
 
   fullrust:
     # Not on wip/** branches: scripts/check.sh covers this locally.
