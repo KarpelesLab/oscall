@@ -153,7 +153,8 @@ fullrust for its four targets (docker). `scripts/check.sh lint` and
 
 macOS and Windows only run in CI. CI runs on `master`, on pull requests and
 on branches named `wip/**`: push work in progress to `wip/<topic>` to have
-it tested on every platform (`gh run list --branch wip/<topic>`,
+it tested on macOS, Windows and wasmtime (the jobs `scripts/check.sh` covers
+locally are skipped on those branches) (`gh run list --branch wip/<topic>`,
 `gh run view <id> --log-failed`).
 
 ## Handles are private to the process

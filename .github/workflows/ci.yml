@@ -2,8 +2,9 @@ name: CI
 
 on:
   push:
-    # wip/** branches are work in progress pushed to be tested on every
-    # platform before it is merged.
+    # wip/** branches are work in progress pushed to be tested on the
+    # platforms that cannot be tested locally (macOS, Windows, wasmtime)
+    # before it lands; the jobs scripts/check.sh covers are skipped there.
     branches: [master, "wip/**"]
   pull_request:
 
@@ -64,6 +65,8 @@ jobs:
         run: cargo test --no-default-features
 
   cross:
+    # Not on wip/** branches: scripts/check.sh covers this locally.
+    if: ${{ !startsWith(github.ref_name, 'wip/') }}
     # The architectures the runners don't have natively. Linux tests are
     # static musl binaries linked with rust-lld (no cross toolchain needed);
     # foreign ones run under qemu-user through binfmt_misc.
@@ -74,9 +77,8 @@ jobs:
       matrix:
         include:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-musl }
-          # 32-bit x86 runs natively on x86_64, on Linux and on Windows.
+          # 32-bit x86 runs natively on x86_64.
           - { os: ubuntu-latest, target: i686-unknown-linux-musl }
-          - { os: windows-latest, target: i686-pc-windows-msvc }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
           # The arm64 runners can't execute 32-bit ARM code: emulate it.
           - { os: ubuntu-latest, target: armv7-unknown-linux-musleabihf, qemu: arm }
@@ -115,6 +117,8 @@ jobs:
         run: cargo test --no-default-features --target ${{ matrix.target }}
 
   fullrust:
+    # Not on wip/** branches: scripts/check.sh covers this locally.
+    if: ${{ !startsWith(github.ref_name, 'wip/') }}
     # Libc-free static binaries built with fullrust
     # (https://github.com/KarpelesLab/fullrust), where target_os = "fullrust"
     # and cfg(unix) is false. aarch64 and armv7 run under the image's qemu-user.
@@ -145,6 +149,27 @@ jobs:
           command: test
           target: ${{ matrix.target }}
           args: --lib --tests --no-default-features
+
+  windows-x86:
+    # 32-bit x86 runs natively on the x86_64 Windows runner.
+    name: Test (i686-pc-windows-msvc)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: i686-pc-windows-msvc
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test (all features)
+        run: cargo test --all-features --target i686-pc-windows-msvc
+
+      - name: Test (no_std)
+        run: cargo test --no-default-features --target i686-pc-windows-msvc
 
   wasm:
     # WASI preview 1 runs under wasmtime, with the crate directory preopened.
@@ -185,6 +210,8 @@ jobs:
         run: cargo clippy --lib --no-default-features --target wasm32-unknown-unknown -- -D warnings
 
   check:
+    # Not on wip/** branches: scripts/check.sh covers this locally.
+    if: ${{ !startsWith(github.ref_name, 'wip/') }}
     # Targets with no runner and no emulator here: type-check and lint only.
     name: Check (${{ matrix.target }})
     runs-on: ubuntu-latest
@@ -211,6 +238,8 @@ jobs:
         run: cargo clippy --all-targets --all-features --target ${{ matrix.target }} -- -D warnings
 
   msrv:
+    # Not on wip/** branches: scripts/check.sh covers this locally.
+    if: ${{ !startsWith(github.ref_name, 'wip/') }}
     name: MSRV (1.95)
     runs-on: ubuntu-latest
     steps:
