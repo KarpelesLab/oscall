@@ -95,12 +95,22 @@ pub(crate) fn read_vectored(
     handle: BorrowedHandle<'_>,
     bufs: &mut [IoSliceMut<'_>],
 ) -> Result<usize> {
+    // No buffer at all is an invalid argument here, and a read of nothing
+    // elsewhere.
+    if bufs.is_empty() {
+        return read(handle, &mut []);
+    }
     let count = bufs.len().min(IOV_MAX) as c_int;
     // SAFETY: `IoSliceMut` is a transparent `iovec` over a writable buffer.
     cvt_len(unsafe { readv(handle.as_raw(), bufs.as_ptr().cast(), count) })
 }
 
 pub(crate) fn write_vectored(handle: BorrowedHandle<'_>, bufs: &[IoSlice<'_>]) -> Result<usize> {
+    // No buffer at all is an invalid argument here, and a write of nothing
+    // elsewhere.
+    if bufs.is_empty() {
+        return write(handle, &[]);
+    }
     let count = bufs.len().min(IOV_MAX) as c_int;
     // SAFETY: `IoSlice` is a transparent `iovec` over a readable buffer.
     cvt_len(unsafe { writev(handle.as_raw(), bufs.as_ptr().cast(), count) })

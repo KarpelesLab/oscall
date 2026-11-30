@@ -300,8 +300,8 @@ fn vectored() {
         }
         let n = io::write_vectored(handle_of(&file), &slices).unwrap();
         assert!(n > 0 && done + n <= total);
-        // Everywhere else, one call writes it all.
-        #[cfg(not(windows))]
+        // So does wasmtime. Elsewhere, one call writes it all.
+        #[cfg(not(any(windows, target_os = "wasi")))]
         assert_eq!(n, total);
         done += n;
     }
@@ -324,14 +324,15 @@ fn vectored() {
         ];
         io::read_vectored(handle_of(&file), &mut bufs).unwrap()
     };
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "wasi")))]
     {
         assert_eq!(n, 13);
         assert_eq!(&c[..9], b"two three");
     }
-    // Windows reads into the first buffer only.
+    // Windows reads into the first buffer only, and a WASI host may.
     #[cfg(windows)]
     assert_eq!(n, 4);
+    assert!(n == 4 || n == 13);
     assert_eq!(&a, b"one ");
     assert_eq!(io::read_vectored(handle_of(&file), &mut []).unwrap(), 0);
 }

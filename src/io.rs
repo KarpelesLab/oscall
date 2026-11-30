@@ -77,7 +77,7 @@ pub fn write_at(handle: impl AsHandle, buf: &[u8], offset: u64) -> Result<usize>
 /// One system call (`readv`) on Linux, macOS and WASI, where at most 1024
 /// buffers are used. Windows has no such call for files and pipes: only the
 /// first buffer that is not empty is read into, which is what a short read
-/// looks like.
+/// looks like. Some WASI hosts (wasmtime) do the same.
 #[inline]
 pub fn read_vectored(handle: impl AsHandle, bufs: &mut [IoSliceMut<'_>]) -> Result<usize> {
     sys::io::read_vectored(handle.as_handle(), bufs)
@@ -89,7 +89,7 @@ pub fn read_vectored(handle: impl AsHandle, bufs: &mut [IoSliceMut<'_>]) -> Resu
 /// One system call (`writev`) on Linux, macOS and WASI, where at most 1024
 /// buffers are used. Windows has no such call for files and pipes: only the
 /// first buffer that is not empty is written, which is what a short write
-/// looks like.
+/// looks like. Some WASI hosts (wasmtime) do the same.
 #[inline]
 pub fn write_vectored(handle: impl AsHandle, bufs: &[IoSlice<'_>]) -> Result<usize> {
     sys::io::write_vectored(handle.as_handle(), bufs)
