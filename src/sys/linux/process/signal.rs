@@ -170,6 +170,9 @@ struct Slot {
     wake: AtomicI32,
     /// Whether the signal was delivered since it was last asked about.
     pending: AtomicBool,
+    /// The number of handlers between setting `pending` and having woken
+    /// the descriptor.
+    waking: AtomicU32,
     /// The action the signal has when nobody listens: the one in place
     /// before the handler was first installed, or set since by
     /// [`set_disposition`]. It is never the handler itself. Only the one
@@ -189,6 +192,7 @@ static SLOTS: [Slot; SIGNALS + 1] = [const {
         state: AtomicU8::new(FREE),
         wake: AtomicI32::new(-1),
         pending: AtomicBool::new(false),
+        waking: AtomicU32::new(0),
         previous: UnsafeCell::new(Action::new(SIG_DFL, 0)),
     }
 }; SIGNALS + 1];
@@ -208,6 +212,7 @@ unsafe extern "C" fn handler(signal: i32, _info: *mut c_void, _context: *mut c_v
     if let Some(slot) = SLOTS.get(signal as usize) {
         let fd = slot.wake.load(SeqCst);
         if fd >= 0 {
+            slot.waking.fetch_add(1, SeqCst);
             slot.pending.store(true, SeqCst);
             let one: u64 = 1;
             // SAFETY: eight readable bytes, for a descriptor that stays
@@ -215,6 +220,7 @@ unsafe extern "C" fn handler(signal: i32, _info: *mut c_void, _context: *mut c_v
             // `eventfd` does not block; it can only fail when the count is
             // at its maximum, and the descriptor is then readable anyway.
             let _ = unsafe { syscall!(WRITE, fd, &raw const one, size_of::<u64>()) };
+            slot.waking.fetch_sub(1, SeqCst);
         } else if slot
             .state
             .compare_exchange(FREE, HANDLER, SeqCst, SeqCst)
@@ -234,9 +240,12 @@ unsafe extern "C" fn handler(signal: i32, _info: *mut c_void, _context: *mut c_v
                 // SAFETY: `state` is held: nothing else accesses
                 // `previous`. The calls are raw system calls, to this very
                 // thread for the second.
+                // Sent again only once this handler is out of the way:
+                // it would otherwise receive the signal for ever.
                 unsafe {
-                    let _ = sigaction(signal, Some(&*slot.previous.get()), None);
-                    if let (Ok(pid), Ok(tid)) = (syscall!(GETPID), syscall!(GETTID)) {
+                    if sigaction(signal, Some(&*slot.previous.get()), None).is_ok()
+                        && let (Ok(pid), Ok(tid)) = (syscall!(GETPID), syscall!(GETTID))
+                    {
                         let _ = syscall!(TGKILL, pid, tid, signal);
                     }
                 }
@@ -380,13 +389,33 @@ impl Signals {
             .map(|(signal, _)| signal)
     }
 
+    /// Waits for the handlers that have set a flag of this set to have
+    /// woken the descriptor too: an instant, unless the thread of one is
+    /// not running, and then not for long.
+    fn settle(&self) {
+        for _ in 0..1000 {
+            if self.slots().all(|(_, slot)| slot.waking.load(SeqCst) == 0) {
+                return;
+            }
+            // SAFETY: no argument.
+            let _ = unsafe { syscall!(SCHED_YIELD) };
+        }
+    }
+
     pub(crate) fn try_next(&self) -> Option<i32> {
         if let Some(signal) = self.take() {
             return Some(signal);
         }
-        // Nothing is pending: the descriptor need not be readable any
-        // more. The handler sets its flag before it writes, so looking
-        // again after the count is reset misses nothing.
+        // Nothing is pending: the descriptor must not stay readable. A
+        // handler sets its flag, then wakes the descriptor. One that is
+        // between the two had its flag taken by an earlier call, and its
+        // wake-up is for nothing: it is waited for, so that the wake-up is
+        // cleared with the others. One that starts after this wait sets
+        // its flag after it too, and the last look below either finds the
+        // flag, or leaves it set with its wake-up to come: in no case is
+        // the descriptor left readable with nothing to take, nor a flag
+        // set with nothing to wake for it.
+        self.settle();
         let mut count: u64 = 0;
         // SAFETY: eight writable bytes; the descriptor does not block.
         let _ = unsafe { syscall!(READ, self.wake.as_raw(), &raw mut count, size_of::<u64>()) };

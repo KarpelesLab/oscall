@@ -366,6 +366,43 @@ mod unix {
         assert_eq!(signals.wait(Some(LONG)), Ok(Some(usr1())));
     }
 
+    /// Once `try_next` has found nothing the handle is not readable, even
+    /// when the signal was reported before its handler, which runs in
+    /// another thread as often as not, had woken the handle: a
+    /// level-triggered poller is not woken again for nothing.
+    #[test]
+    fn handle_settles() {
+        let _guard = lock();
+        mark("handle_settles");
+        // Threads for the handler to run in, which take their time to
+        // wake up.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sleepers: Vec<_> = (0..8)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                })
+            })
+            .collect();
+        let signals = Signals::new(&[usr1(), usr2()]).unwrap();
+        let mut buf = [0u8; 8];
+        for round in 0..5000 {
+            let signal = if round % 2 == 0 { usr1() } else { usr2() };
+            raise(signal);
+            assert_eq!(signals.wait(Some(LONG)), Ok(Some(signal)), "round {round}");
+            assert_eq!(signals.try_next(), None, "round {round}");
+            let read = io::read(&signals, &mut buf).map_err(|error| error.kind());
+            assert_eq!(read, Err(ErrorKind::WouldBlock), "round {round}");
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for sleeper in sleepers {
+            sleeper.join().unwrap();
+        }
+    }
+
     /// The handle is waited for with sockets and other handles.
     #[test]
     fn polled() {
@@ -401,11 +438,9 @@ mod unix {
                 seen.push(signal);
             }
         }
-        // A handler that had set its flag and not yet woken the handle
-        // when the flag was taken wakes it for nothing: once.
-        if retry(|| event::poll(&mut entries, short)) == Ok(1) {
-            assert_eq!(signals.try_next(), None);
-        }
+        // `try_next` has returned `None`: the handle is not readable any
+        // more, even if a signal was taken before its handler had woken
+        // the handle.
         assert_eq!(retry(|| event::poll(&mut entries, short)), Ok(0));
 
         #[cfg(feature = "alloc")]
@@ -478,8 +513,10 @@ mod unix {
         assert_eq!(signals.wait(Some(Duration::from_millis(10))), Ok(None));
     }
 
-    /// Two subscriptions used at once from two threads do not disturb
-    /// each other, while other threads receive the signals.
+    /// Two subscriptions used at once from two threads: each gets every
+    /// one of its signals, whichever thread the handlers run in. The one
+    /// way they are aware of each other is the one any signal handler has
+    /// on a wait: it can interrupt it.
     #[test]
     fn stress_two_subscriptions() {
         let _guard = lock();
@@ -489,9 +526,22 @@ mod unix {
             .map(|signal| {
                 std::thread::spawn(move || {
                     let signals = Signals::new(&[signal]).unwrap();
+                    let mut interrupted = 0;
                     for round in 0..1000 {
                         raise(signal);
-                        let got = signals.wait(Some(LONG));
+                        // The signal of the other subscription is not of
+                        // this set: when its handler runs in this thread
+                        // the wait is interrupted, as documented, and made
+                        // again. This thread's own signal still comes.
+                        let got = loop {
+                            match signals.wait(Some(LONG)) {
+                                Err(error) if error.kind() == ErrorKind::Interrupted => {
+                                    interrupted += 1;
+                                    assert!(interrupted <= 1000, "interrupted without end");
+                                }
+                                got => break got,
+                            }
+                        };
                         assert_eq!(got, Ok(Some(signal)), "round {round}");
                     }
                     assert_eq!(signals.try_next(), None);

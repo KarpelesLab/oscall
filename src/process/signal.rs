@@ -175,9 +175,14 @@ pub(crate) enum Wake {
 /// It is there to be waited for by [`event::poll`](crate::event::poll)
 /// (`event::unix::poll_entry`) or by a poller in another mode
 /// (`event::unix::register`, level- or edge-triggered), and must not be
-/// read from. Like all readiness it is a hint: now and then the handle is
-/// reported and there is nothing to take, when the signal was taken just
-/// before its handler woke the handle.
+/// read from. Call `try_next` until it returns `None` each time the
+/// handle is reported: that call leaves the handle not readable, until
+/// the next signal of the set is delivered, so that a level-triggered
+/// poller does not report it again for nothing. (To that end `try_next`
+/// waits for a handler that has recorded a signal and not yet woken the
+/// handle, the matter of an instant. It does not wait for ever: if the
+/// thread such a handler runs in is kept from running for long, the
+/// handle is reported once more with nothing to take.)
 ///
 /// # WebAssembly
 ///
@@ -252,7 +257,8 @@ impl Signals {
     ///
     /// On Linux and macOS, [`ErrorKind::Interrupted`] when the handler of
     /// a signal that is not of this set ran in the calling thread during
-    /// the wait; it can be called again.
+    /// the wait, be it a signal of another `Signals`; it can be called
+    /// again, and nothing of this set was lost.
     ///
     /// `ppoll` on Linux, `poll` on macOS, `WaitOnAddress` on Windows.
     pub fn wait(&self, timeout: Option<Duration>) -> Result<Option<Signal>> {
