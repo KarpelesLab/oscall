@@ -659,6 +659,33 @@ mod children {
         assert_eq!(wait(&mut child).code(), Some(3));
     }
 
+    /// A handle that is not open cannot be given to a child.
+    #[test]
+    fn invalid_handle() {
+        // On Windows -1 is a pseudo-handle, of the current process: take a
+        // value no handle of a test process has.
+        #[cfg(windows)]
+        let values = [0x7ffc_0000usize as oscall::RawHandle];
+        #[cfg(not(windows))]
+        let values: [oscall::RawHandle; 2] = [-1, 1_000_000];
+        let shell = shell();
+        for raw in values {
+            // SAFETY: the value is not an open handle, and is only used to
+            // check that it is refused.
+            let handle = unsafe { oscall::BorrowedHandle::borrow_raw(raw) };
+            for target in 0..3 {
+                let mut command = Command::new(&shell).args(&[RUN, "exit 0"]);
+                command = match target {
+                    0 => command.stdin(Stdio::Handle(handle)),
+                    1 => command.stdout(Stdio::Handle(handle)),
+                    _ => command.stderr(Stdio::Handle(handle)),
+                };
+                let error = command.spawn().unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::BadHandle, "{error:?}");
+            }
+        }
+    }
+
     /// A child that waits for its input, and the write end of that input.
     fn blocked_child() -> (Child, OwnedHandle) {
         let (read, write) = io::pipe().unwrap();

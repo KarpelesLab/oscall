@@ -490,8 +490,14 @@ mod spawn {
             None
         };
 
+        // Without a list the structure is a plain `STARTUPINFOW`: all but
+        // the last field.
+        let (size, extended) = match list {
+            Some(_) => (size_of::<StartupInfoEx>(), EXTENDED_STARTUPINFO_PRESENT),
+            None => (size_of::<StartupInfoEx>() - size_of::<*mut c_void>(), 0),
+        };
         let startup = StartupInfoEx {
-            cb: size_of::<StartupInfoEx>() as u32,
+            cb: size as u32,
             reserved: ptr::null_mut(),
             desktop: ptr::null_mut(),
             title: ptr::null_mut(),
@@ -528,7 +534,7 @@ mod spawn {
                 ptr::null(),
                 ptr::null(),
                 (count > 0) as i32,
-                CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+                CREATE_UNICODE_ENVIRONMENT | extended,
                 environment
                     .as_ref()
                     .map_or(ptr::null(), |block| block.as_ptr().cast()),

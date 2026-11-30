@@ -561,7 +561,11 @@ mod spawn {
                     }
                 },
             };
-            stdio[target] = if (0..3).contains(&fd) && fd != target as i32 {
+            if fd < 0 {
+                // -1 would mean "inherit" to the child.
+                return Err(ErrorKind::BadHandle.into());
+            }
+            stdio[target] = if fd < 3 && fd != target as i32 {
                 let moved = duplicate_above_stdio(fd)?;
                 let fd = moved.as_raw();
                 held[held_count] = Some(moved);
