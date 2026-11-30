@@ -1649,14 +1649,28 @@ mod sockets {
 
     #[test]
     fn connection_refused() {
-        // A port the system just gave out and got back: nothing listens on
-        // it, and it is the last one to be given out again. (A port that is
-        // bound and does not listen would do on Linux and Windows; macOS
-        // ignores connections to it instead of refusing them.)
+        // A port nothing listens on, and that nothing can come to listen on
+        // while the test runs: a socket holds it, bound and not listening,
+        // and Linux and Windows refuse a connection to such a port. (A
+        // port that was only just given back is not safe: the tests of
+        // this file run at the same time and bind ports of their own, and
+        // Windows gives a freed port out again soon. The connection was
+        // once accepted there.)
+        //
+        // macOS does not refuse a connection to a port that is bound and
+        // does not listen: it ignores it. There the port is given back,
+        // and is the last one the system gives out again.
         let holder = tcp(Family::Ipv4);
+        // Nobody shares the port either (Windows would let them).
+        net::set_reuse_addr(&holder, false).unwrap();
         net::bind(&holder, &v4(0)).unwrap();
         let addr = net::local_addr(&holder).unwrap();
-        drop(holder);
+        let holder = if cfg!(target_os = "macos") {
+            drop(holder);
+            None
+        } else {
+            Some(holder)
+        };
 
         let client = tcp(Family::Ipv4);
         assert_eq!(
@@ -1692,6 +1706,7 @@ mod sockets {
             Ok(()) => panic!("connected to a port nobody listens on"),
         };
         assert_eq!(error.kind(), ErrorKind::ConnectionRefused);
+        drop(holder);
     }
 
     #[test]
