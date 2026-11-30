@@ -1,1 +1,520 @@
-//! `event` on this backend.
+//! `event` on macOS: `poll`.
+//!
+//! Constants and layouts are those of `<sys/poll.h>`.
+
+use core::ffi::{c_int, c_uint};
+use core::time::Duration;
+
+use crate::Result;
+use crate::event::{Interest, Readiness};
+use crate::sys::{RawHandle, cvt};
+
+const POLLIN: i16 = 0x0001;
+const POLLOUT: i16 = 0x0004;
+const POLLERR: i16 = 0x0008;
+const POLLHUP: i16 = 0x0010;
+const POLLNVAL: i16 = 0x0020;
+
+/// `struct pollfd`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct PollFd {
+    fd: c_int,
+    events: i16,
+    revents: i16,
+}
+
+unsafe extern "C" {
+    #[link_name = "poll"]
+    fn c_poll(fds: *mut PollFd, count: c_uint, timeout: c_int) -> c_int;
+}
+
+impl PollFd {
+    pub(crate) fn new(fd: RawHandle, interest: Interest) -> Self {
+        let mut events = 0;
+        if interest.contains(Interest::READABLE) {
+            events |= POLLIN;
+        }
+        if interest.contains(Interest::WRITABLE) {
+            events |= POLLOUT;
+        }
+        Self {
+            fd,
+            events,
+            revents: 0,
+        }
+    }
+
+    pub(crate) fn raw(&self) -> RawHandle {
+        self.fd
+    }
+
+    pub(crate) fn interest(&self) -> Interest {
+        let mut interest = Interest::empty();
+        if self.events & POLLIN != 0 {
+            interest |= Interest::READABLE;
+        }
+        if self.events & POLLOUT != 0 {
+            interest |= Interest::WRITABLE;
+        }
+        interest
+    }
+
+    pub(crate) fn readiness(&self) -> Readiness {
+        let mut readiness = Readiness::empty();
+        for (bit, flag) in [
+            (POLLIN, Readiness::READABLE),
+            (POLLOUT, Readiness::WRITABLE),
+            (POLLERR, Readiness::ERROR),
+            (POLLHUP, Readiness::HANGUP),
+            (POLLNVAL, Readiness::INVALID),
+        ] {
+            if self.revents & bit != 0 {
+                readiness |= flag;
+            }
+        }
+        readiness
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.revents = 0;
+    }
+}
+
+pub(crate) fn poll(fds: &mut [PollFd], timeout: Option<Duration>) -> Result<usize> {
+    // Milliseconds, rounded up so that the wait never ends early; -1 for no
+    // timeout. A timeout beyond what an `int` counts is shortened.
+    let timeout = timeout.map_or(-1, |timeout| {
+        c_int::try_from(timeout.as_nanos().div_ceil(1_000_000)).unwrap_or(c_int::MAX)
+    });
+    // More entries than descriptors can exist is an error the system reports.
+    let count = c_uint::try_from(fds.len()).unwrap_or(c_uint::MAX);
+    // SAFETY: the system reads and writes `count` entries of the slice.
+    let ready = cvt(unsafe { c_poll(fds.as_mut_ptr(), count, timeout) })?;
+    Ok(ready as usize)
+}
+
+// ---------------------------------------------------------------------------
+// The poller: kqueue
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "alloc")]
+pub(crate) use poller::{Poller, RawEvent};
+
+/// Constants and layouts are those of `<sys/event.h>`.
+#[cfg(feature = "alloc")]
+mod poller {
+    use alloc::collections::BTreeMap;
+    use core::ffi::{c_int, c_long};
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use core::time::Duration;
+
+    use crate::event::lock::Lock;
+    use crate::event::{Interest, ModeKind, Readiness};
+    use crate::sys::{RawHandle, close, cvt, errno};
+    use crate::time::Clock;
+    use crate::{Error, ErrorKind, Result};
+
+    const EVFILT_READ: i16 = -1;
+    const EVFILT_WRITE: i16 = -2;
+    const EVFILT_USER: i16 = -10;
+
+    const EV_ADD: u16 = 0x0001;
+    const EV_DELETE: u16 = 0x0002;
+    const EV_CLEAR: u16 = 0x0020;
+    const EV_RECEIPT: u16 = 0x0040;
+    const EV_DISPATCH: u16 = 0x0080;
+    const EV_ERROR: u16 = 0x4000;
+    const EV_EOF: u16 = 0x8000;
+
+    const NOTE_TRIGGER: u32 = 0x0100_0000;
+
+    const F_SETFD: c_int = 2;
+    const FD_CLOEXEC: c_int = 1;
+
+    /// The `udata` of the user event `wake` triggers.
+    const WAKE: usize = usize::MAX;
+    /// The most changes one registration makes: both filters deleted, both
+    /// added.
+    const MAX_CHANGES: usize = 4;
+
+    /// `struct kevent`. `udata` is a pointer to the system, and a token
+    /// here.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct RawEvent {
+        ident: usize,
+        filter: i16,
+        flags: u16,
+        fflags: u32,
+        data: isize,
+        udata: usize,
+    }
+
+    const _: () = assert!(size_of::<RawEvent>() == 32);
+
+    /// `struct timespec`.
+    #[repr(C)]
+    struct Timespec {
+        sec: i64,
+        nsec: c_long,
+    }
+
+    unsafe extern "C" {
+        fn kqueue() -> c_int;
+        fn kevent(
+            kq: c_int,
+            changes: *const RawEvent,
+            change_count: c_int,
+            events: *mut RawEvent,
+            event_count: c_int,
+            timeout: *const Timespec,
+        ) -> c_int;
+        fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+    }
+
+    impl RawEvent {
+        pub(crate) const EMPTY: Self = Self {
+            ident: 0,
+            filter: 0,
+            flags: 0,
+            fflags: 0,
+            data: 0,
+            udata: 0,
+        };
+
+        fn change(fd: RawHandle, filter: i16, flags: u16, token: usize) -> Self {
+            Self {
+                ident: fd as usize,
+                filter,
+                flags: flags | EV_RECEIPT,
+                udata: token,
+                ..Self::EMPTY
+            }
+        }
+
+        pub(crate) fn token(&self) -> usize {
+            self.udata
+        }
+
+        pub(crate) fn is_wake(&self) -> bool {
+            self.filter == EVFILT_USER
+        }
+
+        pub(crate) fn readiness(&self) -> Readiness {
+            let eof = self.flags & EV_EOF != 0;
+            let mut readiness = match self.filter {
+                // The end of the stream is something to read.
+                EVFILT_READ if eof => Readiness::READABLE | Readiness::READ_CLOSED,
+                EVFILT_READ => Readiness::READABLE,
+                // Nothing more can be sent: the connection is gone.
+                EVFILT_WRITE if eof => Readiness::WRITABLE | Readiness::HANGUP,
+                EVFILT_WRITE => Readiness::WRITABLE,
+                _ => Readiness::empty(),
+            };
+            // With the end of the stream, `fflags` is the socket's error.
+            if self.flags & EV_ERROR != 0 || (eof && self.fflags != 0) {
+                readiness |= Readiness::ERROR;
+            }
+            readiness
+        }
+    }
+
+    pub(crate) struct Poller {
+        kq: RawHandle,
+        /// The one-shot registrations of both directions, and whether each
+        /// is armed. kqueue has a filter for each direction, which it
+        /// disarms separately: this is what makes the two one registration,
+        /// that reports once.
+        oneshot: Lock<BTreeMap<RawHandle, bool>>,
+        /// How many there are, to leave the lock alone when there is none.
+        tracked: AtomicUsize,
+    }
+
+    /// The flags of a filter for `mode`.
+    fn mode_flags(mode: ModeKind) -> u16 {
+        match mode {
+            ModeKind::Level => 0,
+            // `EV_DISPATCH` disables the filter when it has fired, where
+            // `EV_ONESHOT` would delete it.
+            ModeKind::OneShot => EV_DISPATCH,
+            ModeKind::Edge => EV_CLEAR,
+        }
+    }
+
+    fn monotonic() -> Result<Duration> {
+        crate::sys::time::clock(Clock::Monotonic)
+    }
+
+    impl Poller {
+        pub(crate) fn new() -> Result<Self> {
+            // SAFETY: creates a descriptor.
+            let kq = cvt(unsafe { kqueue() })?;
+            // From here the descriptor is closed by `drop`.
+            let poller = Self {
+                kq,
+                oneshot: Lock::new(BTreeMap::new()),
+                tracked: AtomicUsize::new(0),
+            };
+            // SAFETY: `kq` is open; the third argument is the `int` the
+            // command takes.
+            cvt(unsafe { fcntl(kq, F_SETFD, FD_CLOEXEC) })?;
+            // The event `wake` triggers, which clears itself when reported.
+            let user = RawEvent {
+                ident: 0,
+                filter: EVFILT_USER,
+                flags: EV_ADD | EV_CLEAR | EV_RECEIPT,
+                udata: WAKE,
+                ..RawEvent::EMPTY
+            };
+            if let Some(code) = poller.apply(&[user])?.into_iter().find(|&code| code != 0) {
+                return Err(Error::from_raw_os_error(code));
+            }
+            Ok(poller)
+        }
+
+        /// Makes `changes`, each of which has `EV_RECEIPT`, and returns the
+        /// error number of each (0 for success).
+        fn apply(&self, changes: &[RawEvent]) -> Result<[i32; MAX_CHANGES]> {
+            let mut receipts = [RawEvent::EMPTY; MAX_CHANGES];
+            let count = changes.len().min(MAX_CHANGES) as c_int;
+            let zero = Timespec { sec: 0, nsec: 0 };
+            // SAFETY: the system reads `count` changes and writes a receipt
+            // for each, for which there is room and no more: no event is
+            // taken from the queue.
+            let written = cvt(unsafe {
+                kevent(
+                    self.kq,
+                    changes.as_ptr(),
+                    count,
+                    receipts.as_mut_ptr(),
+                    count,
+                    &raw const zero,
+                )
+            })?;
+            if written != count {
+                return Err(ErrorKind::Other.into());
+            }
+            let mut codes = [0; MAX_CHANGES];
+            for (code, receipt) in codes.iter_mut().zip(&receipts[..written as usize]) {
+                if receipt.flags & EV_ERROR != 0 {
+                    *code = receipt.data as i32;
+                }
+            }
+            Ok(codes)
+        }
+
+        /// Remembers, or forgets, that `fd` is a one-shot registration of
+        /// both directions.
+        fn track(
+            &self,
+            table: &mut BTreeMap<RawHandle, bool>,
+            fd: RawHandle,
+            interest: Option<(Interest, ModeKind)>,
+        ) {
+            let both = Interest::READABLE | Interest::WRITABLE;
+            match interest {
+                Some((interest, ModeKind::OneShot)) if interest.contains(both) => {
+                    table.insert(fd, true);
+                }
+                _ => {
+                    table.remove(&fd);
+                }
+            }
+            self.tracked.store(table.len(), Ordering::Release);
+        }
+
+        /// Adds the filters of a registration, after deleting those the
+        /// descriptor has if `replace`: a filter that exists would keep
+        /// its mode, and its state if it was disabled.
+        fn set(
+            &self,
+            fd: RawHandle,
+            token: usize,
+            interest: Interest,
+            mode: ModeKind,
+            replace: bool,
+        ) -> Result<()> {
+            let mut changes = [RawEvent::EMPTY; MAX_CHANGES];
+            let mut count = 0;
+            if replace {
+                changes[0] = RawEvent::change(fd, EVFILT_READ, EV_DELETE, 0);
+                changes[1] = RawEvent::change(fd, EVFILT_WRITE, EV_DELETE, 0);
+                count = 2;
+            }
+            let deletions = count;
+            for (direction, filter) in [
+                (Interest::READABLE, EVFILT_READ),
+                (Interest::WRITABLE, EVFILT_WRITE),
+            ] {
+                if interest.contains(direction) {
+                    let flags = EV_ADD | mode_flags(mode);
+                    changes[count] = RawEvent::change(fd, filter, flags, token);
+                    count += 1;
+                }
+            }
+            let mut table = self.oneshot.lock();
+            self.track(&mut table, fd, Some((interest, mode)));
+            let failure = match self.apply(&changes[..count]) {
+                Ok(codes) => codes[..count]
+                    .iter()
+                    .enumerate()
+                    // A filter that was not there to delete is no failure.
+                    .find(|&(index, &code)| {
+                        code != 0 && !(index < deletions && code == errno::ENOENT)
+                    })
+                    .map(|(_, &code)| Error::from_raw_os_error(code)),
+                Err(err) => Some(err),
+            };
+            let Some(err) = failure else {
+                return Ok(());
+            };
+            // Leave nothing behind: one filter may have been added.
+            self.track(&mut table, fd, None);
+            let _ = self.apply(&[
+                RawEvent::change(fd, EVFILT_READ, EV_DELETE, 0),
+                RawEvent::change(fd, EVFILT_WRITE, EV_DELETE, 0),
+            ]);
+            Err(err)
+        }
+
+        pub(crate) fn register(
+            &self,
+            fd: RawHandle,
+            token: usize,
+            interest: Interest,
+            mode: ModeKind,
+        ) -> Result<()> {
+            self.set(fd, token, interest, mode, false)
+        }
+
+        pub(crate) fn modify(
+            &self,
+            fd: RawHandle,
+            token: usize,
+            interest: Interest,
+            mode: ModeKind,
+        ) -> Result<()> {
+            self.set(fd, token, interest, mode, true)
+        }
+
+        pub(crate) fn deregister(&self, fd: RawHandle) -> Result<()> {
+            let mut table = self.oneshot.lock();
+            self.track(&mut table, fd, None);
+            let codes = self.apply(&[
+                RawEvent::change(fd, EVFILT_READ, EV_DELETE, 0),
+                RawEvent::change(fd, EVFILT_WRITE, EV_DELETE, 0),
+            ])?;
+            let codes = [codes[0], codes[1]];
+            if let Some(&code) = codes.iter().find(|&&c| c != 0 && c != errno::ENOENT) {
+                Err(Error::from_raw_os_error(code))
+            } else if codes == [errno::ENOENT; 2] {
+                // Neither filter was there.
+                Err(ErrorKind::NotFound.into())
+            } else {
+                Ok(())
+            }
+        }
+
+        pub(crate) fn wait(
+            &self,
+            events: &mut [RawEvent],
+            timeout: Option<Duration>,
+        ) -> Result<usize> {
+            let max = c_int::try_from(events.len()).unwrap_or(c_int::MAX);
+            // On the clock `Clock::Monotonic` reads, for when the wait has
+            // to be made again.
+            let deadline = match timeout {
+                Some(timeout) => Some(monotonic()?.saturating_add(timeout)),
+                None => None,
+            };
+            let mut left = timeout;
+            loop {
+                let timespec = left.map(|left| Timespec {
+                    sec: i64::try_from(left.as_secs()).unwrap_or(i64::MAX),
+                    nsec: left.subsec_nanos().into(),
+                });
+                let timespec = timespec
+                    .as_ref()
+                    .map_or(core::ptr::null(), |t| t as *const _);
+                // SAFETY: the system writes at most `max` events to the
+                // slice, and reads one `timespec` if the pointer is not
+                // null.
+                let count = cvt(unsafe {
+                    kevent(
+                        self.kq,
+                        core::ptr::null(),
+                        0,
+                        events.as_mut_ptr(),
+                        max,
+                        timespec,
+                    )
+                })? as usize;
+                if count == 0 || self.tracked.load(Ordering::Acquire) == 0 {
+                    return Ok(count);
+                }
+                // A one-shot registration of both directions reports once:
+                // the event of the other filter, if it comes before the
+                // registration is armed again, is not one.
+                let mut kept = 0;
+                {
+                    let mut table = self.oneshot.lock();
+                    for index in 0..count {
+                        let event = events[index];
+                        if matches!(event.filter, EVFILT_READ | EVFILT_WRITE)
+                            && let Some(armed) = table.get_mut(&(event.ident as RawHandle))
+                        {
+                            if !*armed {
+                                continue;
+                            }
+                            *armed = false;
+                        }
+                        events[kept] = event;
+                        kept += 1;
+                    }
+                }
+                if kept > 0 {
+                    return Ok(kept);
+                }
+                // Nothing to report after all: wait for what is left.
+                if let Some(deadline) = deadline {
+                    let now = monotonic()?;
+                    if now >= deadline {
+                        return Ok(0);
+                    }
+                    left = Some(deadline - now);
+                }
+            }
+        }
+
+        pub(crate) fn wake(&self) -> Result<()> {
+            let trigger = RawEvent {
+                ident: 0,
+                filter: EVFILT_USER,
+                fflags: NOTE_TRIGGER,
+                udata: WAKE,
+                ..RawEvent::EMPTY
+            };
+            let zero = Timespec { sec: 0, nsec: 0 };
+            // SAFETY: the system reads one change and writes no event.
+            cvt(unsafe {
+                kevent(
+                    self.kq,
+                    &raw const trigger,
+                    1,
+                    core::ptr::null_mut(),
+                    0,
+                    &raw const zero,
+                )
+            })?;
+            Ok(())
+        }
+    }
+
+    impl Drop for Poller {
+        fn drop(&mut self) {
+            // SAFETY: the descriptor is open, owned and not used again.
+            unsafe { close(self.kq) };
+        }
+    }
+}
