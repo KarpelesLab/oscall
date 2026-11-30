@@ -1169,7 +1169,8 @@ pub fn set_hop_limit<S: AsSocket + ?Sized>(socket: &S, hops: u32) -> Result<()> 
     set_uint(socket, Opt::HopLimit, hops)
 }
 
-/// The value set by [`set_hop_limit`], or the system's default.
+/// The value set by [`set_hop_limit`], or the system's default. macOS does
+/// not tell its default: until a limit is set, the result there is 0.
 pub fn hop_limit<S: AsSocket + ?Sized>(socket: &S) -> Result<u32> {
     get_uint(socket, Opt::HopLimit)
 }

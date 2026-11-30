@@ -321,14 +321,40 @@ pub(crate) fn recv(
 }
 
 pub(crate) fn shutdown(socket: RawSocket, how: Shutdown) -> Result<()> {
-    let how = match how {
-        Shutdown::Read => 0,  // SHUT_RD
-        Shutdown::Write => 1, // SHUT_WR
-        Shutdown::Both => 2,  // SHUT_RDWR
+    const SHUT_RD: c_int = 0;
+    const SHUT_WR: c_int = 1;
+    const SHUT_RDWR: c_int = 2;
+    let raw = match how {
+        Shutdown::Read => SHUT_RD,
+        Shutdown::Write => SHUT_WR,
+        Shutdown::Both => SHUT_RDWR,
     };
     // SAFETY: shutdown takes two integers.
-    cvt(unsafe { c::shutdown(socket, how) })?;
-    Ok(())
+    let Err(err) = cvt(unsafe { c::shutdown(socket, raw) }) else {
+        return Ok(());
+    };
+    // Once the peer has closed its side, macOS answers ENOTCONN to a request
+    // that includes the read half, and does nothing: not even shutting down
+    // the write half. Other systems take the read half as closed already.
+    if err.raw_os_error() != crate::sys::errno::ENOTCONN {
+        return Err(err);
+    }
+    match how {
+        Shutdown::Write => Err(err),
+        // The write half is still to do, and tells whether the socket is
+        // connected at all.
+        Shutdown::Both => {
+            // SAFETY: as above.
+            cvt(unsafe { c::shutdown(socket, SHUT_WR) })?;
+            Ok(())
+        }
+        // Nothing is left to do if the socket is connected, which having a
+        // peer tells.
+        Shutdown::Read => {
+            let mut addr = RawAddr::new();
+            peer_addr(socket, &mut addr).map_err(|_| err)
+        }
+    }
 }
 
 pub(crate) fn local_addr(socket: RawSocket, addr: &mut RawAddr) -> Result<()> {

@@ -169,6 +169,9 @@ mod sockets {
             ErrorKind::BrokenPipe
         );
         echo(server, client, b"still open");
+        // The read half the peer has closed can be shut down all the same
+        // (macOS would say the socket is not connected, and do nothing).
+        net::shutdown(server, Shutdown::Read).unwrap();
         net::shutdown(server, Shutdown::Both).unwrap();
         assert_eq!(net::recv(client, &mut buf, PLAIN).unwrap(), 0);
     }
@@ -621,7 +624,9 @@ mod sockets {
             net::set_multicast_loop_v6(&socket, value).unwrap();
             assert_eq!(net::multicast_loop_v6(&socket).unwrap(), value);
         }
-        assert!(net::hop_limit(&socket).unwrap() > 0);
+        // macOS keeps its default to itself.
+        let default = net::hop_limit(&socket).unwrap();
+        assert!(default <= 255 && (default > 0 || cfg!(target_os = "macos")));
         net::set_hop_limit(&socket, 33).unwrap();
         assert_eq!(net::hop_limit(&socket).unwrap(), 33);
         assert_eq!(net::multicast_hops_v6(&socket).unwrap(), 1);
@@ -822,11 +827,14 @@ mod sockets {
 
     #[test]
     fn connection_refused() {
-        // A port that is bound and does not listen refuses connections, and
-        // cannot be given to anyone else meanwhile.
+        // A port the system just gave out and got back: nothing listens on
+        // it, and it is the last one to be given out again. (A port that is
+        // bound and does not listen would do on Linux and Windows; macOS
+        // ignores connections to it instead of refusing them.)
         let holder = tcp(Family::Ipv4);
         net::bind(&holder, &v4(0)).unwrap();
         let addr = net::local_addr(&holder).unwrap();
+        drop(holder);
 
         let client = tcp(Family::Ipv4);
         assert_eq!(
