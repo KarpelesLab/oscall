@@ -136,3 +136,11 @@ pub(crate) fn membership_v4(_: RawSocket, _: bool, _: [u8; 4], _: [u8; 4]) -> Re
 pub(crate) fn membership_v6(_: RawSocket, _: bool, _: [u8; 16], _: u32) -> Result<()> {
     unsupported()
 }
+
+pub(crate) fn interfaces(_: &mut crate::net::InterfaceVisitor<'_>) -> Result<()> {
+    unsupported()
+}
+
+pub(crate) fn interface_addrs(_: &mut crate::net::AddrVisitor<'_>) -> Result<()> {
+    unsupported()
+}

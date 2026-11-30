@@ -1355,10 +1355,136 @@ mod sockets {
         assert!(net::join_multicast_v6(&socket, Ipv6Addr::LOCALHOST, interface).is_err());
     }
 
-    /// The index of the loopback interface. oscall does not list interfaces;
-    /// the loopback is the first one the system creates.
+    /// The index of the loopback interface.
     fn loopback_index() -> u32 {
-        1
+        let mut index = None;
+        net::interfaces(|interface| {
+            if interface.is_loopback() && interface.is_up() && index.is_none() {
+                index = Some(interface.index());
+            }
+        })
+        .unwrap();
+        index.expect("no loopback interface")
+    }
+
+    #[test]
+    fn interfaces() {
+        use std::net::IpAddr;
+
+        let mut list = Vec::new();
+        net::interfaces(|interface| {
+            let name = interface.name().expect("a name that is not UTF-8");
+            assert_eq!(name.as_bytes(), interface.name_bytes());
+            assert_eq!(
+                interface.flags().contains(net::InterfaceFlags::UP),
+                interface.is_up()
+            );
+            assert_eq!(
+                interface.flags().contains(net::InterfaceFlags::LOOPBACK),
+                interface.is_loopback()
+            );
+            list.push((
+                interface.index(),
+                name.to_string(),
+                interface.is_up(),
+                interface.is_loopback(),
+            ));
+        })
+        .unwrap();
+        eprintln!("{list:?}");
+        // Every interface has an index and a name of its own.
+        for (at, (index, name, _, _)) in list.iter().enumerate() {
+            assert!(*index != 0 && !name.is_empty(), "{list:?}");
+            for (other, other_name, _, _) in &list[at + 1..] {
+                assert!(index != other && name != other_name, "{list:?}");
+            }
+        }
+        // A host has a loopback, and it is up.
+        let loopback = loopback_index();
+        let found = list.iter().find(|entry| entry.0 == loopback).unwrap();
+        assert!(found.2 && found.3);
+        // The system's other ways to name an interface agree.
+        for (index, name, _, _) in &list {
+            assert_eq!(system_index(name), Some(*index), "{name}");
+        }
+
+        let mut addrs = Vec::new();
+        net::interface_addrs(|addr| {
+            addrs.push((addr.interface(), addr.addr(), addr.prefix_len()));
+        })
+        .unwrap();
+        eprintln!("{addrs:?}");
+        for (interface, addr, prefix) in &addrs {
+            // An address belongs to an interface of the list.
+            let entry = list.iter().find(|entry| entry.0 == *interface);
+            let (_, name, up, _) = entry.unwrap_or_else(|| panic!("{addr} on {interface}"));
+            match addr {
+                IpAddr::V4(addr) => {
+                    assert!(*prefix <= 32, "{addr}/{prefix}");
+                    // And is one of the host's: what is up can be bound.
+                    if *up {
+                        let bound = std::net::UdpSocket::bind((*addr, 0));
+                        assert!(bound.is_ok(), "{addr} on {name}: {bound:?}");
+                    }
+                }
+                IpAddr::V6(addr) => {
+                    assert!(*prefix <= 128, "{addr}/{prefix}");
+                    // A link-local address has no scope inside it.
+                    if addr.segments()[0] & 0xffc0 == 0xfe80 {
+                        assert_eq!(addr.segments()[1], 0, "{addr}");
+                    }
+                }
+            }
+        }
+        // The loopback has the loopback addresses, with their prefixes.
+        let v4 = (loopback, IpAddr::V4(Ipv4Addr::LOCALHOST), 8);
+        assert!(addrs.contains(&v4), "{addrs:?}");
+        if bound_v6(Type::Datagram).is_some() {
+            let v6 = (loopback, IpAddr::V6(Ipv6Addr::LOCALHOST), 128);
+            assert!(addrs.contains(&v6), "{addrs:?}");
+        }
+    }
+
+    /// The index the system has for the interface called `name`, by another
+    /// way than oscall's. `None` if the system names no interface so.
+    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+    fn system_index(name: &str) -> Option<u32> {
+        let index = std::fs::read_to_string(format!("/sys/class/net/{name}/ifindex")).ok()?;
+        index.trim().parse().ok()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn system_index(name: &str) -> Option<u32> {
+        unsafe extern "C" {
+            fn if_nametoindex(name: *const std::ffi::c_char) -> u32;
+        }
+        let name = std::ffi::CString::new(name).unwrap();
+        // SAFETY: `name` is a C string.
+        let index = unsafe { if_nametoindex(name.as_ptr()) };
+        (index != 0).then_some(index)
+    }
+
+    /// `ConvertInterfaceAliasToLuid` and `ConvertInterfaceLuidToIndex`: the
+    /// name oscall reports is the alias of the interface.
+    #[cfg(windows)]
+    fn system_index(name: &str) -> Option<u32> {
+        #[link(name = "iphlpapi")]
+        unsafe extern "system" {
+            fn ConvertInterfaceAliasToLuid(alias: *const u16, luid: *mut u64) -> u32;
+            fn ConvertInterfaceLuidToIndex(luid: *const u64, index: *mut u32) -> u32;
+        }
+        let alias: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let (mut luid, mut index) = (0u64, 0u32);
+        // SAFETY: the two functions read a NUL-terminated string and a
+        // NET_LUID (64 bits), and write a NET_LUID and an index.
+        unsafe {
+            if ConvertInterfaceAliasToLuid(alias.as_ptr(), &mut luid) != 0
+                || ConvertInterfaceLuidToIndex(&luid, &mut index) != 0
+            {
+                return None;
+            }
+        }
+        Some(index)
     }
 
     /// The portable meaning of `set_reuse_addr`: not two listeners on one
@@ -2021,6 +2147,8 @@ mod wasi {
         unsupported(net::keepalive_interval(&socket));
         unsupported(net::set_keepalive_count(&socket, 3));
         unsupported(net::keepalive_count(&socket));
+        unsupported(net::interfaces(|_| panic!("an interface")));
+        unsupported(net::interface_addrs(|_| panic!("an address")));
         unsupported(net::bind_interface(&socket, 1));
         unsupported(net::bound_interface(&socket));
         unsupported(net::set_broadcast(&socket, true));

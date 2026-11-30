@@ -84,7 +84,7 @@
 use core::fmt;
 use core::marker::PhantomData;
 use core::mem::ManuallyDrop;
-use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use core::time::Duration;
 
 use crate::io::{IoSlice, IoSliceMut};
@@ -577,6 +577,11 @@ impl RawAddr {
 
     pub(crate) const fn len(&self) -> u32 {
         self.len
+    }
+
+    /// The address, as the system wrote it.
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes[..self.len as usize]
     }
 
     /// The family of the address the system wrote, a system value; 0 if it
@@ -1522,6 +1527,161 @@ pub fn take_error<S: AsSocket + ?Sized>(socket: &S) -> Result<Option<Error>> {
 /// Fails with `Unsupported` for a type [`Type`] does not have.
 pub fn socket_type<S: AsSocket + ?Sized>(socket: &S) -> Result<Type> {
     sys::net::socket_type(raw(socket))
+}
+
+// ---------------------------------------------------------------------------
+// Interfaces
+// ---------------------------------------------------------------------------
+
+flags! {
+    /// The state of a network [`Interface`].
+    pub struct InterfaceFlags: u32 {
+        /// The interface is up: it can carry packets (`IFF_UP`; on
+        /// Windows, an operational status of `IfOperStatusUp`).
+        const UP = 1;
+        /// The interface is a loopback: what is sent to it comes back to
+        /// this host (`IFF_LOOPBACK`, `IF_TYPE_SOFTWARE_LOOPBACK`).
+        const LOOPBACK = 2;
+    }
+}
+
+/// What a backend calls with each interface: its index, its name, whether it
+/// is up and whether it is a loopback.
+pub(crate) type InterfaceVisitor<'a> = dyn FnMut(u32, &[u8], bool, bool) + 'a;
+
+/// What a backend calls with each address: the index of its interface, the
+/// address and the length of its prefix.
+pub(crate) type AddrVisitor<'a> = dyn FnMut(u32, IpAddr, u8) + 'a;
+
+/// A network interface of the system, as [`interfaces`] reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Interface<'a> {
+    index: u32,
+    name: &'a [u8],
+    flags: InterfaceFlags,
+}
+
+impl<'a> Interface<'a> {
+    /// The index of the interface: the number that names it to
+    /// [`join_multicast_v6`], to [`bind_interface`] and as the scope of a
+    /// link-local [`SocketAddrV6`]. It is never 0, and stays the same for
+    /// as long as the interface exists.
+    pub fn index(&self) -> u32 {
+        self.index
+    }
+
+    /// The name of the interface, if it is UTF-8, which it is in practice:
+    /// see [`name_bytes`](Self::name_bytes).
+    pub fn name(&self) -> Option<&'a str> {
+        core::str::from_utf8(self.name).ok()
+    }
+
+    /// The name of the interface.
+    ///
+    /// On Linux and macOS it is the short name the system's tools use
+    /// (`lo`, `eth0`, `en0`), which on Linux can be any bytes. On Windows
+    /// it is the name shown to users (`Ethernet`, `Wi-Fi`,
+    /// `Loopback Pseudo-Interface 1`), converted to UTF-8; users can
+    /// change it.
+    pub fn name_bytes(&self) -> &'a [u8] {
+        self.name
+    }
+
+    /// The state of the interface.
+    pub fn flags(&self) -> InterfaceFlags {
+        self.flags
+    }
+
+    /// Whether the interface is up ([`InterfaceFlags::UP`]).
+    pub fn is_up(&self) -> bool {
+        self.flags.contains(InterfaceFlags::UP)
+    }
+
+    /// Whether the interface is a loopback ([`InterfaceFlags::LOOPBACK`]).
+    pub fn is_loopback(&self) -> bool {
+        self.flags.contains(InterfaceFlags::LOOPBACK)
+    }
+}
+
+/// An address of a network interface, as [`interface_addrs`] reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct InterfaceAddr {
+    interface: u32,
+    addr: IpAddr,
+    prefix_len: u8,
+}
+
+impl InterfaceAddr {
+    /// The [index](Interface::index) of the interface that has the address.
+    pub fn interface(&self) -> u32 {
+        self.interface
+    }
+
+    /// The address.
+    pub fn addr(&self) -> IpAddr {
+        self.addr
+    }
+
+    /// The length of the network prefix, in bits: how much of the address
+    /// names the network the interface is on (24 for a netmask of
+    /// `255.255.255.0`).
+    pub fn prefix_len(&self) -> u8 {
+        self.prefix_len
+    }
+}
+
+/// Calls `f` with each network interface of the system, in the system's
+/// order.
+///
+/// Nothing is allocated by oscall: the interfaces are visited as the system
+/// lists them. Those that are down are listed too. The addresses are
+/// another list: [`interface_addrs`].
+///
+/// - Linux has no system call for this: oscall asks over a `NETLINK_ROUTE`
+///   socket (an `RTM_GETLINK` dump), which it opens and closes. If the
+///   configuration changes while the kernel lists it, the call fails with
+///   `Interrupted` after `f` saw what may be an inconsistent list: call
+///   again.
+/// - macOS: `getifaddrs`, which allocates the list in the C library.
+/// - Windows: `GetAdaptersAddresses`, into 32 KiB of stack; a machine with
+///   more adapters than fit needs the `alloc` feature, without which the
+///   call fails (`ERROR_BUFFER_OVERFLOW`).
+///
+/// Fails with `Unsupported` on WebAssembly.
+pub fn interfaces<F: FnMut(&Interface<'_>)>(mut f: F) -> Result<()> {
+    sys::net::interfaces(&mut |index, name, up, loopback| {
+        let mut flags = InterfaceFlags::empty();
+        if up {
+            flags |= InterfaceFlags::UP;
+        }
+        if loopback {
+            flags |= InterfaceFlags::LOOPBACK;
+        }
+        f(&Interface { index, name, flags });
+    })
+}
+
+/// Calls `f` with each IPv4 and IPv6 address of each network interface, in
+/// the system's order: an `RTM_GETADDR` dump on Linux, and otherwise as
+/// [`interfaces`], with the same reservations.
+///
+/// The address of an interface is the one this host has on it, also on a
+/// point-to-point link. An IPv6 link-local address is reported without its
+/// scope: the scope is [`InterfaceAddr::interface`].
+///
+/// Every address the system holds is listed, whatever its state: also
+/// those of interfaces that are down, and IPv6 addresses that are not
+/// usable yet or any more (tentative, deprecated).
+///
+/// Fails with `Unsupported` on WebAssembly.
+pub fn interface_addrs<F: FnMut(&InterfaceAddr)>(mut f: F) -> Result<()> {
+    sys::net::interface_addrs(&mut |interface, addr, prefix_len| {
+        f(&InterfaceAddr {
+            interface,
+            addr,
+            prefix_len,
+        });
+    })
 }
 
 // ---------------------------------------------------------------------------

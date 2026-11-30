@@ -9,6 +9,7 @@
 
 use core::ffi::{c_int, c_void};
 use core::mem::size_of;
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core::time::Duration;
 
 use crate::io::{IoSlice, IoSliceMut};
@@ -140,6 +141,9 @@ mod c {
         ) -> c_int;
         // Variadic, and declared so: aarch64 passes variadic arguments on
         // the stack.
+        pub(super) fn getifaddrs(list: *mut *mut super::IfAddrs) -> c_int;
+        pub(super) fn freeifaddrs(list: *mut super::IfAddrs);
+        pub(super) fn if_nametoindex(name: *const core::ffi::c_char) -> core::ffi::c_uint;
         pub(super) fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
         pub(super) fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
     }
@@ -884,4 +888,138 @@ pub(crate) fn membership_v6(
     };
     // SAFETY: the option takes a `struct ipv6_mreq`.
     unsafe { setsockopt(socket, IPPROTO_IPV6, name, &value) }
+}
+
+const AF_LINK: u8 = 18;
+const IFF_UP: u32 = 0x1;
+const IFF_LOOPBACK: u32 = 0x8;
+
+/// `struct ifaddrs` (`<ifaddrs.h>`): one address of one interface.
+#[repr(C)]
+struct IfAddrs {
+    next: *mut IfAddrs,
+    name: *const core::ffi::c_char,
+    flags: u32,
+    addr: *const u8,
+    netmask: *const u8,
+    dstaddr: *const u8,
+    data: *mut c_void,
+}
+
+/// The list `getifaddrs` allocated, freed when dropped.
+struct IfList(*mut IfAddrs);
+
+impl Drop for IfList {
+    fn drop(&mut self) {
+        // SAFETY: the list came from `getifaddrs` and is freed once.
+        unsafe { c::freeifaddrs(self.0) };
+    }
+}
+
+/// The bytes of a `sockaddr` of the list, as long as it says it is (its
+/// first byte): the system cuts the netmasks short.
+///
+/// # Safety
+///
+/// `addr` must be null or point to a `sockaddr` that lives as long as the
+/// list.
+unsafe fn sockaddr_bytes<'a>(addr: *const u8) -> &'a [u8] {
+    if addr.is_null() {
+        return &[];
+    }
+    // SAFETY: a `sockaddr` starts with its own length, and is that long.
+    unsafe { core::slice::from_raw_parts(addr, *addr as usize) }
+}
+
+/// What `if_addrs` calls with each entry: its name, its flags, its address
+/// and its netmask.
+type EntryVisitor<'a> = dyn FnMut(&core::ffi::CStr, u32, &[u8], &[u8]) + 'a;
+
+/// Calls `each` with every entry of the system's list (`getifaddrs`).
+fn if_addrs(each: &mut EntryVisitor<'_>) -> Result<()> {
+    let mut list = core::ptr::null_mut();
+    // SAFETY: getifaddrs writes the head of a list it allocates.
+    cvt(unsafe { c::getifaddrs(&raw mut list) })?;
+    let list = IfList(list);
+    let mut entry = list.0.cast_const();
+    while !entry.is_null() {
+        // SAFETY: the entries are valid until the list is freed, which the
+        // guard does after the loop, or when `each` unwinds.
+        let (name, flags, addr, netmask, next) = unsafe {
+            let entry = &*entry;
+            (
+                core::ffi::CStr::from_ptr(entry.name),
+                entry.flags,
+                sockaddr_bytes(entry.addr),
+                sockaddr_bytes(entry.netmask),
+                entry.next.cast_const(),
+            )
+        };
+        each(name, flags, addr, netmask);
+        entry = next;
+    }
+    Ok(())
+}
+
+pub(crate) fn interfaces(f: &mut crate::net::InterfaceVisitor<'_>) -> Result<()> {
+    if_addrs(&mut |name, flags, addr, _| {
+        // Every interface has one link-level entry, a `sockaddr_dl`: its
+        // length, its family and, in 16 bits, the index.
+        if addr.len() >= 4 && addr[1] == AF_LINK {
+            let index = u16::from_ne_bytes([addr[2], addr[3]]) as u32;
+            f(
+                index,
+                name.to_bytes(),
+                flags & IFF_UP != 0,
+                flags & IFF_LOOPBACK != 0,
+            );
+        }
+    })
+}
+
+/// The length of the prefix a netmask stands for: its leading one bits.
+/// The bytes the system cut off are zeros.
+fn prefix_len(mask: &[u8]) -> u8 {
+    let mut len = 0;
+    for &byte in mask {
+        len += byte.leading_ones() as u8;
+        if byte != 0xff {
+            break;
+        }
+    }
+    len
+}
+
+pub(crate) fn interface_addrs(f: &mut crate::net::AddrVisitor<'_>) -> Result<()> {
+    if_addrs(&mut |name, _, addr, mask| {
+        if addr.len() < 2 {
+            return;
+        }
+        // `sockaddr_in` has its address at 4, `sockaddr_in6` at 8.
+        let (ip, prefix) = if addr[1] as u16 == AF_INET && addr.len() >= 8 {
+            let ip = Ipv4Addr::new(addr[4], addr[5], addr[6], addr[7]);
+            let mask = mask.get(4..mask.len().min(8)).unwrap_or(&[]);
+            (IpAddr::V4(ip), prefix_len(mask))
+        } else if addr[1] as u16 == AF_INET6 && addr.len() >= 24 {
+            let mut ip = [0; 16];
+            ip.copy_from_slice(&addr[8..24]);
+            // The kernel keeps the index of the interface in the second
+            // word of a link-local address, and has let it show here: the
+            // address itself has zeros there.
+            if ip[0] == 0xfe && ip[1] & 0xc0 == 0x80 {
+                ip[2] = 0;
+                ip[3] = 0;
+            }
+            let mask = mask.get(8..mask.len().min(24)).unwrap_or(&[]);
+            (IpAddr::V6(Ipv6Addr::from(ip)), prefix_len(mask))
+        } else {
+            return;
+        };
+        // SAFETY: `name` is a C string.
+        let index = unsafe { c::if_nametoindex(name.as_ptr()) };
+        // 0: the interface went away since the list was made.
+        if index != 0 {
+            f(index, ip, prefix);
+        }
+    })
 }

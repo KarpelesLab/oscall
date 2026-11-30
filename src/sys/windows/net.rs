@@ -7,6 +7,7 @@
 //! `<ws2ipdef.h>` and `<afunix.h>`.
 
 use core::mem::size_of;
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 
@@ -210,6 +211,16 @@ mod ws2 {
             len: *mut i32,
         ) -> i32;
         pub(super) fn ioctlsocket(socket: usize, command: i32, arg: *mut u32) -> i32;
+    });
+
+    dll!("iphlpapi.dll" {
+        pub(super) fn GetAdaptersAddresses(
+            family: u32,
+            flags: u32,
+            reserved: *const c_void,
+            addresses: *mut c_void,
+            size: *mut u32,
+        ) -> u32;
     });
 
     dll!("kernel32.dll" {
@@ -795,4 +806,211 @@ pub(crate) fn membership_v6(
     };
     // SAFETY: the option takes an IPV6_MREQ.
     unsafe { setsockopt(socket, IPPROTO_IPV6, name, &value) }
+}
+
+#[cfg(feature = "alloc")]
+const ERROR_BUFFER_OVERFLOW: u32 = 111;
+const ERROR_NO_DATA: u32 = 232;
+/// `GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+/// GAA_FLAG_SKIP_DNS_SERVER`: the unicast addresses are all that is read.
+const GAA_FLAGS: u32 = 2 | 4 | 8;
+const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+/// `IfOperStatusUp`.
+const OPER_STATUS_UP: i32 = 1;
+
+/// The start of `IP_ADAPTER_ADDRESSES_LH` (`<iptypes.h>`), as far as it is
+/// read. The first two fields are a union with a 64-bit integer, which
+/// only matters for the alignment of the whole.
+#[repr(C)]
+struct Adapter {
+    length: u32,
+    if_index: u32,
+    next: *const Adapter,
+    adapter_name: *const u8,
+    first_unicast: *const Unicast,
+    first_anycast: *const u8,
+    first_multicast: *const u8,
+    first_dns_server: *const u8,
+    dns_suffix: *const u16,
+    description: *const u16,
+    friendly_name: *const u16,
+    physical_address: [u8; 8],
+    physical_address_len: u32,
+    flags: u32,
+    mtu: u32,
+    if_type: u32,
+    oper_status: i32,
+    ipv6_if_index: u32,
+}
+
+/// `SOCKET_ADDRESS`: a structure of its own, with its own padding.
+#[repr(C)]
+struct SocketAddress {
+    sockaddr: *const u8,
+    len: i32,
+}
+
+/// `IP_ADAPTER_UNICAST_ADDRESS_LH`.
+#[repr(C)]
+struct Unicast {
+    length: u32,
+    flags: u32,
+    next: *const Unicast,
+    address: SocketAddress,
+    prefix_origin: i32,
+    suffix_origin: i32,
+    dad_state: i32,
+    valid_lifetime: u32,
+    preferred_lifetime: u32,
+    lease_lifetime: u32,
+    on_link_prefix_length: u8,
+}
+
+/// The size of the buffer on the stack, in 64-bit words: 32 KiB, twice
+/// what Microsoft suggests to start with.
+const ADAPTERS_WORDS: usize = 4096;
+
+/// Asks for the adapters into `buf`. `Ok(true)` if it holds the list,
+/// `Ok(false)` if there is no adapter; `size` is the room needed when the
+/// call fails with `ERROR_BUFFER_OVERFLOW`.
+fn get_adapters(buf: &mut [u64], size: &mut u32) -> Result<bool> {
+    *size = (buf.len() * 8).min(u32::MAX as usize) as u32;
+    // SAFETY: the system writes at most `size` bytes to `buf`, which is
+    // aligned for the structures it writes.
+    let code = unsafe {
+        ws2::GetAdaptersAddresses(
+            0, // AF_UNSPEC
+            GAA_FLAGS,
+            core::ptr::null(),
+            buf.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    match code {
+        0 => Ok(true),
+        ERROR_NO_DATA => Ok(false),
+        // The one function here that returns its error.
+        code => Err(Error::from_raw_os_error(code as i32)),
+    }
+}
+
+/// Calls `each` with every adapter of the system (`GetAdaptersAddresses`).
+fn adapters(each: &mut dyn FnMut(&Adapter)) -> Result<()> {
+    /// # Safety
+    ///
+    /// `buf` must hold the list `GetAdaptersAddresses` just wrote.
+    unsafe fn walk(buf: &[u64], each: &mut dyn FnMut(&Adapter)) {
+        let mut adapter = buf.as_ptr().cast::<Adapter>();
+        while !adapter.is_null() {
+            // SAFETY: the system wrote a list of adapters whose links
+            // point into `buf`, which is borrowed for the whole walk.
+            let current = unsafe { &*adapter };
+            each(current);
+            adapter = current.next;
+        }
+    }
+
+    let mut stack = [0u64; ADAPTERS_WORDS];
+    let mut size = 0;
+    match get_adapters(&mut stack, &mut size) {
+        Ok(true) => {
+            // SAFETY: the call just filled `stack`.
+            unsafe { walk(&stack, each) };
+            Ok(())
+        }
+        Ok(false) => Ok(()),
+        // A machine with more adapters than fit on the stack.
+        #[cfg(feature = "alloc")]
+        Err(err) if err.raw_os_error() == ERROR_BUFFER_OVERFLOW as i32 => {
+            // Some room to spare: the list may have grown since.
+            let words = (size as usize).div_ceil(8) + 512;
+            let mut heap = alloc::vec::Vec::new();
+            if heap.try_reserve_exact(words).is_err() {
+                return Err(ErrorKind::OutOfMemory.into());
+            }
+            heap.resize(words, 0u64);
+            if get_adapters(&mut heap, &mut size)? {
+                // SAFETY: the call just filled `heap`.
+                unsafe { walk(&heap, each) };
+            }
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) fn interfaces(f: &mut crate::net::InterfaceVisitor<'_>) -> Result<()> {
+    adapters(&mut |adapter| {
+        // The name users know, as UTF-8: at most 256 UTF-16 units.
+        let mut name = [0u8; 1024];
+        let mut len = 0;
+        if !adapter.friendly_name.is_null() {
+            let units = (0..512)
+                // SAFETY: the name is a NUL-terminated string in the
+                // buffer, and reading stops at its NUL.
+                .map(|at| unsafe { adapter.friendly_name.add(at).read_unaligned() })
+                .take_while(|&unit| unit != 0);
+            for ch in char::decode_utf16(units) {
+                let ch = ch.unwrap_or(char::REPLACEMENT_CHARACTER);
+                if len + ch.len_utf8() > name.len() {
+                    break;
+                }
+                len += ch.encode_utf8(&mut name[len..]).len();
+            }
+        }
+        // The IPv4 index is 0 on an adapter without IPv4; when both
+        // exist they are the same.
+        let index = if adapter.if_index != 0 {
+            adapter.if_index
+        } else {
+            adapter.ipv6_if_index
+        };
+        f(
+            index,
+            &name[..len],
+            adapter.oper_status == OPER_STATUS_UP,
+            adapter.if_type == IF_TYPE_SOFTWARE_LOOPBACK,
+        );
+    })
+}
+
+pub(crate) fn interface_addrs(f: &mut crate::net::AddrVisitor<'_>) -> Result<()> {
+    adapters(&mut |adapter| {
+        let mut unicast = adapter.first_unicast;
+        while !unicast.is_null() {
+            // SAFETY: the list of addresses is in the same buffer as the
+            // adapter, which is borrowed.
+            let current = unsafe { &*unicast };
+            unicast = current.next;
+            let len = current.address.len.max(0) as usize;
+            if current.address.sockaddr.is_null() || len < 2 {
+                continue;
+            }
+            // SAFETY: the address is `len` bytes in the same buffer.
+            let addr = unsafe { core::slice::from_raw_parts(current.address.sockaddr, len) };
+            let family = u16::from_ne_bytes([addr[0], addr[1]]);
+            // `sockaddr_in` has its address at 4, `sockaddr_in6` at 8.
+            if family == AF_INET && len >= 8 {
+                let ip = Ipv4Addr::new(addr[4], addr[5], addr[6], addr[7]);
+                f(
+                    adapter.if_index,
+                    IpAddr::V4(ip),
+                    current.on_link_prefix_length,
+                );
+            } else if family == AF_INET6 && len >= 24 {
+                let mut ip = [0; 16];
+                ip.copy_from_slice(&addr[8..24]);
+                let index = if adapter.ipv6_if_index != 0 {
+                    adapter.ipv6_if_index
+                } else {
+                    adapter.if_index
+                };
+                f(
+                    index,
+                    IpAddr::V6(Ipv6Addr::from(ip)),
+                    current.on_link_prefix_length,
+                );
+            }
+        }
+    })
 }

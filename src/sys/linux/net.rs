@@ -7,6 +7,7 @@
 //! oscall supports shares.
 
 use core::mem::size_of;
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core::time::Duration;
 
 use crate::io::{IoSlice, IoSliceMut};
@@ -695,4 +696,197 @@ pub(crate) fn membership_v6(
     };
     // SAFETY: the option takes a `struct ipv6_mreq`.
     unsafe { setsockopt(socket, IPPROTO_IPV6, name, &value) }
+}
+
+// Interfaces are listed over a `NETLINK_ROUTE` socket (`linux/netlink.h`,
+// `linux/rtnetlink.h`, `linux/if_link.h`, `linux/if_addr.h`): there is no
+// system call for it, and the `ioctl`s that predate netlink know nothing of
+// IPv6.
+
+const AF_NETLINK: i32 = 16;
+const NETLINK_ROUTE: i32 = 0;
+const NLMSG_ERROR: u16 = 2;
+const NLMSG_DONE: u16 = 3;
+const RTM_NEWLINK: u16 = 16;
+const RTM_GETLINK: u16 = 18;
+const RTM_NEWADDR: u16 = 20;
+const RTM_GETADDR: u16 = 22;
+/// `NLM_F_REQUEST | NLM_F_DUMP`.
+const NLM_REQUEST_DUMP: u16 = 0x301;
+const NLM_F_DUMP_INTR: u16 = 0x10;
+const IFLA_IFNAME: u16 = 3;
+const IFA_ADDRESS: u16 = 1;
+const IFA_LOCAL: u16 = 2;
+const IFF_UP: u32 = 1;
+const IFF_LOOPBACK: u32 = 8;
+/// `sizeof(struct nlmsghdr)`: the length, the type and the flags (16 bits
+/// each), the sequence number and the port.
+const NLMSG_HEADER: usize = 16;
+/// `sizeof(struct ifinfomsg)` and `sizeof(struct ifaddrmsg)`.
+const IFINFOMSG: usize = 16;
+const IFADDRMSG: usize = 8;
+
+/// Room for the largest message of a dump: the kernel builds them in
+/// buffers of at most 32 KiB.
+#[repr(C, align(4))]
+struct NetlinkBuf([u8; 32768]);
+
+fn u16_at(bytes: &[u8], at: usize) -> u16 {
+    u16::from_ne_bytes([bytes[at], bytes[at + 1]])
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> u32 {
+    u32::from_ne_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+/// Asks the kernel for the dump `request` (`RTM_GET*`, whose own header is
+/// `body` zero bytes) and calls `each` with the type and the payload of
+/// every message of the answer.
+fn netlink_dump(request: u16, body: usize, each: &mut dyn FnMut(u16, &[u8])) -> Result<()> {
+    const SEQUENCE: u32 = 1;
+    // SAFETY: socket takes three integers.
+    let fd = unsafe { syscall!(SOCKET, AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE) }?;
+    // SAFETY: the descriptor was just created and nothing else owns it.
+    let socket = unsafe { crate::net::OwnedSocket::from_raw(fd as RawSocket) };
+    let fd = socket.as_raw();
+
+    // The header, then the request's own, all zeros: every family, every
+    // interface. The port is 0: the kernel names the socket itself.
+    let mut message = [0u8; NLMSG_HEADER + IFINFOMSG];
+    let len = NLMSG_HEADER + body;
+    message[0..4].copy_from_slice(&(len as u32).to_ne_bytes());
+    message[4..6].copy_from_slice(&request.to_ne_bytes());
+    message[6..8].copy_from_slice(&NLM_REQUEST_DUMP.to_ne_bytes());
+    message[8..12].copy_from_slice(&SEQUENCE.to_ne_bytes());
+    // SAFETY: the kernel reads `len` bytes of `message`; with no address a
+    // netlink socket sends to the kernel.
+    unsafe { syscall!(SENDTO, fd, message.as_ptr(), len, 0, 0, 0) }?;
+
+    let mut buf = NetlinkBuf([0; 32768]);
+    let mut interrupted = false;
+    loop {
+        let mut from = RawAddr::new();
+        let (n, flags, _) = recvmsg(
+            fd,
+            &mut [IoSliceMut::new(&mut buf.0)],
+            0,
+            Some(&mut from),
+            &mut [],
+        )?;
+        if flags & MSG_TRUNC != 0 {
+            return Err(ErrorKind::BufferTooSmall.into());
+        }
+        // `struct sockaddr_nl`: the family, padding, then the port of the
+        // sender, which is 0 for the kernel. Anything else is not the
+        // answer.
+        let from = from.bytes();
+        if from.len() < 8 || u32_at(from, 4) != 0 {
+            continue;
+        }
+        if n == 0 {
+            // The kernel closes a dump with a message, not with an end.
+            return Err(crate::Error::from_raw_os_error(crate::sys::errno::EIO));
+        }
+        let mut rest = &buf.0[..n];
+        while rest.len() >= NLMSG_HEADER {
+            let len = u32_at(rest, 0) as usize;
+            if len < NLMSG_HEADER || len > rest.len() {
+                return Err(crate::Error::from_raw_os_error(crate::sys::errno::EIO));
+            }
+            let (ty, flags, sequence) = (u16_at(rest, 4), u16_at(rest, 6), u32_at(rest, 8));
+            let payload = &rest[NLMSG_HEADER..len];
+            // Messages are aligned to four bytes.
+            rest = &rest[len.next_multiple_of(4).min(rest.len())..];
+            // Not an answer to this request.
+            if sequence != SEQUENCE {
+                continue;
+            }
+            if flags & NLM_F_DUMP_INTR != 0 {
+                interrupted = true;
+            }
+            match ty {
+                NLMSG_DONE => {
+                    return if interrupted {
+                        Err(ErrorKind::Interrupted.into())
+                    } else {
+                        Ok(())
+                    };
+                }
+                // `struct nlmsgerr` starts with the error, negated.
+                NLMSG_ERROR if payload.len() >= 4 => {
+                    let code = u32_at(payload, 0) as i32;
+                    if code != 0 {
+                        return Err(crate::Error::from_raw_os_error(code.wrapping_neg()));
+                    }
+                }
+                _ => each(ty, payload),
+            }
+        }
+    }
+}
+
+/// The value of the attribute `wanted` among `attrs`: `struct rtattr`s (a
+/// length that includes the four bytes of the header, and a type), each
+/// aligned to four bytes.
+fn attribute(mut attrs: &[u8], wanted: u16) -> Option<&[u8]> {
+    while attrs.len() >= 4 {
+        let len = u16_at(attrs, 0) as usize;
+        if len < 4 || len > attrs.len() {
+            return None;
+        }
+        // The two high bits of the type are flags.
+        if u16_at(attrs, 2) & 0x3fff == wanted {
+            return Some(&attrs[4..len]);
+        }
+        attrs = &attrs[len.next_multiple_of(4).min(attrs.len())..];
+    }
+    None
+}
+
+pub(crate) fn interfaces(f: &mut crate::net::InterfaceVisitor<'_>) -> Result<()> {
+    netlink_dump(RTM_GETLINK, IFINFOMSG, &mut |ty, payload| {
+        // `struct ifinfomsg`: the index is its second word and the flags
+        // its third.
+        if ty != RTM_NEWLINK || payload.len() < IFINFOMSG {
+            return;
+        }
+        let (index, flags) = (u32_at(payload, 4), u32_at(payload, 8));
+        let name = attribute(&payload[IFINFOMSG..], IFLA_IFNAME).unwrap_or(&[]);
+        // The name is a C string.
+        let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+        f(
+            index,
+            &name[..end],
+            flags & IFF_UP != 0,
+            flags & IFF_LOOPBACK != 0,
+        );
+    })
+}
+
+pub(crate) fn interface_addrs(f: &mut crate::net::AddrVisitor<'_>) -> Result<()> {
+    netlink_dump(RTM_GETADDR, IFADDRMSG, &mut |ty, payload| {
+        // `struct ifaddrmsg`: the family, the prefix length, flags and
+        // scope (a byte each), then the index.
+        if ty != RTM_NEWADDR || payload.len() < IFADDRMSG {
+            return;
+        }
+        let (family, prefix, index) = (payload[0], payload[1], u32_at(payload, 4));
+        let attrs = &payload[IFADDRMSG..];
+        // The interface's own address is `IFA_LOCAL` where there is one
+        // (IPv4, where `IFA_ADDRESS` is the peer's on a point-to-point
+        // link) and `IFA_ADDRESS` otherwise (IPv6).
+        let Some(addr) = attribute(attrs, IFA_LOCAL).or_else(|| attribute(attrs, IFA_ADDRESS))
+        else {
+            return;
+        };
+        if family as u16 == AF_INET
+            && let Ok(addr) = <[u8; 4]>::try_from(addr)
+        {
+            f(index, IpAddr::V4(Ipv4Addr::from(addr)), prefix);
+        } else if family as u16 == AF_INET6
+            && let Ok(addr) = <[u8; 16]>::try_from(addr)
+        {
+            f(index, IpAddr::V6(Ipv6Addr::from(addr)), prefix);
+        }
+    })
 }
