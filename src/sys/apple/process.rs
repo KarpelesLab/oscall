@@ -2,6 +2,8 @@
 
 use core::ffi::{c_char, c_int};
 
+pub(crate) mod signal;
+
 use crate::path::with_cstr;
 use crate::sys::{cvt, errno};
 use crate::{Error, Result};
@@ -9,6 +11,7 @@ use crate::{Error, Result};
 const SIGKILL: c_int = 9;
 pub(crate) const SIGSTOP: i32 = 17;
 pub(crate) const SIGCONT: i32 = 19;
+pub(crate) const SIGCHLD: i32 = 20;
 pub(crate) const SIGUSR1: i32 = 30;
 pub(crate) const SIGUSR2: i32 = 31;
 

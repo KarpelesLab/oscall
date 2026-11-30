@@ -1,0 +1,269 @@
+//! Requests to stop, and other asynchronous notifications: Unix signals
+//! and Windows console control events, received without running any of the
+//! caller's code in a signal handler.
+
+use core::fmt;
+use core::time::Duration;
+
+use crate::time::Clock;
+use crate::{ErrorKind, Result, sys};
+
+/// An asynchronous notification from the system to the process: a signal
+/// on Linux and macOS, a console control event on Windows.
+///
+/// Three exist everywhere:
+///
+/// | | Linux, macOS | Windows |
+/// |---|---|---|
+/// | [`INTERRUPT`](Self::INTERRUPT) | `SIGINT` | `CTRL_C_EVENT` |
+/// | [`TERMINATE`](Self::TERMINATE) | `SIGTERM` | `CTRL_SHUTDOWN_EVENT` |
+/// | [`HANGUP`](Self::HANGUP) | `SIGHUP` | `CTRL_CLOSE_EVENT` |
+///
+/// The others are the system's own: any signal number through
+/// `unix::SignalExt`, and `windows::CTRL_BREAK` and `windows::CTRL_LOGOFF`.
+///
+/// What a process may still do once it has been notified differs. A signal
+/// is only a message: the process goes on for as long as it likes. So does
+/// it after Ctrl-C or Ctrl-Break on Windows. But when Windows closes the
+/// console, logs the user off or shuts down, the notification is a notice
+/// period: the process is terminated a few seconds later whatever it does
+/// (about 5 seconds; the delay is the system's to choose), and at once
+/// if it lets the system know it is done, which is what returning from
+/// `main` or calling [`exit`](super::exit) does. To give the program all
+/// of that time, oscall's handler does not return for these three events.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Signal(pub(crate) i32);
+
+impl Signal {
+    /// The user asks the program to stop what it is doing: Ctrl-C in a
+    /// terminal or a console. A process that does not listen is terminated
+    /// by it.
+    ///
+    /// On Windows a process can be made deaf to it, by its creator
+    /// (`CREATE_NEW_PROCESS_GROUP`) or by itself: nothing is delivered
+    /// then, and listening changes nothing to that. See
+    /// `windows::set_ctrl_c_ignored`.
+    pub const INTERRUPT: Self = Self(sys::process::signal::INTERRUPT);
+
+    /// The system, or another program, asks this one to end: what `kill`
+    /// sends by default and what a Unix system sends to every process when
+    /// it shuts down; on Windows, the notice that the system is shutting
+    /// down, which a service or a console program without a window
+    /// receives. (Windows has no message to ask one process to end:
+    /// `TerminateProcess` gives no notice.)
+    pub const TERMINATE: Self = Self(sys::process::signal::TERMINATE);
+
+    /// The terminal or the console of the process is gone: its window was
+    /// closed, the connection was lost. On Linux and macOS it is also what
+    /// daemons are conventionally sent to make them read their
+    /// configuration again.
+    pub const HANGUP: Self = Self(sys::process::signal::HANGUP);
+}
+
+impl fmt::Debug for Signal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::INTERRUPT => f.write_str("Signal::INTERRUPT"),
+            Self::TERMINATE => f.write_str("Signal::TERMINATE"),
+            Self::HANGUP => f.write_str("Signal::HANGUP"),
+            Self(raw) => write!(f, "Signal({raw})"),
+        }
+    }
+}
+
+/// How a backend's wait for a notification ended.
+#[allow(dead_code)]
+pub(crate) enum Wake {
+    /// Something may be pending.
+    Ready,
+    /// The timeout passed, or as much of it as the system counts at once.
+    TimedOut,
+    /// A signal handler ran in the thread.
+    Interrupted,
+}
+
+/// A subscription to a set of [`Signal`]s: while it exists they are
+/// recorded instead of doing what they do by default (most terminate the
+/// process), and the program asks for them when it suits it.
+///
+/// No code of the caller ever runs in a signal handler. oscall installs
+/// its own, which does the only things that are safe there (it sets a flag
+/// and wakes a descriptor), and the program learns of the signal from an
+/// ordinary thread, with [`try_next`](Self::try_next) or
+/// [`wait`](Self::wait).
+///
+/// ```no_run
+/// use oscall::process::{Signal, Signals};
+///
+/// let signals = Signals::new(&[Signal::INTERRUPT, Signal::TERMINATE])?;
+/// // Work, until asked to stop.
+/// while signals.try_next().is_none() {
+///     // ...
+/// }
+/// // Or, in a thread of its own: sleep until then.
+/// let signal = signals.wait(None)?;
+/// # Ok::<(), oscall::Error>(())
+/// ```
+///
+/// # What is reported
+///
+/// That a signal was delivered since the last time it was reported, not
+/// how many times: deliveries that the program has not yet been told of
+/// merge into one, as they do in the system itself. Each signal of the set
+/// has its own flag, so different signals never hide one another. A signal
+/// that came before the subscription is not kept for it; one that the
+/// system was still delivering at that very moment may be reported.
+///
+/// # One subscription per signal
+///
+/// Dispositions belong to the whole process. Two `Signals` cannot have a
+/// signal in common: the second [`new`](Self::new) fails with
+/// [`ErrorKind::ResourceBusy`]. Several with different signals are fine,
+/// and one can be shared between threads.
+///
+/// Dropping a `Signals` puts back what it replaced, and what happened in
+/// between and was not asked for is forgotten.
+///
+/// - **Linux, macOS**: the previous action of each signal is restored
+///   (`sigaction`), unless other code has installed a handler of its own
+///   in the meantime, which is left alone. A handler that was there before
+///   does not run while the subscription exists: oscall does not chain. A
+///   signal that was ignored (as `nohup` does for `SIGHUP`) is listened to
+///   all the same. Signals are not blocked: a system call that one of them
+///   interrupts in another thread is restarted where the system can do it
+///   (`SA_RESTART`), and fails with [`ErrorKind::Interrupted`] where it
+///   cannot.
+/// - **Windows**: the handler is added to the process's list
+///   (`SetConsoleCtrlHandler`) with the first subscription and removed
+///   with the last. It answers for the events subscribed to, and passes
+///   the others on to the handlers installed before it.
+///
+/// # Waiting with other things
+///
+/// On Linux and macOS a `Signals` implements
+/// [`AsHandle`](crate::AsHandle): the handle (an `eventfd`, the read end
+/// of a pipe) is readable when [`try_next`](Self::try_next) may have
+/// something to return, and stops being so once it has returned `None`.
+/// It is there to be waited for along with sockets, by
+/// [`event::poll`](crate::event::poll) (`event::unix::poll_entry`) or by a
+/// [`Poller`](crate::event::Poller) (`event::unix::register`, level- or
+/// edge-triggered), and must not be read from. Call `try_next` until it
+/// returns `None` each time the handle is reported. Like all readiness it
+/// is a hint: now and then the handle is reported and there is nothing to
+/// take, when the signal was taken just before its handler woke the
+/// handle.
+///
+/// On Windows only sockets can be waited for so, and a console control
+/// event is not one: dedicate a thread to [`wait`](Self::wait), and let it
+/// call [`Poller::wake`](crate::event::Poller::wake) to interrupt the
+/// thread that waits for the sockets. That works on every system.
+///
+/// # WebAssembly
+///
+/// There are no signals: [`new`](Self::new) fails with
+/// [`ErrorKind::Unsupported`].
+#[derive(Debug)]
+pub struct Signals(sys::process::signal::Signals);
+
+impl Signals {
+    /// Starts listening to `signals`. Naming one twice is the same as
+    /// naming it once.
+    ///
+    /// # Errors
+    ///
+    /// - [`ErrorKind::ResourceBusy`] if another `Signals` has one of them.
+    /// - [`ErrorKind::InvalidInput`] if the list is empty, or names what
+    ///   the system does not have or does not let a process receive this
+    ///   way. On Linux and macOS: `SIGKILL` and `SIGSTOP`, which cannot be
+    ///   caught; the signals a thread gets for its own faults (`SIGSEGV`,
+    ///   `SIGBUS`, `SIGFPE`, `SIGILL`, `SIGTRAP`, `SIGSYS`), which cannot
+    ///   be handled later; and on Linux signals 32 to 34, which C
+    ///   libraries keep for themselves.
+    /// - [`ErrorKind::Unsupported`] on WebAssembly.
+    ///
+    /// When it fails, nothing is listened to.
+    pub fn new(signals: &[Signal]) -> Result<Self> {
+        if signals.is_empty() && sys::process::HAS_PROCESSES {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        // `Signal` is a transparent enough `i32`, but not declared so:
+        // hand the numbers over one at a time.
+        let mut raw = [0; 64];
+        let mut count = 0;
+        for signal in signals {
+            if raw[..count].contains(&signal.0) {
+                continue;
+            }
+            *raw.get_mut(count).ok_or(ErrorKind::InvalidInput)? = signal.0;
+            count += 1;
+        }
+        sys::process::signal::Signals::new(&raw[..count]).map(Self)
+    }
+
+    /// A signal of the set that was delivered and not yet reported, if
+    /// there is one; it is then no longer pending. Never blocks.
+    ///
+    /// When several are pending, which one comes first is not specified.
+    pub fn try_next(&self) -> Option<Signal> {
+        self.0.try_next().map(Signal)
+    }
+
+    /// Waits until a signal of the set is delivered, and returns it as
+    /// [`try_next`](Self::try_next) does; `None` if `timeout` passes
+    /// first. Without a timeout, waits for as long as it takes.
+    ///
+    /// The timeout is measured on the clock
+    /// [`Clock::Monotonic`] reads. A signal that is already pending is
+    /// returned at once, a zero timeout never sleeps.
+    ///
+    /// Any number of threads may wait on the same `Signals`; each signal
+    /// is reported to one of them.
+    ///
+    /// # Errors
+    ///
+    /// On Linux and macOS, [`ErrorKind::Interrupted`] when the handler of
+    /// a signal that is not of this set ran in the calling thread during
+    /// the wait; it can be called again.
+    ///
+    /// `ppoll` on Linux, `poll` on macOS, `WaitOnAddress` on Windows.
+    pub fn wait(&self, timeout: Option<Duration>) -> Result<Option<Signal>> {
+        // A deadline too far to be counted is none at all.
+        let deadline = match timeout {
+            Some(timeout) => Clock::Monotonic.now()?.checked_add(timeout),
+            None => None,
+        };
+        loop {
+            if let Some(signal) = self.try_next() {
+                return Ok(Some(signal));
+            }
+            let remaining = match deadline {
+                Some(deadline) => match deadline.checked_sub(Clock::Monotonic.now()?) {
+                    Some(remaining) if !remaining.is_zero() => Some(remaining),
+                    _ => return Ok(None),
+                },
+                None => None,
+            };
+            match self.0.wait_once(remaining)? {
+                // Look again: the deadline decides when there is nothing.
+                Wake::Ready | Wake::TimedOut => {}
+                Wake::Interrupted => {
+                    // Perhaps by one of ours, delivered to this thread.
+                    return match self.try_next() {
+                        Some(signal) => Ok(Some(signal)),
+                        None => Err(ErrorKind::Interrupted.into()),
+                    };
+                }
+            }
+        }
+    }
+}
+
+/// On Linux and macOS, the handle that is readable when a signal may be
+/// pending: see [`Signals`].
+#[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+impl crate::AsHandle for Signals {
+    #[inline]
+    fn as_handle(&self) -> crate::BorrowedHandle<'_> {
+        self.0.handle()
+    }
+}

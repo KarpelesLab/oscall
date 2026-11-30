@@ -4,6 +4,8 @@
 //! architectures supported (`include/uapi/asm-generic/signal.h`,
 //! `siginfo.h`); what differs is said where it matters.
 
+pub(crate) mod signal;
+
 use crate::path::with_cstr;
 use crate::sys::{errno, syscall};
 use crate::{Error, Result};
@@ -12,6 +14,7 @@ const SIGABRT: usize = 6;
 const SIGKILL: usize = 9;
 pub(crate) const SIGUSR1: i32 = 10;
 pub(crate) const SIGUSR2: i32 = 12;
+pub(crate) const SIGCHLD: i32 = 17;
 pub(crate) const SIGCONT: i32 = 18;
 pub(crate) const SIGSTOP: i32 = 19;
 
@@ -158,7 +161,7 @@ pub(crate) use spawn::{Child, spawn};
 mod spawn {
     use core::ffi::{c_char, c_void};
 
-    use super::{AT_FDCWD, DefaultAction, SIG_SETMASK, SIGKILL, SIGSET_SIZE, SIGSTOP};
+    use super::{AT_FDCWD, DefaultAction, SIG_SETMASK, SIGCHLD, SIGKILL, SIGSET_SIZE, SIGSTOP};
     use crate::mem::Protection;
     use crate::process::{CStrings, Command, ExitStatus, Stdio};
     use crate::sys::io::fcntl;
@@ -176,9 +179,6 @@ mod spawn {
     const CLONE_VM: usize = 0x100;
     const CLONE_PIDFD: usize = 0x1000;
     const CLONE_VFORK: usize = 0x4000;
-    /// The signal the parent receives when the child exits, in the low byte
-    /// of the `clone` flags.
-    const SIGCHLD: usize = 17;
 
     const P_PID: usize = 1;
     const P_PIDFD: usize = 3;
@@ -728,7 +728,9 @@ mod spawn {
             )
         }?;
 
-        let flags = CLONE_VM | CLONE_VFORK | SIGCHLD;
+        // The signal the parent receives when the child exits is the low
+        // byte of the flags.
+        let flags = CLONE_VM | CLONE_VFORK | SIGCHLD as usize;
         let mut pidfd: i32 = -1;
         // SAFETY: the stack is a fresh mapping; `child` only makes system
         // calls, on what `exec` points to, which outlives it: this thread

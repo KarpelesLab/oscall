@@ -2,6 +2,8 @@
 
 use core::ffi::c_void;
 
+pub(crate) mod signal;
+
 use crate::sys::{cvt, dll, last_error};
 use crate::{Error, OwnedHandle, Result};
 
@@ -293,6 +295,7 @@ mod spawn {
     const FILE_SHARE_READ_WRITE: u32 = 0x1 | 0x2;
     const OPEN_EXISTING: u32 = 3;
 
+    const CREATE_NEW_CONSOLE: u32 = 0x10;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
     const CREATE_UNICODE_ENVIRONMENT: u32 = 0x400;
     const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x8_0000;
@@ -650,11 +653,14 @@ mod spawn {
             stderr: raw(2),
             attribute_list: list.as_mut().map_or(ptr::null_mut(), AttributeList::as_ptr),
         };
-        let group = if command.new_process_group {
+        let mut group = if command.new_process_group {
             CREATE_NEW_PROCESS_GROUP
         } else {
             0
         };
+        if command.new_console {
+            group |= CREATE_NEW_CONSOLE;
+        }
         let mut info = ProcessInformation {
             process: ptr::null_mut(),
             thread: ptr::null_mut(),

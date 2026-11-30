@@ -3,7 +3,9 @@
 //! [`id`], [`parent_id`], [`exit`] and [`abort`] concern the current
 //! process. A [`Command`] describes a program to run and [`Command::spawn`]
 //! starts it as a [`Child`], which is waited for with [`Child::wait`] and
-//! gives an [`ExitStatus`].
+//! gives an [`ExitStatus`]. [`Signals`] receives the requests to stop that
+//! the system or the user send the process: Unix signals, Windows console
+//! control events.
 //!
 //! # What a child process receives
 //!
@@ -37,9 +39,13 @@
 //! # Not covered
 //!
 //! Scheduling priorities: a Unix `nice` value and a Windows priority class
-//! have no meaning in common. Receiving signals and console control events
-//! and changing credentials are future work. oscall installs no signal
-//! handler.
+//! have no meaning in common. Changing credentials is future work.
+//!
+//! Asking another process to stop has no portable form either: a signal
+//! reaches any process (`unix::send_signal`), a console control event only
+//! the processes of a console, by group (`windows::send_ctrl_event`).
+//!
+//! oscall installs no signal handler unless a [`Signals`] exists.
 //!
 //! # WebAssembly
 //!
@@ -51,6 +57,11 @@
 use core::fmt;
 #[cfg(feature = "alloc")]
 use core::marker::PhantomData;
+
+mod signal;
+
+pub(crate) use signal::Wake;
+pub use signal::{Signal, Signals};
 
 #[cfg(feature = "alloc")]
 use crate::BorrowedHandle;
@@ -372,6 +383,9 @@ pub struct Command<'a> {
     /// Linux and macOS only: `setsid`.
     #[allow(dead_code)]
     pub(crate) new_session: bool,
+    /// Windows only: `CREATE_NEW_CONSOLE`.
+    #[allow(dead_code)]
+    pub(crate) new_console: bool,
 }
 
 #[cfg(feature = "alloc")]
@@ -400,6 +414,7 @@ impl<'a> Command<'a> {
             new_process_group: false,
             process_group: None,
             new_session: false,
+            new_console: false,
         }
     }
 
@@ -798,6 +813,7 @@ impl CStrings {
 /// What Linux and macOS add: signals, process groups and sessions.
 #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
 pub mod unix {
+    use super::Signal;
     #[cfg(feature = "alloc")]
     use super::{Child, Command, ExitStatus, Status};
     use crate::{ErrorKind, Result, sys};
@@ -820,6 +836,73 @@ pub mod unix {
     pub const SIGUSR1: i32 = sys::process::SIGUSR1;
     /// The second signal left to applications.
     pub const SIGUSR2: i32 = sys::process::SIGUSR2;
+    /// A write to a pipe or a socket that nobody reads. Rust programs
+    /// start with it ignored, and get an error from the write instead.
+    pub const SIGPIPE: i32 = 13;
+    /// A timer set with `alarm` or `setitimer` ran out.
+    pub const SIGALRM: i32 = 14;
+    /// A child process exited, stopped or continued. Ignored by default.
+    pub const SIGCHLD: i32 = sys::process::SIGCHLD;
+    /// The size of the terminal changed. Ignored by default.
+    pub const SIGWINCH: i32 = 28;
+
+    /// [`Signal`]s by their numbers.
+    pub trait SignalExt {
+        /// The signal of this number, the system's: this module has
+        /// constants for the usual ones, and the others differ between
+        /// Linux and macOS. Any number is accepted here; a
+        /// [`Signals`](super::Signals) refuses those it cannot receive.
+        fn from_raw(signal: i32) -> Self;
+
+        /// The system's number for the signal.
+        fn as_raw(&self) -> i32;
+    }
+
+    impl SignalExt for Signal {
+        fn from_raw(signal: i32) -> Self {
+            Self(signal)
+        }
+
+        fn as_raw(&self) -> i32 {
+            self.0
+        }
+    }
+
+    /// Makes the process ignore `signal` from now on: `sigaction` with
+    /// `SIG_IGN`. A program that is given the signal does not know.
+    ///
+    /// This replaces whatever handler the signal had, for the whole
+    /// process, and nothing remembers it. Ignoring [`SIGCHLD`] has a
+    /// meaning of its own: the system then collects the children itself,
+    /// and waiting for one fails. A program started by
+    /// `Command` starts with nothing ignored whatever
+    /// the caller does.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidInput`] for a number that is no signal, for
+    /// `SIGKILL` and `SIGSTOP`, and on Linux for signals 32 to 34, which
+    /// are not the program's but its C library's;
+    /// [`ErrorKind::ResourceBusy`] while a [`Signals`](super::Signals)
+    /// listens to the signal.
+    pub fn ignore_signal(signal: i32) -> Result<()> {
+        sys::process::signal::set_disposition(signal, true)
+    }
+
+    /// Gives `signal` its default action back: `sigaction` with `SIG_DFL`.
+    /// What that is depends on the signal: most terminate the process, a
+    /// few are ignored or stop it.
+    ///
+    /// This replaces whatever handler the signal had, for the whole
+    /// process, and nothing remembers it: code that relies on a handler of
+    /// its own (a runtime, a profiler) stops being told.
+    ///
+    /// # Errors
+    ///
+    /// As [`ignore_signal`].
+    pub fn default_signal(signal: i32) -> Result<()> {
+        sys::process::signal::set_disposition(signal, false)
+    }
 
     /// Sends a signal to the process `pid`: `kill`. `signal` is the
     /// system's number for it: this module has constants for the usual
@@ -961,13 +1044,68 @@ pub mod unix {
     }
 }
 
-/// What Windows adds.
-#[cfg(all(feature = "alloc", windows))]
+/// What Windows adds: console control events, console process groups, the
+/// command line as one string.
+#[cfg(windows)]
 pub mod windows {
-    use super::Command;
+    use super::Signal;
+    #[cfg(feature = "alloc")]
+    use super::{Child, Command};
+    #[cfg(feature = "alloc")]
     use crate::AsPath;
+    use crate::{Result, sys};
+
+    /// Ctrl-Break was typed in the console, or sent with
+    /// [`send_ctrl_event`]: `CTRL_BREAK_EVENT`. Like
+    /// [`Signal::INTERRUPT`], it terminates a process that does not
+    /// listen; unlike it, it cannot be disabled.
+    pub const CTRL_BREAK: Signal = Signal(sys::process::signal::BREAK);
+
+    /// A user is logging off: `CTRL_LOGOFF_EVENT`. A service receives it
+    /// when any user does, and goes on; a program of that user's session
+    /// is terminated a few seconds later (see [`Signal`]).
+    pub const CTRL_LOGOFF: Signal = Signal(sys::process::signal::LOGOFF);
+
+    /// Sends [`Signal::INTERRUPT`] (Ctrl-C) or [`CTRL_BREAK`] to the
+    /// processes of the console process group `group` that share the
+    /// console of the caller: `GenerateConsoleCtrlEvent`. This is how a
+    /// child is asked to stop on Windows.
+    ///
+    /// A group is named by the identifier of the process that was created
+    /// to start it (`CommandExt::new_process_group`), and holds its
+    /// descendants. Group 0 is every process attached to the console,
+    /// **the caller included**, and usually its parents too.
+    ///
+    /// The system only sends Ctrl-C to group 0; and a process created at
+    /// the head of a new group starts with Ctrl-C disabled. So what works
+    /// for a child is [`CTRL_BREAK`], sent to the group it was created to
+    /// start.
+    ///
+    /// The call succeeds whether or not a process received anything: a
+    /// process that has no console, or another console, is out of reach.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) for any
+    /// other event: the system does not let a program generate them.
+    pub fn send_ctrl_event(event: Signal, group: u32) -> Result<()> {
+        sys::process::signal::send_ctrl_event(event.0, group)
+    }
+
+    /// Makes the process ignore Ctrl-C, or stop ignoring it:
+    /// `SetConsoleCtrlHandler(NULL, ignored)`. While it is ignored no
+    /// handler is told, and a [`Signals`](super::Signals) receives no
+    /// [`Signal::INTERRUPT`].
+    ///
+    /// The setting is inherited by the processes the caller creates. A
+    /// process created with `CommandExt::new_process_group` starts with
+    /// Ctrl-C ignored.
+    pub fn set_ctrl_c_ignored(ignored: bool) -> Result<()> {
+        sys::process::signal::set_ctrl_c_ignored(ignored)
+    }
 
     /// More to set on a [`Command`] on Windows.
+    #[cfg(feature = "alloc")]
     pub trait CommandExt<'a> {
         /// Sets the whole command line of the child, passed to
         /// `CreateProcessW` as it is (converted from WTF-8), in place of
@@ -983,15 +1121,24 @@ pub mod windows {
         /// Makes the child the root of a new console process group, named
         /// by its process identifier: `CREATE_NEW_PROCESS_GROUP`. The
         /// processes it starts are in the group too, unless they ask for
-        /// their own.
+        /// their own. See [`send_ctrl_event`].
         ///
         /// A process created so starts with Ctrl-C disabled, for itself
-        /// and its descendants (it can enable it again with
-        /// `SetConsoleCtrlHandler(NULL, FALSE)`); Ctrl-Break is not
-        /// affected.
+        /// and its descendants (see [`set_ctrl_c_ignored`]); Ctrl-Break is
+        /// not affected.
         fn new_process_group(self) -> Self;
+
+        /// Gives the child a console of its own instead of the caller's:
+        /// `CREATE_NEW_CONSOLE`. In an interactive session that is a new
+        /// window. The control events of the caller's console no longer
+        /// reach the child, nor those the caller generates.
+        ///
+        /// The standard handles are still what the `Command` says: the
+        /// caller's, by default, console or not.
+        fn new_console(self) -> Self;
     }
 
+    #[cfg(feature = "alloc")]
     impl<'a> CommandExt<'a> for Command<'a> {
         fn raw_command_line<S: AsPath + ?Sized>(mut self, line: &'a S) -> Self {
             self.raw_command_line = Some(line.as_path_bytes());
@@ -1001,6 +1148,40 @@ pub mod windows {
         fn new_process_group(mut self) -> Self {
             self.new_process_group = true;
             self
+        }
+
+        fn new_console(mut self) -> Self {
+            self.new_console = true;
+            self
+        }
+    }
+
+    /// More to do with a [`Child`] on Windows.
+    #[cfg(feature = "alloc")]
+    pub trait ChildExt {
+        /// Sends [`CTRL_BREAK`] to the console process group the child
+        /// was created to start, which asks it and its descendants to
+        /// stop: [`send_ctrl_event`] with the child's identifier. A
+        /// program that does not handle the event is terminated by it.
+        ///
+        /// The child must have been created with
+        /// `CommandExt::new_process_group`, and share the console of the
+        /// caller; otherwise nothing is received, and the call may succeed
+        /// all the same.
+        ///
+        /// Does nothing, and fails with
+        /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput),
+        /// once the child has been waited for.
+        fn send_ctrl_break(&self) -> Result<()>;
+    }
+
+    #[cfg(feature = "alloc")]
+    impl ChildExt for Child {
+        fn send_ctrl_break(&self) -> Result<()> {
+            if self.status.is_some() {
+                return Err(crate::ErrorKind::InvalidInput.into());
+            }
+            send_ctrl_event(CTRL_BREAK, self.inner.id())
         }
     }
 }
