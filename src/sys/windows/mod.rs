@@ -129,6 +129,7 @@ pub(crate) const ERRORS: &[(i32, ErrorKind)] = {
         (10045, Unsupported),        // WSAEOPNOTSUPP
         (10047, Unsupported),        // WSAEAFNOSUPPORT
         (10043, Unsupported),        // WSAEPROTONOSUPPORT
+        (10044, Unsupported),        // WSAESOCKTNOSUPPORT
         (14, OutOfMemory),           // ERROR_OUTOFMEMORY
         (8, OutOfMemory),            // ERROR_NOT_ENOUGH_MEMORY
         (1455, OutOfMemory),         // ERROR_COMMITMENT_LIMIT

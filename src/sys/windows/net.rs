@@ -31,6 +31,7 @@ const SOCKET_ERROR: i32 = -1;
 const SOCK_STREAM: i32 = 1;
 const SOCK_DGRAM: i32 = 2;
 const SOCK_RAW: i32 = 3;
+const SOCK_SEQPACKET: i32 = 5;
 const WSA_FLAG_OVERLAPPED: u32 = 0x01;
 const WSA_FLAG_NO_HANDLE_INHERIT: u32 = 0x80;
 const HANDLE_FLAG_INHERIT: u32 = 1;
@@ -52,6 +53,7 @@ const IPPROTO_IP: i32 = 0;
 const IPPROTO_TCP: i32 = 6;
 const IPPROTO_IPV6: i32 = 41;
 
+const SO_REUSEADDR: i32 = 0x0004;
 const SO_KEEPALIVE: i32 = 0x0008;
 const SO_BROADCAST: i32 = 0x0020;
 const SO_LINGER: i32 = 0x0080;
@@ -66,6 +68,12 @@ const SO_TYPE: i32 = 0x1008;
 const SO_PROTOCOL_INFOW: i32 = 0x2005;
 
 const TCP_NODELAY: i32 = 1;
+// Windows 10 version 1709 and later (the count: 1703).
+const TCP_KEEPIDLE: i32 = 3;
+const TCP_KEEPCNT: i32 = 16;
+const TCP_KEEPINTVL: i32 = 17;
+const IP_UNICAST_IF: i32 = 31;
+const IPV6_UNICAST_IF: i32 = 31;
 const IP_TTL: i32 = 4;
 const IP_MULTICAST_TTL: i32 = 10;
 const IP_MULTICAST_LOOP: i32 = 11;
@@ -263,6 +271,7 @@ pub(crate) fn socket(domain: Family, ty: Type, protocol: Protocol) -> Result<Raw
         Type::Stream => SOCK_STREAM,
         Type::Datagram => SOCK_DGRAM,
         Type::Raw => SOCK_RAW,
+        Type::SeqPacket => SOCK_SEQPACKET,
     };
     let flags = WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT;
     // SAFETY: WSASocketW takes integers and an optional structure.
@@ -593,6 +602,9 @@ fn option(opt: Opt) -> (i32, i32) {
         Opt::RecvBuffer => (SOL_SOCKET, SO_RCVBUF),
         Opt::Error => (SOL_SOCKET, SO_ERROR),
         Opt::NoDelay => (IPPROTO_TCP, TCP_NODELAY),
+        Opt::KeepAliveIdle => (IPPROTO_TCP, TCP_KEEPIDLE),
+        Opt::KeepAliveInterval => (IPPROTO_TCP, TCP_KEEPINTVL),
+        Opt::KeepAliveCount => (IPPROTO_TCP, TCP_KEEPCNT),
         Opt::Ttl => (IPPROTO_IP, IP_TTL),
         Opt::MulticastTtlV4 => (IPPROTO_IP, IP_MULTICAST_TTL),
         Opt::MulticastLoopV4 => (IPPROTO_IP, IP_MULTICAST_LOOP),
@@ -623,12 +635,71 @@ pub(crate) fn get_opt(socket: RawSocket, opt: Opt) -> Result<i32> {
     })
 }
 
+/// The integer options of the extension module.
+#[derive(Clone, Copy)]
+pub(crate) enum ExtOpt {
+    ReuseAddr,
+}
+
+fn ext_option(opt: ExtOpt) -> (i32, i32) {
+    match opt {
+        ExtOpt::ReuseAddr => (SOL_SOCKET, SO_REUSEADDR),
+    }
+}
+
+pub(crate) fn set_ext_opt(socket: RawSocket, opt: ExtOpt, value: i32) -> Result<()> {
+    let (level, name) = ext_option(opt);
+    // SAFETY: these options are a BOOL.
+    unsafe { setsockopt(socket, level, name, &value) }
+}
+
+pub(crate) fn get_ext_opt(socket: RawSocket, opt: ExtOpt) -> Result<i32> {
+    let (level, name) = ext_option(opt);
+    // SAFETY: these options are a BOOL.
+    unsafe { getsockopt(socket, level, name, 0i32) }
+}
+
+/// Whether the socket is an IPv6 one, for the option that chooses its
+/// interface: there is one for each of the two Internet families.
+fn is_v6(socket: RawSocket) -> Result<bool> {
+    let mut addr = RawAddr::new();
+    local_addr(socket, &mut addr)?;
+    match addr.family() {
+        AF_INET => Ok(false),
+        AF_INET6 => Ok(true),
+        _ => Err(ErrorKind::InvalidInput.into()),
+    }
+}
+
+pub(crate) fn bind_interface(socket: RawSocket, index: u32) -> Result<()> {
+    if is_v6(socket)? {
+        // SAFETY: IPV6_UNICAST_IF is a DWORD.
+        unsafe { setsockopt(socket, IPPROTO_IPV6, IPV6_UNICAST_IF, &index) }
+    } else {
+        // The IPv4 option alone wants the index in network byte order.
+        // SAFETY: IP_UNICAST_IF is a DWORD.
+        unsafe { setsockopt(socket, IPPROTO_IP, IP_UNICAST_IF, &index.to_be()) }
+    }
+}
+
+pub(crate) fn bound_interface(socket: RawSocket) -> Result<u32> {
+    let (level, name) = if is_v6(socket)? {
+        (IPPROTO_IPV6, IPV6_UNICAST_IF)
+    } else {
+        (IPPROTO_IP, IP_UNICAST_IF)
+    };
+    // Both are read in host byte order, whatever the IPv4 one is set in.
+    // SAFETY: the two options are a DWORD.
+    unsafe { getsockopt(socket, level, name, 0u32) }
+}
+
 pub(crate) fn socket_type(socket: RawSocket) -> Result<Type> {
     // SAFETY: SO_TYPE is an int.
     match unsafe { getsockopt(socket, SOL_SOCKET, SO_TYPE, 0i32) }? {
         SOCK_STREAM => Ok(Type::Stream),
         SOCK_DGRAM => Ok(Type::Datagram),
         SOCK_RAW => Ok(Type::Raw),
+        SOCK_SEQPACKET => Ok(Type::SeqPacket),
         _ => Err(ErrorKind::Unsupported.into()),
     }
 }

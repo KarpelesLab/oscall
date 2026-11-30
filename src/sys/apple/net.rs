@@ -30,6 +30,7 @@ pub(crate) const UNIX_ABSTRACT: bool = false;
 const SOCK_STREAM: c_int = 1;
 const SOCK_DGRAM: c_int = 2;
 const SOCK_RAW: c_int = 3;
+const SOCK_SEQPACKET: c_int = 5;
 
 const MSG_OOB: c_int = 0x1;
 const MSG_PEEK: c_int = 0x2;
@@ -59,6 +60,7 @@ const IPPROTO_IPV6: c_int = 41;
 const SO_REUSEADDR: c_int = 0x0004;
 const SO_KEEPALIVE: c_int = 0x0008;
 const SO_BROADCAST: c_int = 0x0020;
+const SO_REUSEPORT: c_int = 0x0200;
 const SO_SNDBUF: c_int = 0x1001;
 const SO_RCVBUF: c_int = 0x1002;
 const SO_SNDTIMEO: c_int = 0x1005;
@@ -70,6 +72,12 @@ const SO_NOSIGPIPE: c_int = 0x1022;
 const SO_LINGER_SEC: c_int = 0x1080;
 
 const TCP_NODELAY: c_int = 1;
+/// The idle time before the first probe: Linux's `TCP_KEEPIDLE`.
+const TCP_KEEPALIVE: c_int = 0x10;
+const TCP_KEEPINTVL: c_int = 0x101;
+const TCP_KEEPCNT: c_int = 0x102;
+const IP_BOUND_IF: c_int = 25;
+const IPV6_BOUND_IF: c_int = 125;
 const IP_TTL: c_int = 4;
 const IP_MULTICAST_TTL: c_int = 10;
 const IP_MULTICAST_LOOP: c_int = 11;
@@ -185,6 +193,7 @@ fn socket_kind(ty: Type) -> c_int {
         Type::Stream => SOCK_STREAM,
         Type::Datagram => SOCK_DGRAM,
         Type::Raw => SOCK_RAW,
+        Type::SeqPacket => SOCK_SEQPACKET,
     }
 }
 
@@ -671,6 +680,9 @@ fn option(opt: Opt) -> (c_int, c_int) {
         Opt::RecvBuffer => (SOL_SOCKET, SO_RCVBUF),
         Opt::Error => (SOL_SOCKET, SO_ERROR),
         Opt::NoDelay => (IPPROTO_TCP, TCP_NODELAY),
+        Opt::KeepAliveIdle => (IPPROTO_TCP, TCP_KEEPALIVE),
+        Opt::KeepAliveInterval => (IPPROTO_TCP, TCP_KEEPINTVL),
+        Opt::KeepAliveCount => (IPPROTO_TCP, TCP_KEEPCNT),
         Opt::Ttl => (IPPROTO_IP, IP_TTL),
         // The two IPv4 multicast options were a `u_char` in BSD; macOS takes
         // and returns an int as well.
@@ -695,12 +707,61 @@ pub(crate) fn get_opt(socket: RawSocket, opt: Opt) -> Result<i32> {
     unsafe { getsockopt(socket, level, name, 0 as c_int) }
 }
 
+/// The integer options of the extension modules.
+#[derive(Clone, Copy)]
+pub(crate) enum ExtOpt {
+    ReusePort,
+}
+
+fn ext_option(opt: ExtOpt) -> (c_int, c_int) {
+    match opt {
+        ExtOpt::ReusePort => (SOL_SOCKET, SO_REUSEPORT),
+    }
+}
+
+pub(crate) fn set_ext_opt(socket: RawSocket, opt: ExtOpt, value: i32) -> Result<()> {
+    let (level, name) = ext_option(opt);
+    // SAFETY: these options are an int.
+    unsafe { setsockopt(socket, level, name, &value) }
+}
+
+pub(crate) fn get_ext_opt(socket: RawSocket, opt: ExtOpt) -> Result<i32> {
+    let (level, name) = ext_option(opt);
+    // SAFETY: these options are an int.
+    unsafe { getsockopt(socket, level, name, 0 as c_int) }
+}
+
+/// The level and name of the option that binds a socket to an interface:
+/// there is one for each of the two Internet families.
+fn bound_if_option(socket: RawSocket) -> Result<(c_int, c_int)> {
+    let mut addr = RawAddr::new();
+    local_addr(socket, &mut addr)?;
+    match addr.family() {
+        AF_INET => Ok((IPPROTO_IP, IP_BOUND_IF)),
+        AF_INET6 => Ok((IPPROTO_IPV6, IPV6_BOUND_IF)),
+        _ => Err(ErrorKind::InvalidInput.into()),
+    }
+}
+
+pub(crate) fn bind_interface(socket: RawSocket, index: u32) -> Result<()> {
+    let (level, name) = bound_if_option(socket)?;
+    // SAFETY: the two options are an unsigned int.
+    unsafe { setsockopt(socket, level, name, &index) }
+}
+
+pub(crate) fn bound_interface(socket: RawSocket) -> Result<u32> {
+    let (level, name) = bound_if_option(socket)?;
+    // SAFETY: the two options are an unsigned int.
+    unsafe { getsockopt(socket, level, name, 0u32) }
+}
+
 pub(crate) fn socket_type(socket: RawSocket) -> Result<Type> {
     // SAFETY: SO_TYPE is an int.
     match unsafe { getsockopt(socket, SOL_SOCKET, SO_TYPE, 0 as c_int) }? {
         SOCK_STREAM => Ok(Type::Stream),
         SOCK_DGRAM => Ok(Type::Datagram),
         SOCK_RAW => Ok(Type::Raw),
+        SOCK_SEQPACKET => Ok(Type::SeqPacket),
         _ => Err(ErrorKind::Unsupported.into()),
     }
 }

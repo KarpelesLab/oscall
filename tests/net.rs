@@ -18,6 +18,8 @@ mod sockets {
 
     use super::common;
 
+    /// Linux, with or without a C library.
+    const LINUX: bool = cfg!(any(target_os = "linux", target_os = "fullrust"));
     const NONE: SendFlags = SendFlags::empty();
     const PLAIN: RecvFlags = RecvFlags::empty();
 
@@ -993,6 +995,287 @@ mod sockets {
     }
 
     #[test]
+    fn keepalive_times() {
+        let second = Duration::from_secs(1);
+        let (_listener, client, server) = tcp_v4_trio();
+        // Before a connection and on one, from either end.
+        for socket in [&tcp(Family::Ipv4), &client, &server] {
+            // The system has defaults, whatever they are.
+            assert!(net::keepalive_idle(socket).unwrap() >= second);
+            assert!(net::keepalive_interval(socket).unwrap() >= second);
+            assert!(net::keepalive_count(socket).unwrap() >= 1);
+
+            net::set_keepalive(socket, true).unwrap();
+            net::set_keepalive_idle(socket, second * 90).unwrap();
+            assert_eq!(net::keepalive_idle(socket).unwrap(), second * 90);
+            net::set_keepalive_interval(socket, second * 15).unwrap();
+            assert_eq!(net::keepalive_interval(socket).unwrap(), second * 15);
+            net::set_keepalive_count(socket, 5).unwrap();
+            assert_eq!(net::keepalive_count(socket).unwrap(), 5);
+            // One does not change the others.
+            assert_eq!(net::keepalive_idle(socket).unwrap(), second * 90);
+            // Rounded up to the second.
+            net::set_keepalive_idle(socket, Duration::from_millis(1500)).unwrap();
+            assert_eq!(net::keepalive_idle(socket).unwrap(), second * 2);
+            net::set_keepalive_interval(socket, Duration::from_nanos(1)).unwrap();
+            assert_eq!(net::keepalive_interval(socket).unwrap(), second);
+            // Zero is no time and no probe.
+            for result in [
+                net::set_keepalive_idle(socket, Duration::ZERO),
+                net::set_keepalive_interval(socket, Duration::ZERO),
+                net::set_keepalive_count(socket, 0),
+            ] {
+                assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidInput);
+            }
+        }
+        echo(&client, &server, b"kept alive");
+    }
+
+    /// Messages over a connection: Unix-domain on Linux, nowhere else.
+    #[test]
+    fn seqpacket() {
+        let listener = match net::socket(Family::Unix, Type::SeqPacket, Protocol::Default) {
+            Ok(socket) => socket,
+            Err(err) => {
+                if LINUX {
+                    panic!("{err}");
+                }
+                assert_eq!(
+                    err.kind(),
+                    ErrorKind::Unsupported,
+                    "{err} ({})",
+                    err.raw_os_error()
+                );
+                return;
+            }
+        };
+        if !LINUX {
+            panic!("this system has Unix-domain SOCK_SEQPACKET after all");
+        }
+        assert_eq!(net::socket_type(&listener).unwrap(), Type::SeqPacket);
+        let dir = common::tmp_dir("net-seqpacket");
+        let addr = unix(&dir.join("s"));
+        net::bind(&listener, &addr).unwrap();
+        net::listen(&listener, 8).unwrap();
+        let client = net::socket(Family::Unix, Type::SeqPacket, Protocol::Default).unwrap();
+        net::connect(&client, &addr).unwrap();
+        let (server, _) = net::accept(&listener).unwrap();
+        assert_eq!(net::socket_type(&server).unwrap(), Type::SeqPacket);
+        assert_eq!(net::peer_addr(&client).unwrap(), addr);
+
+        // Each send is a message, and is received as one.
+        assert_eq!(net::send(&client, b"one", NONE).unwrap(), 3);
+        let bufs = [IoSlice::new(b"th"), IoSlice::new(b"ree")];
+        assert_eq!(net::send_vectored(&client, &bufs, NONE).unwrap(), 5);
+        assert_eq!(net::send(&client, b"0123456789", NONE).unwrap(), 10);
+        let mut buf = [0; 16];
+        assert_eq!(net::recv(&server, &mut buf, PLAIN).unwrap(), 3);
+        assert_eq!(net::recv(&server, &mut buf, PLAIN).unwrap(), 5);
+        assert_eq!(&buf[..5], b"three");
+        // One that does not fit is cut like a datagram.
+        let mut small = [0; 4];
+        let got = net::recv_vectored(&server, &mut [IoSliceMut::new(&mut small)], PLAIN).unwrap();
+        assert_eq!((got.len, got.truncated, &small), (4, true, b"0123"));
+        // It is a connection: the end of it is seen.
+        drop(client);
+        assert_eq!(net::recv(&server, &mut buf, PLAIN).unwrap(), 0);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+    #[test]
+    fn seqpacket_pair() {
+        use oscall::net::unix;
+
+        let (a, b) = unix::pair(Type::SeqPacket).unwrap();
+        assert_eq!(net::socket_type(&a).unwrap(), Type::SeqPacket);
+        assert_eq!(net::send(&a, b"one", NONE).unwrap(), 3);
+        assert_eq!(net::send(&a, b"two!", NONE).unwrap(), 4);
+        let mut buf = [0; 16];
+        assert_eq!(net::recv(&b, &mut buf, PLAIN).unwrap(), 3);
+        assert_eq!(net::recv(&b, &mut buf, PLAIN).unwrap(), 4);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+    #[test]
+    fn reuse_port() {
+        use oscall::net::unix;
+
+        let a = udp(Family::Ipv4);
+        assert!(!unix::reuse_port(&a).unwrap());
+        unix::set_reuse_port(&a, true).unwrap();
+        assert!(unix::reuse_port(&a).unwrap());
+        net::bind(&a, &v4(0)).unwrap();
+        let addr = net::local_addr(&a).unwrap();
+        // A second socket that asks for it shares the address and port.
+        let b = udp(Family::Ipv4);
+        unix::set_reuse_port(&b, true).unwrap();
+        net::bind(&b, &addr).unwrap();
+        assert_eq!(net::local_addr(&b).unwrap(), addr);
+        // One that does not is refused.
+        let c = udp(Family::Ipv4);
+        let err = net::bind(&c, &addr).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AddrInUse, "{err}");
+        unix::set_reuse_port(&a, false).unwrap();
+        assert!(!unix::reuse_port(&a).unwrap());
+
+        // Listeners too.
+        let a = tcp(Family::Ipv4);
+        unix::set_reuse_port(&a, true).unwrap();
+        net::bind(&a, &v4(0)).unwrap();
+        net::listen(&a, 8).unwrap();
+        let addr = net::local_addr(&a).unwrap();
+        let b = tcp(Family::Ipv4);
+        unix::set_reuse_port(&b, true).unwrap();
+        net::bind(&b, &addr).unwrap();
+        net::listen(&b, 8).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+    #[test]
+    fn linux_options() {
+        use oscall::net::linux;
+
+        let (listener, client, server) = tcp_v4_trio();
+        assert!(!linux::cork(&client).unwrap());
+        linux::set_cork(&client, true).unwrap();
+        assert!(linux::cork(&client).unwrap());
+        // What is written while corked leaves when the cork is taken out
+        // (or, the kernel says, after 200 milliseconds).
+        assert_eq!(net::send(&client, b"cor", NONE).unwrap(), 3);
+        assert_eq!(net::send(&client, b"ked", NONE).unwrap(), 3);
+        linux::set_cork(&client, false).unwrap();
+        assert!(!linux::cork(&client).unwrap());
+        let mut buf = [0; 6];
+        assert_eq!(
+            net::recv(&server, &mut buf, RecvFlags::WAIT_ALL).unwrap(),
+            6
+        );
+        assert_eq!(&buf, b"corked");
+
+        for value in [false, true] {
+            linux::set_quickack(&server, value).unwrap();
+            assert_eq!(linux::quickack(&server).unwrap(), value);
+        }
+
+        assert_eq!(linux::fastopen(&listener).unwrap(), 0);
+        linux::set_fastopen(&listener, 5).unwrap();
+        assert_eq!(linux::fastopen(&listener).unwrap(), 5);
+        // Before listening as well.
+        let fresh = tcp(Family::Ipv4);
+        linux::set_fastopen(&fresh, 7).unwrap();
+        assert_eq!(linux::fastopen(&fresh).unwrap(), 7);
+        linux::set_fastopen(&fresh, 0).unwrap();
+        assert_eq!(linux::fastopen(&fresh).unwrap(), 0);
+    }
+
+    /// Windows' own `SO_REUSEADDR`: several sockets on one port.
+    #[cfg(windows)]
+    #[test]
+    fn windows_reuse_addr() {
+        use oscall::net::windows;
+
+        let a = udp(Family::Ipv4);
+        assert!(!windows::reuse_addr(&a).unwrap());
+        windows::set_reuse_addr(&a, true).unwrap();
+        assert!(windows::reuse_addr(&a).unwrap());
+        net::bind(&a, &v4(0)).unwrap();
+        let addr = net::local_addr(&a).unwrap();
+        let b = udp(Family::Ipv4);
+        windows::set_reuse_addr(&b, true).unwrap();
+        net::bind(&b, &addr).unwrap();
+        assert_eq!(net::local_addr(&b).unwrap(), addr);
+        // A socket that did not ask is refused.
+        let c = udp(Family::Ipv4);
+        let err = net::bind(&c, &addr).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            ErrorKind::AddrInUse,
+            "{err} ({})",
+            err.raw_os_error()
+        );
+        // It excludes what the portable option sets when turned off.
+        let d = udp(Family::Ipv4);
+        net::set_reuse_addr(&d, false).unwrap();
+        let err = windows::set_reuse_addr(&d, true).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            ErrorKind::InvalidInput,
+            "{err} ({})",
+            err.raw_os_error()
+        );
+        windows::set_reuse_addr(&a, false).unwrap();
+        assert!(!windows::reuse_addr(&a).unwrap());
+    }
+
+    fn bind_interface_checks(socket: &OwnedSocket, peer: &OwnedSocket) {
+        let loopback = loopback_index();
+        let initial = net::bound_interface(socket);
+        match net::bind_interface(socket, loopback) {
+            Ok(()) => {}
+            // qemu-user translates the socket options it knows and refuses
+            // to set the others, of which this one: a kernel never says
+            // that the option does not exist (it has it since Linux 5.0).
+            Err(err) if LINUX && err.raw_os_error() == 92 => {
+                eprintln!("the emulator has no SO_BINDTOIFINDEX: skipped");
+                return;
+            }
+            Err(err) => panic!("{err} ({})", err.raw_os_error()),
+        }
+        assert_eq!(initial.unwrap(), 0);
+        assert_eq!(net::bound_interface(socket).unwrap(), loopback);
+        // The loopback is the way to a loopback address.
+        let to = net::local_addr(peer).unwrap();
+        assert_eq!(net::send_to(socket, b"through lo", &to, NONE).unwrap(), 10);
+        let mut buf = [0; 16];
+        let (n, from) = net::recv_from(peer, &mut buf, PLAIN).unwrap();
+        assert_eq!(&buf[..n], b"through lo");
+        assert_eq!(from, net::local_addr(socket).unwrap());
+        // No interface has this index, which Linux and macOS say. Windows
+        // reports a success, and changes nothing.
+        if net::bind_interface(socket, 0x7fff_fff0).is_ok() && !cfg!(windows) {
+            panic!("bound to an interface that does not exist");
+        }
+        assert_eq!(net::bound_interface(socket).unwrap(), loopback);
+        assert_eq!(
+            net::bind_interface(socket, u32::MAX).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        // Letting go of the interface is a privilege on Linux.
+        match net::bind_interface(socket, 0) {
+            Ok(()) => assert_eq!(net::bound_interface(socket).unwrap(), 0),
+            Err(err) => {
+                if !LINUX {
+                    panic!("{err} ({})", err.raw_os_error());
+                }
+                assert_eq!(err.kind(), ErrorKind::PermissionDenied, "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn bind_interface() {
+        let socket = udp(Family::Ipv4);
+        let peer = udp(Family::Ipv4);
+        net::bind(&socket, &v4(0)).unwrap();
+        net::bind(&peer, &v4(0)).unwrap();
+        bind_interface_checks(&socket, &peer);
+        if let (Some(socket), Some(peer)) = (bound_v6(Type::Datagram), bound_v6(Type::Datagram)) {
+            bind_interface_checks(&socket, &peer);
+        }
+        // A stream socket, before it connects.
+        let (listener, _client, _server) = tcp_v4_trio();
+        let client = tcp(Family::Ipv4);
+        match net::bind_interface(&client, loopback_index()) {
+            Ok(()) => {
+                net::connect(&client, &net::local_addr(&listener).unwrap()).unwrap();
+                let (server, _) = net::accept(&listener).unwrap();
+                echo(&client, &server, b"bound");
+            }
+            Err(err) => assert_eq!(err.raw_os_error(), 92, "{err}"),
+        }
+    }
+
+    #[test]
     fn options_v6() {
         let socket = match net::socket(Family::Ipv6, Type::Datagram, Protocol::Default) {
             Ok(socket) => socket,
@@ -1642,7 +1925,7 @@ mod wasi {
     #[test]
     fn no_sockets() {
         for family in [Family::Ipv4, Family::Ipv6, Family::Unix] {
-            for ty in [Type::Stream, Type::Datagram, Type::Raw] {
+            for ty in [Type::Stream, Type::Datagram, Type::Raw, Type::SeqPacket] {
                 unsupported(net::socket(family, ty, Protocol::Default));
             }
         }
@@ -1732,6 +2015,14 @@ mod wasi {
         unsupported(net::nodelay(&socket));
         unsupported(net::set_keepalive(&socket, true));
         unsupported(net::keepalive(&socket));
+        unsupported(net::set_keepalive_idle(&socket, Duration::from_secs(9)));
+        unsupported(net::keepalive_idle(&socket));
+        unsupported(net::set_keepalive_interval(&socket, Duration::from_secs(9)));
+        unsupported(net::keepalive_interval(&socket));
+        unsupported(net::set_keepalive_count(&socket, 3));
+        unsupported(net::keepalive_count(&socket));
+        unsupported(net::bind_interface(&socket, 1));
+        unsupported(net::bound_interface(&socket));
         unsupported(net::set_broadcast(&socket, true));
         unsupported(net::broadcast(&socket));
         unsupported(net::set_linger(&socket, None));

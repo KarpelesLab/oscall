@@ -579,6 +579,18 @@ impl RawAddr {
         self.len
     }
 
+    /// The family of the address the system wrote, a system value; 0 if it
+    /// wrote none.
+    pub(crate) fn family(&self) -> u16 {
+        if self.len < 2 {
+            0
+        } else if sys::net::SOCKADDR_LEN_BYTE {
+            self.bytes[1] as u16
+        } else {
+            u16::from_ne_bytes([self.bytes[0], self.bytes[1]])
+        }
+    }
+
     /// Records the length the system returned. It may be more than it wrote
     /// (a truncated address): the excess is ignored.
     pub(crate) fn set_len(&mut self, len: usize) {
@@ -727,6 +739,14 @@ pub enum Type {
     /// Direct access to the network protocol (`SOCK_RAW`). Every system
     /// reserves it to privileged processes.
     Raw,
+    /// Separate messages over a connection, reliable and in order
+    /// (`SOCK_SEQPACKET`): what a stream is, without losing where each
+    /// send ends.
+    ///
+    /// Only Linux has it for [`Family::Unix`]: macOS and Windows fail with
+    /// `Unsupported`. No system has it for the Internet families with the
+    /// protocols of [`Protocol`].
+    SeqPacket,
 }
 
 /// The protocol of a socket.
@@ -1074,6 +1094,9 @@ pub(crate) enum Opt {
     RecvBuffer,
     Error,
     NoDelay,
+    KeepAliveIdle,
+    KeepAliveInterval,
+    KeepAliveCount,
     Ttl,
     MulticastTtlV4,
     MulticastLoopV4,
@@ -1141,7 +1164,10 @@ pub fn nodelay<S: AsSocket + ?Sized>(socket: &S) -> Result<bool> {
 }
 
 /// Probes an idle connection to notice that the peer is gone
-/// (`SO_KEEPALIVE`). The delays are the system's defaults.
+/// (`SO_KEEPALIVE`). The delays are the system's defaults (two hours of
+/// silence before the first probe, usually), unless set with
+/// [`set_keepalive_idle`], [`set_keepalive_interval`] and
+/// [`set_keepalive_count`].
 pub fn set_keepalive<S: AsSocket + ?Sized>(socket: &S, keepalive: bool) -> Result<()> {
     set_bool(socket, Opt::KeepAlive, keepalive)
 }
@@ -1149,6 +1175,74 @@ pub fn set_keepalive<S: AsSocket + ?Sized>(socket: &S, keepalive: bool) -> Resul
 /// Whether [`set_keepalive`] is in effect.
 pub fn keepalive<S: AsSocket + ?Sized>(socket: &S) -> Result<bool> {
     get_bool(socket, Opt::KeepAlive)
+}
+
+/// A duration in whole seconds, rounded up, as the options that count in
+/// seconds take it.
+fn whole_seconds(time: Duration) -> u32 {
+    let up = time.subsec_nanos() != 0;
+    time.as_secs()
+        .saturating_add(up as u64)
+        .min(i32::MAX as u64) as u32
+}
+
+fn set_seconds<S: AsSocket + ?Sized>(socket: &S, opt: Opt, time: Duration) -> Result<()> {
+    if time.is_zero() {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    sys::net::set_opt(raw(socket), opt, whole_seconds(time) as i32)
+}
+
+/// Sets how long a TCP connection stays silent before [keep-alive](set_keepalive)
+/// probes start (`TCP_KEEPIDLE`; `TCP_KEEPALIVE` on macOS).
+///
+/// It only matters once [`set_keepalive`] is on. The time is in whole
+/// seconds: a fraction is rounded up, zero fails with `InvalidInput`, and
+/// the system refuses what is beyond its range (32767 seconds on Linux).
+///
+/// On Windows this needs Windows 10 version 1709.
+pub fn set_keepalive_idle<S: AsSocket + ?Sized>(socket: &S, time: Duration) -> Result<()> {
+    set_seconds(socket, Opt::KeepAliveIdle, time)
+}
+
+/// The value set by [`set_keepalive_idle`], or the system's default.
+pub fn keepalive_idle<S: AsSocket + ?Sized>(socket: &S) -> Result<Duration> {
+    Ok(Duration::from_secs(
+        get_uint(socket, Opt::KeepAliveIdle)? as u64
+    ))
+}
+
+/// Sets the time between two keep-alive probes that got no answer
+/// (`TCP_KEEPINTVL`), in whole seconds like [`set_keepalive_idle`], with the
+/// same limits.
+pub fn set_keepalive_interval<S: AsSocket + ?Sized>(socket: &S, time: Duration) -> Result<()> {
+    set_seconds(socket, Opt::KeepAliveInterval, time)
+}
+
+/// The value set by [`set_keepalive_interval`], or the system's default.
+pub fn keepalive_interval<S: AsSocket + ?Sized>(socket: &S) -> Result<Duration> {
+    Ok(Duration::from_secs(
+        get_uint(socket, Opt::KeepAliveInterval)? as u64,
+    ))
+}
+
+/// Sets how many keep-alive probes go unanswered before the connection is
+/// given up (`TCP_KEEPCNT`): the next call on the socket then fails with
+/// `TimedOut`.
+///
+/// Zero fails with `InvalidInput`; the system refuses what is beyond its
+/// range (127 on Linux, 255 on Windows). On Windows this needs Windows 10
+/// version 1703.
+pub fn set_keepalive_count<S: AsSocket + ?Sized>(socket: &S, count: u32) -> Result<()> {
+    if count == 0 {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    set_uint(socket, Opt::KeepAliveCount, count)
+}
+
+/// The value set by [`set_keepalive_count`], or the system's default.
+pub fn keepalive_count<S: AsSocket + ?Sized>(socket: &S) -> Result<u32> {
+    get_uint(socket, Opt::KeepAliveCount)
 }
 
 /// Allows a datagram socket to send to a broadcast address
@@ -1171,12 +1265,7 @@ pub fn broadcast<S: AsSocket + ?Sized>(socket: &S) -> Result<bool> {
 /// The time is in whole seconds: a fraction is rounded up, and a time beyond
 /// what the system can hold (65535 seconds on Windows) is cut to that.
 pub fn set_linger<S: AsSocket + ?Sized>(socket: &S, linger: Option<Duration>) -> Result<()> {
-    let seconds = linger.map(|time| {
-        let up = time.subsec_nanos() != 0;
-        time.as_secs()
-            .saturating_add(up as u64)
-            .min(u32::MAX as u64) as u32
-    });
+    let seconds = linger.map(whole_seconds);
     sys::net::set_linger(raw(socket), seconds)
 }
 
@@ -1382,6 +1471,40 @@ pub fn set_multicast_hops_v6<S: AsSocket + ?Sized>(socket: &S, hops: u32) -> Res
 /// The value set by [`set_multicast_hops_v6`].
 pub fn multicast_hops_v6<S: AsSocket + ?Sized>(socket: &S) -> Result<u32> {
     get_uint(socket, Opt::MulticastHopsV6)
+}
+
+/// Makes an Internet socket send through the interface of index `index`,
+/// whatever the routing table says; 0 lets the routing table choose again
+/// (`SO_BINDTOIFINDEX` on Linux; `IP_BOUND_IF` or `IPV6_BOUND_IF` on macOS;
+/// `IP_UNICAST_IF` or `IPV6_UNICAST_IF` on Windows).
+///
+/// This is how a host with several interfaces chooses the one a connection
+/// or a datagram leaves from. What it does beyond that differs:
+///
+/// - On Linux the socket is bound to the device: it also receives only
+///   what arrives on that interface. Going back to 0, or to another
+///   interface, needs the `CAP_NET_RAW` privilege (`PermissionDenied`).
+/// - On macOS the socket is scoped to the interface, for what it sends and
+///   for the addresses it can reach.
+/// - On Windows only the unicast packets sent are affected: the socket
+///   receives from every interface.
+///
+/// An index that names no interface is refused by Linux and macOS;
+/// Windows reports a success and leaves the socket as it was.
+///
+/// The socket must be an IPv4 or IPv6 one: another family fails with
+/// `InvalidInput` on macOS and Windows, which ask the socket for its family
+/// first (`getsockname`). Fails with `Unsupported` on WebAssembly.
+pub fn bind_interface<S: AsSocket + ?Sized>(socket: &S, index: u32) -> Result<()> {
+    if index > i32::MAX as u32 {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    sys::net::bind_interface(raw(socket), index)
+}
+
+/// The index of the interface set by [`bind_interface`], or 0.
+pub fn bound_interface<S: AsSocket + ?Sized>(socket: &S) -> Result<u32> {
+    sys::net::bound_interface(raw(socket))
 }
 
 /// Returns the error pending on the socket, and clears it (`SO_ERROR`).
@@ -1637,11 +1760,38 @@ pub mod unix {
         Ok(PeerCred { uid, gid, pid })
     }
 
+    /// Lets several sockets bind the same address and port, if each sets
+    /// this before [`bind`] (`SO_REUSEPORT`).
+    ///
+    /// What the sockets then share differs, and this is why the option is
+    /// not portable:
+    ///
+    /// - On Linux, incoming connections and datagrams are distributed
+    ///   between the sockets (by a hash of the peer's address): the way
+    ///   several threads or processes share the load of one port. All the
+    ///   sockets must belong to the same user.
+    /// - On macOS, there is no distribution: which socket gets a
+    ///   connection or a unicast datagram is not specified, and in
+    ///   practice it is the last one bound. Multicast and broadcast
+    ///   datagrams are delivered to each of the sockets.
+    ///
+    /// On both, [`set_reuse_addr`] is what several datagram sockets set to
+    /// receive the same multicast group on one port.
+    pub fn set_reuse_port<S: AsSocket + ?Sized>(socket: &S, reuse: bool) -> Result<()> {
+        sys::net::set_ext_opt(raw(socket), sys::net::ExtOpt::ReusePort, reuse as i32)
+    }
+
+    /// Whether [`set_reuse_port`] is in effect.
+    pub fn reuse_port<S: AsSocket + ?Sized>(socket: &S) -> Result<bool> {
+        Ok(sys::net::get_ext_opt(raw(socket), sys::net::ExtOpt::ReusePort)? != 0)
+    }
+
     /// Creates two Unix-domain sockets connected to each other
     /// (`socketpair`). Neither has a name.
     ///
-    /// `ty` is [`Type::Stream`] or [`Type::Datagram`]. Like every socket of
-    /// oscall, they are not inherited by child processes.
+    /// `ty` is [`Type::Stream`] or [`Type::Datagram`], or on Linux
+    /// [`Type::SeqPacket`]. Like every socket of oscall, they are not
+    /// inherited by child processes.
     pub fn pair(ty: Type) -> Result<(OwnedSocket, OwnedSocket)> {
         let (a, b) = sys::net::pair(ty)?;
         Ok((OwnedSocket(a), OwnedSocket(b)))
@@ -1666,12 +1816,101 @@ pub mod linux {
         Ok(UnixAddr::from_parts(UnixKind::Abstract, name))
     }
 
+    fn set<S: AsSocket + ?Sized>(socket: &S, opt: sys::net::ExtOpt, value: i32) -> Result<()> {
+        sys::net::set_ext_opt(raw(socket), opt, value)
+    }
+
+    fn get<S: AsSocket + ?Sized>(socket: &S, opt: sys::net::ExtOpt) -> Result<i32> {
+        sys::net::get_ext_opt(raw(socket), opt)
+    }
+
+    /// Holds back what a TCP socket sends until a full segment is ready, or
+    /// until the option is turned off, which sends what is held
+    /// (`TCP_CORK`). The kernel does not hold data for more than 200
+    /// milliseconds.
+    ///
+    /// It is for a sender that writes a message in several calls and wants
+    /// it in as few packets as possible: cork, write, uncork.
+    pub fn set_cork<S: AsSocket + ?Sized>(socket: &S, cork: bool) -> Result<()> {
+        set(socket, sys::net::ExtOpt::Cork, cork as i32)
+    }
+
+    /// Whether [`set_cork`] is in effect.
+    pub fn cork<S: AsSocket + ?Sized>(socket: &S) -> Result<bool> {
+        Ok(get(socket, sys::net::ExtOpt::Cork)? != 0)
+    }
+
+    /// Makes a TCP socket acknowledge what it receives at once rather than
+    /// wait for data to send along (`TCP_QUICKACK`), or with `false` lets
+    /// it delay acknowledgements.
+    ///
+    /// The setting is not permanent: the kernel goes back to its own
+    /// judgement as the connection goes on. Set it again after a receive
+    /// to keep it.
+    pub fn set_quickack<S: AsSocket + ?Sized>(socket: &S, quickack: bool) -> Result<()> {
+        set(socket, sys::net::ExtOpt::QuickAck, quickack as i32)
+    }
+
+    /// Whether the socket acknowledges at once now: see [`set_quickack`].
+    pub fn quickack<S: AsSocket + ?Sized>(socket: &S) -> Result<bool> {
+        Ok(get(socket, sys::net::ExtOpt::QuickAck)? != 0)
+    }
+
+    /// Lets a listening TCP socket accept connections that carry data in
+    /// their first packet (TCP Fast Open, `TCP_FASTOPEN`), with at most
+    /// `queue` of them waiting for the end of their handshake; 0 turns it
+    /// off. Set it before or after [`listen`].
+    ///
+    /// The system must allow it for servers (`net.ipv4.tcp_fastopen`),
+    /// and clients must ask for it.
+    pub fn set_fastopen<S: AsSocket + ?Sized>(socket: &S, queue: u32) -> Result<()> {
+        set(
+            socket,
+            sys::net::ExtOpt::FastOpen,
+            queue.min(i32::MAX as u32) as i32,
+        )
+    }
+
+    /// The value set by [`set_fastopen`].
+    pub fn fastopen<S: AsSocket + ?Sized>(socket: &S) -> Result<u32> {
+        Ok(get(socket, sys::net::ExtOpt::FastOpen)?.max(0) as u32)
+    }
+
     /// The abstract name of `addr`, if it is an abstract address.
     pub fn abstract_name(addr: &UnixAddr) -> Option<&[u8]> {
         match addr.kind {
             UnixKind::Abstract => Some(&addr.bytes[..addr.len as usize]),
             _ => None,
         }
+    }
+}
+
+/// What only Windows has.
+#[cfg(windows)]
+pub mod windows {
+    use super::*;
+
+    /// Lets the socket bind an address and port that another socket has
+    /// bound, if that one set this option too: Windows' own `SO_REUSEADDR`.
+    /// Set it before [`bind`].
+    ///
+    /// This is what several datagram sockets need to receive the same
+    /// multicast group on one port, which [`set_reuse_addr`](super::set_reuse_addr)
+    /// gives elsewhere and does not give on Windows. It is not for servers:
+    /// between two stream sockets bound to the same port, which one gets a
+    /// connection is not defined, and a socket of another program that sets
+    /// the option can take over the port of one that did.
+    ///
+    /// It excludes `SO_EXCLUSIVEADDRUSE`, which is what
+    /// [`set_reuse_addr(socket, false)`](super::set_reuse_addr) sets: after
+    /// one of the two, the other fails with `InvalidInput`.
+    pub fn set_reuse_addr<S: AsSocket + ?Sized>(socket: &S, reuse: bool) -> Result<()> {
+        sys::net::set_ext_opt(raw(socket), sys::net::ExtOpt::ReuseAddr, reuse as i32)
+    }
+
+    /// Whether [`set_reuse_addr`] is in effect.
+    pub fn reuse_addr<S: AsSocket + ?Sized>(socket: &S) -> Result<bool> {
+        Ok(sys::net::get_ext_opt(raw(socket), sys::net::ExtOpt::ReuseAddr)? != 0)
     }
 }
 

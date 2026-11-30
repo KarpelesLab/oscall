@@ -28,6 +28,7 @@ pub(crate) const UNIX_ABSTRACT: bool = true;
 const SOCK_STREAM: i32 = 1;
 const SOCK_DGRAM: i32 = 2;
 const SOCK_RAW: i32 = 3;
+const SOCK_SEQPACKET: i32 = 5;
 /// `O_CLOEXEC`, which has this value on every supported architecture.
 const SOCK_CLOEXEC: i32 = 0o2000000;
 
@@ -56,6 +57,7 @@ const SO_SNDBUF: i32 = 7;
 const SO_RCVBUF: i32 = 8;
 const SO_KEEPALIVE: i32 = 9;
 const SO_LINGER: i32 = 13;
+const SO_REUSEPORT: i32 = 15;
 const SO_PEERCRED: i32 = 17;
 // The timeouts are a `timeval` of two longs under the old names, and of two
 // 64-bit integers under the new ones: the same thing on 64-bit targets,
@@ -69,7 +71,15 @@ const SO_RCVTIMEO: i32 = 66; // SO_RCVTIMEO_NEW
 #[cfg(target_pointer_width = "32")]
 const SO_SNDTIMEO: i32 = 67; // SO_SNDTIMEO_NEW
 
+const SO_BINDTOIFINDEX: i32 = 62;
+
 const TCP_NODELAY: i32 = 1;
+const TCP_CORK: i32 = 3;
+const TCP_KEEPIDLE: i32 = 4;
+const TCP_KEEPINTVL: i32 = 5;
+const TCP_KEEPCNT: i32 = 6;
+const TCP_QUICKACK: i32 = 12;
+const TCP_FASTOPEN: i32 = 23;
 const IP_TTL: i32 = 2;
 const IP_MULTICAST_TTL: i32 = 33;
 const IP_MULTICAST_LOOP: i32 = 34;
@@ -103,6 +113,7 @@ fn socket_kind(ty: Type) -> i32 {
         Type::Stream => SOCK_STREAM,
         Type::Datagram => SOCK_DGRAM,
         Type::Raw => SOCK_RAW,
+        Type::SeqPacket => SOCK_SEQPACKET,
     }
 }
 
@@ -492,6 +503,9 @@ fn option(opt: Opt) -> (i32, i32) {
         Opt::RecvBuffer => (SOL_SOCKET, SO_RCVBUF),
         Opt::Error => (SOL_SOCKET, SO_ERROR),
         Opt::NoDelay => (IPPROTO_TCP, TCP_NODELAY),
+        Opt::KeepAliveIdle => (IPPROTO_TCP, TCP_KEEPIDLE),
+        Opt::KeepAliveInterval => (IPPROTO_TCP, TCP_KEEPINTVL),
+        Opt::KeepAliveCount => (IPPROTO_TCP, TCP_KEEPCNT),
         Opt::Ttl => (IPPROTO_IP, IP_TTL),
         Opt::MulticastTtlV4 => (IPPROTO_IP, IP_MULTICAST_TTL),
         Opt::MulticastLoopV4 => (IPPROTO_IP, IP_MULTICAST_LOOP),
@@ -514,12 +528,54 @@ pub(crate) fn get_opt(socket: RawSocket, opt: Opt) -> Result<i32> {
     unsafe { getsockopt(socket, level, name, 0i32) }
 }
 
+/// The integer options of the extension modules.
+#[derive(Clone, Copy)]
+pub(crate) enum ExtOpt {
+    ReusePort,
+    Cork,
+    QuickAck,
+    FastOpen,
+}
+
+fn ext_option(opt: ExtOpt) -> (i32, i32) {
+    match opt {
+        ExtOpt::ReusePort => (SOL_SOCKET, SO_REUSEPORT),
+        ExtOpt::Cork => (IPPROTO_TCP, TCP_CORK),
+        ExtOpt::QuickAck => (IPPROTO_TCP, TCP_QUICKACK),
+        ExtOpt::FastOpen => (IPPROTO_TCP, TCP_FASTOPEN),
+    }
+}
+
+pub(crate) fn set_ext_opt(socket: RawSocket, opt: ExtOpt, value: i32) -> Result<()> {
+    let (level, name) = ext_option(opt);
+    // SAFETY: these options are an int.
+    unsafe { setsockopt(socket, level, name, &value) }
+}
+
+pub(crate) fn get_ext_opt(socket: RawSocket, opt: ExtOpt) -> Result<i32> {
+    let (level, name) = ext_option(opt);
+    // SAFETY: these options are an int.
+    unsafe { getsockopt(socket, level, name, 0i32) }
+}
+
+pub(crate) fn bind_interface(socket: RawSocket, index: u32) -> Result<()> {
+    // SAFETY: SO_BINDTOIFINDEX is an int.
+    unsafe { setsockopt(socket, SOL_SOCKET, SO_BINDTOIFINDEX, &(index as i32)) }
+}
+
+pub(crate) fn bound_interface(socket: RawSocket) -> Result<u32> {
+    // SAFETY: SO_BINDTOIFINDEX is an int.
+    let index = unsafe { getsockopt(socket, SOL_SOCKET, SO_BINDTOIFINDEX, 0i32) }?;
+    Ok(index.max(0) as u32)
+}
+
 pub(crate) fn socket_type(socket: RawSocket) -> Result<Type> {
     // SAFETY: SO_TYPE is an int.
     match unsafe { getsockopt(socket, SOL_SOCKET, SO_TYPE, 0i32) }? {
         SOCK_STREAM => Ok(Type::Stream),
         SOCK_DGRAM => Ok(Type::Datagram),
         SOCK_RAW => Ok(Type::Raw),
+        SOCK_SEQPACKET => Ok(Type::SeqPacket),
         _ => Err(ErrorKind::Unsupported.into()),
     }
 }
