@@ -132,14 +132,23 @@ mod sockets {
         (client, server)
     }
 
-    /// An address nobody listens on: a port the system just gave out and
-    /// got back, which is the last one it gives out again. (A port that is
-    /// bound and does not listen would do on Linux and Windows; macOS
-    /// ignores connections to it instead of refusing them.)
-    pub fn refusing() -> Address {
+    /// An address nobody listens on, and the socket that keeps it so: it
+    /// holds the port, bound and not listening, and Linux and Windows refuse
+    /// a connection to such a port. Keep it until the test is over: a port
+    /// that was just given back can be handed to a test running at the
+    /// same time.
+    ///
+    /// macOS ignores a connection to a port that is bound and does not
+    /// listen, instead of refusing it: there the port is given back, and is
+    /// the last one the system gives out again.
+    pub fn refusing() -> (Address, Option<OwnedSocket>) {
         let holder = tcp();
+        // Nobody shares the port either (Windows would let them).
+        net::set_reuse_addr(&holder, false).unwrap();
         net::bind(&holder, &v4(0)).unwrap();
-        net::local_addr(&holder).unwrap()
+        let addr = net::local_addr(&holder).unwrap();
+        let holder = (!cfg!(target_os = "macos")).then_some(holder);
+        (addr, holder)
     }
 
     /// One poll of one socket.
@@ -432,7 +441,7 @@ mod sockets {
     /// socket has the reason.
     #[test]
     fn poll_connect_refused() {
-        let addr = refusing();
+        let (addr, _holder) = refusing();
         let client = tcp();
         net::set_nonblocking(&client, true).unwrap();
         let error = match net::connect(&client, &addr) {
@@ -1238,7 +1247,7 @@ mod poller_sockets {
     #[test]
     fn connect_refused() {
         let poller = Poller::new().unwrap();
-        let addr = refusing();
+        let (addr, _holder) = refusing();
         let client = tcp();
         net::set_nonblocking(&client, true).unwrap();
         let error = match net::connect(&client, &addr) {
