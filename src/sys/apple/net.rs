@@ -368,7 +368,16 @@ pub(crate) fn local_addr(socket: RawSocket, addr: &mut RawAddr) -> Result<()> {
 pub(crate) fn peer_addr(socket: RawSocket, addr: &mut RawAddr) -> Result<()> {
     let mut len = RawAddr::CAPACITY as u32;
     // SAFETY: the system writes at most `len` bytes to `addr`.
-    cvt(unsafe { c::getpeername(socket, addr.as_mut_ptr(), &raw mut len) })?;
+    cvt(unsafe { c::getpeername(socket, addr.as_mut_ptr(), &raw mut len) }).map_err(|err| {
+        // A socket whose connection failed or was torn down gets EINVAL
+        // ("the socket has been shut down") where the other systems, and
+        // macOS before any connection, say that it is not connected.
+        if err.raw_os_error() == crate::sys::errno::EINVAL {
+            crate::Error::from_raw_os_error(crate::sys::errno::ENOTCONN)
+        } else {
+            err
+        }
+    })?;
     addr.set_len(len as usize);
     Ok(())
 }
