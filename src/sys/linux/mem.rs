@@ -31,6 +31,11 @@ const MADV_NOHUGEPAGE: usize = 15;
 
 const MREMAP_MAYMOVE: usize = 1;
 
+/// `__ARM_NR_cacheflush` (`arch/arm/include/uapi/asm/unistd.h`): the second
+/// of the system calls private to arm, which start at 0x0f0000.
+#[cfg(target_arch = "arm")]
+const ARM_NR_CACHEFLUSH: usize = 0x0f_0002;
+
 /// The smallest and the largest page size of the architectures supported.
 const MIN_PAGE_SIZE: usize = 1 << 12;
 const MAX_PAGE_SIZE: usize = 1 << 16;
@@ -339,6 +344,68 @@ pub(crate) fn huge_pages(ptr: *const u8, len: usize, enable: bool) -> Result<()>
     // SAFETY: the hint changes how the kernel backs the range, not its
     // contents; a range that is not mapped makes it fail.
     unsafe { syscall!(MADVISE, ptr, len, advice) }.map(drop)
+}
+
+/// # Safety
+///
+/// The range must be readable memory.
+pub(crate) unsafe fn flush_instruction_cache(ptr: *const u8, len: usize) -> Result<()> {
+    let start = ptr.addr();
+    // The portable layer checked that the range does not wrap.
+    let end = start + len;
+    // x86 keeps its instruction cache coherent by itself.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    let _ = (start, end);
+
+    // The kernel leaves cache maintenance to user space (and emulates it
+    // where the cores of a machine disagree): this is what the `__clear_cache`
+    // of the C runtimes does.
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: reading CTR_EL0 has no effect; `dc cvau` and `ic ivau` take
+    // the address of a line of mapped memory, which the caller guarantees,
+    // and change no state a program can observe but the caches.
+    unsafe {
+        use core::arch::asm;
+
+        let ctr: u64;
+        asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags));
+        // The line sizes are given as log2 of a number of 4-byte words.
+        let data_line = 4usize << ((ctr >> 16) & 0xf);
+        let code_line = 4usize << (ctr & 0xf);
+        // IDC: the data cache need not be cleaned for instructions to be
+        // seen.
+        if ctr & (1 << 28) == 0 {
+            let mut line = start & !(data_line - 1);
+            while line < end {
+                asm!("dc cvau, {}", in(reg) line, options(nostack, preserves_flags));
+                line += data_line;
+            }
+            asm!("dsb ish", options(nostack, preserves_flags));
+        }
+        // DIC: the instruction cache need not be invalidated.
+        if ctr & (1 << 29) == 0 {
+            let mut line = start & !(code_line - 1);
+            while line < end {
+                asm!("ic ivau, {}", in(reg) line, options(nostack, preserves_flags));
+                line += code_line;
+            }
+            asm!("dsb ish", options(nostack, preserves_flags));
+        }
+        asm!("isb", options(nostack, preserves_flags));
+    }
+
+    // arm cannot do it from user space: the kernel has a private system
+    // call for it, `cacheflush(start, end, 0)`.
+    #[cfg(target_arch = "arm")]
+    // SAFETY: the call touches the caches only.
+    crate::sys::check(unsafe { crate::sys::arch::syscall3(ARM_NR_CACHEFLUSH, start, end, 0) })?;
+
+    // Nor can RISC-V; flags of 0 flush for every thread of the process.
+    #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
+    // SAFETY: the call touches the caches only.
+    unsafe { syscall!(RISCV_FLUSH_ICACHE, start, end, 0) }?;
+
+    Ok(())
 }
 
 #[cfg(test)]

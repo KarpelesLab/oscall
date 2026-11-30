@@ -1012,6 +1012,183 @@ fn placeholders() {
     unsafe { mem::unmap(base, page + 1) }.unwrap();
 }
 
+/// The machine code of an `extern "C" fn() -> i32` that returns `value`, for
+/// the processor the tests are built for.
+fn code_returning(value: u8) -> Vec<u8> {
+    let words: [u32; 2] = if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
+        // mov eax, value; ret
+        return vec![0xB8, value, 0, 0, 0, 0xC3];
+    } else if cfg!(target_arch = "aarch64") {
+        // mov w0, #value; ret
+        [0x5280_0000 | (value as u32) << 5, 0xD65F_03C0]
+    } else if cfg!(target_arch = "arm") {
+        // mov r0, #value; bx lr, as ARM (not Thumb) instructions: the call
+        // changes mode as the address, which is even, says.
+        [0xE3A0_0000 | value as u32, 0xE12F_FF1E]
+    } else if cfg!(any(target_arch = "riscv32", target_arch = "riscv64")) {
+        // li a0, value; ret
+        [(value as u32) << 20 | 0x0000_0513, 0x0000_8067]
+    } else {
+        panic!("no code for this architecture");
+    };
+    words.iter().flat_map(|word| word.to_le_bytes()).collect()
+}
+
+/// Calls the code at `ptr`.
+///
+/// # Safety
+///
+/// `ptr` must be the address of executable memory that holds what
+/// [`code_returning`] made, flushed from the instruction cache.
+unsafe fn call(ptr: *const u8) -> i32 {
+    // SAFETY: the caller's contract.
+    let function: extern "C" fn() -> i32 = unsafe { std::mem::transmute(ptr) };
+    function()
+}
+
+#[test]
+fn executable() {
+    let page = mem::page_size();
+    let len = 3 * page;
+
+    // What is not a range is refused before the system is asked.
+    let nowhere = std::ptr::without_provenance::<u8>(page);
+    // SAFETY: nothing is flushed: every call is refused.
+    unsafe {
+        let err = mem::flush_instruction_cache(nowhere, 0).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let top = std::ptr::without_provenance::<u8>(usize::MAX - 7);
+        let err = mem::flush_instruction_cache(top, 8).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+    if !SUPPORTED {
+        // SAFETY: nothing is done on this platform.
+        let err = unsafe { mem::flush_instruction_cache(nowhere, 8) }.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
+        return;
+    }
+
+    // Write, make executable, flush, call: the steps that work everywhere,
+    // and again each time the code changes. Without the flush, a processor
+    // other than x86 may run what the memory held before.
+    let ptr = mem::map_anonymous(len, RW).unwrap();
+    for value in [42, 43, 7, 200] {
+        let code = code_returning(value);
+        // SAFETY: the mapping is only this test's; it is written while
+        // writable, and called while executable and flushed.
+        unsafe {
+            mem::protect(ptr, len, RW).unwrap();
+            // In the second page too, across the boundary.
+            let other = ptr.add(2 * page - 4);
+            ptr.copy_from_nonoverlapping(code.as_ptr(), code.len());
+            other.copy_from_nonoverlapping(code.as_ptr(), code.len());
+            mem::protect(ptr, len, Protection::READ_EXECUTE).unwrap();
+            mem::flush_instruction_cache(ptr, code.len()).unwrap();
+            mem::flush_instruction_cache(other, code.len()).unwrap();
+            assert_eq!(call(ptr), value as i32);
+            assert_eq!(call(other), value as i32);
+            // The code can still be read.
+            assert_eq!(bytes(ptr, code.len()), code);
+        }
+    }
+    // SAFETY: the mapping is readable memory, whatever part of it is given;
+    // it is not used after it is unmapped.
+    unsafe {
+        mem::flush_instruction_cache(ptr, len).unwrap();
+        mem::flush_instruction_cache(ptr.add(1), 1).unwrap();
+        mem::flush_instruction_cache(ptr.add(len - 1), 1).unwrap();
+        assert_eq!(call(ptr), 200);
+        mem::unmap(ptr, len).unwrap();
+    }
+
+    // The same in a reservation, where committing sets the protection.
+    let base = mem::reserve(64 * page).unwrap();
+    let code = code_returning(42);
+    // SAFETY: the reservation is only this test's; only committed pages are
+    // accessed, as their protection allows.
+    unsafe {
+        let ptr = base.add(5 * page);
+        mem::commit(ptr, page, RW).unwrap();
+        ptr.copy_from_nonoverlapping(code.as_ptr(), code.len());
+        mem::commit(ptr, page, Protection::READ_EXECUTE).unwrap();
+        mem::flush_instruction_cache(ptr, code.len()).unwrap();
+        assert_eq!(call(ptr), 42);
+        mem::unmap(base, 64 * page).unwrap();
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_jit() {
+    use oscall::mem::macos::{self, MapOptionsExt};
+
+    let len = mem::page_size();
+    // Per-thread protection is a feature of Apple silicon, that a virtual
+    // machine may lack: the arm64 runners of GitHub say they have none.
+    // Intel processors never have it. The steps are the same either way.
+    if cfg!(target_arch = "x86_64") {
+        assert!(!macos::jit_write_protect_supported());
+    }
+
+    let all = Protection::READ | Protection::WRITE | Protection::EXECUTE;
+    let options = MapOptions::new().protection(all).jit(true);
+    assert_ne!(options, MapOptions::new().protection(all));
+    assert_eq!(options.jit(false), MapOptions::new().protection(all));
+
+    let ptr = options.map_anonymous(len).unwrap();
+    for value in [42, 43] {
+        let code = code_returning(value);
+        // SAFETY: the mapping is only this test's; this thread writes it
+        // with the protection off and calls it with the protection on.
+        unsafe {
+            macos::jit_write_protect(false);
+            ptr.copy_from_nonoverlapping(code.as_ptr(), code.len());
+            macos::jit_write_protect(true);
+            mem::flush_instruction_cache(ptr, code.len()).unwrap();
+            assert_eq!(call(ptr), value as i32);
+            assert_eq!(bytes(ptr, code.len()), code);
+        }
+    }
+    // A thread starts with the protection on: the mapping is code to it.
+    let addr = ptr.addr();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            // SAFETY: the mapping holds flushed code, executable for this
+            // thread.
+            assert_eq!(unsafe { call(std::ptr::with_exposed_provenance(addr)) }, 43);
+        });
+    });
+    let _ = ptr.expose_provenance();
+
+    // The mapping is placed like any other.
+    let err = options.at(ptr).map_anonymous(len).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+    // SAFETY: a whole mapping made above, not used afterwards.
+    unsafe { mem::unmap(ptr, len) }.unwrap();
+
+    // Only anonymous memory can be mapped so.
+    let dir = common::tmp_dir("mem-macos-jit");
+    let file = file_with(&dir.join("file"), &pattern(len));
+    let handle = common::handle_of(&file);
+    let err = MapOptions::new()
+        .protection(Protection::READ)
+        .jit(true)
+        .map_file(&handle, 0, len, Sharing::Private)
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+
+    // Without it, memory that is writable and executable at once is refused
+    // on Apple silicon, to a program that is not hardened as to any other,
+    // and granted on Intel processors.
+    let plain = mem::map_anonymous(len, all).map_err(|err| err.kind());
+    if cfg!(target_arch = "aarch64") {
+        assert_eq!(plain, Err(ErrorKind::PermissionDenied));
+    } else {
+        // SAFETY: a whole mapping made above, not used afterwards.
+        unsafe { mem::unmap(plain.unwrap(), len) }.unwrap();
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "fullrust"))]
 #[test]
 fn linux_remap() {

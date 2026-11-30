@@ -146,7 +146,7 @@ that run on every tested target.
 | Module | Contents |
 |---|---|
 | `oscall` | `Error`, `ErrorKind`, `Result`; `OwnedHandle`, `BorrowedHandle`, `AsHandle`; `AsPath` |
-| `oscall::mem` | page size; anonymous and file mappings, anywhere, at a free address or inside a placeholder (`MapOptions`); protect, reserve/commit/decommit, advise, flush, lock; an owning `Mapping` |
+| `oscall::mem` | page size; anonymous and file mappings, anywhere, at a free address or inside a placeholder (`MapOptions`); protect, reserve/commit/decommit, advise, flush, lock; executable memory and the instruction cache; an owning `Mapping` |
 | `oscall::io` | read/write, positional and vectored I/O, seek, pipes (blocking or not), duplicate, standard handles, inheritance |
 | `oscall::fs` | open, metadata, permissions, times, locks, links, rename, copy, space, preallocation, directory listing, and the same operations relative to a directory handle |
 | `oscall::time` | wall clock, monotonic, boot-time and CPU clocks (through the vDSO on Linux), sleep |
@@ -159,7 +159,8 @@ that run on every tested target.
 | `oscall::raw` | the escape hatch, per system: `raw::linux` (`syscall0`..`syscall6`, `syscall!`, `check`, the system call numbers `nr`, `errno`), `raw::apple` (`errno`, `last_error`, `cvt`), `raw::windows` (`last_error`, `cvt`, `nt_error`, `with_wide`, `wide_to_wtf8`, `dll!`), `raw::wasi` (`errno`, `cvt`), and `raw::with_cstr` |
 
 What only one family of systems has is in extension modules named after it:
-`mem::linux` (remap, huge pages), `fs::unix` (owners, FIFOs), `net::unix`
+`mem::linux` (remap, huge pages), `mem::macos` (`MAP_JIT`), `fs::unix`
+(owners, FIFOs), `net::unix`
 (socket pairs, handle passing, peer credentials), `net::linux`,
 `net::windows`, `event::unix` (polling any handle), `event::windows` (waiting
 for any waitable handle), `thread::linux` and
@@ -172,7 +173,6 @@ for any waitable handle), `thread::linux` and
   own. `event` reports readiness; pipes are event sources where the system
   has readiness for them, which Windows has not.
 - **Name resolution.** Not an operating system service on Linux; out of scope.
-- **`MAP_JIT` on macOS**, and flushing the instruction cache.
 - **Mapping over an arbitrary mapping** (`MAP_FIXED` proper) and **address
   hints**: Windows has neither. `MapOptions::at` fails when the address is
   taken, and `MapOptions::in_placeholder` replaces part of a placeholder,

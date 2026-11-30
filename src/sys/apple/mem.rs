@@ -25,6 +25,11 @@ unsafe extern "C" {
     fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
     fn mlock(addr: *const c_void, len: usize) -> c_int;
     fn munlock(addr: *const c_void, len: usize) -> c_int;
+    // <libkern/OSCacheControl.h>
+    fn sys_icache_invalidate(start: *mut c_void, len: usize);
+    // <pthread.h>, macOS 11.0 on both architectures.
+    fn pthread_jit_write_protect_supported_np() -> c_int;
+    fn pthread_jit_write_protect_np(enabled: c_int);
 }
 
 const PROT_NONE: c_int = 0;
@@ -36,10 +41,23 @@ const MAP_SHARED: c_int = 0x0001;
 const MAP_PRIVATE: c_int = 0x0002;
 const MAP_FIXED: c_int = 0x0010;
 const MAP_NORESERVE: c_int = 0x0040;
+const MAP_JIT: c_int = 0x0800;
 const MAP_ANON: c_int = 0x1000;
 const MAP_FAILED: *mut c_void = !0 as *mut c_void;
 
 const MS_SYNC: c_int = 0x0010;
+
+/// `MapOptionsExt::jit`, in the `extra` of `MapOptions`.
+pub(crate) const EXTRA_JIT: u32 = 1;
+
+/// The `mmap` flags of the options that only macOS has.
+fn extra(options: &MapOptions) -> c_int {
+    if options.extra & EXTRA_JIT != 0 {
+        MAP_JIT
+    } else {
+        0
+    }
+}
 
 const MADV_WILLNEED: c_int = 3;
 const MADV_FREE: c_int = 5;
@@ -149,7 +167,7 @@ pub(crate) fn map_anonymous(len: usize, options: &MapOptions) -> Result<*mut u8>
         options.place,
         len,
         prot(options.protection),
-        MAP_PRIVATE | MAP_ANON,
+        MAP_PRIVATE | MAP_ANON | extra(options),
         -1,
         0,
     )
@@ -170,7 +188,7 @@ pub(crate) fn map_file(
         options.place,
         len,
         prot(options.protection),
-        flags,
+        flags | extra(options),
         file.as_raw(),
         offset,
     )
@@ -182,7 +200,7 @@ pub(crate) fn reserve(len: usize, options: &MapOptions, _placeholder: bool) -> R
         options.place,
         len,
         PROT_NONE,
-        MAP_PRIVATE | MAP_ANON | MAP_NORESERVE,
+        MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | extra(options),
         -1,
         0,
     )
@@ -262,4 +280,28 @@ pub(crate) fn lock(ptr: *const u8, len: usize) -> Result<()> {
 pub(crate) fn unlock(ptr: *const u8, len: usize) -> Result<()> {
     // SAFETY: as `lock`.
     cvt(unsafe { munlock(ptr.cast(), len) }).map(drop)
+}
+
+/// # Safety
+///
+/// The range must be readable memory.
+pub(crate) unsafe fn flush_instruction_cache(ptr: *const u8, len: usize) -> Result<()> {
+    // SAFETY: the caller's contract. The function does nothing on Intel
+    // processors, and cannot fail.
+    unsafe { sys_icache_invalidate(ptr.cast_mut().cast(), len) };
+    Ok(())
+}
+
+pub(crate) fn jit_write_protect_supported() -> bool {
+    // SAFETY: the function takes nothing and only reads what the system
+    // knows of the processor.
+    unsafe { pthread_jit_write_protect_supported_np() != 0 }
+}
+
+/// # Safety
+///
+/// The thread must use the `MAP_JIT` mappings as the new state allows.
+pub(crate) unsafe fn jit_write_protect(protect: bool) {
+    // SAFETY: the caller's contract.
+    unsafe { pthread_jit_write_protect_np(protect as c_int) };
 }

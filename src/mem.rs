@@ -28,6 +28,65 @@
 //! [`ErrorKind::InvalidInput`] before the system is asked anything. A range
 //! must lie within a single mapping: Windows cannot operate across two.
 //!
+//! # Executable memory
+//!
+//! A program that generates code at run time maps memory, writes the code
+//! and runs it. Memory that is writable and executable at once is refused
+//! by some systems (macOS on Apple silicon, hardened Linux), and processors
+//! other than x86 keep instructions in a cache that knows nothing of what
+//! was just written. What works everywhere is:
+//!
+//! 1. map the memory with [`Protection::READ_WRITE`] ([`map_anonymous`], or
+//!    [`commit`] in a reservation), and write the code;
+//! 2. [`protect`] it as [`Protection::READ_EXECUTE`];
+//! 3. [`flush_instruction_cache`] over the code;
+//! 4. call it.
+//!
+//! To change the code, make the pages writable again and go through the
+//! same steps; nothing may be executing them meanwhile.
+//!
+//! ```
+//! use oscall::mem::{self, Protection};
+//!
+//! # fn main() -> oscall::Result<()> {
+//! # if cfg!(target_family = "wasm") { return Ok(()); }
+//! // A function that returns 42, for the processor at hand.
+//! let code: &[u8] = if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
+//!     &[0xB8, 42, 0, 0, 0, 0xC3] // mov eax, 42; ret
+//! } else if cfg!(target_arch = "aarch64") {
+//!     &[0x40, 0x05, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6] // mov w0, #42; ret
+//! } else if cfg!(target_arch = "arm") {
+//!     &[0x2A, 0x00, 0xA0, 0xE3, 0x1E, 0xFF, 0x2F, 0xE1] // mov r0, #42; bx lr
+//! } else if cfg!(any(target_arch = "riscv32", target_arch = "riscv64")) {
+//!     &[0x13, 0x05, 0xA0, 0x02, 0x67, 0x80, 0x00, 0x00] // li a0, 42; ret
+//! } else {
+//!     return Ok(());
+//! };
+//!
+//! let len = mem::page_size();
+//! let ptr = mem::map_anonymous(len, Protection::READ_WRITE)?;
+//! // SAFETY: the mapping is this function's own: the code fits in it, no
+//! // reference to it exists when its protection changes, and once
+//! // executable and flushed it holds a function of the type it is called
+//! // as.
+//! let answer = unsafe {
+//!     ptr.copy_from_nonoverlapping(code.as_ptr(), code.len());
+//!     mem::protect(ptr, len, Protection::READ_EXECUTE)?;
+//!     mem::flush_instruction_cache(ptr, code.len())?;
+//!     let function: extern "C" fn() -> i32 = core::mem::transmute(ptr);
+//!     let answer = function();
+//!     mem::unmap(ptr, len)?;
+//!     answer
+//! };
+//! assert_eq!(answer, 42);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! On macOS a program built with the *hardened runtime* (which notarisation
+//! requires) may not make anonymous memory executable this way: it needs an
+//! entitlement and the `MAP_JIT` mappings of `oscall::mem::macos`.
+//!
 //! # WebAssembly
 //!
 //! WebAssembly has a single linear memory and no control over its pages:
@@ -649,6 +708,41 @@ pub fn unlock(ptr: *const u8, len: usize) -> Result<()> {
     sys::mem::unlock(ptr, len)
 }
 
+/// Makes the processor forget what it knew of the instructions in a range
+/// of memory: to be called after writing code, before running it. See
+/// [executable memory](self#executable-memory).
+///
+/// Processors keep instructions in a cache of their own. On x86 that cache
+/// follows what is written to memory, and this function does nothing; on
+/// ARM and RISC-V it does not, and code that was just written, or changed,
+/// may run as whatever the memory held before unless the range is flushed.
+/// The flush is for every thread of the process.
+///
+/// The range is any `len` bytes, not necessarily whole pages. A null `len`,
+/// or a range that wraps around the address space, fails with
+/// [`ErrorKind::InvalidInput`].
+///
+/// - Linux: nothing on x86; the cache maintenance instructions on aarch64
+///   (`dc cvau`, `ic ivau`); the `cacheflush` system call on arm and
+///   `riscv_flush_icache` on RISC-V.
+/// - macOS: `sys_icache_invalidate`.
+/// - Windows: `FlushInstructionCache`.
+///
+/// Fails with [`ErrorKind::Unsupported`] on WebAssembly.
+///
+/// # Safety
+///
+/// The whole range must be readable memory of this process: on aarch64 the
+/// instructions that flush a line of the cache fault on an address that is
+/// not mapped.
+pub unsafe fn flush_instruction_cache(ptr: *const u8, len: usize) -> Result<()> {
+    if len == 0 || ptr.addr().checked_add(len).is_none() {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    // SAFETY: the caller's contract.
+    unsafe { sys::mem::flush_instruction_cache(ptr, len) }
+}
+
 /// An owned mapping: unmapped when dropped.
 ///
 /// It is the pointer and length of a mapping made by [`map_anonymous`],
@@ -869,5 +963,85 @@ pub mod linux {
     pub fn huge_pages(ptr: *const u8, len: usize, enable: bool) -> Result<()> {
         check_range(ptr, len)?;
         sys::mem::huge_pages(ptr, len, enable)
+    }
+}
+
+/// What only macOS offers.
+#[cfg(target_os = "macos")]
+pub mod macos {
+    use super::MapOptions;
+    use crate::sys;
+
+    /// The options of a mapping that only macOS has.
+    pub trait MapOptionsExt: Sized {
+        /// Makes the mapping one for code generated at run time
+        /// (`MAP_JIT`), which may be writable and executable at once.
+        ///
+        /// It is meant for [`MapOptions::map_anonymous`] with
+        /// [`Protection::READ`](super::Protection::READ),
+        /// [`WRITE`](super::Protection::WRITE) and
+        /// [`EXECUTE`](super::Protection::EXECUTE) together; the system
+        /// refuses it for a file and
+        /// [inside a placeholder](MapOptions::in_placeholder).
+        ///
+        /// On Apple silicon such a mapping is never writable and executable
+        /// *at the same time for the same thread*: each thread sees it as
+        /// one or the other, and switches with [`jit_write_protect`]. Where
+        /// [`jit_write_protect_supported`] is false (Intel processors, some
+        /// virtual machines) it is simply both.
+        ///
+        /// # The hardened runtime
+        ///
+        /// A program signed with the hardened runtime, as notarisation
+        /// requires, can only make executable memory this way, and only
+        /// with the `com.apple.security.cs.allow-jit` entitlement: without
+        /// it the mapping fails with
+        /// [`ErrorKind::PermissionDenied`](crate::ErrorKind::PermissionDenied).
+        /// A program that is not hardened (what `cargo` builds) needs
+        /// neither, and can also follow the
+        /// [portable steps](super#executable-memory).
+        fn jit(self, jit: bool) -> Self;
+    }
+
+    impl MapOptionsExt for MapOptions {
+        #[inline]
+        fn jit(mut self, jit: bool) -> Self {
+            if jit {
+                self.extra |= sys::mem::EXTRA_JIT;
+            } else {
+                self.extra &= !sys::mem::EXTRA_JIT;
+            }
+            self
+        }
+    }
+
+    /// Whether [`jit_write_protect`] does anything
+    /// (`pthread_jit_write_protect_supported_np`): true on Apple silicon,
+    /// though not in every virtual machine, and false on Intel processors.
+    #[inline]
+    pub fn jit_write_protect_supported() -> bool {
+        sys::mem::jit_write_protect_supported()
+    }
+
+    /// Makes every [`jit`](MapOptionsExt::jit) mapping executable and
+    /// read-only (`protect`), or writable and not executable (`!protect`),
+    /// **for the calling thread alone** (`pthread_jit_write_protect_np`).
+    ///
+    /// A thread starts with the protection on. A code generator turns it
+    /// off, writes, turns it on again and
+    /// [flushes](super::flush_instruction_cache) what it wrote; other
+    /// threads go on executing the mapping meanwhile. Where
+    /// [`jit_write_protect_supported`] is false, this does nothing and the
+    /// mappings stay as they were made.
+    ///
+    /// # Safety
+    ///
+    /// The calling thread must not execute code in a `jit` mapping while
+    /// the protection is off, nor write to one, or hold a `&mut` into one,
+    /// while it is on: the access faults.
+    #[inline]
+    pub unsafe fn jit_write_protect(protect: bool) {
+        // SAFETY: the caller's contract.
+        unsafe { sys::mem::jit_write_protect(protect) }
     }
 }

@@ -85,3 +85,10 @@ pub(crate) fn lock(_ptr: *const u8, _len: usize) -> Result<()> {
 pub(crate) fn unlock(_ptr: *const u8, _len: usize) -> Result<()> {
     unsupported()
 }
+
+/// # Safety
+///
+/// None: nothing is done.
+pub(crate) unsafe fn flush_instruction_cache(_ptr: *const u8, _len: usize) -> Result<()> {
+    unsupported()
+}

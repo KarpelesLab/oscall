@@ -92,6 +92,7 @@ dll!("kernel32.dll" {
     fn UnmapViewOfFileEx(addr: *mut c_void, flags: u32) -> i32;
     fn FlushViewOfFile(addr: *const c_void, size: usize) -> i32;
     fn FlushFileBuffers(file: RawHandle) -> i32;
+    fn FlushInstructionCache(process: RawHandle, addr: *const c_void, size: usize) -> i32;
     fn CloseHandle(handle: RawHandle) -> i32;
 });
 
@@ -635,4 +636,13 @@ pub(crate) fn lock(ptr: *const u8, len: usize) -> Result<()> {
 pub(crate) fn unlock(ptr: *const u8, len: usize) -> Result<()> {
     // SAFETY: as `lock`.
     cvt(unsafe { VirtualUnlock(ptr.cast_mut().cast(), len) })
+}
+
+/// # Safety
+///
+/// None on Windows: the system checks the range itself.
+pub(crate) unsafe fn flush_instruction_cache(ptr: *const u8, len: usize) -> Result<()> {
+    // SAFETY: the pseudo-handle of the current process is always valid, and
+    // the call touches the caches only.
+    cvt(unsafe { FlushInstructionCache(GetCurrentProcess(), ptr.cast(), len) })
 }
