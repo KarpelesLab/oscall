@@ -84,10 +84,12 @@ pub enum WaitOutcome {
 /// `timeout` is relative, and measured on the clock
 /// [`Clock::Monotonic`](crate::time::Clock::Monotonic) reads; `None` waits
 /// for as long as it takes. A zero timeout never sleeps: it only compares.
-/// Windows counts in milliseconds, rounded up here. A timeout longer than
-/// the system can count (49 days on Windows, centuries elsewhere) is
-/// shortened, and the wait then ends as a spurious wake-up, never as
-/// [`TimedOut`](WaitOutcome::TimedOut) before its time.
+/// [`TimedOut`](WaitOutcome::TimedOut) is never returned before the timeout
+/// has passed on that clock. Where the system would do so, the wait ends as
+/// a spurious wake-up instead: on Windows, which counts in milliseconds
+/// (rounded up here) and in timer ticks, and can give up a tick early; and
+/// for a timeout longer than the system can count (49 days on Windows,
+/// centuries elsewhere), which is shortened.
 ///
 /// See [`WaitOutcome`] for what the result does and does not tell. Spurious
 /// wake-ups are rare but real on every system; an interruption by a signal

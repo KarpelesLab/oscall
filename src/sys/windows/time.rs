@@ -97,7 +97,7 @@ pub(crate) fn now() -> Result<Timestamp> {
 
 /// The unbiased interrupt time: the 100 ns units the system has run for, not
 /// counting suspension.
-fn unbiased() -> u64 {
+pub(crate) fn unbiased() -> u64 {
     let mut units = 0;
     // SAFETY: the function writes one `u64`.
     unsafe { QueryUnbiasedInterruptTimePrecise(&raw mut units) };
@@ -218,7 +218,7 @@ fn sleep_until_units(deadline: u64) -> Result<()> {
     }
 }
 
-fn to_units(duration: Duration) -> u64 {
+pub(crate) fn to_units(duration: Duration) -> u64 {
     // No more than the timer can count: 29,000 years.
     duration.as_nanos().div_ceil(100).min(i64::MAX as u128) as u64
 }
