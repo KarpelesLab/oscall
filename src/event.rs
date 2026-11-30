@@ -11,13 +11,15 @@
 //!   registered once, each with a token, and [`Poller::wait`] returns the
 //!   tokens of those that are ready, at a cost that does not depend on how
 //!   many are registered. A poller can also be [woken](Poller::wake) from
-//!   another thread.
+//!   another thread, and the same wait reports the other things an event
+//!   loop sleeps on: [timers](self#timers), [signals, and child processes
+//!   that exit](self#signals-and-child-processes).
 //!
 //! | System | [`poll`] | [`Poller`] |
 //! |---|---|---|
-//! | Linux | `ppoll` | `epoll`, `eventfd` |
+//! | Linux | `ppoll` | `epoll`, `eventfd`, `timerfd` |
 //! | macOS | `poll` | `kqueue` |
-//! | Windows | `WSAPoll` | an I/O completion port and `IOCTL_AFD_POLL` |
+//! | Windows | `WSAPoll` | an I/O completion port, with `IOCTL_AFD_POLL` for sockets and wait completion packets for timers and handles |
 //! | WASI | `poll_oneoff` | `poll_oneoff` |
 //!
 //! Both report *readiness*, not completion: the caller then makes the call
@@ -159,11 +161,90 @@
 //!   exception that is made: it reports once.) Accumulate the flags by
 //!   token.
 //!
+//! # Timers
+//!
+//! A poller has timers, each named by a token of its own:
+//! [`Poller::register_timer`] takes a [`Timer`], which says when it first
+//! expires (after a delay, or at a time of the monotonic clock) and whether
+//! it then expires again at an interval. [`Poller::wait`] reports an expiry
+//! as an event that [is a timer's](Event::is_timer), with that token, and
+//! with the [count of expirations](Event::expirations) when a periodic timer
+//! expired more than once since it was last reported.
+//! [`Poller::modify_timer`] gives a timer another schedule, whether or not
+//! it has expired; [`Poller::deregister_timer`] cancels it.
+//!
+//! ```no_run
+//! # #[cfg(feature = "alloc")]
+//! # fn main() -> oscall::Result<()> {
+//! use core::time::Duration;
+//! use oscall::event::{Event, Poller, Timer};
+//!
+//! let poller = Poller::new()?;
+//! poller.register_timer(1, Timer::after(Duration::from_millis(250)))?;
+//! poller.register_timer(2, Timer::every(Duration::from_secs(1)))?;
+//! let mut events = [Event::EMPTY; 16];
+//! loop {
+//!     let count = poller.wait(&mut events, None)?;
+//!     for event in &events[..count] {
+//!         if event.is_timer() && event.token() == 2 {
+//!             // A second has passed, `event.expirations()` times.
+//!         }
+//!     }
+//! }
+//! # }
+//! # #[cfg(not(feature = "alloc"))]
+//! # fn main() {}
+//! ```
+//!
+//! The timers of a poller are a queue in memory, the same on every system,
+//! and the system is asked for one timer, armed for the earliest deadline:
+//! a `timerfd` on Linux, an `EVFILT_TIMER` on macOS, a high-resolution
+//! waitable timer on Windows, the timeout of `poll_oneoff` on WASI. A
+//! thousand timers cost no more of the system than one. They are measured
+//! on the clock [`Clock::Monotonic`](crate::time::Clock::Monotonic) reads,
+//! never expire early, and expire as late as the system is at waking a
+//! thread. They work with several threads waiting: an expiry goes to one of
+//! them. On WASI, where nothing else can wake the one thread, timers are
+//! what a wait with nothing registered and no timeout waits for.
+//!
+//! # Signals and child processes
+//!
+//! - [`Poller::register_signals`] takes a
+//!   [`process::Signals`](crate::process::Signals): an event with its token
+//!   comes each time a signal of the set (on Windows, a console control
+//!   event) is delivered, and tells to call
+//!   [`try_next`](crate::process::Signals::try_next) until it returns
+//!   `None`.
+//! - [`Poller::register_child`] takes a
+//!   [`process::Child`](crate::process::Child): one event with its token
+//!   comes when the child has exited, and
+//!   [`try_wait`](crate::process::Child::try_wait) then returns its status.
+//!
+//! Both events have [`READABLE`](Readiness::READABLE) for their readiness,
+//! and both registrations follow the rules of the sockets: registered once
+//! (`AlreadyExists`), deregistered only if registered (`NotFound`), and
+//! **deregistered before the `Signals` or the `Child` is dropped**. What a
+//! registration left behind does is what a closed socket's does, never
+//! unsound: it stays in the way of the object that next gets the same
+//! handle (Linux: the system forgets it by itself, unless the descriptor
+//! was duplicated), and reports nothing.
+//!
+//! On Linux a `Signals` and a `Child` are descriptors in the `epoll`, and
+//! on macOS a `Signals` is one in the `kqueue` and a `Child` an
+//! `EVFILT_PROC` filter on its process identifier. On Windows the handler
+//! of console control events posts to the completion port of the pollers
+//! that registered the `Signals`, and the process handle of a `Child` is
+//! waited for by a *wait completion packet*, the mechanism with which
+//! `windows::register` makes any waitable handle an event source there.
+//! WebAssembly has neither signals nor processes.
+//!
 //! # Not here
 //!
-//! Timers and signals as event sources, out-of-band data, and completion
-//! based I/O (overlapped I/O, `io_uring`) are future work. A timer is not
-//! needed for a timeout: every wait takes one.
+//! Out-of-band data, and completion based I/O (overlapped I/O, `io_uring`)
+//! as an interface of its own, are future work. Pipes are event sources on
+//! Linux, macOS and WASI ([`unix`]) and cannot be on Windows: an anonymous
+//! pipe has no readiness to ask for, and no handle that is signaled when
+//! there is something to read.
 //!
 //! # WebAssembly
 //!
@@ -172,7 +253,10 @@
 //! conditions are `READABLE`, `WRITABLE` and `HANGUP`. A [`Poller`] there
 //! is a table of registrations given to `poll_oneoff` by each wait. Without
 //! WASI every function fails with
-//! [`Unsupported`](crate::ErrorKind::Unsupported).
+//! [`Unsupported`](crate::ErrorKind::Unsupported). Timers work on WASI;
+//! signals and child processes do not exist, and cannot be registered: no
+//! [`Signals`](crate::process::Signals) and no
+//! [`Child`](crate::process::Child) can be made to begin with.
 //!
 //! What `poll_oneoff` answers is up to the host, and oscall reports it as
 //! it is: one call is one `poll_oneoff`. An entry watched for both
@@ -207,6 +291,10 @@ use core::time::Duration;
 use crate::macros::flags;
 use crate::net::{AsSocket, BorrowedSocket};
 use crate::{ErrorKind, Result, sys};
+
+#[cfg(feature = "alloc")]
+#[allow(dead_code)] // not where there is no system, and no poller
+pub(crate) mod timers;
 
 flags! {
     /// What to wait for on a socket.
@@ -457,8 +545,92 @@ impl Mode {
     }
 }
 
+/// When a [timer](self#timers) of a [`Poller`] expires: once, or again and
+/// again.
+///
+/// ```
+/// use core::time::Duration;
+/// use oscall::event::Timer;
+///
+/// // Once, in 100 ms.
+/// let once = Timer::after(Duration::from_millis(100));
+/// // Every second, the first time in a second.
+/// let tick = Timer::every(Duration::from_secs(1));
+/// // Every second, the first time now.
+/// let now_and_then = Timer::after(Duration::ZERO).repeating(Duration::from_secs(1));
+/// # let _ = (once, tick, now_and_then);
+/// ```
+#[cfg(feature = "alloc")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Timer {
+    pub(crate) start: TimerStart,
+    pub(crate) interval: Option<Duration>,
+}
+
+#[cfg(feature = "alloc")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum TimerStart {
+    After(Duration),
+    At(Duration),
+}
+
+#[cfg(feature = "alloc")]
+impl Timer {
+    /// A timer that expires once, `delay` after it is registered (or
+    /// modified). With no delay it expires at once: the next wait reports
+    /// it.
+    ///
+    /// A delay beyond what the clock counts in nanoseconds on 64 bits (584
+    /// years from its origin) never ends.
+    #[inline]
+    pub const fn after(delay: Duration) -> Self {
+        Self {
+            start: TimerStart::After(delay),
+            interval: None,
+        }
+    }
+
+    /// A timer that expires once, when
+    /// [`Clock::Monotonic`](crate::time::Clock::Monotonic) reads `deadline`
+    /// or more; at once if it already does.
+    #[inline]
+    pub const fn at(deadline: Duration) -> Self {
+        Self {
+            start: TimerStart::At(deadline),
+            interval: None,
+        }
+    }
+
+    /// A periodic timer: it expires `interval` after it is registered, and
+    /// from then on every `interval`. The same as
+    /// `Timer::after(interval).repeating(interval)`.
+    #[inline]
+    pub const fn every(interval: Duration) -> Self {
+        Self::after(interval).repeating(interval)
+    }
+
+    /// Makes the timer periodic: after its first expiry it expires again
+    /// every `interval`, counted from the time the first one was due, not
+    /// from the time it was reported. The schedule does not drift.
+    ///
+    /// A periodic timer is in one event at a time. If it is due again
+    /// before a wait has reported it, the event says
+    /// [how many times](Event::expirations) it expired, and the timer goes
+    /// on from there.
+    ///
+    /// The interval must not be zero: registering the timer fails with
+    /// [`InvalidInput`](ErrorKind::InvalidInput).
+    #[inline]
+    pub const fn repeating(mut self, interval: Duration) -> Self {
+        self.interval = Some(interval);
+        self
+    }
+}
+
 /// What a [`Poller`] reports: a registered socket that is ready, named by
-/// its token, or a [wake-up](Poller::wake).
+/// its token; a [timer](self#timers) that expired; a signal or a child
+/// process to [look at](self#signals-and-child-processes); or a
+/// [wake-up](Poller::wake).
 ///
 /// It is the system's own structure (`epoll_event`, `kevent`): a slice of
 /// them is filled by the system directly.
@@ -473,8 +645,9 @@ impl Event {
     /// fills.
     pub const EMPTY: Self = Self(sys::event::RawEvent::EMPTY);
 
-    /// The token the socket was registered with. For a wake-up: `usize::MAX`,
-    /// which no registration can have.
+    /// The token the socket, the timer, the signals or the child was
+    /// registered with. For a wake-up: `usize::MAX`, which no registration
+    /// can have.
     #[inline]
     pub fn token(&self) -> usize {
         if self.is_wake() {
@@ -484,16 +657,42 @@ impl Event {
         }
     }
 
-    /// What is true of the socket; empty for a wake-up.
+    /// What is true of the socket; empty for a wake-up and for a timer.
+    /// For signals and for a child process it
+    /// [is readable](Readiness::is_readable).
     ///
     /// See the [module documentation](self#what-the-flags-mean-on-each-system)
     /// for the flags each system sets.
     #[inline]
     pub fn readiness(&self) -> Readiness {
-        if self.is_wake() {
+        if self.is_wake() || self.is_timer() {
             Readiness::empty()
         } else {
             self.0.readiness()
+        }
+    }
+
+    /// Whether this event reports that a [timer](self#timers) expired: the
+    /// one registered with [`token`](Self::token). Timers and sockets are
+    /// counted apart, and may have the same tokens: this is what tells
+    /// them from one another.
+    #[inline]
+    pub fn is_timer(&self) -> bool {
+        !self.is_wake() && self.0.is_timer()
+    }
+
+    /// For a timer, how many times it expired since it was last reported:
+    /// 1, or more for a [periodic](Timer::repeating) timer whose interval
+    /// passed more than once before a wait collected it. 0 for an event
+    /// that is not a timer's.
+    ///
+    /// Linux counts up to 2³¹ - 1 in an event.
+    #[inline]
+    pub fn expirations(&self) -> u64 {
+        if self.is_timer() {
+            self.0.expirations()
+        } else {
+            0
         }
     }
 
@@ -517,6 +716,11 @@ impl fmt::Debug for Event {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.is_wake() {
             f.write_str("Event(wake)")
+        } else if self.is_timer() {
+            f.debug_struct("Event")
+                .field("token", &self.token())
+                .field("timer", &self.expirations())
+                .finish()
         } else {
             f.debug_struct("Event")
                 .field("token", &self.token())
@@ -526,8 +730,8 @@ impl fmt::Debug for Event {
     }
 }
 
-/// A set of registered sockets, and the means to wait for any of them to
-/// become ready.
+/// A set of registered sockets, timers, signals and child processes, and
+/// the means to wait for any of them.
 ///
 /// See the [module documentation](self#the-poller) for an example and for
 /// the rules of portable use. A poller is `Send` and `Sync`: every method
@@ -536,11 +740,12 @@ impl fmt::Debug for Event {
 /// a socket after the call that names it, but it must be deregistered before
 /// it is closed.
 ///
-/// Dropping a poller forgets every registration; the sockets are untouched.
+/// Dropping a poller forgets every registration and every timer; the
+/// sockets are untouched.
 ///
 /// It needs the `alloc` feature on every system, because Windows and WASI
-/// (and macOS, for one case) keep the registrations in memory of their own.
-/// Linux allocates nothing.
+/// (and macOS, for one case) keep the registrations in memory of their own,
+/// as every system does the timers. Linux allocates nothing for sockets.
 #[cfg(feature = "alloc")]
 pub struct Poller(sys::event::Poller);
 
@@ -557,8 +762,9 @@ impl Poller {
     /// Creates a poller with no registration.
     ///
     /// Linux: `epoll_create1` and an `eventfd` for [`wake`](Self::wake),
-    /// both close-on-exec. macOS: `kqueue`, close-on-exec. Windows: an I/O
-    /// completion port. WASI: nothing but memory.
+    /// both close-on-exec; the first timer adds a `timerfd`. macOS:
+    /// `kqueue`, close-on-exec. Windows: an I/O completion port; the first
+    /// timer adds a waitable timer. WASI: nothing but memory.
     ///
     /// Fails with [`Unsupported`](ErrorKind::Unsupported) on WebAssembly
     /// without WASI.
@@ -636,8 +842,10 @@ impl Poller {
         self.0.deregister(socket.as_socket().as_raw())
     }
 
-    /// Waits until a registered socket is ready, the poller is
-    /// [woken](Self::wake) or `timeout` passes. The events are written at
+    /// Waits until a registered socket is ready, a timer expires, a
+    /// registered [`Signals`](crate::process::Signals) or
+    /// [`Child`](crate::process::Child) has something to tell, the poller
+    /// is [woken](Self::wake) or `timeout` passes. The events are written at
     /// the start of `events` and their count is returned: zero means the
     /// timeout passed.
     ///
@@ -667,9 +875,16 @@ impl Poller {
     /// `GetQueuedCompletionStatusEx`, after starting the `IOCTL_AFD_POLL`
     /// operations that registrations and earlier events left to start, and
     /// again for as long as the completions it collects are not events to
-    /// report. WASI: `poll_oneoff`; with nothing registered and no timeout
-    /// the wait could never end, and fails with
+    /// report. WASI: `poll_oneoff`; with nothing registered, no timer and
+    /// no timeout the wait could never end, and fails with
     /// [`Deadlock`](ErrorKind::Deadlock).
+    ///
+    /// On every system the wait is made again, for the time that is left,
+    /// when what ended it turns out not to be an event: the poller's own
+    /// timer firing for a timer that was cancelled or moved meanwhile, a
+    /// wake-up another thread has reported. When timers expire, the clock
+    /// is read and the system's timer armed again (`timerfd_settime`,
+    /// `kevent`, `SetWaitableTimer`) before the wait returns.
     pub fn wait(&self, events: &mut [Event], timeout: Option<Duration>) -> Result<usize> {
         if events.is_empty() {
             return Err(ErrorKind::InvalidInput.into());
@@ -703,6 +918,184 @@ impl Poller {
     pub fn wake(&self) -> Result<()> {
         self.0.wake()
     }
+
+    /// Adds a [timer](self#timers): from now on [`wait`](Self::wait)
+    /// reports, with `token`, an event that [is a timer's](Event::is_timer)
+    /// when `timer` says.
+    ///
+    /// A timer is named by its token, which is any value but `usize::MAX`
+    /// and belongs to one timer of the poller at a time. Timers and
+    /// sockets are counted apart: a timer may have the token of a socket.
+    ///
+    /// A one-shot timer that has expired stays registered and reports
+    /// nothing more, until [`modify_timer`](Self::modify_timer) gives it
+    /// another schedule or [`deregister_timer`](Self::deregister_timer)
+    /// removes it. A thread that is waiting takes the timer into account
+    /// at once.
+    ///
+    /// Fails with [`AlreadyExists`](ErrorKind::AlreadyExists) if the poller
+    /// has a timer of that token already, and with
+    /// [`InvalidInput`](ErrorKind::InvalidInput) for the token `usize::MAX`
+    /// or a periodic timer whose interval is zero.
+    ///
+    /// The clock is read (the timer is counted from that moment), and the
+    /// system's timer armed if this timer is now the first to expire.
+    /// Linux: `timerfd_settime`, after `timerfd_create` for the first timer
+    /// of the poller. macOS: `kevent(EVFILT_TIMER)`. Windows:
+    /// `SetWaitableTimer` and `NtAssociateWaitCompletionPacket`. WASI:
+    /// nothing, the next wait counts with it.
+    ///
+    /// Fails with [`Unsupported`](ErrorKind::Unsupported) on WebAssembly
+    /// without WASI, where no poller exists.
+    pub fn register_timer(&self, token: usize, timer: Timer) -> Result<()> {
+        check_timer(token, timer)?;
+        self.0.timer(token, timers::Op::Insert(timer))
+    }
+
+    /// Gives the timer of `token` another schedule, counted from now,
+    /// whether it has expired or not: this is how a one-shot timer is armed
+    /// again, and how a deadline is moved.
+    ///
+    /// An expiry of the old schedule that no wait has collected yet is
+    /// forgotten, with its count of expirations. As for
+    /// [`deregister_timer`](Self::deregister_timer), a wait that is running
+    /// in another thread may have collected it already.
+    ///
+    /// Fails with [`NotFound`](ErrorKind::NotFound) if the poller has no
+    /// timer of that token, and with
+    /// [`InvalidInput`](ErrorKind::InvalidInput) for a periodic timer whose
+    /// interval is zero.
+    pub fn modify_timer(&self, token: usize, timer: Timer) -> Result<()> {
+        check_timer(token, timer)?;
+        self.0.timer(token, timers::Op::Reset(timer))
+    }
+
+    /// Cancels and removes the timer of `token`.
+    ///
+    /// No wait reports the timer once this has returned, except one that
+    /// was already returning it: expiries are taken from the queue of
+    /// timers one thread at a time, and a thread that took this one before
+    /// the call still hands it to its caller. A program with one thread
+    /// never sees a timer it has removed.
+    ///
+    /// Fails with [`NotFound`](ErrorKind::NotFound) if the poller has no
+    /// timer of that token.
+    pub fn deregister_timer(&self, token: usize) -> Result<()> {
+        self.0.timer(token, timers::Op::Remove)
+    }
+
+    /// Registers a [`Signals`](crate::process::Signals): from now on
+    /// [`wait`](Self::wait) reports an event with `token`, whose readiness
+    /// [is readable](Readiness::is_readable), each time a signal of the set
+    /// is delivered, and at once if one is pending already.
+    ///
+    /// The event says that there may be something to take: call
+    /// [`try_next`](crate::process::Signals::try_next) until it returns
+    /// `None`, each time. It is reported when a signal arrives and not
+    /// again while the signal waits to be taken, so with several threads
+    /// waiting one of them is told. Like all readiness it is a hint: now
+    /// and then there is an event and nothing to take (the signal was taken
+    /// by an earlier `try_next`), and signals delivered in a burst may be
+    /// one event or several.
+    ///
+    /// The `Signals` is not borrowed: **deregister it before dropping it**
+    /// (see the [module documentation](self#signals-and-child-processes)).
+    /// It can be registered with several pollers; each is told.
+    ///
+    /// Fails with [`AlreadyExists`](ErrorKind::AlreadyExists) if it is
+    /// registered with this poller already, and with
+    /// [`InvalidInput`](ErrorKind::InvalidInput) for the token
+    /// `usize::MAX`.
+    ///
+    /// Linux and macOS: the handle of the `Signals` is registered,
+    /// edge-triggered, as `unix::register` would (and counts as that
+    /// handle: registering it both ways fails). Windows: the handler of
+    /// console control events is given the completion port to post to;
+    /// deregistering waits for a handler that is posting, so that none
+    /// posts afterwards.
+    ///
+    /// On WebAssembly there is no `Signals` to register.
+    pub fn register_signals(&self, signals: &crate::process::Signals, token: usize) -> Result<()> {
+        if token == WAKE_TOKEN {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        self.0.register_signals(signals.sys(), token)
+    }
+
+    /// Removes the registration of a [`Signals`](crate::process::Signals).
+    ///
+    /// No wait that starts after this call reports it. A wait that is
+    /// running in another thread may still do.
+    ///
+    /// Fails with [`NotFound`](ErrorKind::NotFound) if it is not
+    /// registered.
+    pub fn deregister_signals(&self, signals: &crate::process::Signals) -> Result<()> {
+        self.0.deregister_signals(signals.sys())
+    }
+
+    /// Registers a [`Child`](crate::process::Child):
+    /// [`wait`](Self::wait) reports one event with `token`, whose readiness
+    /// [is readable](Readiness::is_readable), when the child has exited,
+    /// and at once if it already has (also if its status was collected
+    /// already).
+    ///
+    /// [`try_wait`](crate::process::Child::try_wait) then returns the
+    /// status without blocking. On macOS the event can come an instant
+    /// before the system lets the status be collected (it tells of the exit
+    /// before it has turned the process into one that can be waited for):
+    /// `try_wait` may still return `None` for a moment, and
+    /// [`wait`](crate::process::Child::wait) returns the status without
+    /// delay.
+    ///
+    /// The event is reported once, to one thread; the child stays
+    /// registered until it is deregistered. The `Child` is not borrowed:
+    /// **deregister it before dropping it** (see the
+    /// [module documentation](self#signals-and-child-processes)). macOS,
+    /// which has no handle for a process, keeps the registration under the
+    /// process identifier: there, also deregister a child whose status has
+    /// been collected before registering another, as the system may give
+    /// its identifier to a new child, whose registration would fail with
+    /// `AlreadyExists`.
+    ///
+    /// Fails with [`AlreadyExists`](ErrorKind::AlreadyExists) if the child
+    /// is registered with this poller already, and with
+    /// [`InvalidInput`](ErrorKind::InvalidInput) for the token
+    /// `usize::MAX`.
+    ///
+    /// Linux: the pidfd of the child is registered, one-shot, as
+    /// `unix::register` would (and counts as that handle). macOS:
+    /// `kevent(EVFILT_PROC, NOTE_EXIT)`; a child that has exited already is
+    /// told by a user event made for the purpose. Windows: a wait
+    /// completion packet on the process handle, as `windows::register`
+    /// makes (and counts as that handle).
+    ///
+    /// On WebAssembly there is no `Child` to register.
+    pub fn register_child(&self, child: &crate::process::Child, token: usize) -> Result<()> {
+        if token == WAKE_TOKEN {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        self.0.register_child(child.sys(), child.collected(), token)
+    }
+
+    /// Removes the registration of a [`Child`](crate::process::Child),
+    /// whether its exit was reported or not. The child is untouched.
+    ///
+    /// No wait that starts after this call reports it. A wait that is
+    /// running in another thread may still do.
+    ///
+    /// Fails with [`NotFound`](ErrorKind::NotFound) if it is not
+    /// registered.
+    pub fn deregister_child(&self, child: &crate::process::Child) -> Result<()> {
+        self.0.deregister_child(child.sys())
+    }
+}
+
+#[cfg(feature = "alloc")]
+fn check_timer(token: usize, timer: Timer) -> Result<()> {
+    if token == WAKE_TOKEN || timer.interval.is_some_and(|interval| interval.is_zero()) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    Ok(())
 }
 
 #[cfg(feature = "alloc")]
@@ -879,5 +1272,88 @@ pub mod unix {
     #[cfg(feature = "alloc")]
     pub fn deregister<H: AsHandle + ?Sized>(poller: &Poller, handle: &H) -> Result<()> {
         poller.0.deregister(handle.as_handle().as_raw())
+    }
+}
+
+/// What Windows alone has: waiting, with a [`Poller`], for any handle the
+/// system can wait on.
+///
+/// Many kernel objects are *waitable*: they are signaled or not, and
+/// `WaitForSingleObject` waits until they are. Events, processes, threads,
+/// semaphores, waitable timers, change notifications and console input
+/// are. A [`Poller`] waits for them through *wait completion packets*
+/// (`NtCreateWaitCompletionPacket`, `NtAssociateWaitCompletionPacket`:
+/// what the system's thread pool is made of, in every Windows oscall
+/// supports), which queue a packet to its completion port when the handle
+/// is signaled.
+///
+/// Not everything with a handle is waitable in that sense. **Pipes are
+/// not event sources on Windows**: an anonymous pipe has no state to wait
+/// for, and its handle is not signaled when there is something to read
+/// (files and pipes are signaled when *an operation* on them completes,
+/// which says nothing useful to several users of a handle). Sockets go
+/// through [`Poller::register`].
+#[cfg(all(windows, feature = "alloc"))]
+pub mod windows {
+    use super::*;
+    use crate::AsHandle;
+
+    /// Registers a waitable handle: [`Poller::wait`] reports one event
+    /// with `token`, whose readiness
+    /// [is readable](Readiness::is_readable), when the handle is signaled,
+    /// and at once if it already is.
+    ///
+    /// The registration is one-shot, like [`Mode::ONESHOT`]: once it has
+    /// reported, it stays registered and reports nothing until [`modify`]
+    /// arms it again. The wait is satisfied as `WaitForSingleObject`'s
+    /// would be: an auto-reset event is reset by being reported, a
+    /// semaphore is counted down, a process stays signaled. (A mutex would
+    /// be acquired by nobody in particular: do not register one.)
+    ///
+    /// The handle needs the `SYNCHRONIZE` access right. It is not
+    /// borrowed: **deregister it before closing it**. A registration left
+    /// behind is never unsound; it stays in the way of the handle that
+    /// next gets the same value, and may or may not report.
+    ///
+    /// Fails with [`AlreadyExists`](ErrorKind::AlreadyExists) if the handle
+    /// is registered with this poller already (a
+    /// [`Child`](crate::process::Child) registered with
+    /// [`Poller::register_child`] is its process handle), with
+    /// [`InvalidInput`](ErrorKind::InvalidInput) for the token
+    /// `usize::MAX`, and with the system's error for a handle that cannot
+    /// be waited on.
+    pub fn register<H: AsHandle + ?Sized>(poller: &Poller, handle: &H, token: usize) -> Result<()> {
+        if token == WAKE_TOKEN {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        poller
+            .0
+            .register_handle(handle.as_handle().as_raw(), token, false)
+    }
+
+    /// Replaces the token of a registered handle and arms the registration
+    /// again: the handle is reported once more when it is signaled, at
+    /// once if it is now.
+    ///
+    /// Fails with [`NotFound`](ErrorKind::NotFound) if the handle is not
+    /// registered.
+    pub fn modify<H: AsHandle + ?Sized>(poller: &Poller, handle: &H, token: usize) -> Result<()> {
+        if token == WAKE_TOKEN {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        poller
+            .0
+            .register_handle(handle.as_handle().as_raw(), token, true)
+    }
+
+    /// Removes the registration of a handle.
+    ///
+    /// No wait that starts after this call reports it. A wait that is
+    /// running in another thread may still do.
+    ///
+    /// Fails with [`NotFound`](ErrorKind::NotFound) if the handle is not
+    /// registered.
+    pub fn deregister<H: AsHandle + ?Sized>(poller: &Poller, handle: &H) -> Result<()> {
+        poller.0.deregister_handle(handle.as_handle().as_raw())
     }
 }

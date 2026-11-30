@@ -161,23 +161,23 @@ pub(crate) enum Wake {
 ///
 /// # Waiting with other things
 ///
-/// On Linux and macOS a `Signals` implements
+/// On every system that has signals, a
+/// [`Poller`](crate::event::Poller) waits for a `Signals` along with
+/// sockets and timers:
+/// [`Poller::register_signals`](crate::event::Poller::register_signals).
+/// Call `try_next` until it returns `None` each time the poller reports
+/// it.
+///
+/// On Linux and macOS a `Signals` also implements
 /// [`AsHandle`](crate::AsHandle): the handle (an `eventfd`, the read end
 /// of a pipe) is readable when [`try_next`](Self::try_next) may have
 /// something to return, and stops being so once it has returned `None`.
-/// It is there to be waited for along with sockets, by
-/// [`event::poll`](crate::event::poll) (`event::unix::poll_entry`) or by a
-/// [`Poller`](crate::event::Poller) (`event::unix::register`, level- or
-/// edge-triggered), and must not be read from. Call `try_next` until it
-/// returns `None` each time the handle is reported. Like all readiness it
-/// is a hint: now and then the handle is reported and there is nothing to
-/// take, when the signal was taken just before its handler woke the
-/// handle.
-///
-/// On Windows only sockets can be waited for so, and a console control
-/// event is not one: dedicate a thread to [`wait`](Self::wait), and let it
-/// call [`Poller::wake`](crate::event::Poller::wake) to interrupt the
-/// thread that waits for the sockets. That works on every system.
+/// It is there to be waited for by [`event::poll`](crate::event::poll)
+/// (`event::unix::poll_entry`) or by a poller in another mode
+/// (`event::unix::register`, level- or edge-triggered), and must not be
+/// read from. Like all readiness it is a hint: now and then the handle is
+/// reported and there is nothing to take, when the signal was taken just
+/// before its handler woke the handle.
 ///
 /// # WebAssembly
 ///
@@ -227,6 +227,14 @@ impl Signals {
     /// When several are pending, which one comes first is not specified.
     pub fn try_next(&self) -> Option<Signal> {
         self.0.try_next().map(Signal)
+    }
+
+    /// The system's side of the subscription, for the
+    /// [`Poller`](crate::event::Poller) that registers it.
+    #[cfg(feature = "alloc")]
+    #[inline]
+    pub(crate) fn sys(&self) -> &sys::process::signal::Signals {
+        &self.0
     }
 
     /// Waits until a signal of the set is delivered, and returns it as

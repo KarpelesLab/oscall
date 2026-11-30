@@ -1,4 +1,7 @@
-//! Waiting for sockets and handles to become ready.
+//! Waiting for sockets, handles, timers and child processes.
+//!
+//! Signals as events are in `tests/event_signals.rs`: a test that sends the
+//! process a signal interrupts the waits of the others.
 
 mod common;
 
@@ -2216,5 +2219,1046 @@ mod huge_timeouts {
                 assert!(elapsed < LONG, "{timeout:?}: {elapsed:?}");
             });
         }
+    }
+}
+
+/// The timers of a poller: everywhere there is one.
+#[cfg(feature = "alloc")]
+mod poller_timers {
+    use oscall::event::{Event, Poller, Timer};
+    use oscall::time::Clock;
+
+    use super::poller::wait;
+    use super::*;
+
+    const MILLISECOND: Duration = Duration::from_millis(1);
+
+    fn kind(result: oscall::Result<()>) -> ErrorKind {
+        result.unwrap_err().kind()
+    }
+
+    fn monotonic() -> Duration {
+        Clock::Monotonic.now().unwrap()
+    }
+
+    /// Waits for one event, which must be the expiry of the timer `token`
+    /// and nothing else, and returns how many times it says the timer
+    /// expired.
+    fn expiry(poller: &Poller, token: usize) -> u64 {
+        let events = wait(poller, Some(LONG));
+        assert_eq!(events.len(), 1, "{events:?}");
+        let event = events[0];
+        assert!(event.is_timer() && !event.is_wake(), "{event:?}");
+        assert_eq!(event.token(), token, "{event:?}");
+        assert_eq!(event.readiness(), Readiness::empty());
+        assert!(event.expirations() >= 1, "{event:?}");
+        assert_eq!(
+            format!("{event:?}"),
+            format!("Event {{ token: {token}, timer: {} }}", event.expirations())
+        );
+        event.expirations()
+    }
+
+    /// Asserts that the poller has nothing to report, now and for a moment.
+    pub fn assert_quiet(poller: &Poller) {
+        let start = Instant::now();
+        let events = wait(poller, Some(SHORT));
+        assert!(events.is_empty(), "{events:?}");
+        assert_waited(start, SHORT);
+    }
+
+    #[test]
+    fn contract() {
+        assert_eq!(
+            Timer::every(MILLISECOND),
+            Timer::after(MILLISECOND).repeating(MILLISECOND)
+        );
+        assert_ne!(Timer::after(MILLISECOND), Timer::at(MILLISECOND));
+        assert_ne!(Timer::after(MILLISECOND), Timer::every(MILLISECOND));
+        assert!(format!("{:?}", Timer::after(MILLISECOND)).contains("Timer"));
+        // An event that is no timer's.
+        assert!(!Event::EMPTY.is_timer());
+        assert_eq!(Event::EMPTY.expirations(), 0);
+
+        let poller = Poller::new().unwrap();
+        // What a timer must be.
+        assert_eq!(
+            kind(poller.register_timer(usize::MAX, Timer::after(LONG))),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            kind(poller.register_timer(1, Timer::every(ZERO))),
+            ErrorKind::InvalidInput
+        );
+        // Nothing was registered by the calls that failed.
+        assert_eq!(
+            kind(poller.modify_timer(1, Timer::after(LONG))),
+            ErrorKind::NotFound
+        );
+        assert_eq!(kind(poller.deregister_timer(1)), ErrorKind::NotFound);
+        assert_eq!(
+            kind(poller.deregister_timer(usize::MAX)),
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            kind(poller.modify_timer(usize::MAX, Timer::after(LONG))),
+            ErrorKind::InvalidInput
+        );
+
+        // A token is one timer.
+        poller.register_timer(1, Timer::after(LONG)).unwrap();
+        for timer in [Timer::after(LONG), Timer::every(MILLISECOND)] {
+            assert_eq!(
+                kind(poller.register_timer(1, timer)),
+                ErrorKind::AlreadyExists
+            );
+        }
+        assert_eq!(
+            kind(poller.modify_timer(1, Timer::after(LONG).repeating(ZERO))),
+            ErrorKind::InvalidInput
+        );
+        // Zero is a token like another.
+        poller.register_timer(0, Timer::after(LONG)).unwrap();
+        poller.modify_timer(1, Timer::every(LONG)).unwrap();
+        assert_quiet(&poller);
+        poller.deregister_timer(1).unwrap();
+        assert_eq!(kind(poller.deregister_timer(1)), ErrorKind::NotFound);
+        assert_eq!(
+            kind(poller.modify_timer(1, Timer::after(LONG))),
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            kind(poller.register_timer(0, Timer::after(LONG))),
+            ErrorKind::AlreadyExists
+        );
+        poller.register_timer(1, Timer::after(LONG)).unwrap();
+        assert_quiet(&poller);
+        // Dropped with its timers.
+    }
+
+    #[test]
+    fn one_shot() {
+        let poller = Poller::new().unwrap();
+        let delays = [
+            ZERO,
+            Duration::from_micros(300),
+            Duration::from_millis(3),
+            Duration::from_millis(40),
+            Duration::from_millis(250),
+        ];
+        for (token, delay) in delays.into_iter().enumerate() {
+            let start = Instant::now();
+            poller.register_timer(token, Timer::after(delay)).unwrap();
+            assert_eq!(expiry(&poller, token), 1);
+            assert_waited(start, delay);
+            // It expired once, and is registered still.
+            assert_quiet(&poller);
+            assert_eq!(
+                kind(poller.register_timer(token, Timer::after(delay))),
+                ErrorKind::AlreadyExists
+            );
+        }
+
+        // A wait with no timeout ends with the timer (on WASI too, where
+        // nothing else could end it).
+        let delay = Duration::from_millis(20);
+        let start = Instant::now();
+        poller.modify_timer(0, Timer::after(delay)).unwrap();
+        let mut events = [Event::EMPTY; 4];
+        assert_eq!(poller.wait(&mut events, None).unwrap(), 1);
+        assert!(events[0].is_timer() && events[0].token() == 0);
+        assert_waited(start, delay);
+
+        // A wait that only looks finds a timer that is due (in a moment at
+        // most: the expiry may travel through the system).
+        poller.modify_timer(1, Timer::after(ZERO)).unwrap();
+        let start = Instant::now();
+        loop {
+            let events = wait(&poller, Some(ZERO));
+            if !events.is_empty() {
+                assert_eq!(events.len(), 1, "{events:?}");
+                assert!(events[0].is_timer() && events[0].token() == 1);
+                break;
+            }
+            assert!(start.elapsed() < LONG);
+        }
+
+        // A timeout that ends before the timer ends the wait, with nothing.
+        let delay = 4 * SHORT;
+        let start = Instant::now();
+        poller.modify_timer(2, Timer::after(delay)).unwrap();
+        assert_quiet(&poller);
+        assert_eq!(expiry(&poller, 2), 1);
+        assert_waited(start, delay);
+        assert_quiet(&poller);
+    }
+
+    #[test]
+    fn deadline() {
+        let poller = Poller::new().unwrap();
+        let deadline = monotonic() + Duration::from_millis(30);
+        poller.register_timer(1, Timer::at(deadline)).unwrap();
+        assert_eq!(expiry(&poller, 1), 1);
+        // On the very clock the deadline is of: not a nanosecond early.
+        let now = monotonic();
+        assert!(now >= deadline, "{now:?} < {deadline:?}");
+
+        // A deadline that has passed is due at once.
+        for deadline in [ZERO, monotonic() / 2, monotonic()] {
+            poller.modify_timer(1, Timer::at(deadline)).unwrap();
+            assert_eq!(expiry(&poller, 1), 1);
+        }
+        assert_quiet(&poller);
+
+        // Beyond what any clock reaches: never.
+        poller.modify_timer(1, Timer::at(Duration::MAX)).unwrap();
+        poller
+            .register_timer(2, Timer::after(Duration::MAX))
+            .unwrap();
+        poller
+            .register_timer(3, Timer::every(Duration::MAX))
+            .unwrap();
+        assert_quiet(&poller);
+        // And they are not in the way of the others.
+        let start = Instant::now();
+        poller.register_timer(4, Timer::after(SHORT)).unwrap();
+        assert_eq!(expiry(&poller, 4), 1);
+        assert_waited(start, SHORT);
+        for token in 1..=4 {
+            poller.deregister_timer(token).unwrap();
+        }
+        assert_quiet(&poller);
+    }
+
+    #[test]
+    fn periodic() {
+        const PERIOD: Duration = Duration::from_millis(20);
+
+        let poller = Poller::new().unwrap();
+        let start = Instant::now();
+        poller.register_timer(7, Timer::every(PERIOD)).unwrap();
+        let mut total = 0;
+        while total < 5 {
+            total += expiry(&poller, 7);
+            // The nth expiry is no earlier than n periods.
+            assert_waited(start, PERIOD * total as u32);
+        }
+        // Not collected for five periods and a half since an expiry was:
+        // one event, which counts five of them at least.
+        std::thread::sleep(PERIOD * 11 / 2);
+        let missed = expiry(&poller, 7);
+        assert!(missed >= 5, "{missed}");
+        total += missed;
+        assert_waited(start, PERIOD * total as u32);
+        // And the timer goes on from there, on the same schedule.
+        total += expiry(&poller, 7);
+        assert_waited(start, PERIOD * total as u32);
+
+        // The first expiry need not be a period away.
+        poller
+            .modify_timer(7, Timer::after(ZERO).repeating(LONG))
+            .unwrap();
+        assert_eq!(expiry(&poller, 7), 1);
+        assert_quiet(&poller);
+
+        // A one-shot timer in its place, then nothing.
+        let start = Instant::now();
+        poller.modify_timer(7, Timer::after(PERIOD)).unwrap();
+        assert_eq!(expiry(&poller, 7), 1);
+        assert_waited(start, PERIOD);
+        assert_quiet(&poller);
+        poller
+            .modify_timer(7, Timer::every(Duration::from_millis(2)))
+            .unwrap();
+        expiry(&poller, 7);
+        poller.deregister_timer(7).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        assert_quiet(&poller);
+    }
+
+    #[test]
+    fn many_in_order() {
+        const COUNT: usize = 300;
+        const STEP: Duration = Duration::from_micros(100);
+
+        let poller = Poller::new().unwrap();
+        let base = monotonic() + Duration::from_millis(20);
+        let deadline = |token: usize| base + STEP * token as u32;
+        // Registered in an order that is not that of the deadlines.
+        for index in 0..COUNT {
+            let token = index * 91 % COUNT;
+            poller
+                .register_timer(token, Timer::at(deadline(token)))
+                .unwrap();
+        }
+        // Reported in the order of the deadlines, through a buffer that
+        // holds a few, and none before its time.
+        let mut events = [Event::EMPTY; 7];
+        let mut next = 0;
+        while next < COUNT {
+            let count = poller.wait(&mut events, Some(LONG)).unwrap();
+            assert!(count > 0, "timer {next} did not expire");
+            let now = monotonic();
+            for event in &events[..count] {
+                assert!(event.is_timer(), "{event:?}");
+                assert_eq!(event.token(), next, "{event:?}");
+                assert_eq!(event.expirations(), 1);
+                assert!(now >= deadline(next), "{next}: {now:?}");
+                next += 1;
+            }
+        }
+        assert_quiet(&poller);
+
+        // All due before anyone looks: still in order, and all of them.
+        let base = monotonic();
+        for index in 0..COUNT {
+            let token = index * 91 % COUNT;
+            let deadline = base + Duration::from_nanos(token as u64);
+            poller.modify_timer(token, Timer::at(deadline)).unwrap();
+        }
+        std::thread::sleep(MILLISECOND);
+        let mut next = 0;
+        while next < COUNT {
+            let count = poller.wait(&mut events, Some(LONG)).unwrap();
+            assert!(count > 0, "timer {next} did not expire");
+            for event in &events[..count] {
+                assert!(event.is_timer() && event.token() == next, "{event:?}");
+                next += 1;
+            }
+        }
+        assert_quiet(&poller);
+
+        // Timers of one deadline: in the order they were armed.
+        let at = monotonic() + Duration::from_millis(10);
+        for token in [5, 3, 9, 1] {
+            poller.modify_timer(token, Timer::at(at)).unwrap();
+        }
+        poller.modify_timer(3, Timer::at(at)).unwrap();
+        let mut order = Vec::new();
+        while order.len() < 4 {
+            let events = wait(&poller, Some(LONG));
+            assert!(!events.is_empty());
+            order.extend(events.iter().map(|event| {
+                assert!(event.is_timer(), "{event:?}");
+                event.token()
+            }));
+        }
+        assert_eq!(order, [5, 9, 1, 3]);
+        assert_quiet(&poller);
+    }
+
+    #[test]
+    fn cancel_and_rearm() {
+        let poller = Poller::new().unwrap();
+
+        // Cancelled before it expires: nothing comes.
+        poller.register_timer(1, Timer::after(2 * SHORT)).unwrap();
+        poller.deregister_timer(1).unwrap();
+        let start = Instant::now();
+        assert!(wait(&poller, Some(4 * SHORT)).is_empty());
+        assert_waited(start, 4 * SHORT);
+
+        // Cancelled after it expired, before a wait collected it: nothing
+        // comes either.
+        for timer in [Timer::after(ZERO), Timer::every(MILLISECOND)] {
+            poller.register_timer(1, timer).unwrap();
+            std::thread::sleep(5 * MILLISECOND);
+            poller.deregister_timer(1).unwrap();
+            assert_quiet(&poller);
+        }
+
+        // Armed again once it has expired.
+        poller.register_timer(1, Timer::after(MILLISECOND)).unwrap();
+        assert_eq!(expiry(&poller, 1), 1);
+        for delay in [SHORT, MILLISECOND, ZERO] {
+            let start = Instant::now();
+            poller.modify_timer(1, Timer::after(delay)).unwrap();
+            assert_eq!(expiry(&poller, 1), 1);
+            assert_waited(start, delay);
+        }
+        assert_quiet(&poller);
+
+        // Moved later before it expires: the first deadline is void.
+        let start = Instant::now();
+        poller.modify_timer(1, Timer::after(SHORT)).unwrap();
+        poller.modify_timer(1, Timer::after(5 * SHORT)).unwrap();
+        assert_eq!(expiry(&poller, 1), 1);
+        assert_waited(start, 5 * SHORT);
+
+        // Moved sooner.
+        let start = Instant::now();
+        poller.modify_timer(1, Timer::after(LONG)).unwrap();
+        poller.modify_timer(1, Timer::after(SHORT)).unwrap();
+        assert_eq!(expiry(&poller, 1), 1);
+        assert_waited(start, SHORT);
+        assert!(start.elapsed() < LONG);
+
+        // Given another schedule after it expired and before a wait
+        // collected it: the old expiry is forgotten, with its count.
+        poller.modify_timer(1, Timer::every(MILLISECOND)).unwrap();
+        std::thread::sleep(10 * MILLISECOND);
+        let start = Instant::now();
+        poller.modify_timer(1, Timer::after(SHORT)).unwrap();
+        assert_eq!(expiry(&poller, 1), 1);
+        assert_waited(start, SHORT);
+        assert_quiet(&poller);
+
+        // The earliest of several is cancelled: the others keep their
+        // time.
+        let start = Instant::now();
+        poller.register_timer(2, Timer::after(MILLISECOND)).unwrap();
+        poller.register_timer(3, Timer::after(2 * SHORT)).unwrap();
+        poller.deregister_timer(2).unwrap();
+        assert_eq!(expiry(&poller, 3), 1);
+        assert_waited(start, 2 * SHORT);
+        assert_quiet(&poller);
+    }
+
+    /// Another thread changes the timers while this one waits.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn changed_while_waiting() {
+        let pause = Duration::from_millis(100);
+        let delay = Duration::from_millis(40);
+        let poller = Poller::new().unwrap();
+        // One that is far, so that the system's timer is armed already.
+        poller.register_timer(1, Timer::after(LONG * 20)).unwrap();
+
+        // Registered: the wait in progress reports it, in time.
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| (wait(&poller, None), Instant::now()));
+            std::thread::sleep(pause);
+            let start = Instant::now();
+            poller.register_timer(2, Timer::after(delay)).unwrap();
+            let (events, end) = waiter.join().unwrap();
+            assert_eq!(events.len(), 1, "{events:?}");
+            assert!(events[0].is_timer() && events[0].token() == 2);
+            let elapsed = end - start;
+            assert!(elapsed + Duration::from_micros(100) >= delay, "{elapsed:?}");
+        });
+
+        // Moved sooner.
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| (wait(&poller, Some(LONG)), Instant::now()));
+            std::thread::sleep(pause);
+            let start = Instant::now();
+            poller.modify_timer(1, Timer::after(delay)).unwrap();
+            let (events, end) = waiter.join().unwrap();
+            assert_eq!(events.len(), 1, "{events:?}");
+            assert!(events[0].is_timer() && events[0].token() == 1);
+            let elapsed = end - start;
+            assert!(elapsed + Duration::from_micros(100) >= delay, "{elapsed:?}");
+        });
+
+        // Cancelled, and moved later: the wait goes on to its timeout.
+        poller.modify_timer(1, Timer::after(2 * pause)).unwrap();
+        poller.modify_timer(2, Timer::after(2 * pause)).unwrap();
+        std::thread::scope(|scope| {
+            let start = Instant::now();
+            let waiter = scope.spawn(|| (wait(&poller, Some(4 * pause)), Instant::now()));
+            std::thread::sleep(pause / 2);
+            poller.deregister_timer(1).unwrap();
+            poller.modify_timer(2, Timer::after(LONG)).unwrap();
+            let (events, end) = waiter.join().unwrap();
+            assert!(events.is_empty(), "{events:?}");
+            let elapsed = end - start;
+            assert!(
+                elapsed + Duration::from_micros(100) >= 4 * pause,
+                "{elapsed:?}"
+            );
+        });
+
+        // Several threads wait: an expiry goes to one of them.
+        poller.modify_timer(2, Timer::after(delay)).unwrap();
+        std::thread::scope(|scope| {
+            let waiters: Vec<_> = (0..4)
+                .map(|_| scope.spawn(|| wait(&poller, Some(6 * delay))))
+                .collect();
+            let events: Vec<_> = waiters
+                .into_iter()
+                .flat_map(|waiter| waiter.join().unwrap())
+                .collect();
+            assert_eq!(events.len(), 1, "{events:?}");
+            assert!(events[0].is_timer() && events[0].token() == 2);
+        });
+        assert_quiet(&poller);
+    }
+
+    /// Timers, a socket and a wake-up in one poller.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn with_sockets_and_wake() {
+        use oscall::event::Mode;
+        use oscall::net;
+
+        use super::sockets::{NONE, drain, udp};
+
+        // The token of the socket is also a timer's.
+        const TOKEN: usize = 3;
+
+        let poller = Poller::new().unwrap();
+        let socket = udp();
+        net::set_nonblocking(&socket, true).unwrap();
+        poller
+            .register(&socket, TOKEN, Interest::READABLE, Mode::LEVEL)
+            .unwrap();
+        poller.register_timer(TOKEN, Timer::after(LONG)).unwrap();
+        poller
+            .register_timer(8, Timer::every(Duration::from_millis(5)))
+            .unwrap();
+
+        let addr = net::local_addr(&socket).unwrap();
+        assert_eq!(net::send_to(&udp(), b"data", &addr, NONE).unwrap(), 4);
+        poller.modify_timer(TOKEN, Timer::after(ZERO)).unwrap();
+        poller.wake().unwrap();
+        // Everything is reported, each for what it is, whatever the order
+        // and the number of waits it takes.
+        let (mut woken, mut received, mut timer, mut ticks) = (false, 0, false, 0);
+        let start = Instant::now();
+        while !(woken && received == 4 && timer && ticks >= 3) {
+            for event in wait(&poller, Some(LONG)) {
+                if event.is_wake() {
+                    assert!(!woken && !event.is_timer(), "{event:?}");
+                    woken = true;
+                } else if event.is_timer() && event.token() == TOKEN {
+                    assert!(!timer, "{event:?}");
+                    assert_eq!(event.expirations(), 1);
+                    timer = true;
+                } else if event.is_timer() {
+                    assert_eq!(event.token(), 8, "{event:?}");
+                    ticks += event.expirations();
+                } else {
+                    assert_eq!(event.token(), TOKEN, "{event:?}");
+                    assert!(event.readiness().is_readable(), "{event:?}");
+                    assert_eq!(event.expirations(), 0);
+                    // (An event may be of before the datagram was read.)
+                    received += drain(&socket);
+                }
+            }
+            assert!(start.elapsed() < LONG);
+        }
+        poller.deregister_timer(8).unwrap();
+        assert_quiet(&poller);
+        // The timer and the socket of one token are two registrations.
+        poller.deregister_timer(TOKEN).unwrap();
+        poller.deregister(&socket).unwrap();
+        assert_quiet(&poller);
+    }
+}
+
+/// Child processes as events of a poller. The children are the system's
+/// command interpreter: `/bin/sh`, `cmd.exe`.
+#[cfg(all(feature = "alloc", not(target_family = "wasm")))]
+mod poller_children {
+    use oscall::event::Poller;
+    use oscall::process::{Child, Command, ExitStatus, Stdio};
+    use oscall::{AsHandle, OwnedHandle, io};
+
+    use super::poller::wait;
+    use super::poller_timers::assert_quiet;
+    use super::*;
+
+    #[cfg(not(windows))]
+    fn shell() -> String {
+        "/bin/sh".to_owned()
+    }
+    #[cfg(windows)]
+    fn shell() -> String {
+        system32("cmd.exe")
+    }
+    #[cfg(windows)]
+    fn system32(name: &str) -> String {
+        format!("{}\\System32\\{name}", std::env::var("SystemRoot").unwrap())
+    }
+
+    /// The option of [`shell`] that takes a command.
+    const RUN: &str = if cfg!(windows) { "/C" } else { "-c" };
+
+    /// A child that exits at once, with `code`.
+    fn exiting(code: i32) -> Child {
+        let shell = shell();
+        let script = format!("exit {code}");
+        Command::new(&shell)
+            .args(&[RUN, script.as_str()])
+            .stdin(Stdio::Null)
+            .stdout(Stdio::Null)
+            .stderr(Stdio::Null)
+            .spawn()
+            .unwrap()
+    }
+
+    /// A child that runs until the pipe returned, which is its standard
+    /// input, is closed, or until it is killed; and a pipe that ends when
+    /// the child has exited, which is its standard output.
+    fn blocked() -> (Child, OwnedHandle, OwnedHandle) {
+        let (input, feed) = io::pipe().unwrap();
+        let (end, output) = io::pipe().unwrap();
+        #[cfg(windows)]
+        let (program, args) = (system32("findstr.exe"), vec!["x"]);
+        #[cfg(not(windows))]
+        let (program, args) = (shell(), vec!["-c", "read line"]);
+        let child = Command::new(&program)
+            .args(&args)
+            .stdin(Stdio::Handle(input.as_handle()))
+            .stdout(Stdio::Handle(output.as_handle()))
+            .stderr(Stdio::Null)
+            .spawn()
+            .unwrap();
+        (child, feed, end)
+    }
+
+    /// Waits until the child that has the other end of `end` has exited:
+    /// the pipe is closed by then, or a moment before.
+    fn exited(end: OwnedHandle) {
+        let mut buf = [0; 64];
+        while io::read(&end, &mut buf).unwrap() > 0 {}
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    /// The status of a child whose exit was reported: it is there to
+    /// collect. (On macOS, in a moment: the system tells of the exit
+    /// before it lets the process be waited for.)
+    fn status(child: &mut Child) -> ExitStatus {
+        let start = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
+            }
+            if !cfg!(target_os = "macos") {
+                panic!("the child was reported and has not exited");
+            }
+            assert!(start.elapsed() < LONG);
+            std::thread::yield_now();
+        }
+    }
+
+    /// Waits for one event, which must be that of the child registered
+    /// with `token`.
+    fn exit_event(poller: &Poller, token: usize) {
+        let events = wait(poller, Some(LONG));
+        assert_eq!(events.len(), 1, "{events:?}");
+        let event = events[0];
+        assert!(!event.is_wake() && !event.is_timer(), "{event:?}");
+        assert_eq!(event.token(), token, "{event:?}");
+        assert!(event.readiness().is_readable(), "{event:?}");
+        assert_eq!(event.expirations(), 0);
+    }
+
+    fn kind(result: oscall::Result<()>) -> ErrorKind {
+        result.unwrap_err().kind()
+    }
+
+    #[test]
+    fn exit() {
+        let poller = Poller::new().unwrap();
+        let (mut child, feed, _end) = blocked();
+        assert_eq!(
+            kind(poller.register_child(&child, usize::MAX)),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(kind(poller.deregister_child(&child)), ErrorKind::NotFound);
+        poller.register_child(&child, 9).unwrap();
+        assert_eq!(
+            kind(poller.register_child(&child, 10)),
+            ErrorKind::AlreadyExists
+        );
+        // It runs: nothing to report.
+        assert_quiet(&poller);
+        assert_eq!(child.try_wait().unwrap(), None);
+
+        // It exits: one event, and the status is there.
+        drop(feed);
+        exit_event(&poller, 9);
+        assert!(!status(&mut child).success());
+        // Reported once, and registered still.
+        assert_quiet(&poller);
+        assert_eq!(
+            kind(poller.register_child(&child, 10)),
+            ErrorKind::AlreadyExists
+        );
+        poller.deregister_child(&child).unwrap();
+        assert_eq!(kind(poller.deregister_child(&child)), ErrorKind::NotFound);
+        assert_quiet(&poller);
+
+        // The status of the exit.
+        for code in [0, 3] {
+            let mut child = exiting(code);
+            poller.register_child(&child, 11).unwrap();
+            exit_event(&poller, 11);
+            assert_eq!(status(&mut child).code(), Some(code));
+            poller.deregister_child(&child).unwrap();
+        }
+
+        // Killed: an exit like another. And a thread that waits is told.
+        let (mut child, _feed, _end) = blocked();
+        poller.register_child(&child, 12).unwrap();
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| exit_event(&poller, 12));
+            std::thread::sleep(SHORT);
+            child.kill().unwrap();
+            waiter.join().unwrap();
+        });
+        assert!(!status(&mut child).success());
+        poller.deregister_child(&child).unwrap();
+        assert_quiet(&poller);
+    }
+
+    #[test]
+    fn exited_before_registration() {
+        let poller = Poller::new().unwrap();
+
+        // Exited, and not waited for.
+        let (mut child, feed, end) = blocked();
+        drop(feed);
+        exited(end);
+        poller.register_child(&child, 1).unwrap();
+        exit_event(&poller, 1);
+        assert!(!status(&mut child).success());
+        assert_quiet(&poller);
+        poller.deregister_child(&child).unwrap();
+
+        // Exited, and waited for: the status is known, and the event comes
+        // all the same.
+        let mut child = exiting(4);
+        assert_eq!(child.wait().unwrap().code(), Some(4));
+        poller.register_child(&child, 2).unwrap();
+        exit_event(&poller, 2);
+        assert_eq!(child.try_wait().unwrap().unwrap().code(), Some(4));
+        assert_quiet(&poller);
+        assert_eq!(
+            kind(poller.register_child(&child, 2)),
+            ErrorKind::AlreadyExists
+        );
+        poller.deregister_child(&child).unwrap();
+        assert_eq!(kind(poller.deregister_child(&child)), ErrorKind::NotFound);
+
+        // Registered while it runs, collected without a look at the
+        // poller: the event is there afterwards.
+        let mut child = exiting(5);
+        poller.register_child(&child, 3).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(5));
+        exit_event(&poller, 3);
+        poller.deregister_child(&child).unwrap();
+        assert_quiet(&poller);
+    }
+
+    #[test]
+    fn many() {
+        const COUNT: usize = 24;
+
+        let poller = Poller::new().unwrap();
+        let mut children: Vec<Child> = (0..COUNT).map(|code| exiting(code as i32)).collect();
+        for (token, child) in children.iter().enumerate() {
+            poller.register_child(child, token).unwrap();
+        }
+        // Each is reported once, in whatever order they exit.
+        let mut reported = [false; COUNT];
+        let mut left = COUNT;
+        let start = Instant::now();
+        while left > 0 {
+            for event in wait(&poller, Some(LONG)) {
+                assert!(!event.is_wake() && !event.is_timer(), "{event:?}");
+                assert!(event.readiness().is_readable(), "{event:?}");
+                let token = event.token();
+                assert!(!reported[token], "{event:?}");
+                reported[token] = true;
+                left -= 1;
+                assert_eq!(status(&mut children[token]).code(), Some(token as i32));
+            }
+            assert!(start.elapsed() < LONG, "{left} children were not reported");
+        }
+        assert_quiet(&poller);
+        for child in &children {
+            poller.deregister_child(child).unwrap();
+        }
+        assert_quiet(&poller);
+    }
+
+    #[test]
+    fn deregistered_while_running() {
+        let poller = Poller::new().unwrap();
+        let (mut child, feed, end) = blocked();
+        poller.register_child(&child, 1).unwrap();
+        assert_quiet(&poller);
+        poller.deregister_child(&child).unwrap();
+        // It exits with nobody to tell.
+        drop(feed);
+        exited(end);
+        assert_quiet(&poller);
+        assert!(!child.wait().unwrap().success());
+        assert_quiet(&poller);
+
+        // Registered again while it runs, in another poller as well:
+        // both are told.
+        let other = Poller::new().unwrap();
+        let (mut child, feed, _end) = blocked();
+        poller.register_child(&child, 2).unwrap();
+        poller.deregister_child(&child).unwrap();
+        poller.register_child(&child, 3).unwrap();
+        other.register_child(&child, 4).unwrap();
+        assert_quiet(&poller);
+        drop(feed);
+        exit_event(&poller, 3);
+        exit_event(&other, 4);
+        assert!(!status(&mut child).success());
+        // A poller dropped with a child registered.
+        drop(other);
+        poller.deregister_child(&child).unwrap();
+        assert_quiet(&poller);
+    }
+
+    /// Any waitable handle, on Windows: a thread's, a process's.
+    #[cfg(windows)]
+    #[test]
+    fn windows_handles() {
+        use std::os::windows::io::AsRawHandle;
+
+        use oscall::BorrowedHandle;
+        use oscall::event::windows;
+
+        let poller = Poller::new().unwrap();
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let _ = stopped.recv();
+        });
+        // SAFETY: the handle stays open as long as `thread` is not joined.
+        let handle = unsafe { BorrowedHandle::borrow_raw(thread.as_raw_handle()) };
+
+        assert_eq!(
+            kind(windows::register(&poller, &handle, usize::MAX)),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            kind(windows::modify(&poller, &handle, 1)),
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            kind(windows::deregister(&poller, &handle)),
+            ErrorKind::NotFound
+        );
+        windows::register(&poller, &handle, 1).unwrap();
+        assert_eq!(
+            kind(windows::register(&poller, &handle, 2)),
+            ErrorKind::AlreadyExists
+        );
+        // The thread runs: its handle is not signaled.
+        assert_quiet(&poller);
+        // Another token, while nothing has been reported.
+        windows::modify(&poller, &handle, 2).unwrap();
+        assert_quiet(&poller);
+        drop(stop);
+        exit_event(&poller, 2);
+        // Reported once; armed again, it is at once: a thread that has
+        // ended stays signaled.
+        assert_quiet(&poller);
+        for token in [3, 4] {
+            windows::modify(&poller, &handle, token).unwrap();
+            exit_event(&poller, token);
+            assert_quiet(&poller);
+        }
+        windows::deregister(&poller, &handle).unwrap();
+        assert_eq!(
+            kind(windows::deregister(&poller, &handle)),
+            ErrorKind::NotFound
+        );
+        // Registered when it is signaled already; deregistered before the
+        // event is collected: nothing comes.
+        windows::register(&poller, &handle, 5).unwrap();
+        exit_event(&poller, 5);
+        windows::modify(&poller, &handle, 6).unwrap();
+        windows::deregister(&poller, &handle).unwrap();
+        assert_quiet(&poller);
+        thread.join().unwrap();
+
+        // A child is its process handle.
+        let (mut child, feed, _end) = blocked();
+        poller.register_child(&child, 7).unwrap();
+        assert_eq!(
+            kind(windows::register(&poller, &child, 8)),
+            ErrorKind::AlreadyExists
+        );
+        windows::modify(&poller, &child, 8).unwrap();
+        assert_quiet(&poller);
+        drop(feed);
+        exit_event(&poller, 8);
+        assert!(!status(&mut child).success());
+        windows::deregister(&poller, &child).unwrap();
+        assert_eq!(kind(poller.deregister_child(&child)), ErrorKind::NotFound);
+        assert_quiet(&poller);
+    }
+}
+
+/// Console control events as events of a poller, on Windows. An event goes
+/// to every process of a group: the test runs this binary again as a child
+/// with a group of its own, which sends itself the events.
+#[cfg(all(windows, feature = "alloc"))]
+mod poller_console {
+    use oscall::event::{Event, Poller, Timer};
+    use oscall::process::windows::{self, CommandExt};
+    use oscall::process::{self, Command, Signals, Stdio};
+    use oscall::{AsHandle, io};
+
+    use super::*;
+
+    /// One event of the poller, which must be that of token 3; or the
+    /// exit of the process with `code`.
+    fn expect_event(poller: &Poller, code: i32) {
+        let mut events = [Event::EMPTY; 4];
+        let count = poller.wait(&mut events, Some(LONG)).unwrap();
+        let event = events[0];
+        if count != 1 || event.token() != 3 || !event.readiness().is_readable() || event.is_timer()
+        {
+            println!("step {code}: {:?}", &events[..count]);
+            process::exit(code);
+        }
+    }
+
+    /// No event of the poller for a moment; or the exit of the process
+    /// with `code`.
+    fn expect_quiet(poller: &Poller, code: i32) {
+        let mut events = [Event::EMPTY; 4];
+        let count = poller
+            .wait(&mut events, Some(Duration::from_millis(300)))
+            .unwrap();
+        if count != 0 {
+            println!("step {code}: {:?}", &events[..count]);
+            process::exit(code);
+        }
+    }
+
+    fn check(condition: bool, code: i32) {
+        if !condition {
+            println!("step {code}");
+            process::exit(code);
+        }
+    }
+
+    /// The child: does what `OSCALL_TEST_HELPER` says, and nothing in an
+    /// ordinary run.
+    #[test]
+    fn helper_child_process() {
+        let Some(mode) = std::env::var_os("OSCALL_TEST_HELPER") else {
+            return;
+        };
+        assert_eq!(mode, "console");
+        // Ctrl-Break for the group of this process, which is alone in it.
+        let send = || windows::send_ctrl_event(windows::CTRL_BREAK, process::id()).unwrap();
+        let signals = Signals::new(&[windows::CTRL_BREAK]).unwrap();
+        let poller = Poller::new().unwrap();
+        // Something else in the poller.
+        poller.register_timer(3, Timer::after(10 * LONG)).unwrap();
+        let unknown = poller.deregister_signals(&signals).unwrap_err().kind();
+        check(unknown == ErrorKind::NotFound, 10);
+        poller.register_signals(&signals, 3).unwrap();
+        let twice = poller.register_signals(&signals, 4).unwrap_err().kind();
+        check(twice == ErrorKind::AlreadyExists, 11);
+        expect_quiet(&poller, 12);
+
+        // An event: reported, and there to take.
+        send();
+        expect_event(&poller, 13);
+        check(signals.try_next() == Some(windows::CTRL_BREAK), 14);
+        check(signals.try_next().is_none(), 15);
+        expect_quiet(&poller, 16);
+
+        // Deregistered: nothing is reported, and the event is there.
+        poller.deregister_signals(&signals).unwrap();
+        let unknown = poller.deregister_signals(&signals).unwrap_err().kind();
+        check(unknown == ErrorKind::NotFound, 17);
+        send();
+        expect_quiet(&poller, 18);
+        // Registered with the event pending: reported at once; and with
+        // another poller, told as well.
+        std::thread::sleep(Duration::from_millis(500));
+        let other = Poller::new().unwrap();
+        poller.register_signals(&signals, 3).unwrap();
+        other.register_signals(&signals, 3).unwrap();
+        expect_event(&poller, 19);
+        expect_event(&other, 20);
+        check(signals.try_next() == Some(windows::CTRL_BREAK), 21);
+        check(signals.try_next().is_none(), 22);
+        send();
+        expect_event(&poller, 23);
+        expect_event(&other, 24);
+        check(signals.try_next() == Some(windows::CTRL_BREAK), 25);
+
+        // A poller dropped with the subscription registered: the handler
+        // has nothing left of it.
+        drop(other);
+        send();
+        expect_event(&poller, 26);
+        check(signals.try_next() == Some(windows::CTRL_BREAK), 27);
+        // The subscription dropped while registered, and another of the
+        // same events: the registration that was left is in the way until
+        // it is removed, and reports nothing.
+        drop(signals);
+        let signals = Signals::new(&[windows::CTRL_BREAK]).unwrap();
+        send();
+        check(
+            signals.wait(Some(LONG)) == Ok(Some(windows::CTRL_BREAK)),
+            28,
+        );
+        expect_quiet(&poller, 29);
+        let stale = poller.register_signals(&signals, 3).unwrap_err().kind();
+        check(stale == ErrorKind::AlreadyExists, 30);
+        poller.deregister_signals(&signals).unwrap();
+        poller.register_signals(&signals, 3).unwrap();
+        send();
+        expect_event(&poller, 31);
+        // The poller dropped first, then an event, then the subscription.
+        drop(poller);
+        send();
+        check(
+            signals.wait(Some(LONG)) == Ok(Some(windows::CTRL_BREAK)),
+            32,
+        );
+        drop(signals);
+        process::exit(42);
+    }
+
+    #[test]
+    fn console_events() {
+        let exe = std::env::current_exe().unwrap();
+        let mut env: Vec<Vec<u8>> = std::env::vars_os()
+            .filter(|(name, _)| name != "OSCALL_TEST_HELPER")
+            .map(|(name, value)| [name.as_encoded_bytes(), b"=", value.as_encoded_bytes()].concat())
+            .collect();
+        env.push(b"OSCALL_TEST_HELPER=console".to_vec());
+        let (read, write) = io::pipe().unwrap();
+        let mut child = Command::new(exe.as_os_str().as_encoded_bytes())
+            .args(&[
+                "--exact",
+                "--nocapture",
+                "poller_console::helper_child_process",
+            ])
+            .env(&env)
+            .stdin(Stdio::Null)
+            .stdout(Stdio::Handle(write.as_handle()))
+            .stderr(Stdio::Handle(write.as_handle()))
+            .new_process_group()
+            .spawn()
+            .unwrap();
+        drop(write);
+        // What it says, until it exits; and the exit is an event too.
+        let poller = Poller::new().unwrap();
+        poller.register_child(&child, 1).unwrap();
+        let mut output = Vec::new();
+        let mut buf = [0u8; 1024];
+        while let Ok(read) = io::read(&read, &mut buf)
+            && read > 0
+        {
+            output.extend_from_slice(&buf[..read]);
+        }
+        let mut events = [Event::EMPTY; 4];
+        assert_eq!(poller.wait(&mut events, Some(LONG)).unwrap(), 1);
+        assert_eq!(events[0].token(), 1);
+        let status = child.try_wait().unwrap().unwrap();
+        assert_eq!(
+            status.code(),
+            Some(42),
+            "{status} {}",
+            String::from_utf8_lossy(&output)
+        );
+        poller.deregister_child(&child).unwrap();
     }
 }

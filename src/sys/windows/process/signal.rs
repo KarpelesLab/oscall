@@ -84,6 +84,9 @@ unsafe extern "system" fn handler(event: u32) -> i32 {
     slot.pending.store(true, SeqCst);
     GENERATION.fetch_add(1, SeqCst);
     sync::wake(&GENERATION, true);
+    // The pollers the subscription is registered with.
+    #[cfg(feature = "alloc")]
+    crate::sys::event::signal_delivered(event);
     match event as i32 {
         // The process goes on.
         INTERRUPT | BREAK => 1,
@@ -167,6 +170,19 @@ impl Signals {
             .map(|(event, slot)| (event as i32, slot))
     }
 
+    /// The events of the set, bit `n` for event `n`: what tells this
+    /// subscription from the others that exist.
+    #[cfg(feature = "alloc")]
+    pub(crate) fn set(&self) -> u8 {
+        self.set
+    }
+
+    /// Whether an event of the set is waiting to be taken.
+    #[cfg(feature = "alloc")]
+    pub(crate) fn is_pending(&self) -> bool {
+        self.slots().any(|(_, slot)| slot.pending.load(SeqCst))
+    }
+
     pub(crate) fn try_next(&self) -> Option<i32> {
         self.slots()
             .find(|(_, slot)| slot.pending.swap(false, SeqCst))
@@ -191,6 +207,10 @@ impl Signals {
 impl Drop for Signals {
     fn drop(&mut self) {
         let _guard = lock();
+        // No poller is told of this subscription's events any more, nor
+        // of those of the next one to have them.
+        #[cfg(feature = "alloc")]
+        crate::sys::event::signals_dropped(self.set);
         for (_, slot) in self.slots() {
             slot.owned.store(false, SeqCst);
             slot.pending.store(false, SeqCst);

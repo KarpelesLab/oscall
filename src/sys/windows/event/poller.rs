@@ -42,6 +42,33 @@
 //!
 //! Everything but the two kernel-written blocks of a registration is
 //! guarded by one lock, which is not held while waiting on the port.
+//!
+//! # What is not a socket
+//!
+//! The port also receives packets that are no operation's, told apart by
+//! their completion key. Nothing of them is written by the system into
+//! memory of the poller: a packet carries two numbers, and one that comes
+//! for something that is gone names nothing and is dropped.
+//!
+//! - **Waitable handles** (a child process is one): a *wait completion
+//!   packet* (`NtCreateWaitCompletionPacket`,
+//!   `NtAssociateWaitCompletionPacket`, Windows 8 and later: what the
+//!   thread pool's waits and the runtimes of Go and .NET are made of) is a
+//!   kernel object that queues a packet of the caller's choosing to a port
+//!   when a handle is signaled, once. The packet says a *cookie*, a number
+//!   given to one association and never again, which the table of the
+//!   poller turns into a token: a packet in flight for a handle that was
+//!   deregistered or armed again has a cookie the table no longer knows.
+//! - **Console control events**: the handler of `process::Signals`, on the
+//!   thread the system runs it on, posts a packet with the cookie of each
+//!   poller that registered the subscription. The ports to post to are in
+//!   a list of the process, whose lock the handler holds while it posts:
+//!   deregistering, and dropping the poller or the subscription, take the
+//!   port out of the list under that lock, so that no handler posts to a
+//!   port afterwards, and none to one that is closed.
+//! - **Timers**: one waitable timer for the poller, armed for the earliest
+//!   deadline of the queue of timers and waited for by a wait completion
+//!   packet. Its packet says nothing but "look at the queue".
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -53,7 +80,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 
 use crate::event::lock::Lock;
+use crate::event::timers::{Op, Timers};
 use crate::event::{Interest, ModeKind, Readiness};
+use crate::sys::RawHandle;
 use crate::sys::net::RawSocket;
 use crate::sys::time::{to_units, unbiased};
 use crate::sys::{dll, last_error};
@@ -70,6 +99,7 @@ const AFD_POLL_CONNECT_FAIL: u32 = 0x0100;
 
 const IOCTL_AFD_POLL: u32 = 0x0001_2024;
 
+const STATUS_SUCCESS: i32 = 0;
 const STATUS_PENDING: i32 = 0x0000_0103;
 const STATUS_INVALID_HANDLE: i32 = 0xC000_0008_u32 as i32;
 const STATUS_OBJECT_TYPE_MISMATCH: i32 = 0xC000_0024_u32 as i32;
@@ -93,6 +123,23 @@ const WAIT_TIMEOUT: i32 = 258;
 const INFINITE: u32 = u32::MAX;
 /// The interrupt time counts in units of 100 ns.
 const UNITS_PER_MS: u64 = 10_000;
+
+const GENERIC_ALL: u32 = 0x1000_0000;
+const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 2;
+const TIMER_ALL_ACCESS: u32 = 0x1F0003;
+
+/// The completion key of the operations on the helper handles, and of the
+/// packet of `wake`, which has no overlapped structure.
+const KEY_SOCKET: usize = 0;
+/// The completion key of the packets of handles and of console control
+/// events: their "overlapped structure" is a cookie.
+const KEY_SOURCE: usize = 1;
+/// The completion key of the packet of the poller's timer.
+const KEY_TIMER: usize = 2;
+
+/// The longest the timer is armed for at once, in units of 100 ns: a day.
+/// It is armed again when it fires with nothing due.
+const MAX_TIMER_UNITS: u64 = 86_400 * 10_000_000;
 
 /// How many sockets one helper handle serves.
 const HELPER_USERS: usize = 32;
@@ -218,6 +265,22 @@ dll!("ntdll.dll" {
         status: *mut IoStatusBlock,
     ) -> i32;
     fn RtlNtStatusToDosError(status: i32) -> u32;
+    fn NtCreateWaitCompletionPacket(
+        packet: *mut *mut c_void,
+        access: u32,
+        attributes: *const ObjectAttributes,
+    ) -> i32;
+    fn NtAssociateWaitCompletionPacket(
+        packet: *mut c_void,
+        port: *mut c_void,
+        target: *mut c_void,
+        key: *const c_void,
+        context: *const c_void,
+        status: i32,
+        information: usize,
+        already_signaled: *mut u8,
+    ) -> i32;
+    fn NtCancelWaitCompletionPacket(packet: *mut c_void, remove_signaled: u8) -> i32;
 });
 
 dll!("kernel32.dll" {
@@ -243,6 +306,21 @@ dll!("kernel32.dll" {
     ) -> i32;
     fn SetFileCompletionNotificationModes(file: *mut c_void, flags: u8) -> i32;
     fn CloseHandle(handle: *mut c_void) -> i32;
+    fn CreateWaitableTimerExW(
+        attributes: *const c_void,
+        name: *const u16,
+        flags: u32,
+        access: u32,
+    ) -> *mut c_void;
+    fn SetWaitableTimer(
+        timer: *mut c_void,
+        due: *const i64,
+        period: i32,
+        routine: *const c_void,
+        argument: *const c_void,
+        resume: i32,
+    ) -> i32;
+    fn CancelWaitableTimer(timer: *mut c_void) -> i32;
 });
 
 dll!("ws2_32.dll" {
@@ -281,6 +359,8 @@ pub(crate) struct RawEvent {
     token: usize,
     readiness: Readiness,
     wake: bool,
+    /// For a timer, how many times it expired; 0 for another event.
+    expirations: u64,
 }
 
 impl RawEvent {
@@ -288,7 +368,16 @@ impl RawEvent {
         token: 0,
         readiness: Readiness::empty(),
         wake: false,
+        expirations: 0,
     };
+
+    pub(crate) fn is_timer(&self) -> bool {
+        self.expirations != 0
+    }
+
+    pub(crate) fn expirations(&self) -> u64 {
+        self.expirations
+    }
 
     pub(crate) fn token(&self) -> usize {
         self.token
@@ -444,6 +533,114 @@ fn open_helper(port: *mut c_void) -> Result<*mut c_void> {
     Ok(handle)
 }
 
+/// Creates a wait completion packet, associated with nothing.
+fn create_packet() -> Result<*mut c_void> {
+    let mut packet = null_mut();
+    // SAFETY: the function writes the handle of the object it creates,
+    // which is unnamed and not inherited.
+    let status = unsafe { NtCreateWaitCompletionPacket(&raw mut packet, GENERIC_ALL, null()) };
+    if status < 0 {
+        return Err(nt_error(status));
+    }
+    Ok(packet)
+}
+
+/// Makes `packet`, which is associated with nothing, queue a packet with
+/// `key` and `cookie` to `port` when `target` is signaled, at once if it
+/// is. The wait is satisfied as a thread's would be.
+fn associate(
+    packet: *mut c_void,
+    port: *mut c_void,
+    target: *mut c_void,
+    key: usize,
+    cookie: usize,
+) -> Result<()> {
+    let mut already_signaled = 0u8;
+    // SAFETY: the handles are open (a handle that is not is an error the
+    // system reports); the key and the context are numbers, which the
+    // system hands back and never follows; it writes one `BOOLEAN`.
+    let status = unsafe {
+        NtAssociateWaitCompletionPacket(
+            packet,
+            port,
+            target,
+            key as *const c_void,
+            cookie as *const c_void,
+            STATUS_SUCCESS,
+            0,
+            &raw mut already_signaled,
+        )
+    };
+    if status < 0 {
+        return Err(nt_error(status));
+    }
+    Ok(())
+}
+
+/// Ends the association of `packet`, and takes what it queued out of the
+/// port if no wait has collected it. Returns whether the packet object can
+/// be associated again: not when the system is queuing its packet at this
+/// very moment (`STATUS_PENDING`), which then comes.
+fn cancel_packet(packet: *mut c_void) -> bool {
+    // SAFETY: `packet` is open.
+    let status = unsafe { NtCancelWaitCompletionPacket(packet, 1) };
+    // Cancelled: there was nothing to cancel.
+    status == STATUS_SUCCESS || status == STATUS_CANCELLED
+}
+
+/// Ends the association of `packet` and closes it. A packet it queued and
+/// that could not be taken back has a cookie nothing knows any more.
+///
+/// # Safety
+///
+/// `packet` must be an open wait completion packet, not used afterwards.
+unsafe fn discard_packet(packet: *mut c_void) {
+    cancel_packet(packet);
+    // SAFETY: as the caller's.
+    unsafe { CloseHandle(packet) };
+}
+
+/// A poller that is told of the console control events of a subscription.
+struct Hook {
+    /// The events of the subscription, which is what names it: bit `n` for
+    /// event `n`. No two subscriptions share an event.
+    set: u8,
+    /// The completion port, as a number: open for as long as the hook is in
+    /// the list.
+    port: usize,
+    cookie: usize,
+}
+
+/// The hooks of the process. The handler posts with the lock held, and a
+/// port is taken out of the list before it is closed.
+static HOOKS: Lock<Vec<Hook>> = Lock::new(Vec::new());
+
+/// Called by the handler of console control events, on the thread the
+/// system made for it, when it has recorded `event` for a subscription:
+/// tells the pollers that registered the subscription.
+pub(crate) fn signal_delivered(event: u32) {
+    let hooks = HOOKS.lock();
+    for hook in hooks.iter().filter(|hook| hook.set >> event & 1 != 0) {
+        // SAFETY: the port is open while its hook is in the list, which
+        // cannot change while the lock is held. Nothing can be done about
+        // a failure: the event is recorded all the same.
+        unsafe {
+            PostQueuedCompletionStatus(
+                hook.port as *mut c_void,
+                0,
+                KEY_SOURCE,
+                hook.cookie as *const c_void,
+            )
+        };
+    }
+}
+
+/// Called when the subscription to the events of `set` ends: no poller is
+/// told of the events of the one that may follow.
+pub(crate) fn signals_dropped(set: u8) {
+    HOOKS.lock().retain(|hook| hook.set != set);
+}
+
 /// Where the poll operation of a registration is.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Status {
@@ -507,7 +704,39 @@ struct State {
     /// How many operations are in flight, each with a registration that
     /// must not be freed.
     in_flight: usize,
+    /// The handles that are registered, with the packet that waits for
+    /// each.
+    waits: BTreeMap<usize, Wait>,
+    /// The subscriptions to console control events that are registered, by
+    /// their set of events, with their cookie.
+    signals: BTreeMap<u8, usize>,
+    /// The token of each cookie that a packet may still bring.
+    sources: BTreeMap<usize, usize>,
+    /// The last cookie given.
+    cookie: usize,
 }
+
+/// A registered handle.
+struct Wait {
+    /// The wait completion packet associated with the handle; null if it
+    /// could not be made again when the registration was modified.
+    packet: *mut c_void,
+    /// What its packet says, which the association had for itself alone.
+    cookie: usize,
+}
+
+/// The timers, and what fires for the earliest of them.
+struct TimerState {
+    timers: Timers,
+    /// A waitable timer, created for the first timer; null before.
+    timer: *mut c_void,
+    /// The wait completion packet that waits for it; null when there is
+    /// none to use again.
+    packet: *mut c_void,
+}
+
+// SAFETY: the pointers are handles of kernel objects any thread may use.
+unsafe impl Send for TimerState {}
 
 // SAFETY: the pointers are to heap memory the state owns, and to kernel
 // objects any thread may use.
@@ -527,6 +756,14 @@ impl State {
             users: 0,
         });
         Ok(self.helpers.len() - 1)
+    }
+
+    /// A cookie no association had before. (They would come round after
+    /// 2³² associations on a 32-bit system, where one that met a packet
+    /// still in flight from then would make an event that is not true.)
+    fn new_cookie(&mut self) -> usize {
+        self.cookie = self.cookie.wrapping_add(1).max(1);
+        self.cookie
     }
 
     /// Frees a registration.
@@ -782,7 +1019,7 @@ impl State {
         events[*count] = RawEvent {
             token: registration.token.get(),
             readiness: readiness(found),
-            wake: false,
+            ..RawEvent::EMPTY
         };
         *count += 1;
         if registration.oneshot.get() {
@@ -807,6 +1044,13 @@ pub(crate) struct Poller {
     state: Lock<State>,
     /// A wake-up packet is in the port, or being reported.
     woken: AtomicBool,
+    /// Never taken with the lock of `state` held, nor the other way round.
+    timers: Lock<TimerState>,
+}
+
+/// The monotonic clock, in nanoseconds.
+fn now() -> u64 {
+    unbiased().saturating_mul(100)
 }
 
 impl Poller {
@@ -824,9 +1068,234 @@ impl Poller {
                 helpers: Vec::new(),
                 waiters: 0,
                 in_flight: 0,
+                waits: BTreeMap::new(),
+                signals: BTreeMap::new(),
+                sources: BTreeMap::new(),
+                cookie: 0,
             }),
             woken: AtomicBool::new(false),
+            timers: Lock::new(TimerState {
+                timers: Timers::new(),
+                timer: null_mut(),
+                packet: null_mut(),
+            }),
         })
+    }
+
+    /// Registers a waitable handle, or (`modify`) arms its registration
+    /// again with another token.
+    pub(crate) fn register_handle(
+        &self,
+        handle: RawHandle,
+        token: usize,
+        modify: bool,
+    ) -> Result<()> {
+        let mut state = self.state.lock();
+        match (state.waits.get(&(handle as usize)), modify) {
+            (Some(_), false) => return Err(ErrorKind::AlreadyExists.into()),
+            (None, true) => return Err(ErrorKind::NotFound.into()),
+            (None, false) => {}
+            (Some(wait), true) => {
+                // The old association goes first: one handle is waited for
+                // once, and what the old one queued is not reported.
+                let (packet, cookie) = (wait.packet, wait.cookie);
+                state.sources.remove(&cookie);
+                if !packet.is_null() {
+                    // SAFETY: the packet of a registration is open, and
+                    // this one is replaced below.
+                    unsafe { discard_packet(packet) };
+                }
+                // Registered still, whatever happens next, but watching
+                // nothing until a packet is made.
+                state.waits.insert(
+                    handle as usize,
+                    Wait {
+                        packet: null_mut(),
+                        cookie: 0,
+                    },
+                );
+            }
+        }
+        let packet = create_packet()?;
+        let cookie = state.new_cookie();
+        // Known before the association is made: its packet may come at
+        // once, to a thread that is waiting.
+        state.sources.insert(cookie, token);
+        if let Err(error) = associate(packet, self.port.0, handle, KEY_SOURCE, cookie) {
+            state.sources.remove(&cookie);
+            // SAFETY: the packet was just created and is not used again.
+            unsafe { CloseHandle(packet) };
+            return Err(error);
+        }
+        state.waits.insert(handle as usize, Wait { packet, cookie });
+        Ok(())
+    }
+
+    pub(crate) fn deregister_handle(&self, handle: RawHandle) -> Result<()> {
+        let mut state = self.state.lock();
+        let Some(wait) = state.waits.remove(&(handle as usize)) else {
+            return Err(ErrorKind::NotFound.into());
+        };
+        state.sources.remove(&wait.cookie);
+        if !wait.packet.is_null() {
+            // SAFETY: the packet of a registration is open, and this one
+            // is out of the table.
+            unsafe { discard_packet(wait.packet) };
+        }
+        Ok(())
+    }
+
+    /// The process handle of the child, which is signaled once the process
+    /// has exited, and from then on.
+    pub(crate) fn register_child(
+        &self,
+        child: &crate::sys::process::Child,
+        _collected: bool,
+        token: usize,
+    ) -> Result<()> {
+        self.register_handle(child.handle().as_raw(), token, false)
+    }
+
+    pub(crate) fn deregister_child(&self, child: &crate::sys::process::Child) -> Result<()> {
+        self.deregister_handle(child.handle().as_raw())
+    }
+
+    pub(crate) fn register_signals(
+        &self,
+        signals: &crate::sys::process::signal::Signals,
+        token: usize,
+    ) -> Result<()> {
+        let set = signals.set();
+        let mut state = self.state.lock();
+        if state.signals.contains_key(&set) {
+            return Err(ErrorKind::AlreadyExists.into());
+        }
+        let cookie = state.new_cookie();
+        let mut hooks = HOOKS.lock();
+        hooks.try_reserve(1).map_err(|_| ErrorKind::OutOfMemory)?;
+        // Known before the handler is: it may post at once.
+        state.sources.insert(cookie, token);
+        state.signals.insert(set, cookie);
+        hooks.push(Hook {
+            set,
+            port: self.port.0 as usize,
+            cookie,
+        });
+        drop(hooks);
+        if signals.is_pending() {
+            // What came before the handler knew of the poller, which the
+            // handler may be about to tell as well: one event too many is
+            // a hint that was not needed.
+            // SAFETY: the port is open.
+            unsafe {
+                PostQueuedCompletionStatus(self.port.0, 0, KEY_SOURCE, cookie as *const c_void)
+            };
+        }
+        Ok(())
+    }
+
+    pub(crate) fn deregister_signals(
+        &self,
+        signals: &crate::sys::process::signal::Signals,
+    ) -> Result<()> {
+        let set = signals.set();
+        let mut state = self.state.lock();
+        let Some(cookie) = state.signals.remove(&set) else {
+            return Err(ErrorKind::NotFound.into());
+        };
+        state.sources.remove(&cookie);
+        // The handler posts with this lock held: once the hook is out, none
+        // posts for it. (A subscription that was dropped took it out
+        // already.)
+        let port = self.port.0 as usize;
+        HOOKS
+            .lock()
+            .retain(|hook| !(hook.port == port && hook.cookie == cookie));
+        Ok(())
+    }
+
+    /// Arms the waitable timer for `deadline`, on the monotonic clock
+    /// which reads `now`, or cancels it. A deadline that has passed fires
+    /// it at once.
+    fn arm(&self, state: &mut TimerState, deadline: Option<u64>, now: u64) -> Result<()> {
+        if state.timer.is_null() {
+            if deadline.is_none() {
+                return Ok(());
+            }
+            // High-resolution if the system has such timers (Windows 10
+            // 1803): the others count in ticks of the system's clock.
+            for flags in [CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, 0] {
+                // SAFETY: an unnamed timer with default security.
+                state.timer =
+                    unsafe { CreateWaitableTimerExW(null(), null(), flags, TIMER_ALL_ACCESS) };
+                if !state.timer.is_null() {
+                    break;
+                }
+            }
+            if state.timer.is_null() {
+                return Err(last_error());
+            }
+        }
+        // The packet waits for what the timer was last armed for: it is
+        // taken back, out of the port if it is there. When the system is
+        // queuing it at this very moment it cannot be used again, and
+        // another is made; the packet that comes finds nothing due.
+        if !state.packet.is_null() && !cancel_packet(state.packet) {
+            // SAFETY: the packet is open and not used again.
+            unsafe { CloseHandle(state.packet) };
+            state.packet = null_mut();
+        }
+        let Some(deadline) = deadline else {
+            // SAFETY: the timer is open.
+            unsafe { CancelWaitableTimer(state.timer) };
+            return Ok(());
+        };
+        if state.packet.is_null() {
+            state.packet = create_packet()?;
+        }
+        // Relative to now (a negative due time), in units of 100 ns
+        // rounded up: an absolute one would be on the wall clock.
+        let units = deadline.saturating_sub(now).div_ceil(100);
+        let due = -(units.clamp(1, MAX_TIMER_UNITS) as i64);
+        // SAFETY: the timer is open; the function reads the due time. No
+        // period and no completion routine. Setting a timer makes it not
+        // signaled, whatever it was.
+        if unsafe { SetWaitableTimer(state.timer, &raw const due, 0, null(), null(), 0) } == 0 {
+            return Err(last_error());
+        }
+        associate(state.packet, self.port.0, state.timer, KEY_TIMER, 0)
+    }
+
+    pub(crate) fn timer(&self, token: usize, op: Op) -> Result<()> {
+        let mut state = self.timers.lock();
+        let now = now();
+        let mut timers = core::mem::replace(&mut state.timers, Timers::new());
+        let result = timers.apply(token, op, now, |deadline| {
+            self.arm(&mut state, deadline, now)
+        });
+        state.timers = timers;
+        result
+    }
+
+    /// Writes the events of the timers that are due at the start of
+    /// `events`, returns their count, and arms the waitable timer for what
+    /// comes next: its packet was collected, and comes once for each
+    /// arming. What is due and does not fit is the next deadline, which
+    /// has passed: the timer fires at once.
+    fn expire(&self, events: &mut [RawEvent]) -> Result<usize> {
+        let mut state = self.timers.lock();
+        let now = now();
+        let count = state
+            .timers
+            .expire(now, events.len(), |index, token, expirations| {
+                events[index] = RawEvent {
+                    token,
+                    expirations,
+                    ..RawEvent::EMPTY
+                };
+            });
+        let next = state.timers.next();
+        self.arm(&mut state, next, now).map(|()| count)
     }
 
     pub(crate) fn register(
@@ -979,8 +1448,25 @@ impl Poller {
                 removed = 0;
             }
             let mut count = 0;
+            let mut timer_fired = false;
+            // Each packet makes one event at most, but for the timer's,
+            // which makes none here and leaves room for one.
             for entry in &entries[..(removed as usize).min(BATCH)] {
-                if entry.overlapped.is_null() {
+                if entry.key == KEY_TIMER {
+                    timer_fired = true;
+                } else if entry.key == KEY_SOURCE {
+                    // A handle that is signaled, or a console control
+                    // event: the cookie is a number, and one that is no
+                    // longer known is of a registration that is gone.
+                    if let Some(&token) = state.sources.get(&(entry.overlapped as usize)) {
+                        events[count] = RawEvent {
+                            token,
+                            readiness: Readiness::READABLE,
+                            ..RawEvent::EMPTY
+                        };
+                        count += 1;
+                    }
+                } else if entry.overlapped.is_null() {
                     // The packet of `wake`, which may now post another.
                     self.woken.store(false, Ordering::Release);
                     events[count] = RawEvent {
@@ -988,10 +1474,10 @@ impl Poller {
                         ..RawEvent::EMPTY
                     };
                     count += 1;
-                } else {
-                    // SAFETY: the only other packets of the port are the
-                    // completions of the operations, whose context is their
-                    // registration.
+                } else if entry.key == KEY_SOCKET {
+                    // SAFETY: the only other packets with this key are the
+                    // completions of the operations on the helper handles,
+                    // whose context is their registration.
                     unsafe { state.complete(entry.overlapped.cast(), events, &mut count) };
                 }
             }
@@ -1002,6 +1488,14 @@ impl Poller {
                 let _ = state.flush();
             }
             drop(state);
+            if timer_fired {
+                match self.expire(&mut events[count..]) {
+                    Ok(expired) => count += expired,
+                    // What was collected is not lost to an error.
+                    Err(_) if count > 0 => {}
+                    Err(error) => return Err(error),
+                }
+            }
             if count > 0 {
                 return Ok(count);
             }
@@ -1035,7 +1529,31 @@ impl Poller {
 
 impl Drop for Poller {
     fn drop(&mut self) {
+        // No handler of console control events posts to the port from
+        // here on: it posts with this lock held.
+        let port = self.port.0 as usize;
+        HOOKS.lock().retain(|hook| hook.port != port);
+        {
+            let state = self.timers.lock();
+            // SAFETY: the handles are open, owned and not used again. A
+            // packet that is queued all the same is dropped with the port.
+            unsafe {
+                if !state.packet.is_null() {
+                    discard_packet(state.packet);
+                }
+                if !state.timer.is_null() {
+                    CloseHandle(state.timer);
+                }
+            }
+        }
         let mut state = self.state.lock();
+        for wait in core::mem::take(&mut state.waits).into_values() {
+            if !wait.packet.is_null() {
+                // SAFETY: the packet of a registration is open, and this
+                // one is out of the table.
+                unsafe { discard_packet(wait.packet) };
+            }
+        }
         // Every registration goes: at once if the system holds nothing of
         // it, when its cancelled operation comes back otherwise.
         let registrations = core::mem::take(&mut state.registrations);
@@ -1065,7 +1583,8 @@ impl Drop for Poller {
             }
             patience = DRAIN_PATIENCE;
             for entry in &entries[..(removed as usize).min(BATCH)] {
-                if !entry.overlapped.is_null() {
+                // The other packets carry numbers, not registrations.
+                if entry.key == KEY_SOCKET && !entry.overlapped.is_null() {
                     let ptr = entry.overlapped.cast::<Registration>();
                     state.in_flight -= 1;
                     // SAFETY: the completion of an operation, whose

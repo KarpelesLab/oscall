@@ -154,21 +154,23 @@ that run on every tested target.
 | `oscall::sync` | wait/wake on an address (futex, `os_sync_wait_on_address`, `WaitOnAddress`) |
 | `oscall::thread` | the current thread: id, yield, parallelism, name |
 | `oscall::net` | sockets (IPv4, IPv6, Unix-domain), addresses, options, vectored I/O, interfaces |
-| `oscall::event` | stateless `poll`, and a `Poller` (epoll, kqueue, I/O completion port with AFD) |
+| `oscall::event` | stateless `poll`, and a `Poller` (epoll, kqueue, I/O completion port with AFD) that waits for sockets, timers (one-shot and periodic), signals, child processes that exit, and wake-ups from other threads |
 | `oscall::process` | ids, exit, spawning children, wait, kill, resource usage, termination requests (signals, console events) |
 | `oscall::raw` | the escape hatch, per system: `raw::linux` (`syscall0`..`syscall6`, `syscall!`, `check`, the system call numbers `nr`, `errno`), `raw::apple` (`errno`, `last_error`, `cvt`), `raw::windows` (`last_error`, `cvt`, `nt_error`, `with_wide`, `wide_to_wtf8`, `dll!`), `raw::wasi` (`errno`, `cvt`), and `raw::with_cstr` |
 
 What only one family of systems has is in extension modules named after it:
 `mem::linux` (remap, huge pages), `fs::unix` (owners, FIFOs), `net::unix`
 (socket pairs, handle passing, peer credentials), `net::linux`,
-`net::windows`, `event::unix` (polling any handle), `thread::linux` and
+`net::windows`, `event::unix` (polling any handle), `event::windows` (waiting
+for any waitable handle), `thread::linux` and
 `thread::windows` (affinity), `process::unix` (signals, groups, limits),
 `process::windows`.
 
 ## Not there yet
 
-- **Timers and signals as `event` sources**, and completion-based I/O
-  (io_uring, overlapped I/O) as an interface of its own.
+- **Completion-based I/O** (io_uring, overlapped I/O) as an interface of its
+  own. `event` reports readiness; pipes are event sources where the system
+  has readiness for them, which Windows has not.
 - **Name resolution.** Not an operating system service on Linux; out of scope.
 - **`MAP_JIT` on macOS**, and flushing the instruction cache.
 - **Mapping over an arbitrary mapping** (`MAP_FIXED` proper) and **address

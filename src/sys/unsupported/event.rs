@@ -45,6 +45,7 @@ pub(crate) use poller::{Poller, RawEvent};
 mod poller {
     use core::time::Duration;
 
+    use crate::event::timers::Op;
     use crate::event::{Interest, ModeKind, Readiness};
     use crate::sys::RawHandle;
     use crate::{ErrorKind, Result};
@@ -62,6 +63,14 @@ mod poller {
 
         pub(crate) fn is_wake(&self) -> bool {
             false
+        }
+
+        pub(crate) fn is_timer(&self) -> bool {
+            false
+        }
+
+        pub(crate) fn expirations(&self) -> u64 {
+            0
         }
 
         pub(crate) fn readiness(&self) -> Readiness {
@@ -111,6 +120,38 @@ mod poller {
 
         pub(crate) fn wake(&self) -> Result<()> {
             unsupported()
+        }
+
+        pub(crate) fn timer(&self, _: usize, _: Op) -> Result<()> {
+            unsupported()
+        }
+
+        pub(crate) fn register_signals(
+            &self,
+            signals: &crate::sys::process::signal::Signals,
+            _: usize,
+        ) -> Result<()> {
+            match *signals {}
+        }
+
+        pub(crate) fn deregister_signals(
+            &self,
+            signals: &crate::sys::process::signal::Signals,
+        ) -> Result<()> {
+            match *signals {}
+        }
+
+        pub(crate) fn register_child(
+            &self,
+            child: &crate::sys::process::Child,
+            _: bool,
+            _: usize,
+        ) -> Result<()> {
+            match *child {}
+        }
+
+        pub(crate) fn deregister_child(&self, child: &crate::sys::process::Child) -> Result<()> {
+            match *child {}
         }
     }
 }

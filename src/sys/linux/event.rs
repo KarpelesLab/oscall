@@ -106,7 +106,7 @@ pub(crate) fn poll(fds: &mut [PollFd], timeout: Option<Duration>) -> Result<usiz
 }
 
 // ---------------------------------------------------------------------------
-// The poller: epoll, and an eventfd to wake it
+// The poller: epoll, an eventfd to wake it, a timerfd for its timers
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "alloc")]
@@ -114,12 +114,17 @@ pub(crate) use poller::{Poller, RawEvent};
 
 #[cfg(feature = "alloc")]
 mod poller {
+    use core::sync::atomic::{AtomicBool, Ordering};
     use core::time::Duration;
 
     use super::SIGSET_SIZE;
-    use crate::Result;
+    use crate::event::lock::Lock;
+    use crate::event::timers::{Op, Timers};
     use crate::event::{Interest, ModeKind, Readiness};
+    use crate::sys::time::Timespec;
     use crate::sys::{RawHandle, close, errno, syscall};
+    use crate::time::Clock;
+    use crate::{AsHandle, Result};
 
     // include/uapi/linux/eventpoll.h
     const EPOLL_CTL_ADD: u32 = 1;
@@ -132,13 +137,25 @@ mod poller {
     const EPOLLRDHUP: u32 = 0x2000;
     const EPOLLONESHOT: u32 = 1 << 30;
     const EPOLLET: u32 = 1 << 31;
-    /// `EPOLL_CLOEXEC` and `EFD_CLOEXEC` are `O_CLOEXEC`, `EFD_NONBLOCK` is
-    /// `O_NONBLOCK`: the same values on every supported architecture.
+    /// `EPOLL_CLOEXEC`, `EFD_CLOEXEC` and `TFD_CLOEXEC` are `O_CLOEXEC`,
+    /// `EFD_NONBLOCK` and `TFD_NONBLOCK` are `O_NONBLOCK`: the same values
+    /// on every supported architecture.
     const O_CLOEXEC: u32 = 0o2000000;
     const O_NONBLOCK: u32 = 0o4000;
 
-    /// The `data` of the eventfd's registration.
-    const WAKE: u64 = u64::MAX;
+    // include/uapi/linux/time.h, include/uapi/linux/timerfd.h
+    const CLOCK_MONOTONIC: u32 = 1;
+    const TFD_TIMER_ABSTIME: u32 = 1;
+
+    /// The `data` of the registrations of the poller's own descriptors,
+    /// the eventfd and the timerfd: no token is `usize::MAX`. Which of the
+    /// two an event is about does not matter: both are looked at.
+    const INTERNAL: u64 = u64::MAX;
+
+    /// In the `events` of an event made here, for a timer that expired:
+    /// the kernel never reports this bit (`EPOLLET`, which is only ever
+    /// given to it). The other bits are then the count of expirations.
+    const TIMER: u32 = 1 << 31;
 
     /// `struct epoll_event`, which is packed on x86_64 alone (so that the
     /// 32-bit and the 64-bit layouts are the same there).
@@ -164,17 +181,44 @@ mod poller {
     impl RawEvent {
         pub(crate) const EMPTY: Self = Self { events: 0, data: 0 };
 
+        /// The event of a wake-up.
+        const WAKE: Self = Self {
+            events: 0,
+            data: INTERNAL,
+        };
+
+        /// The event of a timer that expired `count` times.
+        fn timer(token: usize, count: u64) -> Self {
+            Self {
+                events: TIMER | count.min((TIMER - 1).into()) as u32,
+                data: token as u64,
+            }
+        }
+
         pub(crate) fn token(&self) -> usize {
             self.data as usize
         }
 
+        /// In what the kernel reports: an event of the poller's own
+        /// descriptors. In what a wait returns: a wake-up.
         pub(crate) fn is_wake(&self) -> bool {
-            self.data == WAKE
+            self.data == INTERNAL
+        }
+
+        pub(crate) fn is_timer(&self) -> bool {
+            self.events & TIMER != 0
+        }
+
+        pub(crate) fn expirations(&self) -> u64 {
+            (self.events & !TIMER).into()
         }
 
         pub(crate) fn readiness(&self) -> Readiness {
             let events = self.events;
             let mut readiness = Readiness::empty();
+            if events & TIMER != 0 {
+                return readiness;
+            }
             for (bit, flag) in [
                 (EPOLLIN, Readiness::READABLE),
                 (EPOLLOUT, Readiness::WRITABLE),
@@ -190,11 +234,37 @@ mod poller {
         }
     }
 
+    /// `struct __kernel_itimerspec`.
+    #[repr(C)]
+    struct ITimerSpec {
+        interval: Timespec,
+        value: Timespec,
+    }
+
+    /// The timers, and the descriptor that fires for the earliest of them.
+    struct TimerState {
+        timers: Timers,
+        /// A `timerfd`, created for the first timer and registered
+        /// edge-triggered. It is never read: arming it again is what makes
+        /// it unreadable, and each expiry of what it was last armed for is
+        /// an edge, which one wait collects.
+        fd: Option<RawHandle>,
+    }
+
     pub(crate) struct Poller {
         epoll: RawHandle,
         /// Registered edge-triggered and never read: each write is an edge,
-        /// which one wait reports.
+        /// which one wait collects.
         wake: RawHandle,
+        /// A wake-up was asked for and no wait has reported it yet.
+        woken: AtomicBool,
+        timers: Lock<TimerState>,
+    }
+
+    /// The monotonic clock, in nanoseconds.
+    fn now() -> Result<u64> {
+        let now = crate::sys::time::clock(Clock::Monotonic)?;
+        Ok(u64::try_from(now.as_nanos()).unwrap_or(u64::MAX))
     }
 
     impl Poller {
@@ -211,8 +281,16 @@ mod poller {
                 }
             };
             // From here the descriptors are closed by `drop`.
-            let poller = Self { epoll, wake };
-            poller.ctl(EPOLL_CTL_ADD, wake, EPOLLIN | EPOLLET, WAKE)?;
+            let poller = Self {
+                epoll,
+                wake,
+                woken: AtomicBool::new(false),
+                timers: Lock::new(TimerState {
+                    timers: Timers::new(),
+                    fd: None,
+                }),
+            };
+            poller.ctl(EPOLL_CTL_ADD, wake, EPOLLIN | EPOLLET, INTERNAL)?;
             Ok(poller)
         }
 
@@ -248,51 +326,220 @@ mod poller {
             self.ctl(EPOLL_CTL_DEL, fd, 0, 0)
         }
 
+        /// The eventfd of the subscription, edge-triggered: an event for
+        /// each signal that arrives, since each is a write.
+        pub(crate) fn register_signals(
+            &self,
+            signals: &crate::sys::process::signal::Signals,
+            token: usize,
+        ) -> Result<()> {
+            let fd = signals.handle().as_raw();
+            self.ctl(EPOLL_CTL_ADD, fd, EPOLLIN | EPOLLET, token as u64)
+        }
+
+        pub(crate) fn deregister_signals(
+            &self,
+            signals: &crate::sys::process::signal::Signals,
+        ) -> Result<()> {
+            self.deregister(signals.handle().as_raw())
+        }
+
+        /// The pidfd of the child, which is readable once the child has
+        /// exited, and stays so when it has been waited for: one-shot.
+        pub(crate) fn register_child(
+            &self,
+            child: &crate::sys::process::Child,
+            _collected: bool,
+            token: usize,
+        ) -> Result<()> {
+            let fd = child.handle().as_handle().as_raw();
+            self.ctl(EPOLL_CTL_ADD, fd, EPOLLIN | EPOLLONESHOT, token as u64)
+        }
+
+        pub(crate) fn deregister_child(&self, child: &crate::sys::process::Child) -> Result<()> {
+            self.deregister(child.handle().as_handle().as_raw())
+        }
+
+        /// Arms the timerfd for `deadline`, on the monotonic clock, or
+        /// disarms it. A deadline that has passed fires it at once.
+        fn arm(&self, timer: &mut Option<RawHandle>, deadline: Option<u64>) -> Result<()> {
+            let fd = match (*timer, deadline) {
+                (Some(fd), _) => fd,
+                (None, None) => return Ok(()),
+                (None, Some(_)) => {
+                    // SAFETY: creates a descriptor.
+                    let fd = unsafe {
+                        syscall!(TIMERFD_CREATE, CLOCK_MONOTONIC, O_CLOEXEC | O_NONBLOCK)
+                    }? as RawHandle;
+                    if let Err(error) = self.ctl(EPOLL_CTL_ADD, fd, EPOLLIN | EPOLLET, INTERNAL) {
+                        // SAFETY: `fd` was just opened and is not used
+                        // again.
+                        unsafe { close(fd) };
+                        return Err(error);
+                    }
+                    *timer = Some(fd);
+                    fd
+                }
+            };
+            // A value of zero disarms: the origin of the clock is a deadline
+            // like another, one nanosecond late.
+            let value = deadline.map_or(Duration::ZERO, |deadline| {
+                Duration::from_nanos(deadline.max(1))
+            });
+            let spec = ITimerSpec {
+                interval: Timespec::from_duration(Duration::ZERO),
+                value: Timespec::from_duration(value),
+            };
+            // SAFETY: the kernel reads one `__kernel_itimerspec`, and writes
+            // nothing: there is no old value to return.
+            #[cfg(target_pointer_width = "32")]
+            unsafe { syscall!(TIMERFD_SETTIME64, fd, TFD_TIMER_ABSTIME, &raw const spec, 0) }?;
+            // SAFETY: as above; `itimerspec` has that layout on 64-bit
+            // architectures.
+            #[cfg(target_pointer_width = "64")]
+            unsafe { syscall!(TIMERFD_SETTIME, fd, TFD_TIMER_ABSTIME, &raw const spec, 0) }?;
+            Ok(())
+        }
+
+        pub(crate) fn timer(&self, token: usize, op: Op) -> Result<()> {
+            let mut state = self.timers.lock();
+            let now = now()?;
+            let state = &mut *state;
+            let (timers, fd) = (&mut state.timers, &mut state.fd);
+            timers.apply(token, op, now, |deadline| self.arm(fd, deadline))
+        }
+
+        /// Writes the events of the timers that are due at the start of
+        /// `events`, returns their count, and arms the timerfd for what
+        /// comes next: always, since the edge that brought the caller here
+        /// is spent, and the next one is the next expiry of the timerfd.
+        /// What is due and does not fit is the next deadline, which has
+        /// passed: the timerfd fires at once.
+        fn expire(&self, events: &mut [RawEvent]) -> Result<usize> {
+            let mut state = self.timers.lock();
+            if state.fd.is_none() {
+                return Ok(0);
+            }
+            let now = now()?;
+            let count = state
+                .timers
+                .expire(now, events.len(), |index, token, count| {
+                    events[index] = RawEvent::timer(token, count);
+                });
+            let next = state.timers.next();
+            self.arm(&mut state.fd, next).map(|()| count)
+        }
+
         pub(crate) fn wait(
             &self,
             events: &mut [RawEvent],
             timeout: Option<Duration>,
         ) -> Result<usize> {
-            // Milliseconds, rounded up so that the wait never ends early; -1
-            // for no timeout, which is also what a timeout beyond what an
-            // `int` counts (24 days) becomes: shortened, it would be
-            // reported as passed when it has not. (`epoll_pwait2` counts
-            // in nanoseconds, but needs Linux 5.11.)
-            let timeout = timeout.map_or(-1, |timeout| {
-                i32::try_from(timeout.as_nanos().div_ceil(1_000_000)).unwrap_or(-1)
-            });
+            // On the monotonic clock, for when the wait has to be made
+            // again: one that only looks, or has no end, needs none.
+            let deadline = match timeout {
+                Some(timeout) if !timeout.is_zero() => {
+                    Some(crate::sys::time::clock(Clock::Monotonic)?.saturating_add(timeout))
+                }
+                _ => None,
+            };
+            let mut left = timeout;
             let max = i32::try_from(events.len()).unwrap_or(i32::MAX);
-            // SAFETY: the kernel writes at most `max` events to the slice;
-            // there is no signal mask.
-            unsafe {
-                syscall!(
-                    EPOLL_PWAIT,
-                    self.epoll,
-                    events.as_mut_ptr(),
-                    max,
-                    timeout,
-                    0,
-                    SIGSET_SIZE
-                )
+            loop {
+                // Milliseconds, rounded up so that the wait never ends
+                // early; -1 for no timeout, which is also what a timeout
+                // beyond what an `int` counts (24 days) becomes: shortened,
+                // it would be reported as passed when it has not.
+                // (`epoll_pwait2` counts in nanoseconds, but needs Linux
+                // 5.11.)
+                let milliseconds = left.map_or(-1, |left| {
+                    i32::try_from(left.as_nanos().div_ceil(1_000_000)).unwrap_or(-1)
+                });
+                // SAFETY: the kernel writes at most `max` events to the
+                // slice; there is no signal mask.
+                let count = unsafe {
+                    syscall!(
+                        EPOLL_PWAIT,
+                        self.epoll,
+                        events.as_mut_ptr(),
+                        max,
+                        milliseconds,
+                        0,
+                        SIGSET_SIZE
+                    )
+                }?;
+                if !events[..count].iter().any(RawEvent::is_wake) {
+                    // Nothing but what the kernel reports as it is.
+                    return Ok(count);
+                }
+                // The poller's own descriptors spoke: their events go, and
+                // what they announce takes their place. There is room for
+                // one event at least.
+                let mut kept = 0;
+                for index in 0..count {
+                    let event = events[index];
+                    if !event.is_wake() {
+                        events[kept] = event;
+                        kept += 1;
+                    }
+                }
+                if self.woken.swap(false, Ordering::AcqRel) {
+                    events[kept] = RawEvent::WAKE;
+                    kept += 1;
+                }
+                match self.expire(&mut events[kept..]) {
+                    Ok(expired) => kept += expired,
+                    // What was collected is not lost to an error.
+                    Err(_) if kept > 0 => {}
+                    Err(error) => return Err(error),
+                }
+                if kept > 0 {
+                    return Ok(kept);
+                }
+                // Nothing to report after all: a wake-up another wait has
+                // reported, a timer that was removed or moved. Wait for
+                // what is left.
+                match (timeout, deadline) {
+                    (None, _) => {}
+                    (Some(_), Some(deadline)) => {
+                        let now = crate::sys::time::clock(Clock::Monotonic)?;
+                        if now >= deadline {
+                            return Ok(0);
+                        }
+                        left = Some(deadline - now);
+                    }
+                    (Some(_), None) => return Ok(0),
+                }
             }
         }
 
         pub(crate) fn wake(&self) -> Result<()> {
+            if self.woken.swap(true, Ordering::AcqRel) {
+                // A wake-up is on its way to a wait already.
+                return Ok(());
+            }
             let one = 1u64;
             // SAFETY: the kernel reads the eight bytes of `one`.
             match unsafe { syscall!(WRITE, self.wake, &raw const one, 8) } {
                 Ok(_) => Ok(()),
-                // The counter is full: 2^64 wake-ups are pending already.
+                // The counter is full, and the descriptor readable.
                 Err(err) if err.raw_os_error() == errno::EAGAIN => Ok(()),
-                Err(err) => Err(err),
+                Err(err) => {
+                    self.woken.store(false, Ordering::Release);
+                    Err(err)
+                }
             }
         }
     }
 
     impl Drop for Poller {
         fn drop(&mut self) {
+            let timer = self.timers.lock().fd;
             // SAFETY: the descriptors are open, owned and not used again.
             unsafe {
+                if let Some(timer) = timer {
+                    close(timer);
+                }
                 close(self.wake);
                 close(self.epoll);
             }

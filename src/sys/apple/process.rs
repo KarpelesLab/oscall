@@ -454,6 +454,12 @@ mod spawn {
             self.pid as u32
         }
 
+        /// Whether the child was found to have been collected by other
+        /// code: its identifier is no longer its own.
+        pub(crate) fn is_gone(&self) -> bool {
+            self.gone.load(Ordering::Acquire)
+        }
+
         pub(crate) fn wait(
             &self,
             block: bool,

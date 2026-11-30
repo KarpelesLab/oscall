@@ -112,6 +112,7 @@ mod poller {
     use core::time::Duration;
 
     use crate::event::lock::Lock;
+    use crate::event::timers::{Op, Timers};
     use crate::event::{Interest, ModeKind, Readiness};
     use crate::sys::{RawHandle, close, cvt, errno};
     use crate::time::Clock;
@@ -119,10 +120,13 @@ mod poller {
 
     const EVFILT_READ: i16 = -1;
     const EVFILT_WRITE: i16 = -2;
+    const EVFILT_PROC: i16 = -5;
+    const EVFILT_TIMER: i16 = -7;
     const EVFILT_USER: i16 = -10;
 
     const EV_ADD: u16 = 0x0001;
     const EV_DELETE: u16 = 0x0002;
+    const EV_ONESHOT: u16 = 0x0010;
     const EV_CLEAR: u16 = 0x0020;
     const EV_RECEIPT: u16 = 0x0040;
     const EV_DISPATCH: u16 = 0x0080;
@@ -130,6 +134,20 @@ mod poller {
     const EV_EOF: u16 = 0x8000;
 
     const NOTE_TRIGGER: u32 = 0x0100_0000;
+    /// For `EVFILT_PROC`: the process exits.
+    const NOTE_EXIT: u32 = 0x8000_0000;
+    /// For `EVFILT_TIMER`: `data` is in nanoseconds; and the timer is not
+    /// to be delayed to save power, beyond what the system does to all.
+    const NOTE_NSECONDS: u32 = 0x0000_0004;
+    const NOTE_CRITICAL: u32 = 0x0000_0020;
+
+    /// The identifier of the poller's two own filters: the user event of
+    /// `wake` (no process is 0, and the user events made for children have
+    /// their process identifier) and the timer.
+    const OWN: usize = 0;
+    /// The longest the timer is armed for at once, in nanoseconds: a day.
+    /// It is armed again when it fires with nothing due.
+    const MAX_TIMER: u64 = 86_400 * 1_000_000_000;
 
     const F_SETFD: c_int = 2;
     const FD_CLOEXEC: c_int = 1;
@@ -204,12 +222,37 @@ mod poller {
         }
 
         pub(crate) fn is_wake(&self) -> bool {
-            self.filter == EVFILT_USER
+            self.filter == EVFILT_USER && self.ident == OWN
+        }
+
+        /// The event of a timer that expired `count` times, in the shape of
+        /// the system's own for a timer. (Those are never returned: the one
+        /// timer the system has for the poller is the poller's own.)
+        fn timer(token: usize, count: u64) -> Self {
+            Self {
+                ident: token,
+                filter: EVFILT_TIMER,
+                data: isize::try_from(count).unwrap_or(isize::MAX),
+                udata: token,
+                ..Self::EMPTY
+            }
+        }
+
+        pub(crate) fn is_timer(&self) -> bool {
+            self.filter == EVFILT_TIMER
+        }
+
+        pub(crate) fn expirations(&self) -> u64 {
+            self.data as u64
         }
 
         pub(crate) fn readiness(&self) -> Readiness {
             let eof = self.flags & EV_EOF != 0;
             let mut readiness = match self.filter {
+                // A child that exited: `fflags` has `NOTE_EXIT`, which is
+                // not a socket's error. Or (a user event) one that had
+                // exited before it was registered.
+                EVFILT_PROC | EVFILT_USER => return Readiness::READABLE,
                 // The end of the stream is something to read.
                 EVFILT_READ if eof => Readiness::READABLE | Readiness::READ_CLOSED,
                 EVFILT_READ => Readiness::READABLE,
@@ -243,6 +286,13 @@ mod poller {
         /// How many one-shot registrations of both directions there are,
         /// to leave the lock alone in `wait` when there is none.
         tracked: AtomicUsize,
+        /// The process identifiers of the children that are registered.
+        /// The filter of a child is deleted by the system when it has
+        /// fired, and the child is registered still.
+        children: Lock<BTreeMap<c_int, ()>>,
+        /// The timers. The lock is held while the system's timer is armed
+        /// for the earliest of them.
+        timers: Lock<Timers>,
     }
 
     /// The flags of a filter for `mode`.
@@ -269,13 +319,15 @@ mod poller {
                 kq,
                 registered: Lock::new(BTreeMap::new()),
                 tracked: AtomicUsize::new(0),
+                children: Lock::new(BTreeMap::new()),
+                timers: Lock::new(Timers::new()),
             };
             // SAFETY: `kq` is open; the third argument is the `int` the
             // command takes.
             cvt(unsafe { fcntl(kq, F_SETFD, FD_CLOEXEC) })?;
             // The event `wake` triggers, which clears itself when reported.
             let user = RawEvent {
-                ident: 0,
+                ident: OWN,
                 filter: EVFILT_USER,
                 flags: EV_ADD | EV_CLEAR | EV_RECEIPT,
                 udata: WAKE,
@@ -441,6 +493,138 @@ mod poller {
             Ok(())
         }
 
+        /// The handle of the subscription, edge-triggered: an event each
+        /// time its handler writes to the pipe.
+        pub(crate) fn register_signals(
+            &self,
+            signals: &crate::sys::process::signal::Signals,
+            token: usize,
+        ) -> Result<()> {
+            let fd = signals.handle().as_raw();
+            self.register(fd, token, Interest::READABLE, ModeKind::Edge)
+        }
+
+        pub(crate) fn deregister_signals(
+            &self,
+            signals: &crate::sys::process::signal::Signals,
+        ) -> Result<()> {
+            self.deregister(signals.handle().as_raw())
+        }
+
+        /// Deletes the filters a child may have, whether or not they are
+        /// there.
+        fn delete_child(&self, pid: c_int) {
+            let _ = self.apply(&[
+                RawEvent::change(pid, EVFILT_PROC, EV_DELETE, 0),
+                RawEvent::change(pid, EVFILT_USER, EV_DELETE, 0),
+            ]);
+        }
+
+        pub(crate) fn register_child(
+            &self,
+            child: &crate::sys::process::Child,
+            collected: bool,
+            token: usize,
+        ) -> Result<()> {
+            let pid = child.id() as c_int;
+            let mut children = self.children.lock();
+            if children.contains_key(&pid) {
+                return Err(ErrorKind::AlreadyExists.into());
+            }
+            children.insert(pid, ());
+            let result = self.watch_child(pid, collected || child.is_gone(), token);
+            if result.is_err() {
+                self.delete_child(pid);
+                children.remove(&pid);
+            }
+            result
+        }
+
+        /// Adds the filter that fires when process `pid` exits, or, if it
+        /// has `exited` already, the event that says so.
+        fn watch_child(&self, pid: c_int, exited: bool, token: usize) -> Result<()> {
+            if !exited {
+                let mut exit = RawEvent::change(pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, token);
+                exit.fflags = NOTE_EXIT;
+                match self.apply(&[exit])?[0] {
+                    0 => return Ok(()),
+                    // The system only watches a process that runs: this
+                    // one, which is a child that was not waited for, has
+                    // exited.
+                    errno::ESRCH => {}
+                    code => return Err(Error::from_raw_os_error(code)),
+                }
+            }
+            // A user event of its own, triggered at once and deleted when
+            // it is reported: no process is 0, the event of `wake`.
+            let add = RawEvent::change(pid, EVFILT_USER, EV_ADD | EV_ONESHOT, token);
+            let mut trigger = RawEvent::change(pid, EVFILT_USER, 0, token);
+            trigger.fflags = NOTE_TRIGGER;
+            match self
+                .apply(&[add, trigger])?
+                .into_iter()
+                .find(|&code| code != 0)
+            {
+                None => Ok(()),
+                Some(code) => Err(Error::from_raw_os_error(code)),
+            }
+        }
+
+        pub(crate) fn deregister_child(&self, child: &crate::sys::process::Child) -> Result<()> {
+            let pid = child.id() as c_int;
+            let mut children = self.children.lock();
+            if children.remove(&pid).is_none() {
+                return Err(ErrorKind::NotFound.into());
+            }
+            self.delete_child(pid);
+            Ok(())
+        }
+
+        /// Arms the system's timer for `deadline`, on the monotonic clock
+        /// which reads `now`, or deletes it. It fires once; a deadline that
+        /// has passed fires it at once.
+        fn arm(&self, deadline: Option<u64>, now: u64) -> Result<()> {
+            let Some(deadline) = deadline else {
+                // Not there if it has fired, or never was armed.
+                let _ = self.apply(&[RawEvent::change(0, EVFILT_TIMER, EV_DELETE, 0)]);
+                return Ok(());
+            };
+            // Relative to now, on the clock the queue is kept on
+            // (`mach_absolute_time`): adding to a timer that exists arms it
+            // anew.
+            let mut timer = RawEvent::change(0, EVFILT_TIMER, EV_ADD | EV_ONESHOT, WAKE);
+            timer.fflags = NOTE_NSECONDS | NOTE_CRITICAL;
+            timer.data = deadline.saturating_sub(now).clamp(1, MAX_TIMER) as isize;
+            match self.apply(&[timer])?[0] {
+                0 => Ok(()),
+                code => Err(Error::from_raw_os_error(code)),
+            }
+        }
+
+        fn now() -> Result<u64> {
+            Ok(u64::try_from(monotonic()?.as_nanos()).unwrap_or(u64::MAX))
+        }
+
+        pub(crate) fn timer(&self, token: usize, op: Op) -> Result<()> {
+            let mut timers = self.timers.lock();
+            let now = Self::now()?;
+            timers.apply(token, op, now, |deadline| self.arm(deadline, now))
+        }
+
+        /// Writes the events of the timers that are due at the start of
+        /// `events`, returns their count, and arms the system's timer for
+        /// what comes next: it has fired, and is no more. What is due and
+        /// does not fit is the next deadline, which has passed: the timer
+        /// fires at once.
+        fn expire(&self, events: &mut [RawEvent]) -> Result<usize> {
+            let mut timers = self.timers.lock();
+            let now = Self::now()?;
+            let count = timers.expire(now, events.len(), |index, token, count| {
+                events[index] = RawEvent::timer(token, count);
+            });
+            self.arm(timers.next(), now).map(|()| count)
+        }
+
         pub(crate) fn wait(
             &self,
             events: &mut [RawEvent],
@@ -480,7 +664,10 @@ mod poller {
                         timespec,
                     )
                 })? as usize;
-                if count == 0 || self.tracked.load(Ordering::Acquire) == 0 {
+                // The system's timer is the poller's own: its event goes,
+                // and those of the timers that are due take its place.
+                let fired = events[..count].iter().any(RawEvent::is_timer);
+                if count == 0 || (!fired && self.tracked.load(Ordering::Acquire) == 0) {
                     return Ok(count);
                 }
                 // A one-shot registration of both directions reports once:
@@ -488,10 +675,15 @@ mod poller {
                 // registration is armed again, is not one.
                 let mut kept = 0;
                 {
-                    let mut table = self.registered.lock();
+                    let mut table =
+                        (self.tracked.load(Ordering::Acquire) != 0).then(|| self.registered.lock());
                     for index in 0..count {
                         let event = events[index];
+                        if event.is_timer() {
+                            continue;
+                        }
                         if matches!(event.filter, EVFILT_READ | EVFILT_WRITE)
+                            && let Some(table) = table.as_mut()
                             && let Some(Some(armed)) = table.get_mut(&(event.ident as RawHandle))
                         {
                             if !*armed {
@@ -501,6 +693,14 @@ mod poller {
                         }
                         events[kept] = event;
                         kept += 1;
+                    }
+                }
+                if fired {
+                    match self.expire(&mut events[kept..]) {
+                        Ok(expired) => kept += expired,
+                        // What was collected is not lost to an error.
+                        Err(_) if kept > 0 => {}
+                        Err(error) => return Err(error),
                     }
                 }
                 if kept > 0 {
@@ -519,7 +719,7 @@ mod poller {
 
         pub(crate) fn wake(&self) -> Result<()> {
             let trigger = RawEvent {
-                ident: 0,
+                ident: OWN,
                 filter: EVFILT_USER,
                 fflags: NOTE_TRIGGER,
                 udata: WAKE,

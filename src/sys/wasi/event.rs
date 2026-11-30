@@ -279,6 +279,7 @@ mod poller {
 
     use super::PollFd;
     use crate::event::lock::Lock;
+    use crate::event::timers::{Op, Timers};
     use crate::event::{Interest, ModeKind, Readiness};
     use crate::sys::RawHandle;
     use crate::{ErrorKind, Result};
@@ -289,6 +290,8 @@ mod poller {
         token: usize,
         readiness: Readiness,
         wake: bool,
+        /// For a timer, how many times it expired; 0 for another event.
+        expirations: u64,
     }
 
     impl RawEvent {
@@ -296,7 +299,16 @@ mod poller {
             token: 0,
             readiness: Readiness::empty(),
             wake: false,
+            expirations: 0,
         };
+
+        pub(crate) fn is_timer(&self) -> bool {
+            self.expirations != 0
+        }
+
+        pub(crate) fn expirations(&self) -> u64 {
+            self.expirations
+        }
 
         pub(crate) fn token(&self) -> usize {
             self.token
@@ -324,6 +336,9 @@ mod poller {
         registrations: Vec<Registration>,
         /// A wake-up to report.
         woken: bool,
+        /// The timers: no timer of the system is behind them, the wait
+        /// lasts no longer than the earliest of them.
+        timers: Timers,
         /// Where the last wait stopped reporting: the next one starts
         /// there, so that a small buffer does not starve the last
         /// registrations.
@@ -337,6 +352,7 @@ mod poller {
             Ok(Self(Lock::new(State {
                 registrations: Vec::new(),
                 woken: false,
+                timers: Timers::new(),
                 next: 0,
             })))
         }
@@ -394,6 +410,41 @@ mod poller {
             Ok(())
         }
 
+        pub(crate) fn register_signals(
+            &self,
+            signals: &crate::sys::process::signal::Signals,
+            _token: usize,
+        ) -> Result<()> {
+            match *signals {}
+        }
+
+        pub(crate) fn deregister_signals(
+            &self,
+            signals: &crate::sys::process::signal::Signals,
+        ) -> Result<()> {
+            match *signals {}
+        }
+
+        pub(crate) fn register_child(
+            &self,
+            child: &crate::sys::process::Child,
+            _collected: bool,
+            _token: usize,
+        ) -> Result<()> {
+            match *child {}
+        }
+
+        pub(crate) fn deregister_child(&self, child: &crate::sys::process::Child) -> Result<()> {
+            match *child {}
+        }
+
+        pub(crate) fn timer(&self, token: usize, op: Op) -> Result<()> {
+            let mut state = self.0.lock();
+            let now = super::monotonic()?;
+            // Nothing to arm: the next wait looks at the queue.
+            state.timers.apply(token, op, now, |_| Ok(()))
+        }
+
         pub(crate) fn wait(
             &self,
             events: &mut [RawEvent],
@@ -401,6 +452,35 @@ mod poller {
         ) -> Result<usize> {
             // There is one thread: nobody waits for the lock meanwhile.
             let mut state = self.0.lock();
+            let deadline = match timeout {
+                Some(timeout) => {
+                    let nanos = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
+                    Some(super::monotonic()?.saturating_add(nanos))
+                }
+                None => None,
+            };
+            loop {
+                let count = self.wait_once(&mut state, events, deadline)?;
+                if count > 0 {
+                    return Ok(count);
+                }
+                // Nothing: the time is up, or the host ended the wait
+                // before a timer was due.
+                if let Some(deadline) = deadline
+                    && super::monotonic()? >= deadline
+                {
+                    return Ok(0);
+                }
+            }
+        }
+
+        /// One `poll_oneoff`, until `deadline` or the earliest timer.
+        fn wait_once(
+            &self,
+            state: &mut State,
+            events: &mut [RawEvent],
+            deadline: Option<u64>,
+        ) -> Result<usize> {
             let mut count = 0;
             if state.woken {
                 state.woken = false;
@@ -424,11 +504,21 @@ mod poller {
                     PollFd::new(registration.fd, registration.interest)
                 })
                 .collect();
+            // Until the deadline or the earliest timer, whichever is first.
+            let until = match (deadline, state.timers.next()) {
+                (Some(deadline), Some(timer)) => Some(deadline.min(timer)),
+                (deadline, timer) => deadline.or(timer),
+            };
             let timeout = if count > 0 {
                 // Only collect what is ready besides the wake-up.
                 Some(Duration::ZERO)
             } else {
-                timeout
+                match until {
+                    Some(until) => Some(Duration::from_nanos(
+                        until.saturating_sub(super::monotonic()?),
+                    )),
+                    None => None,
+                }
             };
             if fds.is_empty() && timeout.is_none() {
                 // Nothing can happen, and nobody can wake.
@@ -463,11 +553,32 @@ mod poller {
                     token: registration.token,
                     readiness,
                     wake: false,
+                    expirations: 0,
                 };
                 count += 1;
                 if registration.oneshot {
                     registration.armed = false;
                 }
+            }
+            // The timers that are due, in what room is left: the others
+            // are still due at the next wait.
+            if state.timers.next().is_some() && count < events.len() {
+                let now = match super::monotonic() {
+                    Ok(now) => now,
+                    // What was collected is not lost to an error.
+                    Err(_) if count > 0 => return Ok(count),
+                    Err(err) => return Err(err),
+                };
+                let room = &mut events[count..];
+                count += state
+                    .timers
+                    .expire(now, room.len(), |index, token, expirations| {
+                        room[index] = RawEvent {
+                            token,
+                            expirations,
+                            ..RawEvent::EMPTY
+                        };
+                    });
             }
             Ok(count)
         }

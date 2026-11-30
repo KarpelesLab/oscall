@@ -146,4 +146,4 @@ pub(crate) fn poll(fds: &mut [PollFd], timeout: Option<Duration>) -> Result<usiz
 #[cfg(feature = "alloc")]
 mod poller;
 #[cfg(feature = "alloc")]
-pub(crate) use poller::{Poller, RawEvent};
+pub(crate) use poller::{Poller, RawEvent, signal_delivered, signals_dropped};

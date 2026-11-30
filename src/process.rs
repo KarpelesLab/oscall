@@ -781,6 +781,21 @@ impl Child {
         }
         self.inner.kill()
     }
+
+    /// The system's side of the child, for the
+    /// [`Poller`](crate::event::Poller) that registers it.
+    #[inline]
+    pub(crate) fn sys(&self) -> &sys::process::Child {
+        &self.inner
+    }
+
+    /// Whether the status of the child has been collected: the system has
+    /// then forgotten the process, and its identifier names nothing, or
+    /// another process.
+    #[inline]
+    pub(crate) fn collected(&self) -> bool {
+        self.status.is_some()
+    }
 }
 
 /// On Linux and Windows, the handle that tracks the child: a pidfd, a
