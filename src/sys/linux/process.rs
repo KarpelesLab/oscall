@@ -4,19 +4,18 @@
 //! architectures supported (`include/uapi/asm-generic/signal.h`,
 //! `siginfo.h`); what differs is said where it matters.
 
-use crate::sys::syscall;
+use crate::path::with_cstr;
+use crate::sys::{errno, syscall};
+use crate::{Error, Result};
 
 const SIGABRT: usize = 6;
-#[cfg(feature = "alloc")]
 const SIGKILL: usize = 9;
-#[cfg(feature = "alloc")]
 pub(crate) const SIGUSR1: i32 = 10;
-#[cfg(feature = "alloc")]
 pub(crate) const SIGUSR2: i32 = 12;
-#[cfg(feature = "alloc")]
 pub(crate) const SIGCONT: i32 = 18;
-#[cfg(feature = "alloc")]
 pub(crate) const SIGSTOP: i32 = 19;
+
+const AT_FDCWD: i32 = -100;
 
 const SIG_UNBLOCK: usize = 1;
 #[cfg(feature = "alloc")]
@@ -73,6 +72,85 @@ pub(crate) fn abort() -> ! {
     exit(127)
 }
 
+pub(crate) const HAS_PROCESSES: bool = true;
+/// What separates the directories of a search path.
+pub(crate) const SEARCH_SEPARATOR: u8 = b':';
+/// What goes between a directory and a name.
+pub(crate) const DIR_SEPARATOR: &[u8] = b"/";
+/// What a program's name ends with when it has no extension.
+pub(crate) const PROGRAM_SUFFIX: &[u8] = b"";
+
+/// An entry of a search path, as the directory it names.
+pub(crate) fn search_dir(entry: &[u8]) -> &[u8] {
+    entry
+}
+
+/// Whether `name` is a name to search for, and not a path.
+pub(crate) fn is_bare_name(name: &[u8]) -> bool {
+    !name.contains(&b'/')
+}
+
+/// Whether `path` is a regular file the caller may execute.
+pub(crate) fn is_program(path: &[u8]) -> bool {
+    const X_OK: usize = 1;
+    const AT_EACCESS: usize = 0x200;
+
+    if !crate::sys::fs::metadata(path, true).is_ok_and(|metadata| metadata.is_file()) {
+        return false;
+    }
+    with_cstr(path, |path| {
+        // SAFETY: `path` is a NUL-terminated string.
+        let result = unsafe { syscall!(FACCESSAT2, AT_FDCWD, path.as_ptr(), X_OK, AT_EACCESS) };
+        match result {
+            // An emulator older than the call (Linux 5.8): the same check
+            // with the real identity, which is nearly always the same.
+            Err(error) if error.raw_os_error() == errno::ENOSYS => {
+                // SAFETY: as above.
+                unsafe { syscall!(FACCESSAT, AT_FDCWD, path.as_ptr(), X_OK) }
+            }
+            result => result,
+        }
+    })
+    .is_ok()
+}
+
+/// `kill`: `pid` may be negative, for a process group.
+pub(crate) fn send_signal(pid: i32, signal: i32) -> Result<()> {
+    // SAFETY: no memory is involved.
+    unsafe { syscall!(KILL, pid, signal) }.map(drop)
+}
+
+pub(crate) fn exists(pid: u32) -> Result<bool> {
+    match send_signal(pid as i32, 0) {
+        Ok(()) => Ok(true),
+        Err(error) => exists_from(error),
+    }
+}
+
+/// What a failure to send signal 0 says.
+fn exists_from(error: Error) -> Result<bool> {
+    match error.raw_os_error() {
+        errno::ESRCH => Ok(false),
+        // It is there, and someone else's.
+        errno::EPERM => Ok(true),
+        _ => Err(error),
+    }
+}
+
+pub(crate) fn kill(pid: u32) -> Result<()> {
+    send_signal(pid as i32, SIGKILL as i32)
+}
+
+pub(crate) fn process_group(pid: u32) -> Result<u32> {
+    // SAFETY: no memory is involved.
+    unsafe { syscall!(GETPGID, pid) }.map(|pgid| pgid as u32)
+}
+
+pub(crate) fn session(pid: u32) -> Result<u32> {
+    // SAFETY: no memory is involved.
+    unsafe { syscall!(GETSID, pid) }.map(|sid| sid as u32)
+}
+
 #[cfg(feature = "alloc")]
 pub(crate) use spawn::{Child, spawn};
 
@@ -80,14 +158,13 @@ pub(crate) use spawn::{Child, spawn};
 mod spawn {
     use core::ffi::{c_char, c_void};
 
-    use super::{DefaultAction, SIG_SETMASK, SIGKILL, SIGSET_SIZE, SIGSTOP};
+    use super::{AT_FDCWD, DefaultAction, SIG_SETMASK, SIGKILL, SIGSET_SIZE, SIGSTOP};
     use crate::mem::Protection;
     use crate::process::{CStrings, Command, ExitStatus, Stdio};
     use crate::sys::io::fcntl;
     use crate::sys::{check, errno, mem, nr, syscall};
     use crate::{AsHandle, BorrowedHandle, Error, ErrorKind, OwnedHandle, Result};
 
-    const AT_FDCWD: i32 = -100;
     #[cfg(not(feature = "std"))]
     const O_RDONLY: usize = 0;
     const O_RDWR: usize = 2;
@@ -133,6 +210,10 @@ mod spawn {
         /// The write end of a close-on-exec pipe, 3 or more: the child
         /// writes the error number there if it cannot run the program.
         error: i32,
+        /// Whether to start a session.
+        session: bool,
+        /// The process group to join, 0 for a new one, -1 for the parent's.
+        group: i32,
     }
 
     /// Creates a child process that shares the memory of the caller, runs
@@ -403,6 +484,12 @@ mod spawn {
                     signal += 1;
                 }
 
+                if exec.session {
+                    syscall!(SETSID)?;
+                } else if exec.group >= 0 {
+                    syscall!(SETPGID, 0, exec.group)?;
+                }
+
                 let mut target = 0;
                 while target < 3 {
                     let fd = exec.stdio[target as usize];
@@ -511,10 +598,27 @@ mod spawn {
         // Everything that allocates or can fail for an ordinary reason
         // happens before the child exists.
         let mut paths = CStrings::new();
-        paths.push(&[command.program])?;
+        match command.current_dir {
+            // The program is relative to the caller's directory, and the
+            // child looks for it from its own.
+            Some(_) if !command.program.is_empty() && !command.program.starts_with(b"/") => {
+                let here = crate::fs::current_dir_vec()?;
+                // A directory out of reach of the root has no path
+                // ("(unreachable)/...").
+                if !here.starts_with(b"/") {
+                    return Err(ErrorKind::NotFound.into());
+                }
+                paths.push(&[&here, b"/", command.program])?;
+            }
+            _ => paths.push(&[command.program])?,
+        }
         if let Some(dir) = command.current_dir {
             paths.push(&[dir])?;
         }
+        let group = match command.process_group {
+            None => -1,
+            Some(group) => i32::try_from(group).map_err(|_| ErrorKind::InvalidInput)?,
+        };
         let mut argv = CStrings::new();
         argv.push(&[command.arg0.unwrap_or(command.program)])?;
         for arg in command.args.iter() {
@@ -595,6 +699,8 @@ mod spawn {
             },
             stdio,
             error: error_write.as_raw(),
+            session: command.new_session,
+            group,
         };
         let exec = (&raw const exec).cast_mut().cast::<c_void>();
 

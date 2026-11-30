@@ -2,15 +2,26 @@
 
 use core::ffi::c_void;
 
-use crate::sys::dll;
+use crate::sys::{cvt, dll, last_error};
+use crate::{Error, OwnedHandle, Result};
 
 dll!("kernel32.dll" {
     fn GetCurrentProcessId() -> u32;
     fn GetCurrentProcess() -> *mut c_void;
     fn ExitProcess(code: u32) -> !;
-    #[allow(dead_code)]
     fn TerminateProcess(process: *mut c_void, code: u32) -> i32;
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+    fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
 });
+
+const PROCESS_TERMINATE: u32 = 0x0001;
+const SYNCHRONIZE: u32 = 0x0010_0000;
+
+const WAIT_OBJECT_0: u32 = 0;
+const WAIT_TIMEOUT: u32 = 258;
+
+const ERROR_ACCESS_DENIED: i32 = 5;
+const ERROR_INVALID_PARAMETER: i32 = 87;
 
 dll!("ntdll.dll" {
     fn NtQueryInformationProcess(
@@ -92,6 +103,76 @@ pub(crate) fn abort() -> ! {
     }
 }
 
+pub(crate) const HAS_PROCESSES: bool = true;
+/// What separates the directories of a search path.
+pub(crate) const SEARCH_SEPARATOR: u8 = b';';
+/// What goes between a directory and a name.
+pub(crate) const DIR_SEPARATOR: &[u8] = b"\\";
+/// What a program's name ends with when it has no extension.
+pub(crate) const PROGRAM_SUFFIX: &[u8] = b".exe";
+
+/// An entry of a search path, as the directory it names: it may be
+/// written between quotes.
+pub(crate) fn search_dir(entry: &[u8]) -> &[u8] {
+    let entry = entry.strip_prefix(b"\"").unwrap_or(entry);
+    entry.strip_suffix(b"\"").unwrap_or(entry)
+}
+
+/// Whether `name` is a name to search for, and not a path: `C:name` is
+/// one, relative to the current directory of a drive.
+pub(crate) fn is_bare_name(name: &[u8]) -> bool {
+    !name.iter().any(|&c| matches!(c, b'/' | b'\\' | b':'))
+}
+
+/// Whether `path` is a regular file: there is no permission to execute.
+pub(crate) fn is_program(path: &[u8]) -> bool {
+    crate::sys::fs::metadata(path, true).is_ok_and(|metadata| metadata.is_file())
+}
+
+/// Opens the process `pid`.
+fn open(pid: u32, access: u32) -> Result<OwnedHandle> {
+    // SAFETY: no memory is involved.
+    let handle = unsafe { OpenProcess(access, 0, pid) };
+    if handle.is_null() {
+        return Err(last_error());
+    }
+    // SAFETY: the handle was just created, and is not inheritable.
+    Ok(unsafe { OwnedHandle::from_raw(handle) })
+}
+
+pub(crate) fn exists(pid: u32) -> Result<bool> {
+    match open(pid, SYNCHRONIZE) {
+        // A process object outlives its process for as long as there are
+        // handles to it: it is signaled once the process has exited.
+        // SAFETY: no memory is involved.
+        Ok(process) => match unsafe { WaitForSingleObject(process.as_raw(), 0) } {
+            WAIT_TIMEOUT => Ok(true),
+            WAIT_OBJECT_0 => Ok(false),
+            _ => Err(last_error()),
+        },
+        Err(error) => match error.raw_os_error() {
+            ERROR_INVALID_PARAMETER => Ok(false),
+            // It is there, and someone else's.
+            ERROR_ACCESS_DENIED => Ok(true),
+            _ => Err(error),
+        },
+    }
+}
+
+pub(crate) fn kill(pid: u32) -> Result<()> {
+    let process = open(pid, PROCESS_TERMINATE | SYNCHRONIZE)?;
+    // SAFETY: no memory is involved.
+    let result = cvt(unsafe { TerminateProcess(process.as_raw(), 1) });
+    // A process that has exited, of which only the object remains because
+    // someone holds a handle to it, is refused: it is no process any more,
+    // which is the error of an identifier that names none.
+    // SAFETY: no memory is involved.
+    if result.is_err() && unsafe { WaitForSingleObject(process.as_raw(), 0) } == WAIT_OBJECT_0 {
+        return Err(Error::from_raw_os_error(ERROR_INVALID_PARAMETER));
+    }
+    result
+}
+
 #[cfg(feature = "alloc")]
 pub(crate) use spawn::{Child, spawn};
 
@@ -101,7 +182,9 @@ mod spawn {
     use core::ffi::c_void;
     use core::ptr;
 
-    use super::{GetCurrentProcess, TerminateProcess};
+    use super::{
+        GetCurrentProcess, TerminateProcess, WAIT_OBJECT_0, WAIT_TIMEOUT, WaitForSingleObject,
+    };
     use crate::path::with_wide;
     use crate::process::{Command, ExitStatus, Stdio};
     use crate::sys::{cvt, dll, last_error};
@@ -194,8 +277,14 @@ mod spawn {
             flags: u32,
             template: *mut c_void,
         ) -> *mut c_void;
-        fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
         fn GetExitCodeProcess(process: *mut c_void, code: *mut u32) -> i32;
+        fn CompareStringOrdinal(
+            a: *const u16,
+            a_len: i32,
+            b: *const u16,
+            b_len: i32,
+            ignore_case: i32,
+        ) -> i32;
     });
 
     const DUPLICATE_SAME_ACCESS: u32 = 2;
@@ -204,14 +293,13 @@ mod spawn {
     const FILE_SHARE_READ_WRITE: u32 = 0x1 | 0x2;
     const OPEN_EXISTING: u32 = 3;
 
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
     const CREATE_UNICODE_ENVIRONMENT: u32 = 0x400;
     const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x8_0000;
     const STARTF_USESTDHANDLES: u32 = 0x100;
     const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x2_0002;
 
     const INFINITE: u32 = u32::MAX;
-    const WAIT_OBJECT_0: u32 = 0;
-    const WAIT_TIMEOUT: u32 = 258;
 
     const ERROR_INVALID_HANDLE: i32 = 6;
 
@@ -310,18 +398,63 @@ mod spawn {
         Ok(line)
     }
 
-    /// The environment block: NUL-terminated strings, then one more NUL.
+    /// The name of the variable `var` (`NAME=value`). A `=` in the first
+    /// place is part of the name: the variables `cmd.exe` keeps the
+    /// current directory of each drive in are named `=C:`.
+    fn variable_name(var: &[u16]) -> &[u16] {
+        let end = var
+            .iter()
+            .skip(1)
+            .position(|&unit| unit == b'=' as u16)
+            .map_or(var.len(), |at| at + 1);
+        &var[..end]
+    }
+
+    /// The order the system keeps an environment in, and wants one in: by
+    /// name, without regard to case, comparing UTF-16 units.
+    fn compare_names(a: &[u16], b: &[u16]) -> core::cmp::Ordering {
+        const CSTR_LESS_THAN: i32 = 1;
+        const CSTR_GREATER_THAN: i32 = 3;
+
+        // A string cannot be 2 GiB long and have been passed around.
+        let len = |units: &[u16]| units.len().min(i32::MAX as usize) as i32;
+        // SAFETY: the pointers and lengths are those of the slices.
+        match unsafe { CompareStringOrdinal(a.as_ptr(), len(a), b.as_ptr(), len(b), 1) } {
+            CSTR_LESS_THAN => core::cmp::Ordering::Less,
+            CSTR_GREATER_THAN => core::cmp::Ordering::Greater,
+            // Equal; or a failure, which valid arguments do not cause.
+            _ => core::cmp::Ordering::Equal,
+        }
+    }
+
+    /// The environment block: NUL-terminated strings sorted by name, then
+    /// one more NUL.
     fn environment_block(command: &Command<'_>) -> Result<Option<Vec<u16>>> {
         let Some(vars) = command.env else {
             return Ok(None);
         };
-        let mut block = Vec::new();
+        // The strings end to end, and where each one ends.
+        let mut units = Vec::new();
+        let mut ranges = Vec::new();
         for var in vars.iter() {
-            push_wide(&mut block, var)?;
-            reserve(&mut block, 1)?;
+            let start = units.len();
+            push_wide(&mut units, var)?;
+            reserve(&mut ranges, 1)?;
+            ranges.push(start..units.len());
+        }
+        // A stable sort: variables of the same name stay in order.
+        ranges.sort_by(|a, b| {
+            compare_names(
+                variable_name(&units[a.clone()]),
+                variable_name(&units[b.clone()]),
+            )
+        });
+        let mut block = Vec::new();
+        reserve(&mut block, units.len() + ranges.len() + 2)?;
+        for range in ranges {
+            block.extend_from_slice(&units[range]);
             block.push(0);
         }
-        reserve(&mut block, 2)?;
         if block.is_empty() {
             // An empty block is still two NULs.
             block.push(0);
@@ -517,6 +650,11 @@ mod spawn {
             stderr: raw(2),
             attribute_list: list.as_mut().map_or(ptr::null_mut(), AttributeList::as_ptr),
         };
+        let group = if command.new_process_group {
+            CREATE_NEW_PROCESS_GROUP
+        } else {
+            0
+        };
         let mut info = ProcessInformation {
             process: ptr::null_mut(),
             thread: ptr::null_mut(),
@@ -534,7 +672,7 @@ mod spawn {
                 ptr::null(),
                 ptr::null(),
                 (count > 0) as i32,
-                CREATE_UNICODE_ENVIRONMENT | extended,
+                CREATE_UNICODE_ENVIRONMENT | extended | group,
                 environment
                     .as_ref()
                     .map_or(ptr::null(), |block| block.as_ptr().cast()),

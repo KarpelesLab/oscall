@@ -17,6 +17,12 @@ pub(crate) fn abort() -> ! {
     core::arch::wasm32::unreachable()
 }
 
+pub(crate) use none::*;
+
+/// This part is also the `process` of the other WebAssembly backend.
+#[path = "../wasi/process_none.rs"]
+mod none;
+
 #[cfg(feature = "alloc")]
 pub(crate) use spawn::{Child, spawn};
 

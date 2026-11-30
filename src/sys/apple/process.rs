@@ -1,19 +1,25 @@
 //! `process` on macOS.
 
-use core::ffi::c_int;
+use core::ffi::{c_char, c_int};
 
-#[cfg(feature = "alloc")]
+use crate::path::with_cstr;
+use crate::sys::{cvt, errno};
+use crate::{Error, Result};
+
+const SIGKILL: c_int = 9;
 pub(crate) const SIGSTOP: i32 = 17;
-#[cfg(feature = "alloc")]
 pub(crate) const SIGCONT: i32 = 19;
-#[cfg(feature = "alloc")]
 pub(crate) const SIGUSR1: i32 = 30;
-#[cfg(feature = "alloc")]
 pub(crate) const SIGUSR2: i32 = 31;
 
 unsafe extern "C" {
     fn getpid() -> c_int;
     fn getppid() -> c_int;
+    fn getpgid(pid: c_int) -> c_int;
+    fn getsid(pid: c_int) -> c_int;
+    #[link_name = "kill"]
+    fn c_kill(pid: c_int, signal: c_int) -> c_int;
+    fn faccessat(dir: c_int, path: *const c_char, mode: c_int, flags: c_int) -> c_int;
     fn _exit(code: c_int) -> !;
     #[link_name = "abort"]
     fn c_abort() -> !;
@@ -39,6 +45,77 @@ pub(crate) fn abort() -> ! {
     unsafe { c_abort() }
 }
 
+pub(crate) const HAS_PROCESSES: bool = true;
+/// What separates the directories of a search path.
+pub(crate) const SEARCH_SEPARATOR: u8 = b':';
+/// What goes between a directory and a name.
+pub(crate) const DIR_SEPARATOR: &[u8] = b"/";
+/// What a program's name ends with when it has no extension.
+pub(crate) const PROGRAM_SUFFIX: &[u8] = b"";
+
+/// An entry of a search path, as the directory it names.
+pub(crate) fn search_dir(entry: &[u8]) -> &[u8] {
+    entry
+}
+
+/// Whether `name` is a name to search for, and not a path.
+pub(crate) fn is_bare_name(name: &[u8]) -> bool {
+    !name.contains(&b'/')
+}
+
+/// Whether `path` is a regular file the caller may execute.
+pub(crate) fn is_program(path: &[u8]) -> bool {
+    const AT_FDCWD: c_int = -2;
+    const X_OK: c_int = 1;
+    const AT_EACCESS: c_int = 0x0010;
+
+    if !crate::sys::fs::metadata(path, true).is_ok_and(|metadata| metadata.is_file()) {
+        return false;
+    }
+    with_cstr(path, |path| {
+        // SAFETY: `path` is a NUL-terminated string.
+        cvt(unsafe { faccessat(AT_FDCWD, path.as_ptr(), X_OK, AT_EACCESS) })
+    })
+    .is_ok()
+}
+
+/// `kill`: `pid` may be negative, for a process group.
+pub(crate) fn send_signal(pid: i32, signal: i32) -> Result<()> {
+    // SAFETY: no memory is involved.
+    cvt(unsafe { c_kill(pid, signal) }).map(drop)
+}
+
+pub(crate) fn exists(pid: u32) -> Result<bool> {
+    match send_signal(pid as i32, 0) {
+        Ok(()) => Ok(true),
+        Err(error) => exists_from(error),
+    }
+}
+
+/// What a failure to send signal 0 says.
+fn exists_from(error: Error) -> Result<bool> {
+    match error.raw_os_error() {
+        errno::ESRCH => Ok(false),
+        // It is there, and someone else's.
+        errno::EPERM => Ok(true),
+        _ => Err(error),
+    }
+}
+
+pub(crate) fn kill(pid: u32) -> Result<()> {
+    send_signal(pid as i32, SIGKILL)
+}
+
+pub(crate) fn process_group(pid: u32) -> Result<u32> {
+    // SAFETY: no memory is involved.
+    cvt(unsafe { getpgid(pid as c_int) }).map(|pgid| pgid as u32)
+}
+
+pub(crate) fn session(pid: u32) -> Result<u32> {
+    // SAFETY: no memory is involved.
+    cvt(unsafe { getsid(pid as c_int) }).map(|sid| sid as u32)
+}
+
 #[cfg(feature = "alloc")]
 pub(crate) use spawn::{Child, spawn};
 
@@ -47,7 +124,7 @@ mod spawn {
     use core::ffi::{c_char, c_int, c_short, c_void};
     use core::ptr;
 
-    use super::SIGSTOP;
+    use super::{SIGKILL, SIGSTOP, c_kill};
     use crate::process::{CStrings, Command, ExitStatus, Stdio};
     use crate::sys::cvt;
     use crate::sys::io::fcntl;
@@ -73,6 +150,7 @@ mod spawn {
         fn posix_spawnattr_setflags(attributes: *mut Opaque, flags: c_short) -> c_int;
         fn posix_spawnattr_setsigdefault(attributes: *mut Opaque, set: *const SigSet) -> c_int;
         fn posix_spawnattr_setsigmask(attributes: *mut Opaque, set: *const SigSet) -> c_int;
+        fn posix_spawnattr_setpgroup(attributes: *mut Opaque, group: c_int) -> c_int;
         fn posix_spawn_file_actions_init(actions: *mut Opaque) -> c_int;
         fn posix_spawn_file_actions_destroy(actions: *mut Opaque) -> c_int;
         fn posix_spawn_file_actions_addopen(
@@ -90,9 +168,11 @@ mod spawn {
         /// The address of `environ`, which a dynamic library cannot name.
         fn _NSGetEnviron() -> *mut *const *const c_char;
         fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
-        #[link_name = "kill"]
-        fn c_kill(pid: c_int, signal: c_int) -> c_int;
     }
+
+    const POSIX_SPAWN_SETPGROUP: c_short = 0x0002;
+    /// macOS 10.15.
+    const POSIX_SPAWN_SETSID: c_short = 0x0400;
 
     const POSIX_SPAWN_SETSIGDEF: c_short = 0x0004;
     const POSIX_SPAWN_SETSIGMASK: c_short = 0x0008;
@@ -104,7 +184,6 @@ mod spawn {
     const F_GETFD: c_int = 1;
     const F_DUPFD_CLOEXEC: c_int = 67;
     const WNOHANG: c_int = 1;
-    const SIGKILL: c_int = 9;
 
     /// The functions of the `posix_spawn` family return the error number
     /// instead of setting `errno`.
@@ -141,10 +220,22 @@ mod spawn {
 
     pub(crate) fn spawn(command: &Command<'_>) -> Result<Child> {
         let mut paths = CStrings::new();
-        paths.push(&[command.program])?;
+        match command.current_dir {
+            // The program is relative to the caller's directory, and the
+            // child looks for it from its own.
+            Some(_) if !command.program.is_empty() && !command.program.starts_with(b"/") => {
+                let here = crate::fs::current_dir_vec()?;
+                paths.push(&[&here, b"/", command.program])?;
+            }
+            _ => paths.push(&[command.program])?,
+        }
         if let Some(dir) = command.current_dir {
             paths.push(&[dir])?;
         }
+        let group = match command.process_group {
+            None => None,
+            Some(group) => Some(c_int::try_from(group).map_err(|_| ErrorKind::InvalidInput)?),
+        };
         let mut argv = CStrings::new();
         argv.push(&[command.arg0.unwrap_or(command.program)])?;
         for arg in command.args.iter() {
@@ -173,6 +264,15 @@ mod spawn {
         // nothing blocked.
         let default: SigSet = !(1 << (SIGKILL - 1) | 1 << (SIGSTOP - 1));
         let mask: SigSet = 0;
+        let mut flags =
+            POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_CLOEXEC_DEFAULT;
+        if command.new_session {
+            flags |= POSIX_SPAWN_SETSID;
+        } else if let Some(group) = group {
+            flags |= POSIX_SPAWN_SETPGROUP;
+            // SAFETY: the attributes are initialised.
+            check(unsafe { posix_spawnattr_setpgroup(&raw mut attributes.0, group) })?;
+        }
         // SAFETY: the attributes are initialised; the sets are read.
         unsafe {
             check(posix_spawnattr_setsigdefault(
@@ -183,10 +283,7 @@ mod spawn {
                 &raw mut attributes.0,
                 &raw const mask,
             ))?;
-            check(posix_spawnattr_setflags(
-                &raw mut attributes.0,
-                POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_CLOEXEC_DEFAULT,
-            ))?;
+            check(posix_spawnattr_setflags(&raw mut attributes.0, flags))?;
         }
 
         let mut actions = FileActions(ptr::null_mut());

@@ -10,7 +10,8 @@
 //! The same on every platform, whatever the rest of the program does:
 //!
 //! - **The program** is a path, used as given. No search path is consulted,
-//!   on any platform, and no extension is added (`cmd.exe`, not `cmd`).
+//!   on any platform, and no extension is added (`cmd.exe`, not `cmd`):
+//!   [`find_program`] does the search, in the directories it is given.
 //! - **The arguments** as byte strings, exactly (see [`Command::args`]).
 //! - **The environment**: the caller's, or the list given to
 //!   [`Command::env`].
@@ -27,9 +28,16 @@
 //! Spawning builds the argument and environment blocks the system wants, and
 //! needs the `alloc` feature for it.
 //!
-//! # Not covered yet
+//! # Other processes
 //!
-//! Receiving signals and console control events, process groups, sessions
+//! [`exists`] and [`kill`] take the identifier of any process. Signals,
+//! process groups and sessions are in `unix`, console process groups in
+//! `windows`.
+//!
+//! # Not covered
+//!
+//! Scheduling priorities: a Unix `nice` value and a Windows priority class
+//! have no meaning in common. Receiving signals and console control events
 //! and changing credentials are future work. oscall installs no signal
 //! handler.
 //!
@@ -44,9 +52,10 @@ use core::fmt;
 #[cfg(feature = "alloc")]
 use core::marker::PhantomData;
 
-use crate::sys;
 #[cfg(feature = "alloc")]
-use crate::{AsPath, BorrowedHandle, ErrorKind, Result};
+use crate::BorrowedHandle;
+use crate::sys;
+use crate::{AsPath, ErrorKind, Result};
 
 /// The identifier of the current process.
 ///
@@ -104,6 +113,164 @@ pub fn exit(code: i32) -> ! {
 #[inline]
 pub fn abort() -> ! {
     sys::process::abort()
+}
+
+/// Looks for the program `name` in the directories of `search_path`, the
+/// way a shell does with `PATH`: writes the path of the first match into
+/// `buf` and returns its length. The result is what `Command::new` takes.
+///
+/// `search_path` is a list of directories in the system's notation:
+/// separated by `:` on Linux and macOS, by `;` on Windows (where a
+/// directory may be written between double quotes). It is given by the
+/// caller, typically from the `PATH` environment variable, which oscall
+/// does not read; nothing else is searched, on any platform: not the
+/// current directory, not the system directories Windows adds of its own.
+/// An empty entry is skipped (a shell takes it to mean the current
+/// directory). A relative directory gives a relative result.
+///
+/// A match is a regular file, or a link to one, which on Linux and macOS
+/// the caller has the permission to execute (`faccessat` with the effective
+/// identity). Windows has no such permission.
+///
+/// On Windows a `name` without an extension is looked for with `.exe`
+/// added, and only so; a name with an extension is looked for as it is.
+/// `PATHEXT` is not consulted: what it names besides `.exe` are mostly
+/// scripts, which only a command interpreter can run (`cmd.exe /C`).
+///
+/// A `name` that contains a directory separator (or, on Windows, a drive
+/// letter) is a path already: it is not searched for, only checked, and
+/// copied to `buf` unchanged.
+///
+/// Nothing guarantees the file is still there, or still the same, when it
+/// is run.
+///
+/// # Errors
+///
+/// [`ErrorKind::NotFound`] if no directory has the program,
+/// [`ErrorKind::BufferTooSmall`] if a path to check does not fit in `buf`,
+/// and [`ErrorKind::InvalidInput`] if `name` or `search_path` contains a
+/// NUL. Without the `alloc` feature, a candidate longer than 511 bytes
+/// cannot be checked and is passed over.
+///
+/// On WebAssembly there are no programs to run: fails with
+/// [`ErrorKind::Unsupported`].
+pub fn find_program<N: AsPath + ?Sized, S: AsPath + ?Sized>(
+    name: &N,
+    search_path: &S,
+    buf: &mut [u8],
+) -> Result<usize> {
+    let name = name.as_path_bytes();
+    let search_path = search_path.as_path_bytes();
+    if !sys::process::HAS_PROCESSES {
+        return Err(ErrorKind::Unsupported.into());
+    }
+    if name.contains(&0) || search_path.contains(&0) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    if name.is_empty() {
+        return Err(ErrorKind::NotFound.into());
+    }
+    // Puts the parts end to end in `buf` and checks the result.
+    let mut check = |parts: &[&[u8]]| -> Result<Option<usize>> {
+        let mut len = 0;
+        for part in parts {
+            buf.get_mut(len..len + part.len())
+                .ok_or(ErrorKind::BufferTooSmall)?
+                .copy_from_slice(part);
+            len += part.len();
+        }
+        Ok(sys::process::is_program(&buf[..len]).then_some(len))
+    };
+    if !sys::process::is_bare_name(name) {
+        return check(&[name])?.ok_or(ErrorKind::NotFound.into());
+    }
+    let suffix: &[u8] = if name.contains(&b'.') {
+        b""
+    } else {
+        sys::process::PROGRAM_SUFFIX
+    };
+    for dir in search_path.split(|&c| c == sys::process::SEARCH_SEPARATOR) {
+        let dir = sys::process::search_dir(dir);
+        let Some(&last) = dir.last() else {
+            continue;
+        };
+        let separator: &[u8] = if sys::fs::is_separator(last) {
+            b""
+        } else {
+            sys::process::DIR_SEPARATOR
+        };
+        if let Some(len) = check(&[dir, separator, name, suffix])? {
+            return Ok(len);
+        }
+    }
+    Err(ErrorKind::NotFound.into())
+}
+
+/// As [`find_program`], returning the path in a `Vec`.
+#[cfg(feature = "alloc")]
+pub fn find_program_vec<N: AsPath + ?Sized, S: AsPath + ?Sized>(
+    name: &N,
+    search_path: &S,
+) -> Result<alloc::vec::Vec<u8>> {
+    let name = name.as_path_bytes();
+    let search_path = search_path.as_path_bytes();
+    // The longest candidate, with a separator and the suffix.
+    let len = name.len() + search_path.len() + 1 + sys::process::PROGRAM_SUFFIX.len();
+    let mut buf = alloc::vec::Vec::new();
+    buf.try_reserve_exact(len)
+        .map_err(|_| ErrorKind::OutOfMemory)?;
+    buf.resize(len, 0);
+    let len = find_program(name, search_path, &mut buf)?;
+    buf.truncate(len);
+    Ok(buf)
+}
+
+/// Whether `pid` is the identifier of a process.
+///
+/// The answer is about the past: the process may exit at any time, and the
+/// system may later give its identifier to another one. Only a `Child`
+/// names a process for sure.
+///
+/// On Linux and macOS a process that has exited still exists until its
+/// parent has waited for it; on Windows it does not, even while handles to
+/// it remain open. `kill(pid, 0)` on Linux and macOS; `OpenProcess` and
+/// `WaitForSingleObject` on Windows.
+///
+/// # Errors
+///
+/// [`ErrorKind::InvalidInput`] if `pid` is 0 or does not fit in the
+/// system's type. On WebAssembly, [`ErrorKind::Unsupported`].
+pub fn exists(pid: u32) -> Result<bool> {
+    sys::process::exists(checked_pid(pid)?)
+}
+
+/// Terminates the process `pid` at once, as `Child::kill` does a child:
+/// `SIGKILL` on Linux and macOS, `TerminateProcess` (with exit code 1) on
+/// Windows. The caller must be allowed to: the same user, roughly.
+///
+/// An identifier only names a process for as long as the process exists:
+/// by the time of the call it may name another one. Prefer `Child::kill`
+/// for a child.
+///
+/// # Errors
+///
+/// [`ErrorKind::InvalidInput`] if `pid` is 0 or does not fit in the
+/// system's type. When there is no such process,
+/// [`ErrorKind::NoSuchProcess`] on Linux and macOS, and
+/// [`ErrorKind::InvalidInput`] on Windows, which says no more
+/// (`ERROR_INVALID_PARAMETER`). [`ErrorKind::PermissionDenied`] when the
+/// process is someone else's. On WebAssembly, [`ErrorKind::Unsupported`].
+pub fn kill(pid: u32) -> Result<()> {
+    sys::process::kill(checked_pid(pid)?)
+}
+
+/// A process identifier that names one process: not 0 or a negative
+/// number, which mean groups of processes to the Unix calls.
+fn checked_pid(pid: u32) -> Result<u32> {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    Ok(pid)
 }
 
 /// A list of byte strings borrowed from the caller: a slice of anything
@@ -196,6 +363,15 @@ pub struct Command<'a> {
     /// Windows only: the whole command line, replacing `arg0` and `args`.
     #[allow(dead_code)]
     pub(crate) raw_command_line: Option<&'a [u8]>,
+    /// Windows only: `CREATE_NEW_PROCESS_GROUP`.
+    #[allow(dead_code)]
+    pub(crate) new_process_group: bool,
+    /// Linux and macOS only: the process group to join, 0 for a new one.
+    #[allow(dead_code)]
+    pub(crate) process_group: Option<u32>,
+    /// Linux and macOS only: `setsid`.
+    #[allow(dead_code)]
+    pub(crate) new_session: bool,
 }
 
 #[cfg(feature = "alloc")]
@@ -203,12 +379,11 @@ impl<'a> Command<'a> {
     /// A command that runs the program at `program`, with no arguments, the
     /// caller's environment, working directory and standard handles.
     ///
-    /// `program` is a path, absolute or relative to the working directory:
-    /// it is never looked up in `PATH`, and on Windows no `.exe` is added.
-    /// When it is relative and [`current_dir`](Self::current_dir) is set,
-    /// the directory it is relative to depends on the platform (the
-    /// child's on Linux and macOS, the caller's on Windows): use an
-    /// absolute path.
+    /// `program` is a path, absolute or relative to the working directory
+    /// of the caller, like every path given to oscall, and whether or not
+    /// [`current_dir`](Self::current_dir) gives the child another one. It
+    /// is never looked up in `PATH`, and on Windows no `.exe` is added: see
+    /// [`find_program`].
     ///
     /// What the file must be is the system's business: an executable or a
     /// script with a `#!` line on Linux and macOS, an executable image on
@@ -222,6 +397,9 @@ impl<'a> Command<'a> {
             current_dir: None,
             stdio: [Stdio::Inherit; 3],
             raw_command_line: None,
+            new_process_group: false,
+            process_group: None,
+            new_session: false,
         }
     }
 
@@ -259,10 +437,11 @@ impl<'a> Command<'a> {
     /// strings, with the encoding of arguments. An empty list gives an
     /// empty environment.
     ///
-    /// The list is passed as it is: oscall neither sorts it nor checks it
-    /// for duplicates or for strings without a `=`. (Windows documents that
-    /// the block should be sorted by name, case-insensitively, and programs
-    /// that look variables up with a binary search may rely on it.)
+    /// oscall does not check the list for duplicates or for strings
+    /// without a `=`. On Linux and macOS it is passed as it is. On Windows
+    /// the system wants the variables sorted by name, without regard to
+    /// case, and oscall sorts them so (`CompareStringOrdinal`); variables
+    /// of the same name stay in the order given.
     ///
     /// Without this call the child inherits the environment of the calling
     /// process, which means:
@@ -285,6 +464,13 @@ impl<'a> Command<'a> {
     /// caller's.
     ///
     /// A directory that cannot be entered makes [`spawn`](Self::spawn) fail.
+    ///
+    /// This does not change what a relative program path means: on Linux
+    /// and macOS, where the system would look for it from the child's
+    /// directory, `spawn` makes it absolute first, with the caller's
+    /// current directory (`getcwd`; the program then sees the absolute
+    /// path where the system shows it the path it was started by, as a
+    /// script's interpreter does). The first argument is not changed.
     pub fn current_dir<P: AsPath + ?Sized>(mut self, dir: &'a P) -> Self {
         self.current_dir = Some(dir.as_path_bytes());
         self
@@ -609,13 +795,11 @@ impl CStrings {
     }
 }
 
-/// What Linux and macOS add: signals.
-#[cfg(all(
-    feature = "alloc",
-    any(target_os = "linux", target_os = "fullrust", target_os = "macos")
-))]
+/// What Linux and macOS add: signals, process groups and sessions.
+#[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
 pub mod unix {
-    use super::{Child, ExitStatus, Status};
+    #[cfg(feature = "alloc")]
+    use super::{Child, Command, ExitStatus, Status};
     use crate::{ErrorKind, Result, sys};
 
     /// Hang up: the controlling terminal was closed.
@@ -637,7 +821,95 @@ pub mod unix {
     /// The second signal left to applications.
     pub const SIGUSR2: i32 = sys::process::SIGUSR2;
 
+    /// Sends a signal to the process `pid`: `kill`. `signal` is the
+    /// system's number for it: this module has constants for the usual
+    /// ones, and the others differ between Linux and macOS.
+    ///
+    /// Signal 0 sends nothing and only checks that the process is there
+    /// and may be sent signals by the caller (see
+    /// [`exists`](super::exists)).
+    ///
+    /// An identifier only names a process for as long as the process
+    /// exists: prefer [`ChildExt::send_signal`] for a child.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidInput`] if `pid` is 0 or does not fit in an
+    /// `i32` (see [`send_signal_to_group`] for groups), or if the system
+    /// has no such signal; [`ErrorKind::NoSuchProcess`];
+    /// [`ErrorKind::PermissionDenied`].
+    pub fn send_signal(pid: u32, signal: i32) -> Result<()> {
+        sys::process::send_signal(super::checked_pid(pid)? as i32, signal)
+    }
+
+    /// Sends a signal to every process of the process group `pgid`:
+    /// `kill` with the group's number negated.
+    ///
+    /// # Errors
+    ///
+    /// As [`send_signal`]; [`ErrorKind::NoSuchProcess`] when the group has
+    /// no process.
+    pub fn send_signal_to_group(pgid: u32, signal: i32) -> Result<()> {
+        // Group 1 would be -1: every process the caller may signal.
+        if pgid == 1 {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        sys::process::send_signal(-(super::checked_pid(pgid)? as i32), signal)
+    }
+
+    /// The process group of the process `pid`: `getpgid`. A group is named
+    /// by the identifier of the process that created it.
+    pub fn process_group(pid: u32) -> Result<u32> {
+        sys::process::process_group(super::checked_pid(pid)?)
+    }
+
+    /// The session of the process `pid`: `getsid`. A session is named by
+    /// the identifier of the process that created it.
+    pub fn session(pid: u32) -> Result<u32> {
+        sys::process::session(super::checked_pid(pid)?)
+    }
+
+    /// More to set on a [`Command`] on Linux and macOS.
+    #[cfg(feature = "alloc")]
+    pub trait CommandExt {
+        /// Puts the child in the process group `pgid`, which must be one
+        /// of the caller's session, or with 0 in a new group of its own,
+        /// named by its process identifier. By default the child is in
+        /// the caller's group.
+        ///
+        /// A group is what a terminal sends its signals to (Ctrl-C), and
+        /// what [`send_signal_to_group`] addresses: a child in a group of
+        /// its own, with the processes it starts, can be signalled as a
+        /// whole, and does not receive the signals of the caller's
+        /// terminal. Such a group is in the background of that terminal:
+        /// reading from it stops the process (`SIGTTIN`).
+        ///
+        /// The group is set before the program starts: `setpgid` in the
+        /// child on Linux, `POSIX_SPAWN_SETPGROUP` on macOS.
+        fn process_group(self, pgid: u32) -> Self;
+
+        /// Makes the child the leader of a new session, and so of a new
+        /// process group, with no controlling terminal: `setsid` in the
+        /// child on Linux, `POSIX_SPAWN_SETSID` on macOS.
+        /// [`process_group`](Self::process_group) is then ignored.
+        fn new_session(self) -> Self;
+    }
+
+    #[cfg(feature = "alloc")]
+    impl CommandExt for Command<'_> {
+        fn process_group(mut self, pgid: u32) -> Self {
+            self.process_group = Some(pgid);
+            self
+        }
+
+        fn new_session(mut self) -> Self {
+            self.new_session = true;
+            self
+        }
+    }
+
     /// More about an [`ExitStatus`] on Linux and macOS.
+    #[cfg(feature = "alloc")]
     pub trait ExitStatusExt {
         /// The number of the signal that terminated the process, `None` if
         /// it exited by itself.
@@ -648,6 +920,7 @@ pub mod unix {
         fn core_dumped(&self) -> bool;
     }
 
+    #[cfg(feature = "alloc")]
     impl ExitStatusExt for ExitStatus {
         fn signal(&self) -> Option<i32> {
             match self.0 {
@@ -662,6 +935,7 @@ pub mod unix {
     }
 
     /// More to do with a [`Child`] on Linux and macOS.
+    #[cfg(feature = "alloc")]
     pub trait ChildExt {
         /// Sends a signal to the child. `signal` is the system's number
         /// for it: this module has constants for the usual ones, and the
@@ -676,6 +950,7 @@ pub mod unix {
         fn send_signal(&self, signal: i32) -> Result<()>;
     }
 
+    #[cfg(feature = "alloc")]
     impl ChildExt for Child {
         fn send_signal(&self, signal: i32) -> Result<()> {
             if self.status.is_some() {
@@ -704,11 +979,27 @@ pub mod windows {
         /// command line the usual way: `cmd.exe`, and through it batch
         /// files.
         fn raw_command_line<S: AsPath + ?Sized>(self, line: &'a S) -> Self;
+
+        /// Makes the child the root of a new console process group, named
+        /// by its process identifier: `CREATE_NEW_PROCESS_GROUP`. The
+        /// processes it starts are in the group too, unless they ask for
+        /// their own.
+        ///
+        /// A process created so starts with Ctrl-C disabled, for itself
+        /// and its descendants (it can enable it again with
+        /// `SetConsoleCtrlHandler(NULL, FALSE)`); Ctrl-Break is not
+        /// affected.
+        fn new_process_group(self) -> Self;
     }
 
     impl<'a> CommandExt<'a> for Command<'a> {
         fn raw_command_line<S: AsPath + ?Sized>(mut self, line: &'a S) -> Self {
             self.raw_command_line = Some(line.as_path_bytes());
+            self
+        }
+
+        fn new_process_group(mut self) -> Self {
+            self.new_process_group = true;
             self
         }
     }

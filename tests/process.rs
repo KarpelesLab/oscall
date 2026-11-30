@@ -40,6 +40,204 @@ fn spawn_unsupported() {
     assert_eq!(error.kind(), oscall::ErrorKind::Unsupported);
 }
 
+/// There are no programs to find either, and no process to name.
+#[test]
+#[cfg(target_family = "wasm")]
+fn processes_unsupported() {
+    use oscall::ErrorKind;
+
+    let mut buf = [0u8; 64];
+    let error = process::find_program("sh", "/bin", &mut buf).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    #[cfg(feature = "alloc")]
+    assert_eq!(
+        process::find_program_vec("sh", "/bin").unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
+    assert_eq!(
+        process::exists(1).unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
+    assert_eq!(process::kill(1).unwrap_err().kind(), ErrorKind::Unsupported);
+    assert_eq!(
+        process::exists(0).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+}
+
+/// What `find_program` refuses on every system that has programs.
+#[test]
+#[cfg(not(target_family = "wasm"))]
+fn find_program_errors() {
+    use oscall::ErrorKind;
+
+    let mut buf = [0u8; 256];
+    let dir = common::tmp_dir("process_find_program_errors");
+    let dir = dir.to_str().unwrap();
+    for (name, path) in [("a\0", dir), ("a", "x\0y")] {
+        let error = process::find_program(name, path, &mut buf).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+    }
+    for (name, path) in [
+        ("", dir),
+        ("missing", dir),
+        ("missing", ""),
+        ("missing", ";:"),
+    ] {
+        let error = process::find_program(name, path, &mut buf).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound, "{error:?}");
+    }
+    // A candidate that does not fit cannot be checked.
+    let error = process::find_program("missing", dir, &mut buf[..4]).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::BufferTooSmall, "{error:?}");
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+fn find_program() {
+    use oscall::ErrorKind;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = common::tmp_dir("process_find_program");
+    let file = |name: &str, mode: u32| {
+        let path = dir.join(name);
+        std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for sub in ["a", "b", "a/folder", "b/folder"] {
+        std::fs::create_dir(dir.join(sub)).unwrap();
+    }
+    file("a/both", 0o755);
+    file("b/both", 0o755);
+    file("a/second", 0o644);
+    file("b/second", 0o700);
+    file("b/data", 0o644);
+    std::os::unix::fs::symlink("both", dir.join("b/link")).unwrap();
+    std::os::unix::fs::symlink("nowhere", dir.join("a/link")).unwrap();
+
+    let dir = dir.to_str().unwrap();
+    let path = format!("{dir}/missing::{dir}/a:{dir}/b/:");
+    let find = |name: &str| {
+        let mut buf = [0u8; 512];
+        let found = process::find_program(name, path.as_str(), &mut buf)
+            .map(|len| String::from_utf8(buf[..len].to_vec()).unwrap());
+        #[cfg(feature = "alloc")]
+        assert_eq!(
+            process::find_program_vec(name, path.as_str())
+                .map(|found| String::from_utf8(found).unwrap()),
+            found
+        );
+        found
+    };
+    // The first directory that has it wins.
+    assert_eq!(find("both").unwrap(), format!("{dir}/a/both"));
+    // A file that may not be executed is passed over; a directory that
+    // ends with a separator gets no other.
+    assert_eq!(find("second").unwrap(), format!("{dir}/b/second"));
+    // A link is followed, a dangling one is not a program.
+    assert_eq!(find("link").unwrap(), format!("{dir}/b/link"));
+    for name in ["data", "folder", "missing", ".", ".."] {
+        assert_eq!(
+            find(name).unwrap_err().kind(),
+            ErrorKind::NotFound,
+            "{name}"
+        );
+    }
+    // A path is not searched for, only checked.
+    let both = format!("{dir}/b/both");
+    assert_eq!(find(&both).unwrap(), both);
+    assert_eq!(find("a/both").unwrap_err().kind(), ErrorKind::NotFound);
+    let data = format!("{dir}/b/data");
+    assert_eq!(find(&data).unwrap_err().kind(), ErrorKind::NotFound);
+    // The buffer must hold every candidate tried, and the result exactly.
+    let mut buf = [0u8; 512];
+    let path = format!("{dir}/a");
+    let len = dir.len() + "/a/both".len();
+    assert_eq!(
+        process::find_program("both", path.as_str(), &mut buf[..len]),
+        Ok(len)
+    );
+    assert_eq!(
+        process::find_program("both", path.as_str(), &mut buf[..len - 1])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::BufferTooSmall
+    );
+}
+
+#[test]
+#[cfg(windows)]
+fn find_program() {
+    use oscall::ErrorKind;
+
+    let root = std::env::var("SystemRoot").unwrap();
+    let dir = common::tmp_dir("process_find_program");
+    std::fs::write(dir.join("data"), "x").unwrap();
+    std::fs::write(dir.join("tool.exe"), "x").unwrap();
+    std::fs::write(dir.join("script.cmd"), "x").unwrap();
+    std::fs::create_dir(dir.join("folder.exe")).unwrap();
+    let dir = dir.to_str().unwrap();
+    let path = format!("{dir}\\missing;;\"{dir}\";{root}\\System32\\;{root}");
+    let find = |name: &str| {
+        let mut buf = [0u8; 512];
+        let found = process::find_program(name, path.as_str(), &mut buf)
+            .map(|len| String::from_utf8(buf[..len].to_vec()).unwrap());
+        #[cfg(feature = "alloc")]
+        assert_eq!(
+            process::find_program_vec(name, path.as_str())
+                .map(|found| String::from_utf8(found).unwrap()),
+            found
+        );
+        found
+    };
+    // `.exe` is added to a name without an extension, and only then.
+    assert_eq!(find("cmd").unwrap(), format!("{root}\\System32\\cmd.exe"));
+    assert_eq!(
+        find("cmd.exe").unwrap(),
+        format!("{root}\\System32\\cmd.exe")
+    );
+    assert_eq!(find("tool").unwrap(), format!("{dir}\\tool.exe"));
+    assert_eq!(find("script.cmd").unwrap(), format!("{dir}\\script.cmd"));
+    for name in [
+        "data",
+        "script",
+        "folder",
+        "folder.exe",
+        "cmd.com",
+        "missing",
+    ] {
+        assert_eq!(
+            find(name).unwrap_err().kind(),
+            ErrorKind::NotFound,
+            "{name}"
+        );
+    }
+    // A path is not searched for, only checked, and nothing is added.
+    let cmd = format!("{root}\\System32\\cmd.exe");
+    assert_eq!(find(&cmd).unwrap(), cmd);
+    let bare = format!("{root}\\System32\\cmd");
+    assert_eq!(find(&bare).unwrap_err().kind(), ErrorKind::NotFound);
+    assert_eq!(
+        find("System32\\cmd.exe").unwrap_err().kind(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(find("C:cmd.exe").unwrap_err().kind(), ErrorKind::NotFound);
+}
+
+#[test]
+#[cfg(not(target_family = "wasm"))]
+fn pid_errors() {
+    use oscall::ErrorKind;
+
+    assert_eq!(process::exists(process::id()), Ok(true));
+    for pid in [0, u32::MAX, 1 << 31] {
+        let error = process::exists(pid).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+        let error = process::kill(pid).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+    }
+}
+
 /// The child half of the tests that run this binary again: does what the
 /// `OSCALL_TEST_HELPER` variable says, and nothing in an ordinary run.
 #[test]
@@ -353,15 +551,22 @@ mod children {
         invalid(Command::new("a\0b"));
     }
 
-    /// Runs this test binary as the helper `mode`, with `args` after `--`.
-    /// `None` where the system cannot run it.
-    fn helper(mode: &str, args: &[Vec<u8>]) -> Option<ExitStatus> {
-        let exe = std::env::current_exe().ok()?;
+    /// The environment of this process, and what tells the helper its
+    /// `mode`.
+    fn helper_env(mode: &str) -> Vec<Vec<u8>> {
         let mut env: Vec<Vec<u8>> = std::env::vars_os()
             .filter(|(name, _)| name != "OSCALL_TEST_HELPER")
             .map(|(name, value)| [name.as_encoded_bytes(), b"=", value.as_encoded_bytes()].concat())
             .collect();
         env.push(format!("OSCALL_TEST_HELPER={mode}").into_bytes());
+        env
+    }
+
+    /// Runs this test binary as the helper `mode`, with `args` after `--`.
+    /// `None` where the system cannot run it.
+    fn helper(mode: &str, args: &[Vec<u8>]) -> Option<ExitStatus> {
+        let exe = std::env::current_exe().ok()?;
+        let env = helper_env(mode);
         let mut all: Vec<Vec<u8>> = ["--exact", "--nocapture", "helper_child_process", "--"]
             .iter()
             .map(|arg| arg.as_bytes().to_vec())
@@ -585,6 +790,292 @@ mod children {
         } else {
             assert_eq!(kind, ErrorKind::NotFound);
         }
+    }
+
+    /// A relative program is relative to the caller's directory, whatever
+    /// the child's is.
+    #[test]
+    #[cfg(not(windows))]
+    fn relative_program() {
+        let dir = tmp_dir("process_relative_program");
+        let sub = dir.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let script = dir.join("script");
+        assert!(script.is_relative());
+        std::fs::write(&script, "#!/bin/sh\necho \"$0\" > marker\nexit 5\n").unwrap();
+        let executable = oscall::fs::Permissions::from_mode(0o755);
+        oscall::fs::set_permissions(bytes(&script), executable).unwrap();
+        let command = Command::new(bytes(&script))
+            .stdin(Stdio::Null)
+            .current_dir(bytes(&sub));
+        let mut child = loop {
+            match command.spawn() {
+                Ok(child) => break child,
+                // A child another test created while the script was being
+                // written still has it open: it is about to let go.
+                Err(error) if error.kind() == ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => panic!("{error:?}"),
+            }
+        };
+        assert_eq!(wait(&mut child).code(), Some(5));
+        // It ran in the directory asked for, and was found from ours. The
+        // shell is told the absolute path of the script.
+        let seen = std::fs::read_to_string(sub.join("marker")).unwrap();
+        let absolute = std::path::absolute(&script).unwrap();
+        assert_eq!(seen.trim_end(), absolute.to_str().unwrap());
+        assert!(!dir.join("marker").exists());
+
+        // Without another directory for the child the path is not touched.
+        let (read, write) = io::pipe().unwrap();
+        std::fs::write(&script, "#!/bin/sh\necho \"$0\"\n").unwrap();
+        let command = Command::new(bytes(&script))
+            .stdin(Stdio::Null)
+            .stdout(Stdio::Handle(write.as_handle()));
+        let mut child = loop {
+            match command.spawn() {
+                Ok(child) => break child,
+                Err(error) if error.kind() == ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => panic!("{error:?}"),
+            }
+        };
+        drop(write);
+        assert_eq!(read_text(&read).trim_end(), script.to_str().unwrap());
+        assert!(wait(&mut child).success());
+    }
+
+    /// As above. The only program at hand that can be named by a relative
+    /// path is this one.
+    #[test]
+    #[cfg(windows)]
+    fn relative_program() {
+        let dir = tmp_dir("process_relative_program");
+        let exe = std::env::current_exe().unwrap();
+        let here = std::env::current_dir().unwrap();
+        let Ok(relative) = exe.strip_prefix(&here) else {
+            eprintln!("skipped: {} is not under {}", exe.display(), here.display());
+            return;
+        };
+        let env = helper_env("exit:5");
+        let mut child = Command::new(bytes(relative))
+            .args(&["--exact", "--nocapture", "helper_child_process"])
+            .env(&env)
+            .stdin(Stdio::Null)
+            .stdout(Stdio::Null)
+            .stderr(Stdio::Null)
+            .current_dir(bytes(&dir))
+            .spawn()
+            .unwrap();
+        assert_eq!(wait(&mut child).code(), Some(5));
+    }
+
+    /// What `find_program` finds, `Command` runs.
+    #[test]
+    fn found_program() {
+        let Some(path) = std::env::var_os("PATH") else {
+            eprintln!("skipped: no PATH");
+            return;
+        };
+        let name = if cfg!(windows) { "cmd" } else { "sh" };
+        let program = oscall::process::find_program_vec(name, path.as_encoded_bytes()).unwrap();
+        assert!(std::path::Path::new(std::str::from_utf8(&program).unwrap()).is_file());
+        let mut child = Command::new(&program)
+            .args(&[RUN, "exit 3"])
+            .stdin(Stdio::Null)
+            .spawn()
+            .unwrap();
+        assert_eq!(wait(&mut child).code(), Some(3));
+    }
+
+    /// Windows wants the environment sorted by name, without regard to
+    /// case; `cmd.exe` prints the one it was given in order, with the two
+    /// variables whose names only differ by case in the order given.
+    #[test]
+    #[cfg(windows)]
+    fn sorted_environment() {
+        let vars = vec![
+            format!("SystemRoot={}", std::env::var("SystemRoot").unwrap()),
+            "OSCALL_ZZ=1".to_owned(),
+            "oscall_mm=2".to_owned(),
+            "OSCALL_AA=3".to_owned(),
+            "oscall_b=4".to_owned(),
+            "OSCALL_B=5".to_owned(),
+            "=X:=X:\\".to_owned(),
+        ];
+        let options = Options {
+            env: Some(&vars),
+            ..Options::default()
+        };
+        let output = run_with("set", &options);
+        assert!(output.status.success(), "{}", output.stderr);
+        let ours: Vec<&str> = output
+            .stdout
+            .lines()
+            .filter(|line| line.to_ascii_lowercase().starts_with("oscall_"))
+            .collect();
+        assert_eq!(
+            ours,
+            [
+                "OSCALL_AA=3",
+                "oscall_b=4",
+                "OSCALL_B=5",
+                "oscall_mm=2",
+                "OSCALL_ZZ=1"
+            ],
+            "{}",
+            output.stdout
+        );
+    }
+
+    /// A process named by its identifier alone.
+    #[test]
+    fn exists_and_kill() {
+        let (mut child, _input) = blocked_child();
+        let pid = child.id();
+        assert_eq!(oscall::process::exists(pid), Ok(true));
+        oscall::process::kill(pid).unwrap();
+        let status = child.wait().unwrap();
+        #[cfg(windows)]
+        assert_eq!(status.code(), Some(1));
+        #[cfg(not(windows))]
+        {
+            use oscall::process::unix::{ExitStatusExt, SIGKILL};
+            assert_eq!(status.signal(), Some(SIGKILL));
+        }
+        // Waited for, it is gone. (On Windows the identifier cannot be
+        // given to another process while `child` holds a handle; on Linux
+        // and macOS it could, but not before many others.)
+        assert_eq!(oscall::process::exists(pid), Ok(false));
+        let error = oscall::process::kill(pid).unwrap_err();
+        let expected = if cfg!(windows) {
+            ErrorKind::InvalidInput
+        } else {
+            ErrorKind::NoSuchProcess
+        };
+        assert_eq!(error.kind(), expected, "{error:?}");
+    }
+
+    /// A child in a console process group of its own runs like any other.
+    #[test]
+    #[cfg(windows)]
+    fn new_process_group() {
+        use oscall::process::windows::CommandExt;
+
+        let (read, write) = io::pipe().unwrap();
+        let shell = shell();
+        let mut child = Command::new(&shell)
+            .args(&[RUN, "echo out& exit 3"])
+            .new_process_group()
+            .stdin(Stdio::Null)
+            .stdout(Stdio::Handle(write.as_handle()))
+            .spawn()
+            .unwrap();
+        drop(write);
+        assert_eq!(read_text(&read), "out\n");
+        assert_eq!(wait(&mut child).code(), Some(3));
+    }
+
+    /// As `blocked_child`, with more set on the command.
+    #[cfg(not(windows))]
+    fn blocked_child_with(
+        configure: impl for<'a> FnOnce(Command<'a>) -> Command<'a>,
+    ) -> (Child, OwnedHandle) {
+        let (read, write) = io::pipe().unwrap();
+        let (program, args) = filter();
+        let command = Command::new(&program)
+            .args(&args)
+            .stdin(Stdio::Handle(read.as_handle()))
+            .stdout(Stdio::Null)
+            .stderr(Stdio::Null);
+        (configure(command).spawn().unwrap(), write)
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn signal_by_pid() {
+        use oscall::process::unix::{self, ExitStatusExt};
+
+        let (mut child, _input) = blocked_child();
+        let pid = child.id();
+        unix::send_signal(pid, 0).unwrap();
+        assert_eq!(child.try_wait().unwrap(), None);
+        let error = unix::send_signal(pid, 1000).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+        unix::send_signal(pid, unix::SIGUSR1).unwrap();
+        assert_eq!(child.wait().unwrap().signal(), Some(unix::SIGUSR1));
+        let error = unix::send_signal(pid, 0).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NoSuchProcess, "{error:?}");
+
+        // Neither the caller's group nor everything.
+        for pid in [0, u32::MAX, 1 << 31] {
+            let error = unix::send_signal(pid, 0).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+            let error = unix::send_signal_to_group(pid, 0).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+            let error = unix::process_group(pid).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+            let error = unix::session(pid).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+        }
+        let error = unix::send_signal_to_group(1, 0).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn process_groups() {
+        use oscall::process::unix::{self, CommandExt, ExitStatusExt};
+
+        let own = oscall::process::id();
+        let group = unix::process_group(own).unwrap();
+        let session = unix::session(own).unwrap();
+        assert_ne!(group, 0);
+        assert_ne!(session, 0);
+
+        // By default, the caller's group and session.
+        let (mut child, _input) = blocked_child();
+        assert_eq!(unix::process_group(child.id()), Ok(group));
+        assert_eq!(unix::session(child.id()), Ok(session));
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        // A group of its own, in the same session, and another child in it.
+        let (mut leader, _leader_input) = blocked_child_with(|command| command.process_group(0));
+        assert_eq!(unix::process_group(leader.id()), Ok(leader.id()));
+        assert_eq!(unix::session(leader.id()), Ok(session));
+        let id = leader.id();
+        let (mut member, _member_input) = blocked_child_with(|command| command.process_group(id));
+        assert_eq!(unix::process_group(member.id()), Ok(leader.id()));
+        // The whole group, and nothing else: this process is not in it.
+        unix::send_signal_to_group(leader.id(), 0).unwrap();
+        unix::send_signal_to_group(leader.id(), unix::SIGTERM).unwrap();
+        assert_eq!(leader.wait().unwrap().signal(), Some(unix::SIGTERM));
+        assert_eq!(member.wait().unwrap().signal(), Some(unix::SIGTERM));
+        let error = unix::send_signal_to_group(id, 0).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NoSuchProcess, "{error:?}");
+
+        // A group that does not exist cannot be joined: no child.
+        let (read, _write) = io::pipe().unwrap();
+        let (program, args) = filter();
+        let error = Command::new(&program)
+            .args(&args)
+            .stdin(Stdio::Handle(read.as_handle()))
+            .process_group(id)
+            .spawn()
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error:?}");
+
+        // A session of its own, and so a group; the group asked for is
+        // ignored.
+        let (mut child, _input) =
+            blocked_child_with(|command| command.new_session().process_group(group));
+        assert_eq!(unix::session(child.id()), Ok(child.id()));
+        assert_eq!(unix::process_group(child.id()), Ok(child.id()));
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     #[test]
