@@ -1,0 +1,564 @@
+//! `oscall::io`: reading and writing on handles, pipes, standard handles.
+
+mod common;
+
+use std::fs::File;
+use std::io::{Read, Seek, Write};
+
+use oscall::io::{self, IoSlice, IoSliceMut, SeekFrom};
+use oscall::{AsHandle, BorrowedHandle, ErrorKind, RawHandle};
+
+use common::handle_of;
+
+/// Opens `path` for reading and writing with `std`, creating it empty.
+fn create(path: &std::path::Path) -> File {
+    File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+        .unwrap()
+}
+
+fn write_all(handle: impl AsHandle, mut buf: &[u8]) {
+    while !buf.is_empty() {
+        let n = io::write(handle.as_handle(), buf).unwrap();
+        assert!(n > 0 && n <= buf.len());
+        buf = &buf[n..];
+    }
+}
+
+/// Reads until `buf` is full or the end is reached.
+fn read_full(handle: impl AsHandle, buf: &mut [u8]) -> usize {
+    let mut done = 0;
+    while done < buf.len() {
+        match io::read(handle.as_handle(), &mut buf[done..]).unwrap() {
+            0 => break,
+            n => done += n,
+        }
+    }
+    done
+}
+
+/// A handle value that is never open.
+fn invalid_handle() -> BorrowedHandle<'static> {
+    // A WASI descriptor is unsigned: take one that is merely not open.
+    #[cfg(target_os = "wasi")]
+    let raw: RawHandle = 123_456;
+    #[cfg(not(target_os = "wasi"))]
+    let raw = -1isize as RawHandle;
+    // SAFETY: the value is not an open handle, and is only used to check
+    // that the system refuses it.
+    unsafe { BorrowedHandle::borrow_raw(raw) }
+}
+
+#[test]
+fn read_write() {
+    let dir = common::tmp_dir("io-read-write");
+    let path = dir.join("file");
+
+    // Written by oscall, read by std.
+    let mut file = create(&path);
+    write_all(handle_of(&file), b"hello, ");
+    write_all(handle_of(&file), b"world");
+    assert_eq!(io::write(handle_of(&file), b"").unwrap(), 0);
+    assert_eq!(std::fs::read(&path).unwrap(), b"hello, world");
+
+    // The position is the handle's own, shared with std.
+    assert_eq!(file.stream_position().unwrap(), 12);
+    file.rewind().unwrap();
+
+    // Written by std (above, in effect) and read by oscall.
+    let mut buf = [0u8; 5];
+    assert_eq!(read_full(handle_of(&file), &mut buf), 5);
+    assert_eq!(&buf, b"hello");
+    let mut rest = [0u8; 64];
+    assert_eq!(read_full(handle_of(&file), &mut rest), 7);
+    assert_eq!(&rest[..7], b", world");
+    // At the end of the file, and with an empty buffer.
+    assert_eq!(io::read(handle_of(&file), &mut rest).unwrap(), 0);
+    assert_eq!(io::read(handle_of(&file), &mut []).unwrap(), 0);
+
+    file.write_all(b"!").unwrap();
+    file.rewind().unwrap();
+    let mut all = Vec::new();
+    file.read_to_end(&mut all).unwrap();
+    assert_eq!(all, b"hello, world!");
+}
+
+#[test]
+fn bad_handle() {
+    let bad = invalid_handle();
+    let mut buf = [0u8; 4];
+    assert_eq!(io::read(bad, &mut buf).unwrap_err(), ErrorKind::BadHandle);
+    assert_eq!(io::write(bad, b"x").unwrap_err(), ErrorKind::BadHandle);
+    assert_eq!(
+        io::read_at(bad, &mut buf, 0).unwrap_err(),
+        ErrorKind::BadHandle
+    );
+    assert_eq!(
+        io::write_at(bad, b"x", 0).unwrap_err(),
+        ErrorKind::BadHandle
+    );
+    assert_eq!(
+        io::seek(bad, SeekFrom::Start(0)).unwrap_err(),
+        ErrorKind::BadHandle
+    );
+    assert_eq!(
+        io::write_vectored(bad, &[IoSlice::new(b"x")]).unwrap_err(),
+        ErrorKind::BadHandle
+    );
+    assert_eq!(
+        io::read_vectored(bad, &mut [IoSliceMut::new(&mut buf)]).unwrap_err(),
+        ErrorKind::BadHandle
+    );
+    assert!(!io::is_terminal(bad));
+    // WASI can neither duplicate nor pass on a handle: see `unsupported`.
+    #[cfg(not(target_os = "wasi"))]
+    {
+        assert_eq!(io::duplicate(bad).unwrap_err(), ErrorKind::BadHandle);
+        assert_eq!(io::is_inheritable(bad).unwrap_err(), ErrorKind::BadHandle);
+        assert_eq!(
+            io::set_inheritable(bad, true).unwrap_err(),
+            ErrorKind::BadHandle
+        );
+    }
+}
+
+#[test]
+fn positional() {
+    let dir = common::tmp_dir("io-positional");
+    let path = dir.join("file");
+    let mut file = create(&path);
+    file.write_all(b"0123456789").unwrap();
+
+    let mut buf = [0u8; 4];
+    assert_eq!(io::read_at(handle_of(&file), &mut buf, 3).unwrap(), 4);
+    assert_eq!(&buf, b"3456");
+    // A short read at the end, then nothing at and after it.
+    assert_eq!(io::read_at(handle_of(&file), &mut buf, 8).unwrap(), 2);
+    assert_eq!(&buf[..2], b"89");
+    assert_eq!(io::read_at(handle_of(&file), &mut buf, 10).unwrap(), 0);
+    assert_eq!(io::read_at(handle_of(&file), &mut buf, 1000).unwrap(), 0);
+
+    assert_eq!(io::write_at(handle_of(&file), b"ab", 2).unwrap(), 2);
+    // Past the end: the gap is zeroes.
+    assert_eq!(io::write_at(handle_of(&file), b"z", 12).unwrap(), 1);
+    assert_eq!(std::fs::read(&path).unwrap(), b"01ab456789\0\0z");
+
+    // Everywhere but on Windows, the position did not move.
+    #[cfg(not(windows))]
+    assert_eq!(file.stream_position().unwrap(), 10);
+}
+
+/// Marks a file sparse on Windows, where a file is not unless asked: the
+/// gap before a far offset would otherwise be written out as zeroes.
+#[cfg(windows)]
+fn make_sparse(file: &File) {
+    use std::os::windows::io::AsRawHandle;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn DeviceIoControl(
+            handle: *mut core::ffi::c_void,
+            code: u32,
+            input: *const core::ffi::c_void,
+            input_len: u32,
+            output: *mut core::ffi::c_void,
+            output_len: u32,
+            returned: *mut u32,
+            overlapped: *mut core::ffi::c_void,
+        ) -> i32;
+    }
+    const FSCTL_SET_SPARSE: u32 = 0x000900c4;
+    let mut returned = 0;
+    // SAFETY: the request takes no buffer when it sets the flag.
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_SET_SPARSE,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+}
+
+#[cfg(not(windows))]
+fn make_sparse(_: &File) {}
+
+/// Offsets that do not fit in 32 bits, to prove the 64-bit paths of 32-bit
+/// targets. The file is sparse: it takes no room.
+#[test]
+fn large_offsets() {
+    const FAR: u64 = (5 << 30) + 3; // 5 GiB and a bit.
+
+    let dir = common::tmp_dir("io-large-offsets");
+    let path = dir.join("file");
+    let mut file = create(&path);
+    make_sparse(&file);
+
+    assert_eq!(io::write_at(handle_of(&file), b"far", FAR).unwrap(), 3);
+    assert_eq!(file.metadata().unwrap().len(), FAR + 3);
+
+    let mut buf = [0u8; 8];
+    assert_eq!(io::read_at(handle_of(&file), &mut buf, FAR - 2).unwrap(), 5);
+    assert_eq!(&buf[..5], b"\0\0far");
+    assert_eq!(io::read_at(handle_of(&file), &mut buf, FAR + 3).unwrap(), 0);
+    // The low 32 bits alone would land here.
+    assert_eq!(io::read_at(handle_of(&file), &mut buf, 3).unwrap(), 8);
+    assert_eq!(buf, [0; 8]);
+
+    // Seeking: to a far offset, relative to it, and from the end.
+    let h = handle_of(&file);
+    assert_eq!(io::seek(h, SeekFrom::Start(FAR)).unwrap(), FAR);
+    assert_eq!((&file).stream_position().unwrap(), FAR);
+    assert_eq!(io::seek(h, SeekFrom::Current(1)).unwrap(), FAR + 1);
+    assert_eq!(io::read(h, &mut buf).unwrap(), 2);
+    assert_eq!(&buf[..2], b"ar");
+    assert_eq!(io::seek(h, SeekFrom::End(0)).unwrap(), FAR + 3);
+    assert_eq!(io::seek(h, SeekFrom::End(-3)).unwrap(), FAR);
+    assert_eq!(io::seek(h, SeekFrom::Current(-(FAR as i64))).unwrap(), 0);
+    assert_eq!(
+        io::seek(h, SeekFrom::Current((6 << 30) + 1)).unwrap(),
+        (6 << 30) + 1
+    );
+    // Sequential I/O at a far position.
+    assert_eq!(io::seek(h, SeekFrom::Start(FAR + 3)).unwrap(), FAR + 3);
+    write_all(h, b"ther");
+    file.seek(std::io::SeekFrom::Start(FAR)).unwrap();
+    let mut end = Vec::new();
+    file.read_to_end(&mut end).unwrap();
+    assert_eq!(end, b"farther");
+
+    drop(file);
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn seek() {
+    let dir = common::tmp_dir("io-seek");
+    let mut file = create(&dir.join("file"));
+    file.write_all(b"0123456789").unwrap();
+    let h = handle_of(&file);
+
+    assert_eq!(io::seek(h, SeekFrom::Current(0)).unwrap(), 10);
+    assert_eq!(io::seek(h, SeekFrom::Start(4)).unwrap(), 4);
+    assert_eq!((&file).stream_position().unwrap(), 4);
+    assert_eq!(io::seek(h, SeekFrom::Current(-3)).unwrap(), 1);
+    assert_eq!(io::seek(h, SeekFrom::End(-1)).unwrap(), 9);
+    let mut buf = [0u8; 4];
+    assert_eq!(io::read(h, &mut buf).unwrap(), 1);
+    assert_eq!(buf[0], b'9');
+    // After the end is a valid position.
+    assert_eq!(io::seek(h, SeekFrom::End(5)).unwrap(), 15);
+    assert_eq!(io::read(h, &mut buf).unwrap(), 0);
+
+    // Before the start is not, nor is an offset no file can have.
+    assert_eq!(
+        io::seek(h, SeekFrom::Current(-16)).unwrap_err(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        io::seek(h, SeekFrom::End(-11)).unwrap_err(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        io::seek(h, SeekFrom::Start(u64::MAX)).unwrap_err(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(io::seek(h, SeekFrom::Current(0)).unwrap(), 15);
+}
+
+#[test]
+fn vectored() {
+    let dir = common::tmp_dir("io-vectored");
+    let path = dir.join("file");
+    let mut file = create(&path);
+
+    // Windows writes one buffer per call: go on until everything is out.
+    let parts: [&[u8]; 4] = [b"", b"one ", b"two ", b"three"];
+    let total: usize = parts.iter().map(|p| p.len()).sum();
+    let mut done = 0;
+    while done < total {
+        // The slices that remain after `done` bytes.
+        let mut skip = done;
+        let mut slices = Vec::new();
+        for part in parts {
+            let cut = skip.min(part.len());
+            skip -= cut;
+            slices.push(IoSlice::new(&part[cut..]));
+        }
+        let n = io::write_vectored(handle_of(&file), &slices).unwrap();
+        assert!(n > 0 && done + n <= total);
+        // Everywhere else, one call writes it all.
+        #[cfg(not(windows))]
+        assert_eq!(n, total);
+        done += n;
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), b"one two three");
+    assert_eq!(io::write_vectored(handle_of(&file), &[]).unwrap(), 0);
+    assert_eq!(
+        io::write_vectored(handle_of(&file), &[IoSlice::new(b"")]).unwrap(),
+        0
+    );
+
+    file.rewind().unwrap();
+    let mut a = [0u8; 4];
+    let mut b = [0u8; 0];
+    let mut c = [0u8; 20];
+    let n = {
+        let mut bufs = [
+            IoSliceMut::new(&mut a),
+            IoSliceMut::new(&mut b),
+            IoSliceMut::new(&mut c),
+        ];
+        io::read_vectored(handle_of(&file), &mut bufs).unwrap()
+    };
+    #[cfg(not(windows))]
+    {
+        assert_eq!(n, 13);
+        assert_eq!(&c[..9], b"two three");
+    }
+    // Windows reads into the first buffer only.
+    #[cfg(windows)]
+    assert_eq!(n, 4);
+    assert_eq!(&a, b"one ");
+    assert_eq!(io::read_vectored(handle_of(&file), &mut []).unwrap(), 0);
+}
+
+#[test]
+fn io_slices() {
+    let data = *b"abc";
+    let slice = IoSlice::new(&data);
+    assert_eq!(slice.as_slice(), b"abc");
+    assert_eq!(&*slice, b"abc");
+    assert_eq!(slice.len(), 3);
+    let copy = slice;
+    assert_eq!(format!("{copy:?}"), format!("{:?}", b"abc"));
+    // The slice outlives the `IoSlice`.
+    let inner: &[u8] = IoSlice::new(&data).as_slice();
+    assert_eq!(inner, b"abc");
+
+    let mut buf = *b"xyz";
+    let mut slice = IoSliceMut::new(&mut buf);
+    assert_eq!(slice.as_slice(), b"xyz");
+    slice.as_mut_slice()[0] = b'X';
+    slice[1] = b'Y';
+    assert_eq!(&*slice, b"XYz");
+    assert_eq!(format!("{slice:?}"), format!("{:?}", b"XYz"));
+    assert_eq!(&buf, b"XYz");
+
+    // They are laid out as the system's own vectored I/O structure.
+    #[cfg(not(windows))]
+    assert_eq!(size_of::<IoSlice<'_>>(), size_of::<std::io::IoSlice<'_>>());
+    assert_eq!(
+        size_of::<IoSliceMut<'_>>(),
+        size_of::<std::io::IoSliceMut<'_>>()
+    );
+
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<IoSlice<'_>>();
+    assert_send_sync::<IoSliceMut<'_>>();
+}
+
+// WASI has no pipes and cannot duplicate or pass on a handle.
+#[cfg(target_os = "wasi")]
+#[test]
+fn unsupported() {
+    let dir = common::tmp_dir("io-unsupported");
+    let file = create(&dir.join("file"));
+    assert_eq!(io::pipe().unwrap_err(), ErrorKind::Unsupported);
+    assert_eq!(
+        io::duplicate(handle_of(&file)).unwrap_err(),
+        ErrorKind::Unsupported
+    );
+    assert_eq!(
+        io::is_inheritable(handle_of(&file)).unwrap_err(),
+        ErrorKind::Unsupported
+    );
+    assert_eq!(
+        io::set_inheritable(handle_of(&file), true).unwrap_err(),
+        ErrorKind::Unsupported
+    );
+}
+
+#[cfg(not(target_os = "wasi"))]
+#[test]
+fn pipe() {
+    let (reader, writer) = io::pipe().unwrap();
+    write_all(&writer, b"through the pipe");
+    let mut buf = [0u8; 64];
+    let n = io::read(&reader, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"through the pipe");
+
+    // Vectored I/O works on pipes too.
+    let n = io::write_vectored(&writer, &[IoSlice::new(b"ab"), IoSlice::new(b"cd")]).unwrap();
+    #[cfg(not(windows))]
+    assert_eq!(n, 4);
+    #[cfg(windows)]
+    assert_eq!(n, 2);
+    let mut small = [0u8; 4];
+    let got = io::read_vectored(&reader, &mut [IoSliceMut::new(&mut small)]).unwrap();
+    assert_eq!(got, n);
+    assert_eq!(&small[..n], &b"abcd"[..n]);
+
+    // A pipe has no position. (Windows does not always say so.)
+    #[cfg(not(windows))]
+    {
+        assert_eq!(
+            io::seek(&reader, SeekFrom::Current(0)).unwrap_err(),
+            ErrorKind::NotSeekable
+        );
+        assert_eq!(
+            io::read_at(&reader, &mut buf, 0).unwrap_err(),
+            ErrorKind::NotSeekable
+        );
+    }
+    assert!(!io::is_terminal(&reader));
+    assert!(!io::is_terminal(&writer));
+
+    // What is in the pipe can still be read once the write end is closed;
+    // then comes the end.
+    write_all(&writer, b"last");
+    drop(writer);
+    assert_eq!(read_full(&reader, &mut buf), 4);
+    assert_eq!(&buf[..4], b"last");
+    assert_eq!(io::read(&reader, &mut buf).unwrap(), 0);
+    assert_eq!(io::read(&reader, &mut buf).unwrap(), 0);
+
+    // Writing to a pipe nobody reads fails, and does not kill the process.
+    let (reader, writer) = io::pipe().unwrap();
+    drop(reader);
+    assert_eq!(io::write(&writer, b"x").unwrap_err(), ErrorKind::BrokenPipe);
+}
+
+#[cfg(not(target_os = "wasi"))]
+#[test]
+fn pipe_between_threads() {
+    let (reader, writer) = io::pipe().unwrap();
+    let total = 1 << 20; // More than a pipe holds: the writer must wait.
+    let thread = std::thread::spawn(move || {
+        let chunk: Vec<u8> = (0..4096u32).map(|i| i as u8).collect();
+        for _ in 0..total / chunk.len() {
+            write_all(&writer, &chunk);
+        }
+    });
+    let mut buf = vec![0u8; 10000];
+    let mut received = 0usize;
+    loop {
+        let n = io::read(&reader, &mut buf).unwrap();
+        if n == 0 {
+            break;
+        }
+        for (i, &byte) in buf[..n].iter().enumerate() {
+            assert_eq!(byte, ((received + i) % 4096) as u8);
+        }
+        received += n;
+    }
+    assert_eq!(received, total);
+    thread.join().unwrap();
+}
+
+#[cfg(not(target_os = "wasi"))]
+#[test]
+fn duplicate() {
+    let dir = common::tmp_dir("io-duplicate");
+    let path = dir.join("file");
+    let mut file = create(&path);
+    file.write_all(b"0123456789").unwrap();
+    file.rewind().unwrap();
+
+    let dup = io::duplicate(handle_of(&file)).unwrap();
+    assert_ne!(dup.as_raw(), handle_of(&file).as_raw());
+    assert!(!io::is_inheritable(&dup).unwrap());
+
+    // One open file behind both: the position is shared.
+    let mut buf = [0u8; 4];
+    assert_eq!(io::read(&dup, &mut buf).unwrap(), 4);
+    assert_eq!(file.stream_position().unwrap(), 4);
+    file.seek(std::io::SeekFrom::Start(8)).unwrap();
+    assert_eq!(io::read(&dup, &mut buf).unwrap(), 2);
+    assert_eq!(&buf[..2], b"89");
+
+    // Each handle is closed on its own.
+    drop(file);
+    write_all(&dup, b"ab");
+    let again = io::duplicate(&dup).unwrap();
+    drop(dup);
+    assert_eq!(io::seek(&again, SeekFrom::Current(0)).unwrap(), 12);
+    assert_eq!(std::fs::read(&path).unwrap(), b"0123456789ab");
+
+    // A pipe end can be duplicated as well.
+    let (reader, writer) = io::pipe().unwrap();
+    let writer2 = io::duplicate(&writer).unwrap();
+    drop(writer);
+    write_all(&writer2, b"x");
+    drop(writer2);
+    assert_eq!(read_full(&reader, &mut buf), 1);
+}
+
+#[cfg(not(target_os = "wasi"))]
+#[test]
+fn inheritable() {
+    // What oscall creates is private to the process, and so is what std
+    // opens.
+    let (reader, writer) = io::pipe().unwrap();
+    assert!(!io::is_inheritable(&reader).unwrap());
+    assert!(!io::is_inheritable(&writer).unwrap());
+    let dir = common::tmp_dir("io-inheritable");
+    let file = create(&dir.join("file"));
+    assert!(!io::is_inheritable(handle_of(&file)).unwrap());
+
+    io::set_inheritable(&reader, true).unwrap();
+    assert!(io::is_inheritable(&reader).unwrap());
+    assert!(!io::is_inheritable(&writer).unwrap());
+    // The flag belongs to the handle, not to the object behind it.
+    let dup = io::duplicate(&reader).unwrap();
+    assert!(!io::is_inheritable(&dup).unwrap());
+    io::set_inheritable(&reader, true).unwrap();
+    assert!(io::is_inheritable(&reader).unwrap());
+    io::set_inheritable(&reader, false).unwrap();
+    assert!(!io::is_inheritable(&reader).unwrap());
+    io::set_inheritable(&reader, false).unwrap();
+    assert!(!io::is_inheritable(&reader).unwrap());
+}
+
+#[test]
+fn standard_handles() {
+    use std::io::IsTerminal;
+
+    // A test process has the three of them.
+    let stdin = io::stdin().unwrap();
+    let stdout = io::stdout().unwrap();
+    let stderr = io::stderr().unwrap();
+    #[cfg(not(windows))]
+    {
+        assert_eq!(stdin.as_raw(), 0);
+        assert_eq!(stdout.as_raw(), 1);
+        assert_eq!(stderr.as_raw(), 2);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        assert_eq!(stdin.as_raw(), std::io::stdin().as_raw_handle());
+        assert_eq!(stdout.as_raw(), std::io::stdout().as_raw_handle());
+        assert_eq!(stderr.as_raw(), std::io::stderr().as_raw_handle());
+    }
+
+    assert_eq!(io::is_terminal(stdin), std::io::stdin().is_terminal());
+    assert_eq!(io::is_terminal(stdout), std::io::stdout().is_terminal());
+    assert_eq!(io::is_terminal(stderr), std::io::stderr().is_terminal());
+
+    // Nothing is written, but the call goes all the way to the system.
+    assert_eq!(io::write(stderr, b"").unwrap(), 0);
+
+    let dir = common::tmp_dir("io-standard-handles");
+    let file = create(&dir.join("file"));
+    assert!(!io::is_terminal(handle_of(&file)));
+}

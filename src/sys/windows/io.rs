@@ -1,1 +1,298 @@
-//! `io` on this backend.
+//! `io` on Windows.
+
+use core::ffi::c_void;
+use core::ptr;
+
+use crate::io::{IoSlice, IoSliceMut, SeekFrom};
+use crate::sys::{cvt, dll, last_error};
+use crate::{BorrowedHandle, OwnedHandle, Result};
+
+/// `OVERLAPPED`. On a synchronous handle it only carries the file offset.
+#[repr(C)]
+pub(crate) struct Overlapped {
+    pub(crate) internal: usize,
+    pub(crate) internal_high: usize,
+    pub(crate) offset: u32,
+    pub(crate) offset_high: u32,
+    pub(crate) event: *mut c_void,
+}
+
+impl Overlapped {
+    pub(crate) fn at(offset: u64) -> Self {
+        Self {
+            internal: 0,
+            internal_high: 0,
+            offset: offset as u32,
+            offset_high: (offset >> 32) as u32,
+            event: ptr::null_mut(),
+        }
+    }
+}
+
+dll!("kernel32.dll" {
+    fn ReadFile(
+        handle: *mut c_void,
+        buf: *mut u8,
+        len: u32,
+        done: *mut u32,
+        overlapped: *mut Overlapped,
+    ) -> i32;
+    fn WriteFile(
+        handle: *mut c_void,
+        buf: *const u8,
+        len: u32,
+        done: *mut u32,
+        overlapped: *mut Overlapped,
+    ) -> i32;
+    fn SetFilePointerEx(handle: *mut c_void, distance: i64, pos: *mut i64, method: u32) -> i32;
+    fn CreatePipe(
+        read: *mut *mut c_void,
+        write: *mut *mut c_void,
+        attributes: *const c_void,
+        size: u32,
+    ) -> i32;
+    fn DuplicateHandle(
+        source_process: *mut c_void,
+        source: *mut c_void,
+        target_process: *mut c_void,
+        target: *mut *mut c_void,
+        access: u32,
+        inherit: i32,
+        options: u32,
+    ) -> i32;
+    fn GetCurrentProcess() -> *mut c_void;
+    fn GetStdHandle(which: u32) -> *mut c_void;
+    fn GetConsoleMode(handle: *mut c_void, mode: *mut u32) -> i32;
+    fn SetHandleInformation(handle: *mut c_void, mask: u32, flags: u32) -> i32;
+    fn GetHandleInformation(handle: *mut c_void, flags: *mut u32) -> i32;
+});
+
+const ERROR_HANDLE_EOF: i32 = 38;
+const ERROR_BROKEN_PIPE: i32 = 109;
+
+const DUPLICATE_SAME_ACCESS: u32 = 2;
+const HANDLE_FLAG_INHERIT: u32 = 1;
+
+const STD_INPUT_HANDLE: u32 = -10i32 as u32;
+const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+
+/// `WSABUF`: the length comes first, and is 32 bits wide.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(crate) struct RawIoSlice {
+    len: u32,
+    base: *mut u8,
+}
+
+impl RawIoSlice {
+    #[inline]
+    pub(crate) fn new(base: *mut u8, len: usize) -> Self {
+        Self {
+            len: len.min(u32::MAX as usize) as u32,
+            base,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ptr(&self) -> *mut u8 {
+        self.base
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.len as usize
+    }
+}
+
+fn len32(len: usize) -> u32 {
+    len.min(u32::MAX as usize) as u32
+}
+
+/// The end of a file or of a pipe is an error for `ReadFile` on some
+/// handles: make it the `Ok(0)` it is everywhere else.
+fn read_result(ok: i32, done: u32) -> Result<usize> {
+    if ok != 0 {
+        return Ok(done as usize);
+    }
+    let error = last_error();
+    match error.raw_os_error() {
+        ERROR_HANDLE_EOF | ERROR_BROKEN_PIPE => Ok(0),
+        _ => Err(error),
+    }
+}
+
+pub(crate) fn read(handle: BorrowedHandle<'_>, buf: &mut [u8]) -> Result<usize> {
+    let mut done = 0;
+    // SAFETY: `buf` is writable for the length given.
+    let ok = unsafe {
+        ReadFile(
+            handle.as_raw(),
+            buf.as_mut_ptr(),
+            len32(buf.len()),
+            &raw mut done,
+            ptr::null_mut(),
+        )
+    };
+    read_result(ok, done)
+}
+
+pub(crate) fn write(handle: BorrowedHandle<'_>, buf: &[u8]) -> Result<usize> {
+    let mut done = 0;
+    // SAFETY: `buf` is readable for the length given.
+    cvt(unsafe {
+        WriteFile(
+            handle.as_raw(),
+            buf.as_ptr(),
+            len32(buf.len()),
+            &raw mut done,
+            ptr::null_mut(),
+        )
+    })?;
+    Ok(done as usize)
+}
+
+pub(crate) fn read_at(handle: BorrowedHandle<'_>, buf: &mut [u8], offset: u64) -> Result<usize> {
+    let mut done = 0;
+    let mut overlapped = Overlapped::at(offset);
+    // SAFETY: `buf` is writable for the length given; on a synchronous
+    // handle the call completes before it returns, so `overlapped` and
+    // `done` outlive the operation.
+    let ok = unsafe {
+        ReadFile(
+            handle.as_raw(),
+            buf.as_mut_ptr(),
+            len32(buf.len()),
+            &raw mut done,
+            &raw mut overlapped,
+        )
+    };
+    read_result(ok, done)
+}
+
+pub(crate) fn write_at(handle: BorrowedHandle<'_>, buf: &[u8], offset: u64) -> Result<usize> {
+    let mut done = 0;
+    let mut overlapped = Overlapped::at(offset);
+    // SAFETY: `buf` is readable for the length given; on a synchronous
+    // handle the call completes before it returns, so `overlapped` and
+    // `done` outlive the operation.
+    cvt(unsafe {
+        WriteFile(
+            handle.as_raw(),
+            buf.as_ptr(),
+            len32(buf.len()),
+            &raw mut done,
+            &raw mut overlapped,
+        )
+    })?;
+    Ok(done as usize)
+}
+
+// There is no vectored I/O on a synchronous file or pipe handle
+// (`ReadFileScatter` wants page-aligned buffers and an unbuffered,
+// overlapped handle). Like `std`: transfer the first buffer that is not
+// empty, which is a valid short read or write.
+
+pub(crate) fn read_vectored(
+    handle: BorrowedHandle<'_>,
+    bufs: &mut [IoSliceMut<'_>],
+) -> Result<usize> {
+    match bufs.iter_mut().find(|buf| !buf.is_empty()) {
+        Some(buf) => read(handle, buf),
+        None => read(handle, &mut []),
+    }
+}
+
+pub(crate) fn write_vectored(handle: BorrowedHandle<'_>, bufs: &[IoSlice<'_>]) -> Result<usize> {
+    match bufs.iter().find(|buf| !buf.is_empty()) {
+        Some(buf) => write(handle, buf),
+        None => write(handle, &[]),
+    }
+}
+
+pub(crate) fn seek(handle: BorrowedHandle<'_>, pos: SeekFrom) -> Result<u64> {
+    let (offset, method) = match pos {
+        SeekFrom::Start(offset) => (offset as i64, 0),
+        SeekFrom::Current(offset) => (offset, 1),
+        SeekFrom::End(offset) => (offset, 2),
+    };
+    let mut pos = 0;
+    // SAFETY: `pos` is the `LARGE_INTEGER` the call writes.
+    cvt(unsafe { SetFilePointerEx(handle.as_raw(), offset, &raw mut pos, method) })?;
+    Ok(pos as u64)
+}
+
+pub(crate) fn pipe() -> Result<(OwnedHandle, OwnedHandle)> {
+    let mut read = ptr::null_mut();
+    let mut write = ptr::null_mut();
+    // SAFETY: the two handles are written by the call. Without security
+    // attributes they are not inheritable.
+    cvt(unsafe { CreatePipe(&raw mut read, &raw mut write, ptr::null(), 0) })?;
+    // SAFETY: both handles were just created and are owned by nobody.
+    Ok(unsafe { (OwnedHandle::from_raw(read), OwnedHandle::from_raw(write)) })
+}
+
+pub(crate) fn duplicate(handle: BorrowedHandle<'_>) -> Result<OwnedHandle> {
+    let mut new = ptr::null_mut();
+    // SAFETY: `new` is written by the call; the pseudo-handle of the
+    // current process needs no closing.
+    cvt(unsafe {
+        let process = GetCurrentProcess();
+        DuplicateHandle(
+            process,
+            handle.as_raw(),
+            process,
+            &raw mut new,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        )
+    })?;
+    // SAFETY: the handle was just created.
+    Ok(unsafe { OwnedHandle::from_raw(new) })
+}
+
+fn std_handle(which: u32) -> Option<BorrowedHandle<'static>> {
+    // SAFETY: no memory is involved.
+    let handle = unsafe { GetStdHandle(which) };
+    // NULL: the process has no such handle. INVALID_HANDLE_VALUE: the call
+    // failed.
+    if handle.is_null() || handle as isize == -1 {
+        return None;
+    }
+    // SAFETY: nothing is done to the handle here; if the program closes it,
+    // the calls made with it fail.
+    Some(unsafe { BorrowedHandle::borrow_raw(handle) })
+}
+
+pub(crate) fn stdin() -> Option<BorrowedHandle<'static>> {
+    std_handle(STD_INPUT_HANDLE)
+}
+
+pub(crate) fn stdout() -> Option<BorrowedHandle<'static>> {
+    std_handle(STD_OUTPUT_HANDLE)
+}
+
+pub(crate) fn stderr() -> Option<BorrowedHandle<'static>> {
+    std_handle(STD_ERROR_HANDLE)
+}
+
+pub(crate) fn is_terminal(handle: BorrowedHandle<'_>) -> bool {
+    let mut mode = 0;
+    // SAFETY: `mode` is written by the call, which fails on anything but a
+    // console.
+    unsafe { GetConsoleMode(handle.as_raw(), &raw mut mode) != 0 }
+}
+
+pub(crate) fn set_inheritable(handle: BorrowedHandle<'_>, inheritable: bool) -> Result<()> {
+    let flags = if inheritable { HANDLE_FLAG_INHERIT } else { 0 };
+    // SAFETY: no memory is involved.
+    cvt(unsafe { SetHandleInformation(handle.as_raw(), HANDLE_FLAG_INHERIT, flags) })
+}
+
+pub(crate) fn is_inheritable(handle: BorrowedHandle<'_>) -> Result<bool> {
+    let mut flags = 0;
+    // SAFETY: `flags` is written by the call.
+    cvt(unsafe { GetHandleInformation(handle.as_raw(), &raw mut flags) })?;
+    Ok(flags & HANDLE_FLAG_INHERIT != 0)
+}
