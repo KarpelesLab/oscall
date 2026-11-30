@@ -88,6 +88,8 @@ dll!("kernel32.dll" {
 
 const INVALID_HANDLE_VALUE: RawHandle = -1isize as RawHandle;
 
+const ERROR_INVALID_PARAMETER: i32 = 87;
+
 const MEM_COMMIT: u32 = 0x1000;
 const MEM_RESERVE: u32 = 0x2000;
 const MEM_DECOMMIT: u32 = 0x4000;
@@ -287,10 +289,25 @@ pub(crate) unsafe fn unmap(ptr: *mut u8, _len: usize) -> Result<()> {
 /// who use it.
 pub(crate) unsafe fn protect(ptr: *mut u8, len: usize, protection: Protection) -> Result<()> {
     let mut old = 0;
-    // For a copy-on-write view the system turns a request for read and
-    // write access into one for copy-on-write access.
+    let wanted = page(protection);
     // SAFETY: the caller's contract; `old` receives the former protection.
-    cvt(unsafe { VirtualProtect(ptr.cast(), len, page(protection), &mut old) })
+    let result = cvt(unsafe { VirtualProtect(ptr.cast(), len, wanted, &mut old) });
+    // The pages of a copy-on-write view cannot be made writable under that
+    // name, only copy-on-write, a protection that nothing else accepts.
+    // Which one the range belongs to is not known here, short of asking
+    // VirtualQuery before every change: the refusal is what tells.
+    let copy = match wanted {
+        PAGE_READWRITE => PAGE_WRITECOPY,
+        PAGE_EXECUTE_READWRITE => PAGE_EXECUTE_WRITECOPY,
+        _ => return result,
+    };
+    match result {
+        Err(error) if error.raw_os_error() == ERROR_INVALID_PARAMETER => {
+            // SAFETY: as above.
+            cvt(unsafe { VirtualProtect(ptr.cast(), len, copy, &mut old) })
+        }
+        result => result,
+    }
 }
 
 /// # Safety

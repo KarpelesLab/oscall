@@ -378,7 +378,9 @@ pub fn flush<H: AsHandle + ?Sized>(ptr: *const u8, len: usize, file: &H) -> Resu
 /// are not written to swap until unlocked or unmapped (`mlock`,
 /// `VirtualLock`).
 ///
-/// The range must be accessible memory. Locks do not nest: one [`unlock`]
+/// The range must be accessible memory: whether locking reserved or
+/// inaccessible pages fails depends on the system (macOS accepts it). Locks
+/// do not nest: one [`unlock`]
 /// undoes any number of locks. The amount a process may lock is small by
 /// default (`RLIMIT_MEMLOCK`; on Windows, the minimum working set), and
 /// exceeding it fails with [`ErrorKind::OutOfMemory`] or

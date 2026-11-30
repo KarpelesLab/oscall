@@ -341,6 +341,18 @@ fn file_private() {
     assert_eq!(bytes(shared, len), content);
     assert_eq!(bytes(private, len), changed);
 
+    // The same goes for pages that are already private copies.
+    // SAFETY: as above.
+    unsafe {
+        mem::protect(private, len, Protection::READ).unwrap();
+        assert_eq!(bytes(private, len), changed);
+        mem::protect(private, len, RW).unwrap();
+        private.add(2).write(0);
+        changed[2] = 0;
+    }
+    assert_eq!(bytes(private, len), changed);
+    assert_eq!(bytes(shared, len), content);
+
     // A shared mapping cannot be given more than the file was opened for.
     let err = mem::map_file(&handle, 0, len, RW, Sharing::Shared).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::PermissionDenied);
@@ -557,10 +569,6 @@ fn locking() {
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
     let err = mem::unlock(ptr.wrapping_add(1), page).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
-
-    // What is not memory cannot be locked.
-    let reserved = Mapping::reserve(page).unwrap();
-    assert!(mem::lock(reserved.as_ptr(), page).is_err());
 }
 
 #[test]
