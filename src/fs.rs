@@ -12,6 +12,19 @@
 //! the `alloc` feature, a `_vec` variant returns a `Vec<u8>` of the right
 //! size instead.
 //!
+//! # Long paths on Windows
+//!
+//! Win32 refuses a path of 260 UTF-16 units or more (248 for a directory),
+//! unless it is written in the extended form: absolute, with `\` alone as
+//! its separator, no `.` or `..`, and `\\?\` in front. oscall does what
+//! `std` does: a path that is too long once made absolute is passed to the
+//! system in that form (`GetFullPathNameW`), so that long paths work as
+//! they do elsewhere, and a path that is already in that form is left
+//! alone. This holds for every function of this module that takes a path,
+//! except [`set_current_dir`], as the current directory itself cannot be
+//! that long, and the target of [`symlink`], which is stored as given.
+//! Paths longer than 511 bytes need the `alloc` feature, on every system.
+//!
 //! # Working under a directory
 //!
 //! The functions whose name ends in `_at` ([`open_at`], [`metadata_at`],

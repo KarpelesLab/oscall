@@ -338,6 +338,126 @@ const EPOCH_DIFFERENCE: i64 = 11_644_473_600;
 /// `FILETIME` units in a second.
 const INTERVALS_PER_SEC: u64 = 10_000_000;
 
+/// The longest path Win32 takes as it is, with its NUL. `MAX_PATH` is 260,
+/// but a directory must leave room for a short file name (8.3) in it.
+const LEGACY_MAX_PATH: usize = 248;
+
+/// Calls `f` with `path` as NUL-terminated UTF-16, like `with_wide`, and in
+/// the form Win32 takes a long path in when it is one.
+///
+/// Win32 refuses a path of `MAX_PATH` units or more, unless it is in the
+/// extended form: absolute, without `.`, `..` or `/`, and after `\\?\`.
+/// (The limit can be lifted for a whole program, by its manifest and a
+/// setting of the system at once: nothing a library can count on.) Like
+/// `std`, a path whose absolute form is too long is given in that form,
+/// which the system computes itself; any other path is given as it is.
+fn with_path<R>(path: &[u8], f: impl FnOnce(&[u16]) -> Result<R>) -> Result<R> {
+    const SEP: u16 = b'\\' as u16;
+    const QUERY: u16 = b'?' as u16;
+    const COLON: u16 = b':' as u16;
+    const DOT: u16 = b'.' as u16;
+    // `\\?\`, and `\\?\UNC\` for `\\server\share`.
+    const VERBATIM: [u16; 4] = [SEP, SEP, QUERY, SEP];
+    const VERBATIM_UNC: [u16; 8] = [
+        SEP,
+        SEP,
+        QUERY,
+        SEP,
+        b'U' as u16,
+        b'N' as u16,
+        b'C' as u16,
+        SEP,
+    ];
+    /// The room kept in front of the absolute path for its prefix.
+    const ROOM: usize = VERBATIM_UNC.len();
+
+    /// Calls `f` with the absolute path of `full` units that the system
+    /// wrote after `ROOM` units of `buf`, in the extended form if it needs
+    /// it, or with `original` if it does not.
+    fn finish<R>(
+        buf: &mut [u16],
+        full: usize,
+        original: &[u16],
+        f: impl FnOnce(&[u16]) -> Result<R>,
+    ) -> Result<R> {
+        if full + 1 < LEGACY_MAX_PATH {
+            return f(original);
+        }
+        let (skip, prefix): (usize, &[u16]) = match &buf[ROOM..ROOM + full] {
+            // `C:\dir` becomes `\\?\C:\dir`.
+            [_, COLON, SEP, ..] => (0, &VERBATIM),
+            // `\\.\device` becomes `\\?\device`.
+            [SEP, SEP, DOT, SEP, ..] => (4, &VERBATIM),
+            // Already in that form, or in the kernel's (`\??\`).
+            [SEP, SEP, QUERY, SEP, ..] | [SEP, QUERY, QUERY, SEP, ..] => (0, &[]),
+            // `\\server\share` becomes `\\?\UNC\server\share`.
+            [SEP, SEP, ..] => (2, &VERBATIM_UNC),
+            _ => (0, &[]),
+        };
+        let start = ROOM + skip - prefix.len();
+        buf[start..start + prefix.len()].copy_from_slice(prefix);
+        // With the NUL the system wrote after the path.
+        f(&buf[start..=ROOM + full])
+    }
+
+    with_wide(path, |wide| {
+        let is_separator = |c: u16| c == SEP || c == b'/' as u16;
+        // Without the NUL.
+        let len = wide.len() - 1;
+        if len == 0 || wide.starts_with(&VERBATIM) || wide.starts_with(&[SEP, QUERY, QUERY, SEP]) {
+            return f(wide);
+        }
+        if len < LEGACY_MAX_PATH {
+            // Short and absolute: nothing to compute. (A short relative
+            // path can still be long, with the current directory.)
+            let drive =
+                wide[1] == COLON && !is_separator(wide[0]) && (len == 2 || is_separator(wide[2]));
+            let unc = len >= 2 && is_separator(wide[0]) && is_separator(wide[1]);
+            if drive || unc {
+                return f(wide);
+            }
+        }
+        let full_path = |buf: &mut [u16]| {
+            let room = &mut buf[ROOM..];
+            // SAFETY: `wide` is a NUL-terminated wide string, and the
+            // buffer is writable for the length given.
+            let full = unsafe {
+                GetFullPathNameW(
+                    wide.as_ptr(),
+                    room.len().min(u32::MAX as usize) as u32,
+                    room.as_mut_ptr(),
+                    ptr::null_mut(),
+                )
+            } as usize;
+            if full == 0 {
+                Err(last_error())
+            } else {
+                Ok(full)
+            }
+        };
+        let mut stack = [0u16; 1024];
+        // The length of the path without its NUL when it fits, the size it
+        // needs with it when it does not.
+        let full = full_path(&mut stack)?;
+        if full < stack.len() - ROOM {
+            return finish(&mut stack, full, wide, f);
+        }
+        #[cfg(feature = "alloc")]
+        {
+            let mut heap = alloc::vec::Vec::new();
+            heap.try_reserve_exact(ROOM + full)
+                .map_err(|_| ErrorKind::OutOfMemory)?;
+            heap.resize(ROOM + full, 0u16);
+            let full = full_path(&mut heap)?;
+            if full < heap.len() - ROOM {
+                return finish(&mut heap, full, wide, f);
+            }
+        }
+        // As for the paths given to oscall: long ones need `alloc`.
+        Err(ErrorKind::InvalidFilename.into())
+    })
+}
+
 /// `CreateFileW`, with every sharing mode and no inheritance.
 fn create_file(path: &[u16], access: u32, creation: u32, flags: u32) -> Result<OwnedHandle> {
     // SAFETY: `path` is a NUL-terminated wide string. Without security
@@ -424,7 +544,7 @@ pub(crate) fn open(path: &[u8], options: &OpenOptions) -> Result<OwnedHandle> {
         flags |= FILE_FLAG_OPEN_REPARSE_POINT;
     }
 
-    with_wide(path, |path| {
+    with_path(path, |path| {
         let handle = match create_file(path, access, creation, flags) {
             Ok(handle) => handle,
             Err(error) => {
@@ -565,7 +685,7 @@ fn open_for(path: &[u8], access: u32, follow: bool) -> Result<OwnedHandle> {
     if !follow {
         flags |= FILE_FLAG_OPEN_REPARSE_POINT;
     }
-    with_wide(path, |path| create_file(path, access, OPEN_EXISTING, flags))
+    with_path(path, |path| create_file(path, access, OPEN_EXISTING, flags))
 }
 
 pub(crate) fn metadata(path: &[u8], follow: bool) -> Result<Metadata> {
@@ -677,8 +797,8 @@ unsafe extern "system" fn copy_progress(
 
 pub(crate) fn copy(from: &[u8], to: &[u8]) -> Result<u64> {
     let mut copied = 0i64;
-    let result = with_wide(from, |from| {
-        with_wide(to, |to| {
+    let result = with_path(from, |from| {
+        with_path(to, |to| {
             // SAFETY: both paths are NUL-terminated wide strings; the
             // routine is given a pointer to `copied`, which outlives the
             // call.
@@ -844,21 +964,21 @@ pub(crate) fn unlock(handle: BorrowedHandle<'_>) -> Result<()> {
 }
 
 pub(crate) fn create_dir(path: &[u8], _mode: u32) -> Result<()> {
-    with_wide(path, |path| {
+    with_path(path, |path| {
         // SAFETY: `path` is a NUL-terminated wide string.
         cvt(unsafe { CreateDirectoryW(path.as_ptr(), ptr::null()) })
     })
 }
 
 pub(crate) fn remove_dir(path: &[u8]) -> Result<()> {
-    with_wide(path, |path| {
+    with_path(path, |path| {
         // SAFETY: `path` is a NUL-terminated wide string.
         cvt(unsafe { RemoveDirectoryW(path.as_ptr()) })
     })
 }
 
 pub(crate) fn remove_file(path: &[u8]) -> Result<()> {
-    with_wide(path, |path| {
+    with_path(path, |path| {
         // SAFETY: `path` is a NUL-terminated wide string.
         let Err(error) = cvt(unsafe { DeleteFileW(path.as_ptr()) }) else {
             return Ok(());
@@ -873,8 +993,8 @@ pub(crate) fn remove_file(path: &[u8]) -> Result<()> {
 }
 
 pub(crate) fn rename(from: &[u8], to: &[u8]) -> Result<()> {
-    with_wide(from, |from| {
-        with_wide(to, |to| {
+    with_path(from, |from| {
+        with_path(to, |to| {
             // SAFETY: both paths are NUL-terminated wide strings.
             cvt(unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_REPLACE_EXISTING) })
         })
@@ -882,8 +1002,8 @@ pub(crate) fn rename(from: &[u8], to: &[u8]) -> Result<()> {
 }
 
 pub(crate) fn hard_link(original: &[u8], link: &[u8]) -> Result<()> {
-    with_wide(original, |original| {
-        with_wide(link, |link| {
+    with_path(original, |original| {
+        with_path(link, |link| {
             // SAFETY: both paths are NUL-terminated wide strings.
             cvt(unsafe { CreateHardLinkW(link.as_ptr(), original.as_ptr(), ptr::null()) })
         })
@@ -897,7 +1017,7 @@ pub(crate) fn is_separator(c: u8) -> bool {
 /// Whether the target of a link to be created at `link` is a directory
 /// right now. A relative target is relative to where the link is.
 fn target_is_dir(target: &[u8], link: &[u8]) -> bool {
-    let query = |path: &[u8]| with_wide(path, |path| Ok(is_dir(path))).unwrap_or(false);
+    let query = |path: &[u8]| with_path(path, |path| Ok(is_dir(path))).unwrap_or(false);
     // Rooted (`\dir`, `\\server\share`) or with a drive (`C:\dir`, `C:dir`):
     // the place of the link does not matter.
     let absolute = target.first().is_some_and(|&c| is_separator(c)) || target.get(1) == Some(&b':');
@@ -935,7 +1055,7 @@ pub(crate) fn symlink(target: &[u8], link: &[u8]) -> Result<()> {
         flags |= SYMBOLIC_LINK_FLAG_DIRECTORY;
     }
     with_wide(target, |target| {
-        with_wide(link, |link| {
+        with_path(link, |link| {
             // SAFETY: both paths are NUL-terminated wide strings.
             let create =
                 |flags| unsafe { CreateSymbolicLinkW(link.as_ptr(), target.as_ptr(), flags) };

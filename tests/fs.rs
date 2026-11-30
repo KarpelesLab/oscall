@@ -2933,6 +2933,169 @@ fn unix_mkfifo() {
     assert!(!path.exists());
 }
 
+/// Paths longer than the 260 units Win32 takes without ceremony work, on
+/// Windows as elsewhere, relative and absolute.
+#[test]
+fn long_paths() {
+    let (dir, _guard) = tmp("fs-long-paths");
+    // Five directories with names of 60 bytes: a path of some 350, short
+    // enough to be converted without the `alloc` feature.
+    let mut long = dir.clone();
+    for letter in ["a", "b", "c", "d", "e"] {
+        long.push(letter.repeat(60));
+        fs::create_dir(s(&long)).unwrap();
+        assert!(fs::metadata(s(&long)).unwrap().is_dir());
+    }
+    assert!(
+        s(&long).len() > 300 && s(&long).len() < 450,
+        "{}",
+        s(&long).len()
+    );
+    assert!(std::fs::metadata(&long).unwrap().is_dir());
+    assert_eq!(
+        fs::create_dir(s(&long)).unwrap_err(),
+        ErrorKind::AlreadyExists
+    );
+
+    // Files: created, written, read, described.
+    let file = long.join("file.txt");
+    let handle = fs::open(s(&file), &CREATE_NEW).unwrap();
+    write_all(&handle, b"far down");
+    drop(handle);
+    assert_eq!(std::fs::read(&file).unwrap(), b"far down");
+    assert_eq!(read_all(&fs::open(s(&file), &READ).unwrap()), b"far down");
+    let meta = fs::metadata(s(&file)).unwrap();
+    assert!(meta.is_file());
+    assert_eq!(meta.len(), 8);
+    check_metadata(&meta, &std::fs::metadata(&file).unwrap());
+    assert_eq!(fs::symlink_metadata(s(&file)).unwrap(), meta);
+    assert_eq!(
+        fs::metadata(s(&long.join("missing"))).unwrap_err(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        fs::open(s(&file), &CREATE_NEW).unwrap_err(),
+        ErrorKind::AlreadyExists
+    );
+    // With `/` as the separator, and with `.` and `..` in the path, which
+    // the extended form itself does not allow.
+    let slashes = s(&file).replace('\\', "/");
+    assert_eq!(fs::metadata(slashes.as_str()).unwrap(), meta);
+    let dotted = long
+        .join(".")
+        .join("..")
+        .join("e".repeat(60))
+        .join("file.txt");
+    assert_eq!(fs::metadata(s(&dotted)).unwrap(), meta);
+
+    // Times and permissions.
+    let modified = Timestamp {
+        secs: 1_234_567_890,
+        nanos: 0,
+    };
+    fs::set_times(s(&file), FileTimes::new().modified(modified)).unwrap();
+    assert_eq!(fs::metadata(s(&file)).unwrap().modified(), modified);
+    #[cfg(not(target_os = "wasi"))]
+    {
+        let mut permissions = fs::metadata(s(&file)).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(s(&file), permissions).unwrap();
+        assert!(std::fs::metadata(&file).unwrap().permissions().readonly());
+        permissions.set_readonly(false);
+        fs::set_permissions(s(&file), permissions).unwrap();
+        assert!(!std::fs::metadata(&file).unwrap().permissions().readonly());
+        assert!(fs::space(s(&file)).unwrap().total() > 0);
+    }
+
+    // Names: renamed, linked, copied, listed.
+    let renamed = long.join("renamed.txt");
+    fs::rename(s(&file), s(&renamed)).unwrap();
+    assert!(!file.exists());
+    assert_eq!(std::fs::read(&renamed).unwrap(), b"far down");
+    fs::hard_link(s(&renamed), s(&file)).unwrap();
+    assert_eq!(fs::metadata(s(&file)).unwrap().links(), 2);
+    let copied = long.join("copied.txt");
+    assert_eq!(fs::copy(s(&file), s(&copied)).unwrap(), 8);
+    assert_eq!(std::fs::read(&copied).unwrap(), b"far down");
+    // From a short path to a long one and back.
+    let short = dir.join("short.txt");
+    assert_eq!(fs::copy(s(&copied), s(&short)).unwrap(), 8);
+    std::fs::write(&short, b"from above").unwrap();
+    assert_eq!(fs::copy(s(&short), s(&copied)).unwrap(), 10);
+    assert_eq!(std::fs::read(&copied).unwrap(), b"from above");
+    fs::rename(s(&short), s(&long.join("moved.txt"))).unwrap();
+    assert_eq!(
+        std::fs::read(long.join("moved.txt")).unwrap(),
+        b"from above"
+    );
+    let mut names: Vec<_> = list(&mut Dir::open(s(&long)).unwrap())
+        .into_keys()
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        ["copied.txt", "file.txt", "moved.txt", "renamed.txt"]
+    );
+    // The directory is one to work from, as any other.
+    let handle = fs::open(s(&long), &DIRECTORY).unwrap();
+    assert_eq!(fs::metadata_at(&handle, "file.txt").unwrap().len(), 8);
+
+    // Links.
+    let link = long.join("link");
+    if symlink("file.txt", &link) {
+        assert_eq!(std::fs::read(&link).unwrap(), b"far down");
+        let mut buf = [0u8; 64];
+        let len = fs::read_link(s(&link), &mut buf).unwrap();
+        assert_eq!(&buf[..len], b"file.txt");
+        assert!(fs::symlink_metadata(s(&link)).unwrap().is_symlink());
+        fs::remove_file(s(&link)).unwrap();
+    }
+
+    // The absolute path, which is longer still, and the one the system
+    // makes of it.
+    #[cfg(not(target_os = "wasi"))]
+    {
+        let absolute = std::env::current_dir().unwrap().join(&file);
+        assert!(s(&absolute).len() > s(&file).len());
+        assert_eq!(fs::metadata(s(&absolute)).unwrap().len(), 8);
+        assert_eq!(
+            read_all(&fs::open(s(&absolute), &READ).unwrap()),
+            b"far down"
+        );
+        // Without `alloc`, a path this long is too long to be converted.
+        if s(&absolute).len() < 500 {
+            let mut buf = [0u8; 1024];
+            let len = fs::canonicalize(s(&file), &mut buf).unwrap();
+            assert_eq!(
+                Path::new(std::str::from_utf8(&buf[..len]).unwrap()),
+                std::fs::canonicalize(&file).unwrap()
+            );
+            // What comes out goes back in.
+            let canonical = std::str::from_utf8(&buf[..len]).unwrap();
+            assert_eq!(fs::metadata(canonical).unwrap().len(), 8);
+        }
+        let other = absolute.with_file_name("absolute.txt");
+        drop(fs::open(s(&other), &CREATE_NEW).unwrap());
+        assert!(long.join("absolute.txt").is_file());
+        fs::remove_file(s(&other)).unwrap();
+        assert!(!long.join("absolute.txt").exists());
+    }
+
+    // Removed, bottom up.
+    assert_eq!(
+        fs::remove_dir(s(&long)).unwrap_err(),
+        ErrorKind::DirectoryNotEmpty
+    );
+    for name in ["copied.txt", "file.txt", "moved.txt", "renamed.txt"] {
+        fs::remove_file(s(&long.join(name))).unwrap();
+    }
+    while long != dir {
+        fs::remove_dir(s(&long)).unwrap();
+        assert!(!long.exists());
+        long.pop();
+    }
+}
+
 /// What WASI lacks says so.
 #[cfg(target_os = "wasi")]
 #[test]
