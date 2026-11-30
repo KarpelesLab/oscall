@@ -17,11 +17,16 @@ concurrency:
 permissions:
   contents: read
 
+# Every job skips release-plz's pull request: it only changes the version and
+# the changelog, of commits that were tested when they reached master, and
+# its runs would compete for the macOS runners.
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   test:
+    if: ${{ !startsWith(github.head_ref, 'release-plz-') }}
     # Every operating system on the runners' own architecture.
     name: Test & lint (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -66,7 +71,7 @@ jobs:
 
   cross:
     # Not on wip/** branches: scripts/check.sh covers this locally.
-    if: ${{ !startsWith(github.ref_name, 'wip/') }}
+    if: ${{ !startsWith(github.ref_name, 'wip/') && !startsWith(github.head_ref, 'release-plz-') }}
     # The architectures the runners don't have natively. Linux tests are
     # static musl binaries linked with rust-lld (no cross toolchain needed);
     # foreign ones run under qemu-user through binfmt_misc.
@@ -118,7 +123,7 @@ jobs:
 
   fullrust:
     # Not on wip/** branches: scripts/check.sh covers this locally.
-    if: ${{ !startsWith(github.ref_name, 'wip/') }}
+    if: ${{ !startsWith(github.ref_name, 'wip/') && !startsWith(github.head_ref, 'release-plz-') }}
     # Libc-free static binaries built with fullrust
     # (https://github.com/KarpelesLab/fullrust), where target_os = "fullrust"
     # and cfg(unix) is false. aarch64 and armv7 run under the image's qemu-user.
@@ -151,6 +156,7 @@ jobs:
           args: --lib --tests --no-default-features
 
   windows-x86:
+    if: ${{ !startsWith(github.head_ref, 'release-plz-') }}
     # 32-bit x86 runs natively on the x86_64 Windows runner.
     name: Test (i686-pc-windows-msvc)
     runs-on: windows-latest
@@ -172,6 +178,7 @@ jobs:
         run: cargo test --no-default-features --target i686-pc-windows-msvc
 
   wasm:
+    if: ${{ !startsWith(github.head_ref, 'release-plz-') }}
     # WASI preview 1 runs under wasmtime, with the crate directory preopened.
     # The other WebAssembly targets are type-checked and linted only:
     # wasm32-unknown-unknown has no system interface to test.
@@ -211,7 +218,7 @@ jobs:
 
   check:
     # Not on wip/** branches: scripts/check.sh covers this locally.
-    if: ${{ !startsWith(github.ref_name, 'wip/') }}
+    if: ${{ !startsWith(github.ref_name, 'wip/') && !startsWith(github.head_ref, 'release-plz-') }}
     # Targets with no runner and no emulator here: type-check and lint only.
     name: Check (${{ matrix.target }})
     runs-on: ubuntu-latest
@@ -239,7 +246,7 @@ jobs:
 
   msrv:
     # Not on wip/** branches: scripts/check.sh covers this locally.
-    if: ${{ !startsWith(github.ref_name, 'wip/') }}
+    if: ${{ !startsWith(github.ref_name, 'wip/') && !startsWith(github.head_ref, 'release-plz-') }}
     name: MSRV (1.95)
     runs-on: ubuntu-latest
     steps:
