@@ -137,7 +137,7 @@ that run on every tested target.
 | Module | Contents |
 |---|---|
 | `oscall` | `Error`, `ErrorKind`, `Result`; `OwnedHandle`, `BorrowedHandle`, `AsHandle`; `AsPath` |
-| `oscall::mem` | page size; anonymous and file mappings; protect, reserve/commit/decommit, advise, flush, lock; an owning `Mapping` |
+| `oscall::mem` | page size; anonymous and file mappings, anywhere, at a free address or inside a placeholder (`MapOptions`); protect, reserve/commit/decommit, advise, flush, lock; an owning `Mapping` |
 | `oscall::io` | read/write, positional and vectored I/O, seek, pipes (blocking or not), duplicate, standard handles, inheritance |
 | `oscall::fs` | open, metadata, permissions, times, locks, links, rename, copy, space, preallocation, directory listing, and the same operations relative to a directory handle |
 | `oscall::time` | wall clock, monotonic, boot-time and CPU clocks, sleep |
@@ -163,8 +163,11 @@ What only one family of systems has is in extension modules named after it:
 - **Timers and signals as `event` sources**, and completion-based I/O
   (io_uring, overlapped I/O) as an interface of its own.
 - **Name resolution.** Not an operating system service on Linux; out of scope.
-- **Placing a mapping at a chosen address** other than through `reserve` and
-  `commit`, and `MAP_JIT` on macOS.
+- **`MAP_JIT` on macOS**, and flushing the instruction cache.
+- **Mapping over an arbitrary mapping** (`MAP_FIXED` proper) and **address
+  hints**: Windows has neither. `MapOptions::at` fails when the address is
+  taken, and `MapOptions::in_placeholder` replaces part of a placeholder,
+  which is what every system can do.
 - **riscv32** is written and type-checked, and has never run.
 
 0.1.0 is cut once the API has been used from a fullrust program.

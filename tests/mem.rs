@@ -5,7 +5,7 @@ mod common;
 use std::fs::{File, OpenOptions};
 use std::path::Path;
 
-use oscall::mem::{self, Advice, Mapping, Protection, Sharing};
+use oscall::mem::{self, Advice, MapOptions, Mapping, Protection, Sharing};
 use oscall::{BorrowedHandle, ErrorKind};
 
 /// WebAssembly cannot map memory: there, every test checks that the
@@ -644,6 +644,372 @@ fn mapping() {
     drop(map);
     let reversed: Vec<u8> = content.iter().rev().copied().collect();
     assert_eq!(std::fs::read(&path).unwrap(), reversed);
+}
+
+/// Maps with `map` at an address that is free: one that a reservation of
+/// `len` bytes just had. Another thread of the tests may take the address
+/// in between, which `map` must then report as taken; a few tries find one
+/// that stays free.
+fn at_free_address(len: usize, map: impl Fn(*mut u8) -> oscall::Result<*mut u8>) -> *mut u8 {
+    for _ in 0..1000 {
+        let free = mem::reserve(len).unwrap();
+        // SAFETY: a whole mapping made above, not used afterwards.
+        unsafe { mem::unmap(free, len) }.unwrap();
+        match map(free) {
+            Ok(ptr) => {
+                assert_eq!(ptr, free);
+                return ptr;
+            }
+            Err(err) => assert_eq!(err.kind(), ErrorKind::AlreadyExists),
+        }
+    }
+    panic!("no address stays free");
+}
+
+#[test]
+fn placement() {
+    let granularity = mem::allocation_granularity();
+    let page = mem::page_size();
+    let len = 2 * granularity;
+    assert_eq!(MapOptions::new(), MapOptions::default());
+    assert_eq!(MapOptions::new().protection(RW), MapOptions::new());
+
+    let dir = common::tmp_dir("mem-placement");
+    let content = pattern(len);
+    let file = file_with(&dir.join("file"), &content);
+    let handle = common::handle_of(&file);
+
+    // What is not a place for a mapping is refused before the system is
+    // asked, on every platform: no address, one that is not on the
+    // granularity, a range that wraps around the address space.
+    let top = usize::MAX - granularity + 1;
+    for addr in [0, granularity + 1, 16 * granularity + page / 2, top] {
+        let at = MapOptions::new().at(std::ptr::without_provenance_mut(addr));
+        let len = if addr == top { len } else { granularity };
+        let err = at.map_anonymous(len).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let err = at.map_file(&handle, 0, len, Sharing::Shared).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let err = at.reserve(len).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let err = at.reserve_placeholder(len).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let err = Mapping::anonymous_with(len, &at).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+    // The other checks still come first.
+    let somewhere = std::ptr::without_provenance_mut(256 * granularity);
+    let at = MapOptions::new().at(somewhere);
+    assert_eq!(
+        at.map_anonymous(0).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(at.reserve(0).unwrap_err().kind(), ErrorKind::InvalidInput);
+    let err = at.map_file(&handle, 1, len, Sharing::Shared).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+
+    if !SUPPORTED {
+        let err = at.map_anonymous(len).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
+        let err = at.map_file(&handle, 0, len, Sharing::Shared).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
+        let err = at.reserve(len).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
+        let err = Mapping::reserve_with(len, &at).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
+        return;
+    }
+
+    // Memory, exactly where it was asked for.
+    let ptr = at_free_address(len, |addr| MapOptions::new().at(addr).map_anonymous(len));
+    assert!(bytes(ptr, len).iter().all(|&b| b == 0));
+    // SAFETY: the mapping is `len` writable bytes that only this test knows.
+    unsafe { ptr.copy_from_nonoverlapping(content.as_ptr(), len) };
+
+    // The address is taken now, and so is every range that reaches into the
+    // mapping: nothing is mapped, and what was there is untouched.
+    let before = ptr.wrapping_sub(granularity);
+    for (addr, len) in [
+        (ptr, len),
+        (ptr, granularity),
+        (ptr.wrapping_add(granularity), granularity),
+        (ptr.wrapping_add(granularity), 16 * granularity),
+        (before, len),
+        (before, 16 * granularity),
+    ] {
+        let at = MapOptions::new().at(addr);
+        let err = at.map_anonymous(len).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        let err = at.protection(Protection::READ).map_anonymous(len);
+        assert_eq!(err.unwrap_err().kind(), ErrorKind::AlreadyExists);
+        let err = at.reserve(len).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        let err = at.reserve_placeholder(len).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        // A view cannot be longer than the file on Windows.
+        if len <= content.len() {
+            let err = at.map_file(&handle, 0, len, Sharing::Private).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        }
+        let err = Mapping::anonymous_with(len, &at).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        let err = Mapping::placeholder_with(len, &at).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+    }
+    assert_eq!(bytes(ptr, len), content);
+    // SAFETY: a whole mapping made above, not used afterwards.
+    unsafe { mem::unmap(ptr, len) }.unwrap();
+
+    // A file, with the protection asked for.
+    let view = at_free_address(len, |addr| {
+        MapOptions::new()
+            .protection(Protection::READ)
+            .at(addr)
+            .map_file(&handle, 0, len, Sharing::Shared)
+    });
+    assert_eq!(bytes(view, len), content);
+    // A second view of its second half, right after the first if nothing
+    // took the place: the two are then one range of memory.
+    let next = MapOptions::new().at(view.wrapping_add(len)).map_file(
+        &handle,
+        granularity as u64,
+        granularity,
+        Sharing::Shared,
+    );
+    match next {
+        Ok(next) => {
+            assert_eq!(next, view.wrapping_add(len));
+            assert_eq!(
+                bytes(view, len + granularity)[len..],
+                content[granularity..]
+            );
+            // SAFETY: a whole mapping made above, not used afterwards.
+            unsafe { mem::unmap(next, granularity) }.unwrap();
+        }
+        Err(err) => assert_eq!(err.kind(), ErrorKind::AlreadyExists),
+    }
+    // SAFETY: as above.
+    unsafe { mem::unmap(view, len) }.unwrap();
+
+    // A reservation, in which pages are committed as in any other.
+    let base = at_free_address(len, |addr| MapOptions::new().at(addr).reserve(len));
+    // SAFETY: the reservation is only this test's.
+    unsafe {
+        mem::commit(base.add(page), page, RW).unwrap();
+        base.add(page).write(7);
+        assert_eq!(base.add(page).read(), 7);
+        mem::unmap(base, len).unwrap();
+    }
+
+    // The owning forms.
+    let owned = at_free_address(len, |addr| {
+        let at = MapOptions::new().at(addr);
+        let map = Mapping::anonymous_with(len, &at)?;
+        assert_eq!(map.len(), len);
+        let again = Mapping::reserve_with(len, &at).unwrap_err();
+        assert_eq!(again.kind(), ErrorKind::AlreadyExists);
+        Ok(map.into_raw().0)
+    });
+    // SAFETY: a whole mapping, whose ownership `into_raw` gave up.
+    drop(unsafe { Mapping::from_raw(owned, len) });
+    let map = Mapping::file_with(&handle, 0, len, Sharing::Private, &MapOptions::new()).unwrap();
+    // SAFETY: the mapping is readable and nothing modifies it.
+    assert_eq!(unsafe { map.as_slice() }, content);
+}
+
+#[test]
+fn placeholders() {
+    let granularity = mem::allocation_granularity();
+    let page = mem::page_size();
+    let len = 5 * granularity;
+
+    let dir = common::tmp_dir("mem-placeholders");
+    // Two units and a partial page.
+    let content = pattern(2 * granularity + 100);
+    let file = file_with(&dir.join("file"), &content);
+    let handle = common::handle_of(&file);
+
+    let err = mem::reserve_placeholder(0).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    // Inside a placeholder, the unit is the page; there is no reserving.
+    let inside = std::ptr::without_provenance_mut::<u8>(256 * granularity);
+    // SAFETY: nothing is mapped: every call is refused.
+    unsafe {
+        for addr in [
+            0,
+            page + 1,
+            256 * granularity + page / 2,
+            usize::MAX - page + 1,
+        ] {
+            let options = MapOptions::new().in_placeholder(std::ptr::without_provenance_mut(addr));
+            let len = if addr > usize::MAX - page {
+                2 * page
+            } else {
+                page
+            };
+            let err = options.map_anonymous(len).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            let err = options.map_file(&handle, 0, len, Sharing::Shared);
+            assert_eq!(err.unwrap_err().kind(), ErrorKind::InvalidInput);
+        }
+        let options = MapOptions::new().in_placeholder(inside);
+        let err = options.map_anonymous(0).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let err = options.map_file(&handle, 1, page, Sharing::Shared);
+        assert_eq!(err.unwrap_err().kind(), ErrorKind::InvalidInput);
+        let err = options.reserve(page).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let err = options.reserve_placeholder(page).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    if !SUPPORTED {
+        let err = mem::reserve_placeholder(len).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
+        let err = Mapping::placeholder_with(len, &MapOptions::new()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
+        // SAFETY: nothing is mapped on this platform.
+        let options = unsafe { MapOptions::new().in_placeholder(inside) };
+        let err = options.map_anonymous(page).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
+        let err = options.map_file(&handle, 0, page, Sharing::Shared);
+        assert_eq!(err.unwrap_err().kind(), ErrorKind::Unsupported);
+        return;
+    }
+
+    let base = mem::reserve_placeholder(len).unwrap();
+    assert!(!base.is_null());
+    assert!(base.addr().is_multiple_of(granularity));
+    // It holds its address against everything else.
+    let err = MapOptions::new().at(base).map_anonymous(granularity);
+    assert_eq!(err.unwrap_err().kind(), ErrorKind::AlreadyExists);
+
+    // SAFETY: the placeholder is only this test's; each range mapped lies
+    // in a part of it that is still a placeholder, and each mapping is used
+    // as its protection allows, then released by itself.
+    unsafe {
+        let unit = granularity;
+        // The first unit of the file, in the second unit of the
+        // placeholder: three mappings where there was one.
+        let first = MapOptions::new()
+            .protection(Protection::READ)
+            .in_placeholder(base.add(unit))
+            .map_file(&handle, 0, unit, Sharing::Shared)
+            .unwrap();
+        assert_eq!(first, base.add(unit));
+        assert_eq!(bytes(first, unit), content[..unit]);
+
+        // Memory in the part before it, all of which it takes.
+        let memory = MapOptions::new()
+            .in_placeholder(base)
+            .map_anonymous(unit)
+            .unwrap();
+        assert_eq!(memory, base);
+        assert!(bytes(memory, unit).iter().all(|&b| b == 0));
+        memory.write_bytes(0xAB, unit);
+        // The two are one range of memory.
+        assert_eq!(
+            bytes(base, 2 * unit)[unit - 1..unit + 1],
+            [0xAB, content[0]]
+        );
+
+        // The rest of the file, to its last partial page, at the start of
+        // the part after: it follows the first unit, as it does in the file.
+        let tail = content.len() - unit;
+        let rest = MapOptions::new()
+            .in_placeholder(base.add(2 * unit))
+            .map_file(&handle, unit as u64, tail, Sharing::Private)
+            .unwrap();
+        assert_eq!(rest, base.add(2 * unit));
+        assert_eq!(bytes(first, content.len()), content);
+        // A private mapping: writing it changes neither the file nor the
+        // other mappings.
+        rest.write(0);
+        assert_eq!(rest.read(), 0);
+        mem::protect(rest, tail, Protection::READ).unwrap();
+        assert_eq!(bytes(rest, tail)[1..], content[unit + 1..]);
+
+        // What remains of the placeholder starts on the next page.
+        let used = 2 * unit + tail.next_multiple_of(page);
+        let remains = base.add(used);
+        // A range that leaves it is refused or, where a placeholder is
+        // only a mapping like the others, takes what follows: not tried.
+        // What cannot be mapped leaves it as it was.
+        let bad = BorrowedHandle::borrow_raw(-1isize as oscall::RawHandle);
+        let err = MapOptions::new()
+            .in_placeholder(remains)
+            .map_file(&bad, 0, page, Sharing::Shared)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::BadHandle);
+        // On Windows a view cannot start past the end of its file: the
+        // placeholder was cut by then, and is put together again. (Linux
+        // and macOS map the range, which faults when touched.)
+        #[cfg(windows)]
+        {
+            let err = MapOptions::new()
+                .in_placeholder(remains)
+                .map_file(&handle, 16 * unit as u64, page, Sharing::Shared)
+                .unwrap_err();
+            assert_ne!(err.kind(), ErrorKind::InvalidInput);
+        }
+        // All that remains can still be taken at once.
+        let last = MapOptions::new()
+            .protection(Protection::READ)
+            .in_placeholder(remains)
+            .map_anonymous(len - used)
+            .unwrap();
+        assert_eq!(last, remains);
+        assert!(bytes(last, len - used).iter().all(|&b| b == 0));
+
+        // Each mapping is released by itself, in any order, and the others
+        // stay.
+        mem::unmap(first, unit).unwrap();
+        assert!(bytes(memory, unit).iter().all(|&b| b == 0xAB));
+        assert_eq!(bytes(rest, tail)[1..], content[unit + 1..]);
+        mem::unmap(last, len - used).unwrap();
+        mem::unmap(memory, unit).unwrap();
+        mem::unmap(rest, tail).unwrap();
+    }
+    // The file was only read.
+    assert_eq!(std::fs::read(dir.join("file")).unwrap(), content);
+
+    // The same page of a file twice in a row: what is written through one
+    // mapping is read through the other, and a range that runs over the end
+    // of the first continues at the start of the second. What remains of
+    // the placeholder is released like any mapping.
+    let ring = file_with(&dir.join("ring"), &vec![0; granularity]);
+    let ring_handle = common::handle_of(&ring);
+    let unit = granularity;
+    let base = mem::reserve_placeholder(3 * unit).unwrap();
+    // SAFETY: as above.
+    unsafe {
+        for index in 0..2 {
+            let view = MapOptions::new()
+                .in_placeholder(base.add(index * unit))
+                .map_file(&ring_handle, 0, unit, Sharing::Shared)
+                .unwrap();
+            assert_eq!(view, base.add(index * unit));
+        }
+        let message = b"around the end";
+        let start = unit - 6;
+        base.add(start)
+            .copy_from_nonoverlapping(message.as_ptr(), message.len());
+        assert_eq!(bytes(base.add(start), message.len()), message);
+        assert_eq!(bytes(base.add(unit + start), 6), message[..6]);
+        assert_eq!(bytes(base, message.len() - 6), message[6..]);
+
+        mem::unmap(base.add(2 * unit), unit).unwrap();
+        mem::unmap(base.add(unit), unit).unwrap();
+        mem::unmap(base, unit).unwrap();
+    }
+
+    // A placeholder nothing was mapped in is released whole, and owned.
+    let whole = Mapping::placeholder_with(len, &MapOptions::new()).unwrap();
+    assert_eq!(whole.len(), len);
+    drop(whole);
+    let base = mem::reserve_placeholder(page + 1).unwrap();
+    // SAFETY: a whole mapping made above, not used afterwards.
+    unsafe { mem::unmap(base, page + 1) }.unwrap();
 }
 
 #[cfg(any(target_os = "linux", target_os = "fullrust"))]

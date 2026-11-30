@@ -5,7 +5,7 @@
 
 use core::ffi::{c_int, c_void};
 
-use crate::mem::{Advice, Protection, Sharing};
+use crate::mem::{Advice, MapOptions, Place, Protection, Sharing};
 use crate::sys::{cvt, last_error};
 use crate::{BorrowedHandle, ErrorKind, Result};
 
@@ -93,56 +93,99 @@ fn prot(protection: Protection) -> c_int {
     prot
 }
 
-pub(crate) fn map_anonymous(len: usize, protection: Protection) -> Result<*mut u8> {
-    // SAFETY: a new mapping, wherever the kernel likes.
-    unsafe {
-        map(
-            core::ptr::null_mut(),
-            len,
-            prot(protection),
-            MAP_PRIVATE | MAP_ANON,
-            -1,
-            0,
-        )
+/// `mmap` where `place` says.
+fn map_placed(
+    place: Place,
+    len: usize,
+    prot: c_int,
+    flags: c_int,
+    fd: c_int,
+    offset: u64,
+) -> Result<*mut u8> {
+    match place {
+        // SAFETY: a new mapping, wherever the kernel likes.
+        Place::Anywhere => unsafe { map(core::ptr::null_mut(), len, prot, flags, fd, offset) },
+        Place::At(addr) => {
+            // There is no request for an address that fails when it is
+            // taken, short of Mach calls that know nothing of files. The
+            // address is a hint: the kernel starts looking for free space
+            // there, so that a free range is the one it finds.
+            // SAFETY: a new mapping, wherever the kernel likes.
+            let ptr = unsafe { map(addr as *mut u8, len, prot, flags, fd, offset) }?;
+            if ptr.addr() != addr {
+                // SAFETY: the mapping was made above and nothing knows it.
+                unsafe { munmap(ptr.cast(), len) };
+                return Err(ErrorKind::AlreadyExists.into());
+            }
+            Ok(ptr)
+        }
+        Place::In(addr) => {
+            // SAFETY: the caller of `MapOptions::in_placeholder` owns the
+            // range, which MAP_FIXED replaces.
+            let result = unsafe { map(addr as *mut u8, len, prot, flags | MAP_FIXED, fd, offset) };
+            if result.is_err() {
+                // The kernel refuses nearly everything before it touches
+                // the range; in case it did not, make it a placeholder
+                // again rather than leave a hole for others to fall in.
+                // SAFETY: as above.
+                let _ = unsafe {
+                    map(
+                        addr as *mut u8,
+                        len,
+                        PROT_NONE,
+                        MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED,
+                        -1,
+                        0,
+                    )
+                };
+            }
+            result
+        }
     }
+}
+
+pub(crate) fn map_anonymous(len: usize, options: &MapOptions) -> Result<*mut u8> {
+    map_placed(
+        options.place,
+        len,
+        prot(options.protection),
+        MAP_PRIVATE | MAP_ANON,
+        -1,
+        0,
+    )
 }
 
 pub(crate) fn map_file(
     file: BorrowedHandle<'_>,
     offset: u64,
     len: usize,
-    protection: Protection,
     sharing: Sharing,
+    options: &MapOptions,
 ) -> Result<*mut u8> {
     let flags = match sharing {
         Sharing::Shared => MAP_SHARED,
         Sharing::Private => MAP_PRIVATE,
     };
-    // SAFETY: a new mapping, wherever the kernel likes.
-    unsafe {
-        map(
-            core::ptr::null_mut(),
-            len,
-            prot(protection),
-            flags,
-            file.as_raw(),
-            offset,
-        )
-    }
+    map_placed(
+        options.place,
+        len,
+        prot(options.protection),
+        flags,
+        file.as_raw(),
+        offset,
+    )
 }
 
-pub(crate) fn reserve(len: usize) -> Result<*mut u8> {
-    // SAFETY: a new mapping, wherever the kernel likes.
-    unsafe {
-        map(
-            core::ptr::null_mut(),
-            len,
-            PROT_NONE,
-            MAP_PRIVATE | MAP_ANON | MAP_NORESERVE,
-            -1,
-            0,
-        )
-    }
+/// A placeholder is a reservation: any mapping can be mapped over.
+pub(crate) fn reserve(len: usize, options: &MapOptions, _placeholder: bool) -> Result<*mut u8> {
+    map_placed(
+        options.place,
+        len,
+        PROT_NONE,
+        MAP_PRIVATE | MAP_ANON | MAP_NORESERVE,
+        -1,
+        0,
+    )
 }
 
 /// # Safety

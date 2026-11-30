@@ -3,13 +3,18 @@
 //!
 //! The two kinds are released differently (`VirtualFree`, `UnmapViewOfFile`):
 //! [`unmap`] asks `VirtualQuery` which one it was given.
+//!
+//! Placeholders (`VirtualAlloc2`, `MapViewOfFile3`) came with Windows 10
+//! version 1803, in `kernelbase.dll`: the two functions are looked up when
+//! first needed, so that a program still starts on the versions before.
 
+use core::ffi::CStr;
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
 use core::ptr::{null, null_mut};
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
-use crate::mem::{Advice, Protection, Sharing};
+use crate::mem::{Advice, MapOptions, Place, Protection, Sharing};
 use crate::sys::{RawHandle, cvt, dll, last_error};
 use crate::{BorrowedHandle, ErrorKind, Result};
 
@@ -31,13 +36,13 @@ struct SystemInfo {
 /// `MEMORY_BASIC_INFORMATION`.
 #[repr(C)]
 struct MemoryBasicInformation {
-    _base_address: *mut c_void,
+    base_address: *mut c_void,
     allocation_base: *mut c_void,
     /// `AllocationProtect`, a `DWORD`, and the padding after it, which on
     /// 64-bit targets also holds the `WORD` `PartitionId`: `RegionSize` is
     /// pointer-aligned.
     _allocation_protect: usize,
-    _region_size: usize,
+    region_size: usize,
     state: u32,
     _protect: u32,
     kind: u32,
@@ -73,14 +78,18 @@ dll!("kernel32.dll" {
         maximum_size_low: u32,
         name: *const u16,
     ) -> RawHandle;
-    fn MapViewOfFile(
+    fn MapViewOfFileEx(
         mapping: RawHandle,
         access: u32,
         offset_high: u32,
         offset_low: u32,
         size: usize,
+        base: *mut c_void,
     ) -> *mut c_void;
+    fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
     fn UnmapViewOfFile(addr: *const c_void) -> i32;
+    fn UnmapViewOfFileEx(addr: *mut c_void, flags: u32) -> i32;
     fn FlushViewOfFile(addr: *const c_void, size: usize) -> i32;
     fn FlushFileBuffers(file: RawHandle) -> i32;
     fn CloseHandle(handle: RawHandle) -> i32;
@@ -89,14 +98,22 @@ dll!("kernel32.dll" {
 const INVALID_HANDLE_VALUE: RawHandle = -1isize as RawHandle;
 
 const ERROR_INVALID_PARAMETER: i32 = 87;
+const ERROR_INVALID_ADDRESS: i32 = 487;
 
 const MEM_COMMIT: u32 = 0x1000;
 const MEM_RESERVE: u32 = 0x2000;
 const MEM_DECOMMIT: u32 = 0x4000;
 const MEM_RELEASE: u32 = 0x8000;
 const MEM_FREE: u32 = 0x1_0000;
-const MEM_PRIVATE: u32 = 0x2_0000;
+const MEM_MAPPED: u32 = 0x4_0000;
 const MEM_RESET: u32 = 0x8_0000;
+const MEM_IMAGE: u32 = 0x100_0000;
+
+// Placeholders: `VirtualAlloc2`, `MapViewOfFile3` and `VirtualFree`.
+const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
+const MEM_PRESERVE_PLACEHOLDER: u32 = 0x2;
+const MEM_REPLACE_PLACEHOLDER: u32 = 0x4000;
+const MEM_RESERVE_PLACEHOLDER: u32 = 0x4_0000;
 
 const PAGE_NOACCESS: u32 = 0x01;
 const PAGE_READONLY: u32 = 0x02;
@@ -175,18 +192,205 @@ fn cvt_ptr(ptr: *mut c_void) -> Result<*mut u8> {
     }
 }
 
-pub(crate) fn map_anonymous(len: usize, protection: Protection) -> Result<*mut u8> {
-    // SAFETY: a new allocation, wherever the system likes.
-    cvt_ptr(unsafe { VirtualAlloc(null_mut(), len, MEM_RESERVE | MEM_COMMIT, page(protection)) })
+/// `VirtualAlloc2`.
+type VirtualAlloc2Fn = unsafe extern "system" fn(
+    process: RawHandle,
+    base: *mut c_void,
+    size: usize,
+    kind: u32,
+    protect: u32,
+    parameters: *mut c_void,
+    count: u32,
+) -> *mut c_void;
+
+/// `MapViewOfFile3`.
+type MapViewOfFile3Fn = unsafe extern "system" fn(
+    mapping: RawHandle,
+    process: RawHandle,
+    base: *mut c_void,
+    offset: u64,
+    size: usize,
+    kind: u32,
+    protect: u32,
+    parameters: *mut c_void,
+    count: u32,
+) -> *mut c_void;
+
+static KERNELBASE: [u16; 15] = {
+    let ascii = b"kernelbase.dll\0";
+    let mut wide = [0; 15];
+    let mut i = 0;
+    while i < wide.len() {
+        wide[i] = ascii[i] as u16;
+        i += 1;
+    }
+    wide
+};
+
+/// The two functions, once found.
+static VIRTUAL_ALLOC2: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static MAP_VIEW_OF_FILE3: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+
+/// Looks up a function of kernelbase that not every Windows 10 has, so that
+/// importing it would keep the program from starting there.
+fn optional(cache: &AtomicPtr<c_void>, name: &CStr) -> Result<*mut c_void> {
+    let known = cache.load(Ordering::Relaxed);
+    if !known.is_null() {
+        return Ok(known);
+    }
+    // SAFETY: both names are NUL-terminated; kernelbase is loaded in every
+    // process, and never unloaded.
+    let function = unsafe {
+        let kernelbase = GetModuleHandleW(KERNELBASE.as_ptr());
+        if kernelbase.is_null() {
+            return Err(ErrorKind::Unsupported.into());
+        }
+        GetProcAddress(kernelbase, name.as_ptr().cast())
+    };
+    if function.is_null() {
+        return Err(ErrorKind::Unsupported.into());
+    }
+    // Racing threads store the same address.
+    cache.store(function, Ordering::Relaxed);
+    Ok(function)
+}
+
+fn virtual_alloc2() -> Result<VirtualAlloc2Fn> {
+    let function = optional(&VIRTUAL_ALLOC2, c"VirtualAlloc2")?;
+    // SAFETY: the address of the function of that name, which has the type
+    // its header declares.
+    Ok(unsafe { core::mem::transmute::<*mut c_void, VirtualAlloc2Fn>(function) })
+}
+
+fn map_view_of_file3() -> Result<MapViewOfFile3Fn> {
+    let function = optional(&MAP_VIEW_OF_FILE3, c"MapViewOfFile3")?;
+    // SAFETY: as in `virtual_alloc2`.
+    Ok(unsafe { core::mem::transmute::<*mut c_void, MapViewOfFile3Fn>(function) })
+}
+
+/// What the system knows of the pages at `addr`.
+fn query(addr: *const u8) -> Result<MemoryBasicInformation> {
+    let mut info = MaybeUninit::<MemoryBasicInformation>::zeroed();
+    // SAFETY: VirtualQuery fills the structure it is given, whose size it is
+    // told, for any address.
+    unsafe {
+        if VirtualQuery(addr.cast(), info.as_mut_ptr(), size_of_val(&info)) == 0 {
+            return Err(last_error());
+        }
+        Ok(info.assume_init())
+    }
+}
+
+/// The result of a mapping asked for at an address: an address that is not
+/// free is refused as `ERROR_INVALID_ADDRESS`.
+fn placed(result: Result<*mut u8>) -> Result<*mut u8> {
+    match result {
+        Err(error) if error.raw_os_error() == ERROR_INVALID_ADDRESS => {
+            Err(ErrorKind::AlreadyExists.into())
+        }
+        result => result,
+    }
+}
+
+/// The address of `place`, null for none.
+fn base(place: Place) -> *mut c_void {
+    match place {
+        Place::Anywhere => null_mut(),
+        Place::At(addr) | Place::In(addr) => addr as *mut c_void,
+    }
+}
+
+/// Replaces `len` bytes at `addr`, inside a placeholder, with what `replace`
+/// maps there, given the range as whole pages. The range is first made a
+/// placeholder of its own, which is what can be replaced; should `replace`
+/// fail, the parts are joined again.
+///
+/// # Safety
+///
+/// The caller of `MapOptions::in_placeholder` owns the placeholder.
+unsafe fn in_placeholder(
+    addr: usize,
+    len: usize,
+    replace: impl FnOnce(*mut c_void, usize) -> Result<*mut u8>,
+) -> Result<*mut u8> {
+    // The portable layer checked that neither overflows.
+    let len = len.next_multiple_of(page_size());
+    let end = addr + len;
+    let info = query(addr as *const u8)?;
+    // The placeholder the range is in: an allocation of its own, whose
+    // pages are all in the same state.
+    let whole = info.allocation_base as usize;
+    let whole_end = (info.base_address as usize).saturating_add(info.region_size);
+    if info.state != MEM_RESERVE || end > whole_end {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let split = whole != addr || whole_end != end;
+    if split {
+        // SAFETY: the caller's contract. What is not a placeholder is
+        // refused.
+        cvt(unsafe {
+            VirtualFree(
+                addr as *mut c_void,
+                len,
+                MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+            )
+        })?;
+    }
+    let view = replace(addr as *mut c_void, len);
+    if view.is_err() && split {
+        // SAFETY: the placeholders cut above are the caller's; joined, they
+        // are the one there was.
+        unsafe {
+            VirtualFree(
+                whole as *mut c_void,
+                whole_end - whole,
+                MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS,
+            )
+        };
+    }
+    view
+}
+
+pub(crate) fn map_anonymous(len: usize, options: &MapOptions) -> Result<*mut u8> {
+    let protect = page(options.protection);
+    match options.place {
+        Place::Anywhere | Place::At(_) => {
+            // SAFETY: a new allocation, wherever the system likes or at an
+            // address that must be free.
+            placed(cvt_ptr(unsafe {
+                VirtualAlloc(base(options.place), len, MEM_RESERVE | MEM_COMMIT, protect)
+            }))
+        }
+        Place::In(addr) => {
+            let alloc = virtual_alloc2()?;
+            // SAFETY: the caller of `MapOptions::in_placeholder` owns the
+            // range; a null process is the current one, and there are no
+            // extended parameters.
+            unsafe {
+                in_placeholder(addr, len, |base, size| {
+                    cvt_ptr(alloc(
+                        null_mut(),
+                        base,
+                        size,
+                        MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
+                        protect,
+                        null_mut(),
+                        0,
+                    ))
+                })
+            }
+        }
+    }
 }
 
 pub(crate) fn map_file(
     file: BorrowedHandle<'_>,
     offset: u64,
     len: usize,
-    protection: Protection,
     sharing: Sharing,
+    options: &MapOptions,
 ) -> Result<*mut u8> {
+    let protection = options.protection;
     let file = file.as_raw();
     if file == INVALID_HANDLE_VALUE {
         // CreateFileMappingW takes it to mean the paging file.
@@ -222,6 +426,25 @@ pub(crate) fn map_file(
     if execute {
         access |= FILE_MAP_EXECUTE;
     }
+    let wanted = page(protection);
+    // Gives the pages of a new view the protection asked for, where the
+    // section could not; `keep` is what becomes of the range otherwise.
+    let protect = |view: *mut u8, keep: u32| {
+        if wanted != granted {
+            let mut old = 0;
+            // SAFETY: the view was just made and nothing knows of it yet.
+            if let Err(error) = cvt(unsafe { VirtualProtect(view.cast(), len, wanted, &mut old) }) {
+                // SAFETY: as above.
+                unsafe { UnmapViewOfFileEx(view.cast(), keep) };
+                return Err(error);
+            }
+        }
+        Ok(view)
+    };
+    let map3 = match options.place {
+        Place::In(_) => Some(map_view_of_file3()?),
+        _ => None,
+    };
 
     // A maximum size of zero is the current size of the file: a larger one
     // would grow the file.
@@ -231,55 +454,93 @@ pub(crate) fn map_file(
     if mapping.is_null() {
         return Err(last_error());
     }
-    // SAFETY: `mapping` is the section created above.
-    let view = cvt_ptr(unsafe {
-        MapViewOfFile(mapping, access, (offset >> 32) as u32, offset as u32, len)
-    });
+    let view = match (options.place, map3) {
+        (Place::In(addr), Some(map3)) => {
+            // SAFETY: `mapping` is the section created above, and the
+            // caller of `MapOptions::in_placeholder` owns the range. The
+            // view is given the protection of the section, as its pages
+            // would have from `access`; its size is the caller's, which
+            // cannot exceed the file, and the system rounds it to the pages
+            // of the placeholder.
+            unsafe {
+                in_placeholder(addr, len, |base, _| {
+                    let view = cvt_ptr(map3(
+                        mapping,
+                        GetCurrentProcess(),
+                        base,
+                        offset,
+                        len,
+                        MEM_REPLACE_PLACEHOLDER,
+                        section,
+                        null_mut(),
+                        0,
+                    ))?;
+                    protect(view, MEM_PRESERVE_PLACEHOLDER)
+                })
+            }
+        }
+        // SAFETY: `mapping` is the section created above; the view goes
+        // wherever the system likes, or at an address that must be free.
+        _ => placed(cvt_ptr(unsafe {
+            MapViewOfFileEx(
+                mapping,
+                access,
+                (offset >> 32) as u32,
+                offset as u32,
+                len,
+                base(options.place),
+            )
+        }))
+        .and_then(|view| protect(view, 0)),
+    };
     // The view keeps the section alive.
     // SAFETY: `mapping` is open and used by nothing else.
     unsafe { CloseHandle(mapping) };
-    let view = view?;
-
-    let wanted = page(protection);
-    if wanted != granted {
-        let mut old = 0;
-        // SAFETY: the view was made above and nothing knows of it yet.
-        if let Err(error) = cvt(unsafe { VirtualProtect(view.cast(), len, wanted, &mut old) }) {
-            // SAFETY: as above.
-            unsafe { UnmapViewOfFile(view.cast()) };
-            return Err(error);
-        }
-    }
-    Ok(view)
+    view
 }
 
-pub(crate) fn reserve(len: usize) -> Result<*mut u8> {
-    // SAFETY: a new reservation, wherever the system likes.
-    cvt_ptr(unsafe { VirtualAlloc(null_mut(), len, MEM_RESERVE, PAGE_NOACCESS) })
+pub(crate) fn reserve(len: usize, options: &MapOptions, placeholder: bool) -> Result<*mut u8> {
+    let base = base(options.place);
+    if placeholder {
+        let alloc = virtual_alloc2()?;
+        // SAFETY: a new placeholder, wherever the system likes or at an
+        // address that must be free; a null process is the current one, and
+        // there are no extended parameters.
+        placed(cvt_ptr(unsafe {
+            alloc(
+                null_mut(),
+                base,
+                len,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                null_mut(),
+                0,
+            )
+        }))
+    } else {
+        // SAFETY: a new reservation, wherever the system likes or at an
+        // address that must be free.
+        placed(cvt_ptr(unsafe {
+            VirtualAlloc(base, len, MEM_RESERVE, PAGE_NOACCESS)
+        }))
+    }
 }
 
 /// # Safety
 ///
 /// The range must be a whole mapping that nothing uses afterwards.
 pub(crate) unsafe fn unmap(ptr: *mut u8, _len: usize) -> Result<()> {
-    let mut info = MaybeUninit::<MemoryBasicInformation>::zeroed();
-    // SAFETY: VirtualQuery fills the structure it is given, whose size it is
-    // told, for any address.
-    let info = unsafe {
-        if VirtualQuery(ptr.cast(), info.as_mut_ptr(), size_of_val(&info)) == 0 {
-            return Err(last_error());
-        }
-        info.assume_init()
-    };
+    let info = query(ptr)?;
     if info.state == MEM_FREE || info.allocation_base != ptr.cast() {
         return Err(ErrorKind::InvalidInput.into());
     }
-    if info.kind == MEM_PRIVATE {
-        // SAFETY: the caller's contract; a release takes no size.
-        cvt(unsafe { VirtualFree(ptr.cast(), 0, MEM_RELEASE) })
-    } else {
+    if info.kind == MEM_MAPPED || info.kind == MEM_IMAGE {
         // SAFETY: the caller's contract.
         cvt(unsafe { UnmapViewOfFile(ptr.cast()) })
+    } else {
+        // Private memory, a reservation or a placeholder.
+        // SAFETY: the caller's contract; a release takes no size.
+        cvt(unsafe { VirtualFree(ptr.cast(), 0, MEM_RELEASE) })
     }
 }
 

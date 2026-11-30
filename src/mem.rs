@@ -11,6 +11,10 @@
 //! - [`protect`], [`advise`], [`lock`], [`unlock`] and [`flush`] act on any
 //!   range of pages inside one mapping.
 //! - [`unmap`] releases a mapping.
+//! - [`MapOptions`] makes the same mappings with a say in where they go:
+//!   [at an address](MapOptions::at) that must be free, or
+//!   [inside a placeholder](MapOptions::in_placeholder), a reservation made
+//!   by [`reserve_placeholder`] to be filled with mappings side by side.
 //!
 //! These functions take and return raw pointers. [`Mapping`] owns a mapping
 //! and unmaps it when dropped.
@@ -154,6 +158,229 @@ fn check_range(ptr: *const u8, len: usize) -> Result<()> {
     Ok(())
 }
 
+/// Where a mapping goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Place {
+    /// Wherever the system likes.
+    Anywhere,
+    /// At this address, which must be free.
+    At(usize),
+    /// At this address, inside a placeholder.
+    In(usize),
+}
+
+/// How a mapping is made, and where: what [`map_anonymous`], [`map_file`],
+/// [`reserve`] and [`reserve_placeholder`] do, with a choice of address.
+///
+/// ```
+/// use oscall::mem::{self, MapOptions, Protection};
+///
+/// # fn main() -> oscall::Result<()> {
+/// # if cfg!(target_family = "wasm") { return Ok(()); }
+/// let len = mem::allocation_granularity();
+/// let ptr = MapOptions::new()
+///     .protection(Protection::READ_WRITE)
+///     .map_anonymous(len)?;
+/// // The address is taken: a second mapping there is refused.
+/// let err = MapOptions::new().at(ptr).map_anonymous(len).unwrap_err();
+/// assert_eq!(err.kind(), oscall::ErrorKind::AlreadyExists);
+/// // SAFETY: a whole mapping made above, not used afterwards.
+/// unsafe { mem::unmap(ptr, len)? };
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Hints
+///
+/// There is no way to ask for a mapping *near* an address, to be placed
+/// elsewhere if that address is taken: Linux and macOS take such hints,
+/// Windows has none. What does the same everywhere is to try
+/// [`at`](Self::at) an address, then anywhere if that fails.
+///
+/// # Replacing a mapping
+///
+/// Nor is there a way to map over whatever an address holds (`MAP_FIXED`),
+/// which Windows cannot do. Mapping
+/// [inside a placeholder](Self::in_placeholder) is the form of it every
+/// system has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MapOptions {
+    pub(crate) protection: Protection,
+    pub(crate) place: Place,
+    /// Flags private to the backend, set by the extension traits.
+    #[allow(dead_code)]
+    pub(crate) extra: u32,
+}
+
+impl Default for MapOptions {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MapOptions {
+    /// A readable and writable mapping, wherever the system likes.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            protection: Protection::READ_WRITE,
+            place: Place::Anywhere,
+            extra: 0,
+        }
+    }
+
+    /// Sets how the pages may be accessed ([`Protection::READ_WRITE`]
+    /// unless set). A reservation has no use for it.
+    #[inline]
+    pub const fn protection(mut self, protection: Protection) -> Self {
+        self.protection = protection;
+        self
+    }
+
+    /// Asks for the mapping to start at `addr`, **exactly there or not at
+    /// all**: when any page of the range is already mapped or reserved, the
+    /// call fails with [`ErrorKind::AlreadyExists`] and what is there is
+    /// left alone. Nothing is ever replaced, which is why this is safe.
+    ///
+    /// `addr` must not be null and must be a multiple of
+    /// [`allocation_granularity`], and the range must not wrap around the
+    /// address space, or the call fails with [`ErrorKind::InvalidInput`]. An
+    /// address the system keeps for itself fails with the system's own
+    /// error.
+    ///
+    /// Whether an address is free is only known by trying, or by owning it:
+    /// to place memory at chosen addresses of a range of one's own, make
+    /// the range with [`reserve`] and [`commit`] its pages, or make it with
+    /// [`reserve_placeholder`] and map
+    /// [inside it](Self::in_placeholder).
+    ///
+    /// This is `MAP_FIXED_NOREPLACE` on Linux, and the address given to
+    /// `VirtualAlloc` or `MapViewOfFileEx` on Windows. macOS has no such
+    /// request, only a hint, which it follows when the range is free: a
+    /// mapping that the system placed elsewhere is unmapped again, and the
+    /// call fails as above. Linux does the same should the kernel take the
+    /// address for a hint.
+    #[inline]
+    pub fn at(mut self, addr: *mut u8) -> Self {
+        self.place = Place::At(addr.addr());
+        self
+    }
+
+    /// Asks for the mapping to take the place of the range that starts at
+    /// `ptr` inside a placeholder: a reservation made by
+    /// [`reserve_placeholder`].
+    ///
+    /// This is how several mappings are laid side by side at addresses
+    /// chosen in advance, with no moment at which something else could
+    /// take the address: a file loaded in segments, or a ring buffer whose
+    /// memory is mapped twice in a row.
+    ///
+    /// `ptr` must be a multiple of [`page_size`], or the call fails with
+    /// [`ErrorKind::InvalidInput`]; the length is rounded up to the next
+    /// page, as everywhere. For a file, the offset must still be a multiple
+    /// of [`allocation_granularity`].
+    ///
+    /// The mapping made is cut out of the placeholder, which leaves **up to
+    /// three mappings** where there was one: what remains of the placeholder
+    /// before the range, the new mapping, and what remains after it. Each is
+    /// a mapping of its own from then on, to be released by itself with
+    /// [`unmap`] and its own address and length; what remains of the
+    /// placeholder can be mapped into in turn. A mapping cannot be turned
+    /// back into a placeholder. When the call fails, the placeholder is as
+    /// it was.
+    ///
+    /// On Linux and macOS this is `MAP_FIXED`; on Windows the placeholder
+    /// is split (`VirtualFree` with `MEM_PRESERVE_PLACEHOLDER`) and the
+    /// part replaced (`MapViewOfFile3` or `VirtualAlloc2` with
+    /// `MEM_REPLACE_PLACEHOLDER`).
+    ///
+    /// # Safety
+    ///
+    /// The whole range, from `ptr` to the end of the last page of the
+    /// mapping that is then made, must lie within one placeholder (or what
+    /// remains of one) that the caller owns, and nothing else may map into
+    /// that placeholder or release it meanwhile. Linux and macOS replace
+    /// whatever the range holds, without a word: memory that the rest of
+    /// the program uses, if the range is wrong.
+    #[inline]
+    pub unsafe fn in_placeholder(mut self, ptr: *mut u8) -> Self {
+        self.place = Place::In(ptr.addr());
+        self
+    }
+
+    /// Refuses the placements no system would take the same way.
+    fn check(&self, len: usize) -> Result<()> {
+        let (addr, unit) = match self.place {
+            Place::Anywhere => return Ok(()),
+            Place::At(addr) => (addr, allocation_granularity()),
+            Place::In(addr) => (addr, page_size()),
+        };
+        let fits = len
+            .checked_next_multiple_of(page_size())
+            .is_some_and(|len| addr.checked_add(len).is_some());
+        if addr == 0 || !addr.is_multiple_of(unit) || !fits {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        Ok(())
+    }
+
+    /// Maps `len` bytes of new, zero-filled memory that belongs to this
+    /// process alone, and returns its address: see [`map_anonymous`].
+    pub fn map_anonymous(&self, len: usize) -> Result<*mut u8> {
+        if len == 0 {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        self.check(len)?;
+        sys::mem::map_anonymous(len, self)
+    }
+
+    /// Maps `len` bytes of `file`, starting at `offset`, and returns the
+    /// address of the mapping: see [`map_file`].
+    pub fn map_file<H: AsHandle + ?Sized>(
+        &self,
+        file: &H,
+        offset: u64,
+        len: usize,
+        sharing: Sharing,
+    ) -> Result<*mut u8> {
+        if len == 0 || !offset.is_multiple_of(allocation_granularity() as u64) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        self.check(len)?;
+        sys::mem::map_file(file.as_handle(), offset, len, sharing, self)
+    }
+
+    /// Reserves `len` bytes of address space, with no memory behind it, and
+    /// returns its address: see [`reserve`]. The protection is not used.
+    ///
+    /// A reservation cannot be made
+    /// [inside a placeholder](Self::in_placeholder): asking for it fails
+    /// with [`ErrorKind::InvalidInput`].
+    pub fn reserve(&self, len: usize) -> Result<*mut u8> {
+        if len == 0 || matches!(self.place, Place::In(_)) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        self.check(len)?;
+        sys::mem::reserve(len, self, false)
+    }
+
+    /// Reserves `len` bytes of address space as a placeholder, and returns
+    /// its address: see [`reserve_placeholder`]. The protection is not
+    /// used.
+    ///
+    /// A placeholder cannot be made
+    /// [inside another](Self::in_placeholder): asking for it fails with
+    /// [`ErrorKind::InvalidInput`].
+    pub fn reserve_placeholder(&self, len: usize) -> Result<*mut u8> {
+        if len == 0 || matches!(self.place, Place::In(_)) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        self.check(len)?;
+        sys::mem::reserve(len, self, true)
+    }
+}
+
 /// Maps `len` bytes of new, zero-filled memory that belongs to this process
 /// alone, and returns its address: never null, and a multiple of
 /// [`allocation_granularity`].
@@ -166,10 +393,7 @@ fn check_range(ptr: *const u8, len: usize) -> Result<()> {
 ///
 /// Fails with [`ErrorKind::Unsupported`] on WebAssembly.
 pub fn map_anonymous(len: usize, protection: Protection) -> Result<*mut u8> {
-    if len == 0 {
-        return Err(ErrorKind::InvalidInput.into());
-    }
-    sys::mem::map_anonymous(len, protection)
+    MapOptions::new().protection(protection).map_anonymous(len)
 }
 
 /// Maps `len` bytes of `file`, starting at `offset`, and returns the address
@@ -213,10 +437,9 @@ pub fn map_file<H: AsHandle + ?Sized>(
     protection: Protection,
     sharing: Sharing,
 ) -> Result<*mut u8> {
-    if len == 0 || !offset.is_multiple_of(allocation_granularity() as u64) {
-        return Err(ErrorKind::InvalidInput.into());
-    }
-    sys::mem::map_file(file.as_handle(), offset, len, protection, sharing)
+    MapOptions::new()
+        .protection(protection)
+        .map_file(file, offset, len, sharing)
 }
 
 /// Reserves `len` bytes of address space, with no memory behind it, and
@@ -234,14 +457,36 @@ pub fn map_file<H: AsHandle + ?Sized>(
 ///
 /// Fails with [`ErrorKind::Unsupported`] on WebAssembly.
 pub fn reserve(len: usize) -> Result<*mut u8> {
-    if len == 0 {
-        return Err(ErrorKind::InvalidInput.into());
-    }
-    sys::mem::reserve(len)
+    MapOptions::new().reserve(len)
 }
 
-/// Releases a whole mapping: one made by [`map_anonymous`], [`map_file`] or
-/// [`reserve`].
+/// Reserves `len` bytes of address space to be filled with mappings, and
+/// returns its address: never null, and a multiple of
+/// [`allocation_granularity`].
+///
+/// A placeholder is address space set aside, like a reservation, but for
+/// another use: where the pages of a reservation are [`commit`]ted, ranges
+/// of a placeholder are replaced by whole mappings, of files or of
+/// anonymous memory, made [`in_placeholder`](MapOptions::in_placeholder).
+/// The two do not mix: nothing can be committed in a placeholder, and
+/// nothing mapped in a reservation.
+///
+/// `len` is rounded up to the next page; a null `len` fails with
+/// [`ErrorKind::InvalidInput`]. A placeholder, or what remains of one, is
+/// released with [`unmap`].
+///
+/// This is `VirtualAlloc2` with `MEM_RESERVE_PLACEHOLDER` on Windows, which
+/// has it since Windows 10 version 1803: before that, the call fails with
+/// [`ErrorKind::Unsupported`]. On Linux and macOS it is the inaccessible
+/// mapping [`reserve`] makes.
+///
+/// Fails with [`ErrorKind::Unsupported`] on WebAssembly.
+pub fn reserve_placeholder(len: usize) -> Result<*mut u8> {
+    MapOptions::new().reserve_placeholder(len)
+}
+
+/// Releases a whole mapping: one made by [`map_anonymous`], [`map_file`],
+/// [`reserve`] or [`reserve_placeholder`], through [`MapOptions`] or not.
 ///
 /// `ptr` and `len` must be the address the mapping was made at and the
 /// length it was made with: a mapping cannot be released in parts (Windows
@@ -407,7 +652,7 @@ pub fn unlock(ptr: *const u8, len: usize) -> Result<()> {
 /// An owned mapping: unmapped when dropped.
 ///
 /// It is the pointer and length of a mapping made by [`map_anonymous`],
-/// [`map_file`] or [`reserve`], and nothing more: every function of the
+/// [`map_file`], [`reserve`] or [`reserve_placeholder`], and nothing more: every function of the
 /// module can be used on (ranges of) it through [`as_ptr`](Self::as_ptr).
 pub struct Mapping {
     ptr: NonNull<u8>,
@@ -449,6 +694,35 @@ impl Mapping {
     /// Reserves address space: see [`reserve`].
     pub fn reserve(len: usize) -> Result<Self> {
         Self::new(reserve(len)?, len)
+    }
+
+    /// Maps new zero-filled memory as `options` say: see
+    /// [`MapOptions::map_anonymous`].
+    pub fn anonymous_with(len: usize, options: &MapOptions) -> Result<Self> {
+        Self::new(options.map_anonymous(len)?, len)
+    }
+
+    /// Maps part of a file as `options` say: see [`MapOptions::map_file`].
+    pub fn file_with<H: AsHandle + ?Sized>(
+        file: &H,
+        offset: u64,
+        len: usize,
+        sharing: Sharing,
+        options: &MapOptions,
+    ) -> Result<Self> {
+        Self::new(options.map_file(file, offset, len, sharing)?, len)
+    }
+
+    /// Reserves address space as `options` say: see
+    /// [`MapOptions::reserve`].
+    pub fn reserve_with(len: usize, options: &MapOptions) -> Result<Self> {
+        Self::new(options.reserve(len)?, len)
+    }
+
+    /// Reserves a placeholder as `options` say: see
+    /// [`MapOptions::reserve_placeholder`].
+    pub fn placeholder_with(len: usize, options: &MapOptions) -> Result<Self> {
+        Self::new(options.reserve_placeholder(len)?, len)
     }
 
     /// Takes ownership of a mapping.

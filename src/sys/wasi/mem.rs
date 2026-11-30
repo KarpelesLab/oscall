@@ -3,7 +3,7 @@
 //!
 //! This file is also the `mem` of the `unsupported` backend.
 
-use crate::mem::{Advice, Protection, Sharing};
+use crate::mem::{Advice, MapOptions, Protection, Sharing};
 use crate::{BorrowedHandle, ErrorKind, Result};
 
 /// The page of WebAssembly's linear memory, fixed by the specification.
@@ -21,7 +21,7 @@ fn unsupported<T>() -> Result<T> {
     Err(ErrorKind::Unsupported.into())
 }
 
-pub(crate) fn map_anonymous(_len: usize, _protection: Protection) -> Result<*mut u8> {
+pub(crate) fn map_anonymous(_len: usize, _options: &MapOptions) -> Result<*mut u8> {
     unsupported()
 }
 
@@ -29,13 +29,13 @@ pub(crate) fn map_file(
     _file: BorrowedHandle<'_>,
     _offset: u64,
     _len: usize,
-    _protection: Protection,
     _sharing: Sharing,
+    _options: &MapOptions,
 ) -> Result<*mut u8> {
     unsupported()
 }
 
-pub(crate) fn reserve(_len: usize) -> Result<*mut u8> {
+pub(crate) fn reserve(_len: usize, _options: &MapOptions, _placeholder: bool) -> Result<*mut u8> {
     unsupported()
 }
 

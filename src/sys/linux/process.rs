@@ -779,7 +779,7 @@ mod spawn {
         };
         let exec = (&raw const exec).cast_mut().cast::<c_void>();
 
-        let stack = Stack(mem::map_anonymous(
+        let stack = Stack(crate::mem::map_anonymous(
             STACK_SIZE,
             Protection::READ | Protection::WRITE,
         )?);

@@ -6,9 +6,9 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::mem::{Advice, Protection, Sharing};
+use crate::mem::{Advice, MapOptions, Place, Protection, Sharing};
 use crate::sys::syscall;
-use crate::{BorrowedHandle, Result};
+use crate::{BorrowedHandle, ErrorKind, Result};
 
 const PROT_NONE: usize = 0;
 const PROT_READ: usize = 1;
@@ -20,6 +20,7 @@ const MAP_PRIVATE: usize = 0x02;
 const MAP_FIXED: usize = 0x10;
 const MAP_ANONYMOUS: usize = 0x20;
 const MAP_NORESERVE: usize = 0x4000;
+const MAP_FIXED_NOREPLACE: usize = 0x10_0000;
 
 const MS_SYNC: usize = 4;
 
@@ -165,7 +166,7 @@ unsafe fn mmap(
     let ret = {
         let units = offset >> 12;
         if offset & 0xfff != 0 || units > u32::MAX as u64 {
-            return Err(crate::ErrorKind::InvalidInput.into());
+            return Err(ErrorKind::InvalidInput.into());
         }
         // SAFETY: the caller's contract.
         unsafe { syscall!(MMAP2, addr, len, prot, flags, fd, units) }
@@ -190,39 +191,100 @@ fn prot(protection: Protection) -> usize {
     prot
 }
 
-pub(crate) fn map_anonymous(len: usize, protection: Protection) -> Result<*mut u8> {
-    // SAFETY: a new mapping, wherever the kernel likes.
-    unsafe { mmap(0, len, prot(protection), MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) }
+/// `mmap` where `place` says.
+fn mmap_placed(
+    place: Place,
+    len: usize,
+    prot: usize,
+    flags: usize,
+    fd: i32,
+    offset: u64,
+) -> Result<*mut u8> {
+    match place {
+        // SAFETY: a new mapping, wherever the kernel likes.
+        Place::Anywhere => unsafe { mmap(0, len, prot, flags, fd, offset) },
+        Place::At(addr) => {
+            // SAFETY: a new mapping, that replaces nothing: the kernel
+            // refuses a range that is not free (EEXIST).
+            let ptr = unsafe { mmap(addr, len, prot, flags | MAP_FIXED_NOREPLACE, fd, offset) }?;
+            if ptr.addr() != addr {
+                // A kernel older than 4.17, or an emulator, that does not
+                // know the flag: the address was a hint, and not followed.
+                // SAFETY: the mapping was made above and nothing knows it.
+                let _ = unsafe { syscall!(MUNMAP, ptr, len) };
+                return Err(ErrorKind::AlreadyExists.into());
+            }
+            Ok(ptr)
+        }
+        Place::In(addr) => {
+            // SAFETY: the caller of `MapOptions::in_placeholder` owns the
+            // range, which MAP_FIXED replaces.
+            let result = unsafe { mmap(addr, len, prot, flags | MAP_FIXED, fd, offset) };
+            if result.is_err() {
+                // The kernel refuses nearly everything before it touches
+                // the range; in case it did not, make it a placeholder
+                // again rather than leave a hole for others to fall in.
+                // SAFETY: as above.
+                let _ = unsafe {
+                    mmap(
+                        addr,
+                        len,
+                        PROT_NONE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED,
+                        -1,
+                        0,
+                    )
+                };
+            }
+            result
+        }
+    }
+}
+
+pub(crate) fn map_anonymous(len: usize, options: &MapOptions) -> Result<*mut u8> {
+    mmap_placed(
+        options.place,
+        len,
+        prot(options.protection),
+        MAP_PRIVATE | MAP_ANONYMOUS,
+        -1,
+        0,
+    )
 }
 
 pub(crate) fn map_file(
     file: BorrowedHandle<'_>,
     offset: u64,
     len: usize,
-    protection: Protection,
     sharing: Sharing,
+    options: &MapOptions,
 ) -> Result<*mut u8> {
     let flags = match sharing {
         Sharing::Shared => MAP_SHARED,
         Sharing::Private => MAP_PRIVATE,
     };
-    // SAFETY: a new mapping, wherever the kernel likes.
-    unsafe { mmap(0, len, prot(protection), flags, file.as_raw(), offset) }
+    mmap_placed(
+        options.place,
+        len,
+        prot(options.protection),
+        flags,
+        file.as_raw(),
+        offset,
+    )
 }
 
-pub(crate) fn reserve(len: usize) -> Result<*mut u8> {
-    // SAFETY: a new mapping, wherever the kernel likes. MAP_NORESERVE keeps
-    // it out of the kernel's memory accounting until it is committed.
-    unsafe {
-        mmap(
-            0,
-            len,
-            PROT_NONE,
-            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
-            -1,
-            0,
-        )
-    }
+/// A placeholder is a reservation: any mapping can be mapped over.
+pub(crate) fn reserve(len: usize, options: &MapOptions, _placeholder: bool) -> Result<*mut u8> {
+    // MAP_NORESERVE keeps the mapping out of the kernel's memory accounting
+    // until it is committed.
+    mmap_placed(
+        options.place,
+        len,
+        PROT_NONE,
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+        -1,
+        0,
+    )
 }
 
 /// # Safety
