@@ -2,7 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [master]
+    # wip/** branches are work in progress pushed to be tested on every
+    # platform before it is merged.
+    branches: [master, "wip/**"]
   pull_request:
 
 # A newer push to the same branch (or PR) supersedes this run: cancel the
@@ -143,6 +145,44 @@ jobs:
           command: test
           target: ${{ matrix.target }}
           args: --lib --tests --no-default-features
+
+  wasm:
+    # WASI preview 1 runs under wasmtime, with the crate directory preopened.
+    # The other WebAssembly targets are type-checked and linted only:
+    # wasm32-unknown-unknown has no system interface to test.
+    name: WebAssembly
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime run --dir=.
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-wasip1, wasm32-wasip2, wasm32-unknown-unknown
+
+      - name: Install wasmtime
+        uses: bytecodealliance/actions/wasmtime/setup@v1
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test on WASI (all features)
+        run: cargo test --all-features --target wasm32-wasip1
+
+      - name: Test on WASI (no_std)
+        run: cargo test --no-default-features --target wasm32-wasip1
+
+      - name: Clippy (wasm32-wasip2)
+        run: cargo clippy --all-targets --all-features --target wasm32-wasip2 -- -D warnings
+
+      - name: Clippy (wasm32-unknown-unknown, all features)
+        run: cargo clippy --lib --all-features --target wasm32-unknown-unknown -- -D warnings
+
+      - name: Clippy (wasm32-unknown-unknown, no_std)
+        run: cargo clippy --lib --no-default-features --target wasm32-unknown-unknown -- -D warnings
 
   check:
     # Targets with no runner and no emulator here: type-check and lint only.

@@ -5,9 +5,12 @@
 //! - **Linux** (and [fullrust]): raw system calls, no libc involved.
 //! - **macOS**: `libSystem`, the only stable interface to the kernel.
 //! - **Windows**: `kernel32`, `ntdll` and `ws2_32`.
+//! - **WebAssembly**: WASI preview 1 imports; without WASI, the calls that
+//!   need a system fail with [`ErrorKind::Unsupported`].
 //!
-//! The crate is a scaffold for now: no OS interface is exposed yet. See
-//! `docs/plan.md` in the repository for the design and the roadmap.
+//! Every function maps onto one operating system operation, or onto the few
+//! needed to give the same result everywhere. There is no buffering, no
+//! global state and no hidden allocation.
 //!
 //! [fullrust]: https://github.com/KarpelesLab/fullrust
 #![no_std]
@@ -17,22 +20,24 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+mod macros;
+
+mod error;
+mod handle;
+mod path;
 mod sys;
 
-#[cfg(test)]
-mod tests {
-    use super::sys;
+pub mod event;
+pub mod fs;
+pub mod io;
+pub mod mem;
+pub mod net;
+pub mod process;
+pub mod rand;
+pub mod sync;
+pub mod thread;
+pub mod time;
 
-    /// Each target selects the backend its operating system needs.
-    #[test]
-    fn backend() {
-        let expected = if cfg!(any(target_os = "linux", target_os = "fullrust")) {
-            "linux"
-        } else if cfg!(target_os = "macos") {
-            "apple"
-        } else {
-            "windows"
-        };
-        assert_eq!(sys::NAME, expected);
-    }
-}
+pub use error::{Error, ErrorKind, Result};
+pub use handle::{AsHandle, BorrowedHandle, OwnedHandle, RawHandle};
+pub use path::AsPath;

@@ -2,9 +2,11 @@
 
 oscall is the layer between a program and the operating system: one API for
 files, memory, networking, time, threads and processes that behaves the same
-on Linux, macOS and Windows, and that works in a
+on Linux, macOS and Windows, that works in a
 [fullrust](https://github.com/KarpelesLab/fullrust) binary, where there is no
-libc at all.
+libc at all, and that compiles to WebAssembly, where it offers what WASI has.
+
+[internals.md](internals.md) describes how the crate is put together.
 
 It sits below `std`: no buffering, no hidden allocation, no global state. Every
 call maps onto one OS operation, or onto the few that are needed to give the
@@ -21,16 +23,18 @@ same result everywhere.
    (default) adds conversions only: `std::io::Error`, `OwnedFd`/`OwnedHandle`,
    `Path`.
 3. **Two layers.**
-   - `oscall::sys`: the raw platform layer, public and platform-specific
-     (`sys::linux::syscall3`, `sys::windows::CreateFileW`, ...). `unsafe`, no
-     portability promise: it is the escape hatch for whatever the portable
-     layer does not cover.
+   - `sys`: the raw platform layer, one backend per system. It is private for
+     now: handles convert to and from the system's raw handles, so anything
+     oscall lacks can be done next to it. Making the raw layer public is a
+     later decision, once it has settled.
    - Everything else: portable and safe wherever the operation allows it,
      built only on `sys`.
 4. **Portable by default, platform-specific by name.** A portable function
    behaves the same on every OS. What only one OS offers lives in an extension
    module named after it (`oscall::mem::linux::remap`), never as a portable
-   function that fails elsewhere.
+   function that fails elsewhere. WebAssembly is the one exception: it lacks
+   whole subsystems (memory mapping, sockets, processes), and there the
+   portable functions fail with `ErrorKind::Unsupported`.
 5. **Errors are the OS's own.** `Error` holds the raw code (`errno`, or
    `GetLastError`/`WSAGetLastError`/`NTSTATUS`) and maps it to a portable
    `ErrorKind` on request. Nothing is lost in translation and no thread-local
@@ -79,6 +83,25 @@ UTF-8 in the API and converted to UTF-16 at the call (on the stack when short,
 on the heap with `alloc`). Sockets are a separate handle type from files, as
 they are in the OS.
 
+### WebAssembly: WASI preview 1, or nothing
+
+On `wasm32-wasip1` (and `wasm32-wasip2`, through its preview 1 adapter) oscall
+declares the `wasi_snapshot_preview1` imports itself. Files, clocks, random
+numbers and polling work; the rest fails with `Unsupported`.
+
+On `wasm32-unknown-unknown` there is no system interface: the crate compiles,
+and everything that needs a system fails with `Unsupported`.
+
+## Non-goals
+
+- **Creating threads.** A thread made behind the back of the runtime (libc's,
+  or fullrust's `std`) has no thread-local storage that runtime knows about,
+  and Rust code cannot run on it soundly. `std::thread` owns thread creation;
+  oscall covers what the current thread can do (identity, yielding,
+  affinity) and the wait/wake primitive locks are built from.
+- **Environment and arguments.** They belong to the runtime that received
+  them at startup; `std::env` is the interface.
+
 ## Targets
 
 | | x86_64 | x86 | aarch64 | arm | riscv64 | riscv32 |
@@ -97,6 +120,9 @@ they are in the OS.
 
 "—" means the OS does not exist on that architecture.
 
+WebAssembly: `wasm32-wasip1` is tested (wasmtime); `wasm32-wasip2` and
+`wasm32-unknown-unknown` are type-checked.
+
 ## API outline
 
 Names are indicative; each milestone settles its own.
@@ -113,20 +139,21 @@ Names are indicative; each milestone settles its own.
 | `oscall::net` | sockets (TCP, UDP, Unix), addresses, options, shutdown |
 | `oscall::event` | readiness/completion polling (epoll, kqueue, IOCP), non-blocking I/O |
 | `oscall::sync` | wait/wake on an address (futex, `os_sync_wait_on_address`, `WaitOnAddress`) |
-| `oscall::thread` | create/join, thread id, yield, CPU affinity |
-| `oscall::process` | ids, exit, environment, spawn/wait, signals/console events |
+| `oscall::thread` | the current thread: id, yield, CPU affinity |
+| `oscall::process` | ids, exit, spawn/wait/kill, signals/console events |
 
 ## Roadmap
 
-Each milestone lands on all three backends and every tested target at once: a
-portable API that exists on one OS only is not done.
+Each milestone lands on every backend and every tested target at once: a
+portable API that exists on one OS only is not done. M2 to M5 and `sync`
+do not depend on each other and are built in parallel; M6 and M8 build on
+them.
 
-- **M0. Scaffold.** *(this commit)* Crate, backend selection, CI on every
-  target, release-plz.
-- **M1. Core.** `Error`/`ErrorKind`, handles, the Linux system call layer for
-  six architectures with generated number tables, the libSystem and Windows
-  import plumbing. First real calls end to end: process id, page size, write
-  to a standard handle.
+- **M0. Scaffold.** *(done)* Crate, backend selection, CI on every target,
+  release-plz.
+- **M1. Core.** *(done)* `Error`/`ErrorKind`, handles, paths, the Linux system
+  call layer for six architectures with generated number tables, the
+  libSystem, Windows and WASI import plumbing.
 - **M2. Memory.** `mem`: anonymous and file mappings, protect, advise, lock.
 - **M3. Files.** `fs` and `io`: files, metadata, directories, pipes.
 - **M4. Time and randomness.** `time`, `rand`.
@@ -134,8 +161,7 @@ portable API that exists on one OS only is not done.
 - **M6. Events.** `event`: polling and non-blocking I/O. The hardest portable
   design in the crate (readiness on Unix against completion on Windows), so it
   comes after the calls it has to drive.
-- **M7. Threads.** `sync`, then `thread`. Thread creation without libc's
-  knowledge is the first of the "libc keeps state" hazards.
+- **M7. Threads.** `sync`, then `thread`.
 - **M8. Processes.** `process`: spawn, wait, signals.
 
 After M3 the crate is useful on its own (files and memory maps); 0.1.0 is cut

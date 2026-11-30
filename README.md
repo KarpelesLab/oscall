@@ -16,11 +16,12 @@ oscall talks to the operating system directly and has **no dependencies**:
 | [fullrust](https://github.com/KarpelesLab/fullrust) | the same raw system calls | x86_64, x86, aarch64, armv7 |
 | macOS | `libSystem` | x86_64, aarch64 |
 | Windows | `kernel32`, `ntdll`, `ws2_32` | x86_64, x86, aarch64 |
+| WebAssembly | WASI preview 1 | wasm32 |
 
 It is `no_std`; the default `std` feature only adds conversions to and from
 `std` types.
 
-**Status: scaffold.** No OS interface is exposed yet. The design and the
+**Status: under construction.** The design and the
 roadmap are in [docs/plan.md](docs/plan.md).
 
 ## License
