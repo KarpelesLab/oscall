@@ -2,7 +2,9 @@
 
 use core::ffi::{CStr, c_char, c_int, c_uint, c_void};
 
-use crate::fs::{FileTimes, FileType, LockKind, Metadata, OpenOptions, RawDirEntry};
+use crate::fs::{
+    FileTimes, FileType, LockKind, Metadata, OpenOptions, RawDirEntry, Space, UnixMetadata,
+};
 use crate::path::with_cstr;
 use crate::sys::io::fcntl;
 use crate::sys::{cvt, cvt_long, errno, last_error};
@@ -21,6 +23,51 @@ const O_DIRECTORY: c_int = 0x10_0000;
 const O_CLOEXEC: c_int = 0x100_0000;
 
 const F_FULLFSYNC: c_int = 51;
+const F_PREALLOCATE: c_int = 42;
+/// Allocate all of what is asked, or nothing.
+const F_ALLOCATEALL: c_uint = 0x4;
+/// The offset is from the physical end of the file.
+const F_PEOFPOSMODE: c_int = 3;
+
+// <copyfile.h>
+const COPYFILE_DATA: u32 = 1 << 3;
+/// The ACL, the permissions and times, the extended attributes, the data.
+const COPYFILE_ALL: u32 = (1 << 0) | (1 << 1) | (1 << 2) | COPYFILE_DATA;
+const COPYFILE_STATE_COPIED: u32 = 8;
+
+/// `fstore_t`.
+#[repr(C)]
+struct Fstore {
+    flags: c_uint,
+    posmode: c_int,
+    offset: i64,
+    length: i64,
+    bytesalloc: i64,
+}
+
+/// `struct statfs`, in the 64-bit inode layout.
+#[repr(C)]
+struct Statfs {
+    bsize: u32,
+    iosize: i32,
+    blocks: u64,
+    bfree: u64,
+    bavail: u64,
+    files: u64,
+    ffree: u64,
+    fsid: [i32; 2],
+    owner: u32,
+    kind: u32,
+    flags: u32,
+    fssubtype: u32,
+    fstypename: [u8; 16],
+    mntonname: [u8; 1024],
+    mntfromname: [u8; 1024],
+    flags_ext: u32,
+    reserved: [u32; 7],
+}
+
+const _: () = assert!(size_of::<Statfs>() == 2168);
 const AT_FDCWD: c_int = -2;
 const AT_SYMLINK_NOFOLLOW: c_int = 0x20;
 const AT_REMOVEDIR: c_int = 0x80;
@@ -127,6 +174,23 @@ unsafe extern "C" {
     fn realpath(path: *const c_char, resolved: *mut c_char) -> *mut c_char;
     fn getcwd(buf: *mut c_char, len: usize) -> *mut c_char;
     fn chdir(path: *const c_char) -> c_int;
+    #[cfg_attr(target_arch = "x86_64", link_name = "statfs$INODE64")]
+    fn statfs(path: *const c_char, stat: *mut Statfs) -> c_int;
+    #[cfg_attr(target_arch = "x86_64", link_name = "fstatfs$INODE64")]
+    fn fstatfs(fd: c_int, stat: *mut Statfs) -> c_int;
+    fn fclonefileat(source: c_int, dirfd: c_int, path: *const c_char, flags: u32) -> c_int;
+    fn fcopyfile(from: c_int, to: c_int, state: *mut c_void, flags: u32) -> c_int;
+    fn copyfile_state_alloc() -> *mut c_void;
+    fn copyfile_state_free(state: *mut c_void) -> c_int;
+    fn copyfile_state_get(state: *mut c_void, flag: u32, value: *mut c_void) -> c_int;
+    #[link_name = "chown"]
+    fn c_chown(path: *const c_char, uid: u32, gid: u32) -> c_int;
+    #[link_name = "lchown"]
+    fn c_lchown(path: *const c_char, uid: u32, gid: u32) -> c_int;
+    #[link_name = "fchown"]
+    fn c_fchown(fd: c_int, uid: u32, gid: u32) -> c_int;
+    #[link_name = "mkfifo"]
+    fn c_mkfifo(path: *const c_char, mode: u16) -> c_int;
     fn openat(dirfd: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
     #[cfg_attr(target_arch = "x86_64", link_name = "fstatat$INODE64")]
     fn fstatat(dirfd: c_int, path: *const c_char, stat: *mut Stat, flags: c_int) -> c_int;
@@ -282,6 +346,14 @@ fn stat_with(call: impl FnOnce(*mut Stat) -> c_int) -> Result<Metadata> {
         device: st.dev as u64,
         inode: st.ino,
         raw: mode,
+        unix: UnixMetadata {
+            uid: st.uid,
+            gid: st.gid,
+            // As `std` does: `dev_t` is signed.
+            rdev: st.rdev as u64,
+            blocks: st.blocks as u64,
+            block_size: st.blksize as u32,
+        },
     })
 }
 
@@ -319,6 +391,150 @@ pub(crate) fn set_len(handle: BorrowedHandle<'_>, len: u64) -> Result<()> {
     // SAFETY: no memory is involved.
     cvt(unsafe { ftruncate(handle.as_raw(), len as i64) })?;
     Ok(())
+}
+
+/// Calls `fstat` and returns what it fills.
+fn raw_stat(handle: BorrowedHandle<'_>) -> Result<Stat> {
+    let mut st = core::mem::MaybeUninit::<Stat>::zeroed();
+    // SAFETY: `st` points to a `struct stat` to fill.
+    cvt(unsafe { fstat(handle.as_raw(), st.as_mut_ptr()) })?;
+    // SAFETY: the structure was zeroed, which is a valid value for every
+    // field, before the call filled it.
+    Ok(unsafe { st.assume_init() })
+}
+
+pub(crate) fn allocate(handle: BorrowedHandle<'_>, len: u64) -> Result<()> {
+    let st = raw_stat(handle)?;
+    let size = st.size.max(0) as u64;
+    // What the file has already, in the 512-byte blocks of `stat`.
+    let allocated = (st.blocks.max(0) as u64).saturating_mul(512);
+    if len > allocated {
+        let mut store = Fstore {
+            flags: F_ALLOCATEALL,
+            posmode: F_PEOFPOSMODE,
+            offset: 0,
+            length: (len - allocated) as i64,
+            bytesalloc: 0,
+        };
+        // SAFETY: the command takes a pointer to an `fstore_t`, passed as
+        // the variadic argument.
+        cvt(unsafe { fcntl(handle.as_raw(), F_PREALLOCATE, &raw mut store) })?;
+    }
+    // The space is beyond the end of the file until the file is as long.
+    if len > size {
+        set_len(handle, len)?;
+    }
+    Ok(())
+}
+
+fn space_with(call: impl FnOnce(*mut Statfs) -> c_int) -> Result<Space> {
+    let mut stat = core::mem::MaybeUninit::<Statfs>::zeroed();
+    cvt(call(stat.as_mut_ptr()))?;
+    // SAFETY: the structure was zeroed, which is a valid value for every
+    // field, before the call filled it.
+    let stat = unsafe { stat.assume_init() };
+    let unit = stat.bsize as u64;
+    Ok(Space {
+        total: stat.blocks.saturating_mul(unit),
+        free: stat.bfree.saturating_mul(unit),
+        available: stat.bavail.saturating_mul(unit),
+    })
+}
+
+pub(crate) fn space(path: &[u8]) -> Result<Space> {
+    with_cstr(path, |path| {
+        // SAFETY: `path` is a NUL-terminated string and `stat` points to a
+        // `struct statfs` to fill.
+        space_with(|stat| unsafe { statfs(path.as_ptr(), stat) })
+    })
+}
+
+pub(crate) fn handle_space(handle: BorrowedHandle<'_>) -> Result<Space> {
+    // SAFETY: `stat` points to a `struct statfs` to fill.
+    space_with(|stat| unsafe { fstatfs(handle.as_raw(), stat) })
+}
+
+pub(crate) fn copy(from: &[u8], to: &[u8]) -> Result<u64> {
+    const READ: OpenOptions = OpenOptions::new().read(true);
+
+    let source = open(from, &READ)?;
+    let source_meta = handle_metadata(source.as_handle())?;
+    if source_meta.is_dir() {
+        return Err(ErrorKind::IsADirectory.into());
+    }
+    // A clone: the two files share their blocks until one is written. It
+    // takes a filesystem that can (APFS), one filesystem, and a name that
+    // nothing has yet. Whatever the reason it fails for, copying says it
+    // again if it is one not to copy.
+    let cloned = with_cstr(to, |to| {
+        // SAFETY: `to` is a NUL-terminated string.
+        Ok(unsafe { fclonefileat(source.as_raw(), AT_FDCWD, to.as_ptr(), 0) } == 0)
+    })?;
+    if cloned {
+        return Ok(source_meta.len);
+    }
+
+    // The file is only emptied once it is known not to be the source.
+    let options = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .mode(source_meta.mode);
+    let dest = open(to, &options)?;
+    let dest_meta = handle_metadata(dest.as_handle())?;
+    if (source_meta.device, source_meta.inode) == (dest_meta.device, dest_meta.inode) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    // A device or a FIFO is written to, and nothing else.
+    let flags = if dest_meta.is_file() {
+        set_len(dest.as_handle(), 0)?;
+        COPYFILE_ALL
+    } else {
+        COPYFILE_DATA
+    };
+    // SAFETY: no argument.
+    let state = unsafe { copyfile_state_alloc() };
+    if state.is_null() {
+        return Err(ErrorKind::OutOfMemory.into());
+    }
+    let mut copied: i64 = 0;
+    // SAFETY: the two descriptors are open and `state` was just allocated;
+    // what was copied is an `off_t`, which `copied` is.
+    let result = unsafe {
+        let result = cvt(fcopyfile(source.as_raw(), dest.as_raw(), state, flags));
+        copyfile_state_get(state, COPYFILE_STATE_COPIED, (&raw mut copied).cast());
+        copyfile_state_free(state);
+        result
+    };
+    result?;
+    Ok(copied.max(0) as u64)
+}
+
+pub(crate) fn chown(path: &[u8], uid: u32, gid: u32, follow: bool) -> Result<()> {
+    with_cstr(path, |path| {
+        // SAFETY: `path` is a NUL-terminated string.
+        cvt(unsafe {
+            if follow {
+                c_chown(path.as_ptr(), uid, gid)
+            } else {
+                c_lchown(path.as_ptr(), uid, gid)
+            }
+        })?;
+        Ok(())
+    })
+}
+
+pub(crate) fn fchown(handle: BorrowedHandle<'_>, uid: u32, gid: u32) -> Result<()> {
+    // SAFETY: no memory is involved.
+    cvt(unsafe { c_fchown(handle.as_raw(), uid, gid) })?;
+    Ok(())
+}
+
+pub(crate) fn mkfifo(path: &[u8], mode: u32) -> Result<()> {
+    with_cstr(path, |path| {
+        // SAFETY: `path` is a NUL-terminated string.
+        cvt(unsafe { c_mkfifo(path.as_ptr(), mode as u16) })?;
+        Ok(())
+    })
 }
 
 pub(crate) fn sync(handle: BorrowedHandle<'_>, _data_only: bool) -> Result<()> {

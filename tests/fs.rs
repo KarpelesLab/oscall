@@ -2436,6 +2436,503 @@ fn at_symlinks() {
     );
 }
 
+/// Bytes that do not repeat at the size of any buffer.
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i % 251) as u8 ^ (i >> 12) as u8)
+        .collect()
+}
+
+#[test]
+fn copy() {
+    let (dir, _guard) = tmp("fs-copy");
+    let from = dir.join("from");
+    let to = dir.join("to");
+    // More than any buffer or pipe holds, and not a multiple of them.
+    let content = pattern((1 << 20) + 123);
+    std::fs::write(&from, &content).unwrap();
+
+    assert_eq!(fs::copy(s(&from), s(&to)).unwrap(), content.len() as u64);
+    assert_eq!(std::fs::read(&to).unwrap(), content);
+    assert_eq!(std::fs::read(&from).unwrap(), content);
+    // As `std` copies.
+    let std_to = dir.join("std-to");
+    assert_eq!(std::fs::copy(&from, &std_to).unwrap(), content.len() as u64);
+    assert_eq!(std::fs::read(&std_to).unwrap(), content);
+    // The two files are two files.
+    std::fs::write(&from, b"changed").unwrap();
+    assert_eq!(std::fs::read(&to).unwrap(), content);
+
+    // A file that exists is replaced, whether it was longer or shorter.
+    assert_eq!(fs::copy(s(&from), s(&to)).unwrap(), 7);
+    assert_eq!(std::fs::read(&to).unwrap(), b"changed");
+    std::fs::write(&from, &content[..70_000]).unwrap();
+    assert_eq!(fs::copy(s(&from), s(&to)).unwrap(), 70_000);
+    assert_eq!(std::fs::read(&to).unwrap(), &content[..70_000]);
+    // Its other names name the new content: it is written, not replaced by
+    // another file.
+    let name = dir.join("other-name");
+    std::fs::hard_link(&to, &name).unwrap();
+    assert_eq!(fs::copy(s(&std_to), s(&to)).unwrap(), content.len() as u64);
+    assert_eq!(std::fs::read(&name).unwrap(), content);
+
+    // An empty file.
+    let empty = dir.join("empty");
+    std::fs::write(&empty, b"").unwrap();
+    assert_eq!(fs::copy(s(&empty), s(&to)).unwrap(), 0);
+    assert_eq!(std::fs::read(&to).unwrap(), b"");
+    assert_eq!(fs::copy(s(&empty), s(&dir.join("new-empty"))).unwrap(), 0);
+    assert_eq!(std::fs::read(dir.join("new-empty")).unwrap(), b"");
+
+    // What cannot be copied, and what is left of the destination.
+    let missing = dir.join("missing");
+    let untouched = dir.join("untouched");
+    assert_eq!(
+        fs::copy(s(&missing), s(&untouched)).unwrap_err(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        fs::copy(s(&from), s(&missing.join("file"))).unwrap_err(),
+        ErrorKind::NotFound
+    );
+    let sub = dir.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    assert_eq!(
+        fs::copy(s(&sub), s(&untouched)).unwrap_err(),
+        ErrorKind::IsADirectory
+    );
+    assert!(!untouched.exists());
+    assert!(fs::copy(s(&from), s(&sub)).is_err());
+    assert!(sub.is_dir());
+
+    // A file is not copied to itself, under whatever name, and keeps its
+    // content.
+    let expected = std::fs::read(&from).unwrap();
+    assert_eq!(
+        fs::copy(s(&from), s(&from)).unwrap_err(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(std::fs::read(&from).unwrap(), expected);
+    let same = dir.join("same");
+    std::fs::hard_link(&from, &same).unwrap();
+    assert_eq!(
+        fs::copy(s(&from), s(&same)).unwrap_err(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(std::fs::read(&from).unwrap(), expected);
+    assert_eq!(std::fs::read(&same).unwrap(), expected);
+
+    // Symbolic links are followed: the source is what the link points to,
+    // and the destination too.
+    let link = dir.join("link");
+    if symlink("from", &link) {
+        let copied = dir.join("from-link");
+        assert_eq!(
+            fs::copy(s(&link), s(&copied)).unwrap(),
+            expected.len() as u64
+        );
+        assert!(fs::symlink_metadata(s(&copied)).unwrap().is_file());
+        assert_eq!(std::fs::read(&copied).unwrap(), expected);
+
+        let target = dir.join("target");
+        std::fs::write(&target, b"old").unwrap();
+        let to_link = dir.join("to-link");
+        assert!(symlink("target", &to_link));
+        assert_eq!(fs::copy(s(&empty), s(&to_link)).unwrap(), 0);
+        assert!(fs::symlink_metadata(s(&to_link)).unwrap().is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), b"");
+        // To itself through a link.
+        assert_eq!(
+            fs::copy(s(&from), s(&link)).unwrap_err(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(std::fs::read(&from).unwrap(), expected);
+    }
+}
+
+/// The permissions of a file are those of its copy.
+// WASI has no permissions.
+#[cfg(not(target_os = "wasi"))]
+#[test]
+fn copy_permissions() {
+    let (dir, _guard) = tmp("fs-copy-permissions");
+    let from = dir.join("from");
+    let to = dir.join("to");
+    std::fs::write(&from, b"read only").unwrap();
+    let mut permissions = fs::metadata(s(&from)).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(s(&from), permissions).unwrap();
+
+    assert_eq!(fs::copy(s(&from), s(&to)).unwrap(), 9);
+    assert_eq!(std::fs::read(&to).unwrap(), b"read only");
+    assert!(fs::metadata(s(&to)).unwrap().permissions().readonly());
+    assert_eq!(
+        fs::metadata(s(&to)).unwrap().permissions(),
+        fs::metadata(s(&from)).unwrap().permissions()
+    );
+
+    // Where there are Unix bits, they are copied exactly, whatever the
+    // umask is, to a new file and to one that existed.
+    #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+    for mode in [0o640, 0o755, 0o600] {
+        fs::set_permissions(s(&from), Permissions::from_mode(mode)).unwrap();
+        let new = dir.join(format!("new-{mode:o}"));
+        fs::copy(s(&from), s(&new)).unwrap();
+        assert_eq!(fs::metadata(s(&new)).unwrap().permissions().mode(), mode);
+        let existing = dir.join(format!("existing-{mode:o}"));
+        std::fs::write(&existing, b"some content").unwrap();
+        fs::set_permissions(s(&existing), Permissions::from_mode(0o666)).unwrap();
+        fs::copy(s(&from), s(&existing)).unwrap();
+        assert_eq!(std::fs::read(&existing).unwrap(), b"read only");
+        assert_eq!(
+            fs::metadata(s(&existing)).unwrap().permissions().mode(),
+            mode
+        );
+    }
+
+    // So that the directory can be removed, on every system.
+    for path in [&from, &to] {
+        let mut permissions = fs::metadata(s(path)).unwrap().permissions();
+        permissions.set_readonly(false);
+        fs::set_permissions(s(path), permissions).unwrap();
+    }
+}
+
+/// The files the kernel makes up as they are read have no size to go by.
+#[cfg(any(target_os = "linux", target_os = "fullrust"))]
+#[test]
+fn copy_special_files() {
+    let (dir, _guard) = tmp("fs-copy-special");
+    let to = dir.join("version");
+    let expected = std::fs::read("/proc/version").unwrap();
+    assert!(!expected.is_empty());
+    assert_eq!(
+        fs::copy("/proc/version", s(&to)).unwrap(),
+        expected.len() as u64
+    );
+    assert_eq!(std::fs::read(&to).unwrap(), expected);
+    // To a device: nothing is cut or given permissions.
+    let from = dir.join("from");
+    std::fs::write(&from, pattern(100_000)).unwrap();
+    assert_eq!(fs::copy(s(&from), "/dev/null").unwrap(), 100_000);
+}
+
+// WASI cannot tell: see `unsupported`.
+#[cfg(not(target_os = "wasi"))]
+#[test]
+fn space() {
+    let (dir, _guard) = tmp("fs-space");
+    let path = dir.join("file");
+    std::fs::write(&path, b"x").unwrap();
+
+    let of_dir = fs::space(s(&dir)).unwrap();
+    assert!(of_dir.total() > 0);
+    assert!(of_dir.free() <= of_dir.total(), "{of_dir:?}");
+    assert!(of_dir.available() <= of_dir.free(), "{of_dir:?}");
+    // A file tells as much as its directory, and a handle as much as a
+    // path. (What is free changes as the other tests write.)
+    assert_eq!(fs::space(s(&path)).unwrap().total(), of_dir.total());
+    let handle = fs::open(s(&dir), &DIRECTORY).unwrap();
+    assert_eq!(fs::handle_space(&handle).unwrap().total(), of_dir.total());
+    let handle = fs::open(s(&path), &READ).unwrap();
+    assert_eq!(fs::handle_space(&handle).unwrap().total(), of_dir.total());
+
+    assert_eq!(
+        fs::space(s(&dir.join("missing"))).unwrap_err(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        fs::handle_space(invalid_handle()).unwrap_err(),
+        ErrorKind::BadHandle
+    );
+
+    // What the system's own function for it says.
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetDiskFreeSpaceExW(
+                directory: *const u16,
+                available: *mut u64,
+                total: *mut u64,
+                free: *mut u64,
+            ) -> i32;
+        }
+        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+        let (mut available, mut total, mut free) = (0, 0, 0);
+        // SAFETY: a NUL-terminated wide string, and three integers the
+        // call writes.
+        let ok =
+            unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, &mut total, &mut free) };
+        assert_ne!(ok, 0);
+        assert_eq!(of_dir.total(), total);
+        // Free space moves with what else runs: within 1 GiB of each other.
+        assert!(of_dir.free().abs_diff(free) < 1 << 30, "{of_dir:?} {free}");
+        assert!(
+            of_dir.available().abs_diff(available) < 1 << 30,
+            "{of_dir:?} {available}"
+        );
+    }
+    // What `df` says, where there is one to ask.
+    #[cfg(unix)]
+    {
+        let output = std::process::Command::new("df")
+            .arg("-Pk")
+            .arg(&dir)
+            .output();
+        let total = output
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| {
+                let text = String::from_utf8(output.stdout).ok()?;
+                // The last line: the device, then the size in kilobytes. The
+                // device may hold spaces; the numbers are the columns before
+                // the capacity (`42%`).
+                let line = text.lines().last()?.to_string();
+                let columns: Vec<&str> = line.split_whitespace().collect();
+                let capacity = columns.iter().position(|column| column.ends_with('%'))?;
+                columns.get(capacity.checked_sub(3)?)?.parse::<u64>().ok()
+            });
+        match total {
+            Some(total) => assert_eq!(of_dir.total() / 1024, total),
+            None => eprintln!("no df to compare with"),
+        }
+    }
+}
+
+#[test]
+fn allocate() {
+    let (dir, _guard) = tmp("fs-allocate");
+    let path = dir.join("file");
+    let file = fs::open(s(&path), &READ_WRITE.create_new(true)).unwrap();
+    write_all(&file, b"abc");
+    const LEN: u64 = 1 << 20;
+
+    // Arguments are checked on every system, and first.
+    assert_eq!(
+        fs::allocate(&file, u64::MAX).unwrap_err(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        fs::allocate(invalid_handle(), LEN).unwrap_err(),
+        ErrorKind::BadHandle
+    );
+    assert_eq!(
+        fs::allocate(invalid_handle(), 0).unwrap_err(),
+        ErrorKind::BadHandle
+    );
+    fs::allocate(&file, 0).unwrap();
+    assert_eq!(fs::handle_metadata(&file).unwrap().len(), 3);
+
+    match fs::allocate(&file, LEN) {
+        Ok(()) => {}
+        // Not every WASI host does it: wasmtime does not.
+        Err(error) if cfg!(target_os = "wasi") && error.kind() == ErrorKind::Unsupported => {
+            eprintln!("the host does not allocate: not tested");
+            return;
+        }
+        Err(error) => panic!("allocate: {error:?}"),
+    }
+    // The file is that long, with what it held and zeroes after it.
+    assert_eq!(fs::handle_metadata(&file).unwrap().len(), LEN);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), LEN);
+    let content = std::fs::read(&path).unwrap();
+    assert_eq!(&content[..3], b"abc");
+    assert!(content[3..].iter().all(|&byte| byte == 0));
+    // The position has not moved.
+    assert_eq!(io::seek(&file, SeekFrom::Current(0)).unwrap(), 3);
+    // The space is the file's: it takes as many blocks as its size says,
+    // which a file merely made longer does not.
+    #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+    {
+        use fs::unix::MetadataExt;
+        let blocks = fs::handle_metadata(&file).unwrap().blocks();
+        assert!(blocks * 512 >= LEN, "{blocks}");
+    }
+
+    // A file is never made shorter.
+    fs::allocate(&file, 10).unwrap();
+    assert_eq!(fs::handle_metadata(&file).unwrap().len(), LEN);
+    fs::allocate(&file, LEN).unwrap();
+    assert_eq!(fs::handle_metadata(&file).unwrap().len(), LEN);
+    // And can be made longer again, by a length that is not a whole number
+    // of blocks.
+    fs::allocate(&file, LEN + 12_345).unwrap();
+    assert_eq!(fs::handle_metadata(&file).unwrap().len(), LEN + 12_345);
+    write_all(&file, b"def");
+    let content = std::fs::read(&path).unwrap();
+    assert_eq!(content.len() as u64, LEN + 12_345);
+    assert_eq!(&content[..6], b"abcdef");
+    assert!(content[6..].iter().all(|&byte| byte == 0));
+
+    // A handle that cannot write cannot allocate.
+    let reader = fs::open(s(&path), &READ).unwrap();
+    assert!(fs::allocate(&reader, 2 * LEN).is_err());
+    assert_eq!(fs::metadata(s(&path)).unwrap().len(), LEN + 12_345);
+}
+
+/// What Linux and macOS add to the metadata, and the owner of a file.
+#[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+#[test]
+fn unix_owner_and_metadata() {
+    use fs::unix::{self, MetadataExt};
+
+    let (dir, _guard) = tmp("fs-unix-owner");
+    let path = dir.join("file");
+    std::fs::write(&path, pattern(10_000)).unwrap();
+    let p = s(&path);
+
+    let meta = fs::metadata(p).unwrap();
+    assert_eq!(meta.raw_mode() & 0o170000, 0o100000);
+    assert_eq!(meta.raw_mode() & 0o7777, meta.permissions().mode());
+    assert!(
+        meta.blocks() * 512 >= 10_000 || meta.blocks() == 0,
+        "{}",
+        meta.blocks()
+    );
+    assert!(meta.block_size() >= 512);
+    assert_eq!(meta.rdev(), 0);
+    // The owner of a new file is the user of the process, which owns the
+    // directory it was made in as well.
+    let (uid, gid) = (meta.uid(), meta.gid());
+    assert_eq!(fs::metadata(s(&dir)).unwrap().uid(), uid);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        for path in [p, s(&dir), "/", "/dev/null"] {
+            let meta = fs::metadata(path).unwrap();
+            let std_meta = std::fs::metadata(path).unwrap();
+            assert_eq!(meta.uid(), std_meta.uid(), "{path}");
+            assert_eq!(meta.gid(), std_meta.gid(), "{path}");
+            assert_eq!(meta.rdev(), std_meta.rdev(), "{path}");
+            assert_eq!(meta.blocks(), std_meta.blocks(), "{path}");
+            assert_eq!(meta.block_size() as u64, std_meta.blksize(), "{path}");
+            assert_eq!(meta.raw_mode(), std_meta.mode(), "{path}");
+        }
+    }
+    // A device file stands for a device: the null device is number 1, 3 on
+    // Linux.
+    let null = fs::metadata("/dev/null").unwrap();
+    assert_eq!(null.file_type(), FileType::CharDevice);
+    assert_ne!(null.rdev(), 0);
+    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+    assert_eq!(null.rdev(), 0x103);
+    assert_eq!(fs::metadata("/").unwrap().uid(), 0);
+    let file = fs::open(p, &READ).unwrap();
+    assert_eq!(fs::handle_metadata(&file).unwrap(), meta);
+
+    // Changing nothing, and changing to what it is already, is allowed to
+    // the owner.
+    unix::chown(p, None, None).unwrap();
+    unix::chown(p, Some(uid), None).unwrap();
+    unix::chown(p, None, Some(gid)).unwrap();
+    unix::chown(p, Some(uid), Some(gid)).unwrap();
+    unix::lchown(p, Some(uid), Some(gid)).unwrap();
+    unix::fchown(&file, None, None).unwrap();
+    unix::fchown(&file, Some(uid), Some(gid)).unwrap();
+    let after = fs::metadata(p).unwrap();
+    assert_eq!((after.uid(), after.gid()), (uid, gid));
+
+    // Giving a file away is for the superuser.
+    if uid != 0 {
+        assert_eq!(
+            unix::chown(p, Some(0), None).unwrap_err(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            unix::lchown(p, Some(0), None).unwrap_err(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            unix::fchown(&file, Some(0), None).unwrap_err(),
+            ErrorKind::PermissionDenied
+        );
+        let after = fs::metadata(p).unwrap();
+        assert_eq!((after.uid(), after.gid()), (uid, gid));
+    }
+
+    // A link is followed by one and not by the other: of a link to
+    // nothing, only the link itself has an owner to change.
+    let dangling = dir.join("dangling");
+    std::fs::write(dir.join("gone"), b"").unwrap();
+    assert!(symlink("gone", &dangling));
+    unix::chown(s(&dangling), Some(uid), Some(gid)).unwrap();
+    std::fs::remove_file(dir.join("gone")).unwrap();
+    assert_eq!(
+        unix::chown(s(&dangling), Some(uid), Some(gid)).unwrap_err(),
+        ErrorKind::NotFound
+    );
+    unix::lchown(s(&dangling), Some(uid), Some(gid)).unwrap();
+    assert_eq!(fs::symlink_metadata(s(&dangling)).unwrap().uid(), uid);
+
+    let missing = dir.join("missing");
+    assert_eq!(
+        unix::chown(s(&missing), None, None).unwrap_err(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        unix::lchown(s(&missing), None, None).unwrap_err(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        unix::fchown(invalid_handle(), None, None).unwrap_err(),
+        ErrorKind::BadHandle
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+#[test]
+fn unix_mkfifo() {
+    use fs::unix::{self, MetadataExt};
+
+    let (dir, _guard) = tmp("fs-unix-mkfifo");
+    let path = dir.join("fifo");
+    unix::mkfifo(s(&path), 0o600).unwrap();
+    let meta = fs::metadata(s(&path)).unwrap();
+    assert_eq!(meta.file_type(), FileType::Fifo);
+    assert_eq!(meta.raw_mode() & 0o170000, 0o010000);
+    // Whatever the umask is, it adds nothing.
+    assert_eq!(meta.permissions().mode() & 0o077, 0);
+    assert_ne!(meta.permissions().mode() & 0o400, 0);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        assert!(std::fs::metadata(&path).unwrap().file_type().is_fifo());
+    }
+
+    assert_eq!(
+        unix::mkfifo(s(&path), 0o600).unwrap_err(),
+        ErrorKind::AlreadyExists
+    );
+    assert_eq!(
+        unix::mkfifo(s(&dir.join("missing").join("fifo")), 0o600).unwrap_err(),
+        ErrorKind::NotFound
+    );
+
+    // It is a pipe: what is written to it is read from it. Opened for both
+    // at once, it waits for nobody.
+    let both = fs::open(s(&path), &READ_WRITE).unwrap();
+    assert_eq!(
+        fs::handle_metadata(&both).unwrap().file_type(),
+        FileType::Fifo
+    );
+    let writer = fs::open(s(&path), &WRITE).unwrap();
+    let reader = fs::open(s(&path), &READ).unwrap();
+    write_all(&writer, b"through the fifo");
+    let mut buf = [0u8; 32];
+    let len = io::read(&reader, &mut buf).unwrap();
+    assert_eq!(&buf[..len], b"through the fifo");
+    // Once nobody writes, the reader sees the end.
+    drop(writer);
+    drop(both);
+    assert_eq!(io::read(&reader, &mut buf).unwrap(), 0);
+
+    fs::remove_file(s(&path)).unwrap();
+    assert!(!path.exists());
+}
+
 /// What WASI lacks says so.
 #[cfg(target_os = "wasi")]
 #[test]
@@ -2484,6 +2981,8 @@ fn unsupported() {
         );
         assert_eq!(fs::current_dir_vec().unwrap_err(), ErrorKind::Unsupported);
     }
+    assert_eq!(fs::space(s(&path)).unwrap_err(), ErrorKind::Unsupported);
+    assert_eq!(fs::handle_space(&file).unwrap_err(), ErrorKind::Unsupported);
     // Permissions read as "everything allowed".
     assert!(!fs::metadata(s(&path)).unwrap().permissions().readonly());
     assert_eq!(fs::metadata(s(&path)).unwrap().created(), None);

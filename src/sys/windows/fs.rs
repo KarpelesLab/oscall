@@ -3,7 +3,9 @@
 use core::ffi::c_void;
 use core::ptr;
 
-use crate::fs::{FileTimes, FileType, LockKind, Metadata, OpenOptions, RawDirEntry};
+use crate::fs::{
+    FileTimes, FileType, LockKind, Metadata, OpenOptions, RawDirEntry, Space, UnixMetadata,
+};
 use crate::path::{wide_to_wtf8, with_wide};
 use crate::sys::io::Overlapped;
 use crate::sys::{cvt, dll, last_error};
@@ -121,6 +123,14 @@ dll!("kernel32.dll" {
     fn GetFinalPathNameByHandleW(handle: *mut c_void, path: *mut u16, len: u32, flags: u32)
     -> u32;
     fn GetCurrentDirectoryW(len: u32, path: *mut u16) -> u32;
+    fn CopyFileExW(
+        from: *const u16,
+        to: *const u16,
+        progress: Option<ProgressRoutine>,
+        data: *const c_void,
+        cancel: *mut i32,
+        flags: u32,
+    ) -> i32;
     fn GetFullPathNameW(path: *const u16, len: u32, buf: *mut u16, file_part: *mut *mut u16)
     -> u32;
     fn SetCurrentDirectoryW(path: *const u16) -> i32;
@@ -173,8 +183,53 @@ dll!("ntdll.dll" {
         len: u32,
         class: i32,
     ) -> i32;
+    fn NtQueryVolumeInformationFile(
+        handle: *mut c_void,
+        status: *mut IoStatusBlock,
+        info: *mut c_void,
+        len: u32,
+        class: i32,
+    ) -> i32;
     fn RtlNtStatusToDosError(status: i32) -> u32;
 });
+
+/// `LPPROGRESS_ROUTINE`.
+type ProgressRoutine = unsafe extern "system" fn(
+    total_size: i64,
+    total_transferred: i64,
+    stream_size: i64,
+    stream_transferred: i64,
+    stream: u32,
+    reason: u32,
+    source: *mut c_void,
+    destination: *mut c_void,
+    data: *const c_void,
+) -> u32;
+
+/// `FILE_STANDARD_INFO`.
+#[derive(Default)]
+#[repr(C)]
+struct FileStandardInfo {
+    allocation_size: i64,
+    end_of_file: i64,
+    links: u32,
+    delete_pending: u8,
+    directory: u8,
+}
+
+/// `FILE_FS_FULL_SIZE_INFORMATION`.
+#[derive(Default)]
+#[repr(C)]
+struct FileFsFullSizeInformation {
+    total_units: i64,
+    caller_available_units: i64,
+    actual_available_units: i64,
+    sectors_per_unit: u32,
+    bytes_per_sector: u32,
+}
+
+// FS_INFORMATION_CLASS
+const FILE_FS_FULL_SIZE_INFORMATION: i32 = 7;
 
 const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
@@ -230,6 +285,8 @@ const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
 
 // FILE_INFO_BY_HANDLE_CLASS
 const FILE_BASIC_INFO: i32 = 0;
+const FILE_STANDARD_INFO: i32 = 1;
+const FILE_ALLOCATION_INFO: i32 = 5;
 const FILE_DISPOSITION_INFO: i32 = 4;
 const FILE_END_OF_FILE_INFO: i32 = 6;
 const FILE_ATTRIBUTE_TAG_INFO: i32 = 9;
@@ -265,6 +322,7 @@ const ERROR_INVALID_FUNCTION: i32 = 1;
 const ERROR_ACCESS_DENIED: i32 = 5;
 const ERROR_NOT_SUPPORTED: i32 = 50;
 const ERROR_NO_MORE_FILES: i32 = 18;
+const ERROR_SHARING_VIOLATION: i32 = 32;
 const ERROR_LOCK_VIOLATION: i32 = 33;
 const ERROR_INVALID_PARAMETER: i32 = 87;
 const ERROR_NOT_LOCKED: i32 = 158;
@@ -465,6 +523,7 @@ pub(crate) fn handle_metadata(handle: BorrowedHandle<'_>) -> Result<Metadata> {
             device: 0,
             inode: 0,
             raw: 0,
+            unix: UnixMetadata::default(),
         });
     }
 
@@ -495,6 +554,7 @@ pub(crate) fn handle_metadata(handle: BorrowedHandle<'_>) -> Result<Metadata> {
         device: info.volume_serial_number as u64,
         inode: (info.file_index_high as u64) << 32 | info.file_index_low as u64,
         raw: info.attributes,
+        unix: UnixMetadata::default(),
     })
 }
 
@@ -526,6 +586,140 @@ pub(crate) fn set_len(handle: BorrowedHandle<'_>, len: u64) -> Result<()> {
             size_of::<i64>() as u32,
         )
     })
+}
+
+pub(crate) fn allocate(handle: BorrowedHandle<'_>, len: u64) -> Result<()> {
+    let mut info = FileStandardInfo::default();
+    // SAFETY: `info` is the structure of this class, of the size given.
+    cvt(unsafe {
+        GetFileInformationByHandleEx(
+            handle.as_raw(),
+            FILE_STANDARD_INFO,
+            (&raw mut info).cast(),
+            size_of::<FileStandardInfo>() as u32,
+        )
+    })?;
+    let len = len as i64;
+    // An allocation smaller than the file would cut the file.
+    if len > info.allocation_size {
+        // SAFETY: the information of this class is one `LARGE_INTEGER`.
+        cvt(unsafe {
+            SetFileInformationByHandle(
+                handle.as_raw(),
+                FILE_ALLOCATION_INFO,
+                (&raw const len).cast(),
+                size_of::<i64>() as u32,
+            )
+        })?;
+    }
+    if len > info.end_of_file {
+        set_len(handle, len as u64)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn handle_space(handle: BorrowedHandle<'_>) -> Result<Space> {
+    let mut info = FileFsFullSizeInformation::default();
+    let mut status_block = IoStatusBlock {
+        status: 0,
+        information: 0,
+    };
+    // SAFETY: `info` is the structure of this class, of the size given.
+    let status = unsafe {
+        NtQueryVolumeInformationFile(
+            handle.as_raw(),
+            &raw mut status_block,
+            (&raw mut info).cast(),
+            size_of::<FileFsFullSizeInformation>() as u32,
+            FILE_FS_FULL_SIZE_INFORMATION,
+        )
+    };
+    if status < 0 {
+        return Err(nt_error(status));
+    }
+    let unit = (info.sectors_per_unit as u64).saturating_mul(info.bytes_per_sector as u64);
+    let bytes = |units: i64| (units.max(0) as u64).saturating_mul(unit);
+    Ok(Space {
+        total: bytes(info.total_units),
+        free: bytes(info.actual_available_units),
+        available: bytes(info.caller_available_units),
+    })
+}
+
+pub(crate) fn space(path: &[u8]) -> Result<Space> {
+    // `GetDiskFreeSpaceExW` wants a directory: any file tells as much once
+    // it is open.
+    let handle = open_for(path, 0, true)?;
+    handle_space(handle.as_handle())
+}
+
+/// Called by `CopyFileExW` as it copies: notes how much of the main stream
+/// of the file has been copied, as `std` does.
+unsafe extern "system" fn copy_progress(
+    _total_size: i64,
+    _total_transferred: i64,
+    _stream_size: i64,
+    stream_transferred: i64,
+    stream: u32,
+    _reason: u32,
+    _source: *mut c_void,
+    _destination: *mut c_void,
+    data: *const c_void,
+) -> u32 {
+    if stream == 1 {
+        // SAFETY: `data` is the pointer `copy` gave, to an `i64` that lives
+        // until `CopyFileExW` returns.
+        unsafe { data.cast_mut().cast::<i64>().write(stream_transferred) };
+    }
+    // PROGRESS_CONTINUE
+    0
+}
+
+pub(crate) fn copy(from: &[u8], to: &[u8]) -> Result<u64> {
+    let mut copied = 0i64;
+    let result = with_wide(from, |from| {
+        with_wide(to, |to| {
+            // SAFETY: both paths are NUL-terminated wide strings; the
+            // routine is given a pointer to `copied`, which outlives the
+            // call.
+            cvt(unsafe {
+                CopyFileExW(
+                    from.as_ptr(),
+                    to.as_ptr(),
+                    Some(copy_progress),
+                    (&raw mut copied).cast_const().cast(),
+                    ptr::null_mut(),
+                    0,
+                )
+            })
+            .map_err(|error| match error.raw_os_error() {
+                // A directory is refused as "access denied": say what the
+                // other systems say.
+                ERROR_ACCESS_DENIED if is_dir(from) => {
+                    Error::from_raw_os_error(ERROR_DIRECTORY_NOT_SUPPORTED)
+                }
+                error => Error::from_raw_os_error(error),
+            })
+        })
+    });
+    match result {
+        Ok(()) => Ok(copied.max(0) as u64),
+        // A file is not copied to itself: it is in the way of its own
+        // opening. Say what the other systems are made to say.
+        Err(error) if error.raw_os_error() == ERROR_SHARING_VIOLATION && same_file(from, to) => {
+            Err(ErrorKind::InvalidInput.into())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether the two paths name one file.
+fn same_file(a: &[u8], b: &[u8]) -> bool {
+    let id = |path: &[u8]| {
+        let meta = metadata(path, true).ok()?;
+        Some((meta.device, meta.inode))
+    };
+    id(a).is_some_and(|a| Some(a) == id(b))
 }
 
 pub(crate) fn sync(handle: BorrowedHandle<'_>, _data_only: bool) -> Result<()> {

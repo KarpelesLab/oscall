@@ -363,6 +363,19 @@ pub struct Metadata {
     /// What the system has that is not portable: the whole `st_mode` on
     /// Linux and macOS, the file attributes on Windows.
     pub(crate) raw: u32,
+    /// What only Linux and macOS have: see `unix::MetadataExt`. Zero
+    /// elsewhere.
+    pub(crate) unix: UnixMetadata,
+}
+
+/// The part of the metadata that only Linux and macOS have.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct UnixMetadata {
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+    pub(crate) rdev: u64,
+    pub(crate) blocks: u64,
+    pub(crate) block_size: u32,
 }
 
 impl Metadata {
@@ -524,6 +537,40 @@ pub fn sync_all(handle: impl AsHandle) -> Result<()> {
 #[inline]
 pub fn sync_data(handle: impl AsHandle) -> Result<()> {
     sys::fs::sync(handle.as_handle(), true)
+}
+
+/// Reserves storage for an open file: after the call the file is at least
+/// `len` bytes long, and the filesystem has set aside the space those bytes
+/// take, so that writing them later does not fail for lack of space.
+///
+/// The file is never made shorter and its content is kept; bytes added to
+/// it read as zeroes. The handle must be open for writing; its position
+/// does not move. Unlike [`set_len`], which only records a size and leaves
+/// a hole where the filesystem can, this fails with
+/// [`ErrorKind::StorageFull`] when the space is not there.
+///
+/// - Linux: `fallocate`. A filesystem that cannot reserve space fails with
+///   [`ErrorKind::Unsupported`] (ZFS, NFS before 4.2, some FUSE ones).
+/// - macOS: `fcntl(F_PREALLOCATE)` for what the file lacks beyond the
+///   space it already has, then `ftruncate`. Holes that are already inside
+///   the file stay holes.
+/// - Windows: `SetFileInformationByHandle` (`FileAllocationInfo`, then
+///   `FileEndOfFileInfo`). A sparse file may keep its holes.
+/// - WASI: `fd_allocate`, which hosts implement as they can: wasmtime
+///   fails with [`ErrorKind::Unsupported`], and Node only makes the file
+///   longer.
+#[inline]
+pub fn allocate(handle: impl AsHandle, len: u64) -> Result<()> {
+    if len > i64::MAX as u64 {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let handle = handle.as_handle();
+    if len == 0 {
+        // Nothing to reserve, which some systems refuse to be asked: only
+        // the handle is checked.
+        return sys::fs::handle_metadata(handle).map(drop);
+    }
+    sys::fs::allocate(handle, len)
 }
 
 /// Sets the permissions of what `path` names, following symbolic links.
@@ -827,6 +874,126 @@ pub fn rename_at<P: AsPath + ?Sized, Q: AsPath + ?Sized>(
         to_dir.as_handle(),
         relative(to.as_path_bytes())?,
     )
+}
+
+/// Copies the content of the file `from` to the file `to`, which is created
+/// if it does not exist and replaced if it does, and returns the number of
+/// bytes copied. Symbolic links are followed, in both paths.
+///
+/// The permissions of `from` are given to `to`. What else comes along
+/// depends on the system: nothing on Linux and WASI; on macOS and Windows
+/// also the modification time and the extended attributes or alternate
+/// streams.
+///
+/// This is one of the few functions of oscall that is not one system call:
+/// it is here because the system can copy a file in ways a program cannot
+/// with reads and writes of its own. Blocks are shared instead of copied
+/// where the filesystem can (Btrfs, XFS, APFS, ReFS), and a network
+/// filesystem copies on the server.
+///
+/// - Linux: `copy_file_range` until the end of the file, and reads and
+///   writes where it does not apply (across filesystems on old kernels, on
+///   special files).
+/// - macOS: `fclonefileat` when `to` does not exist, `fcopyfile` otherwise
+///   or where a file cannot be cloned.
+/// - Windows: `CopyFileExW`.
+/// - WASI: reads and writes.
+///
+/// Since it loops, a call interrupted by a signal is resumed, not reported.
+/// If it fails half way, `to` is left with what was copied so far.
+///
+/// # Errors
+///
+/// [`ErrorKind::IsADirectory`] if `from` is a directory, and
+/// [`ErrorKind::InvalidInput`] if `from` and `to` are the same file, which
+/// is left as it is.
+#[inline]
+pub fn copy<P: AsPath + ?Sized, Q: AsPath + ?Sized>(from: &P, to: &Q) -> Result<u64> {
+    sys::fs::copy(from.as_path_bytes(), to.as_path_bytes())
+}
+
+/// Copies what remains to be read from `from` to `to`, with reads and
+/// writes: what the backends without a call for it use, or fall back to.
+#[allow(dead_code)]
+pub(crate) fn copy_loop(from: BorrowedHandle<'_>, to: BorrowedHandle<'_>) -> Result<u64> {
+    let interrupted = |error: &crate::Error| error.kind() == ErrorKind::Interrupted;
+    let mut buf = [0u8; 16 * 1024];
+    let mut total = 0u64;
+    loop {
+        let len = match sys::io::read(from, &mut buf) {
+            Ok(0) => return Ok(total),
+            Ok(len) => len,
+            Err(error) if interrupted(&error) => continue,
+            Err(error) => return Err(error),
+        };
+        let mut data = &buf[..len];
+        while !data.is_empty() {
+            match sys::io::write(to, data) {
+                // A destination that takes nothing more, and does not say
+                // why.
+                Ok(0) => return Err(ErrorKind::StorageFull.into()),
+                Ok(written) => data = &data[written.min(data.len())..],
+                Err(error) if interrupted(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        total += len as u64;
+    }
+}
+
+/// How much room a filesystem has: see [`space`] and [`handle_space`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Space {
+    pub(crate) total: u64,
+    pub(crate) free: u64,
+    pub(crate) available: u64,
+}
+
+impl Space {
+    /// The size of the filesystem, in bytes.
+    #[inline]
+    pub const fn total(&self) -> u64 {
+        self.total
+    }
+
+    /// The bytes nothing uses. Not all of them may be for this process to
+    /// use: see [`available`](Self::available).
+    #[inline]
+    pub const fn free(&self) -> u64 {
+        self.free
+    }
+
+    /// The bytes this process may still use: the free ones less those kept
+    /// for the superuser (Linux, macOS), or what the quota of the user
+    /// leaves (Windows).
+    #[inline]
+    pub const fn available(&self) -> u64 {
+        self.available
+    }
+}
+
+/// The room on the filesystem that holds what `path` names: a file or a
+/// directory, anywhere on it.
+///
+/// `statfs` on Linux and macOS. On Windows the path is opened to be asked
+/// (`NtQueryVolumeInformationFile`), as `GetDiskFreeSpaceExW` only takes a
+/// directory.
+///
+/// WASI cannot tell: fails with [`ErrorKind::Unsupported`].
+#[inline]
+pub fn space<P: AsPath + ?Sized>(path: &P) -> Result<Space> {
+    sys::fs::space(path.as_path_bytes())
+}
+
+/// The room on the filesystem an open file or directory is on: see
+/// [`space`].
+///
+/// `fstatfs` on Linux and macOS, `NtQueryVolumeInformationFile` on Windows.
+///
+/// WASI cannot tell: fails with [`ErrorKind::Unsupported`].
+#[inline]
+pub fn handle_space(handle: impl AsHandle) -> Result<Space> {
+    sys::fs::handle_space(handle.as_handle())
 }
 
 /// Gives the file `original` a second name, `link`, on the same filesystem.
@@ -1180,10 +1347,31 @@ pub mod windows {
 /// What Linux and macOS have in common and the other systems lack.
 #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
 pub mod unix {
+    use crate::{AsHandle, AsPath, Result, sys};
+
     /// Unix-specific metadata.
     pub trait MetadataExt {
         /// The whole `st_mode`: the file type bits and the permission bits.
         fn raw_mode(&self) -> u32;
+
+        /// The identifier of the user who owns the file.
+        fn uid(&self) -> u32;
+
+        /// The identifier of the group the file belongs to.
+        fn gid(&self) -> u32;
+
+        /// The device a block or character device file stands for
+        /// (`st_rdev`, as `std` reports it); zero for other files, on most
+        /// filesystems.
+        fn rdev(&self) -> u64;
+
+        /// The storage the file takes, in blocks of 512 bytes whatever the
+        /// filesystem's own are: less than its size says for a file with
+        /// holes.
+        fn blocks(&self) -> u64;
+
+        /// The size of the blocks the system suggests for I/O on the file.
+        fn block_size(&self) -> u32;
     }
 
     impl MetadataExt for super::Metadata {
@@ -1191,5 +1379,89 @@ pub mod unix {
         fn raw_mode(&self) -> u32 {
             self.raw
         }
+
+        #[inline]
+        fn uid(&self) -> u32 {
+            self.unix.uid
+        }
+
+        #[inline]
+        fn gid(&self) -> u32 {
+            self.unix.gid
+        }
+
+        #[inline]
+        fn rdev(&self) -> u64 {
+            self.unix.rdev
+        }
+
+        #[inline]
+        fn blocks(&self) -> u64 {
+            self.unix.blocks
+        }
+
+        #[inline]
+        fn block_size(&self) -> u32 {
+            self.unix.block_size
+        }
+    }
+
+    /// The identifier that leaves an owner as it is, for the system.
+    const UNCHANGED: u32 = u32::MAX;
+
+    /// Changes the user and the group that own what `path` names, following
+    /// symbolic links. `None` leaves one as it is.
+    ///
+    /// Only the superuser can give a file away; its owner can change its
+    /// group to one of their own. Anything else fails with
+    /// [`ErrorKind::PermissionDenied`](crate::ErrorKind::PermissionDenied).
+    ///
+    /// `fchownat` on Linux, `chown` on macOS.
+    #[inline]
+    pub fn chown<P: AsPath + ?Sized>(path: &P, uid: Option<u32>, gid: Option<u32>) -> Result<()> {
+        sys::fs::chown(
+            path.as_path_bytes(),
+            uid.unwrap_or(UNCHANGED),
+            gid.unwrap_or(UNCHANGED),
+            true,
+        )
+    }
+
+    /// As [`chown`], without following a symbolic link in the last
+    /// component of the path: the link itself changes owner.
+    ///
+    /// `fchownat` with `AT_SYMLINK_NOFOLLOW` on Linux, `lchown` on macOS.
+    #[inline]
+    pub fn lchown<P: AsPath + ?Sized>(path: &P, uid: Option<u32>, gid: Option<u32>) -> Result<()> {
+        sys::fs::chown(
+            path.as_path_bytes(),
+            uid.unwrap_or(UNCHANGED),
+            gid.unwrap_or(UNCHANGED),
+            false,
+        )
+    }
+
+    /// As [`chown`], for an open file.
+    ///
+    /// `fchownat` with `AT_EMPTY_PATH` on Linux, `fchown` on macOS.
+    #[inline]
+    pub fn fchown(handle: impl AsHandle, uid: Option<u32>, gid: Option<u32>) -> Result<()> {
+        sys::fs::fchown(
+            handle.as_handle(),
+            uid.unwrap_or(UNCHANGED),
+            gid.unwrap_or(UNCHANGED),
+        )
+    }
+
+    /// Creates a FIFO, a pipe with a name, with the Unix permission bits
+    /// `mode` (the process's `umask` is applied to them).
+    ///
+    /// It is opened like a file. Opening it for reading alone waits for a
+    /// writer, and for writing alone for a reader.
+    ///
+    /// `mknodat` on Linux, `mkfifo` on macOS.
+    #[inline]
+    pub fn mkfifo<P: AsPath + ?Sized>(path: &P, mode: u32) -> Result<()> {
+        sys::fs::mkfifo(path.as_path_bytes(), mode & 0o7777)
     }
 }

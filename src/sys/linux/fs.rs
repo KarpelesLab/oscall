@@ -2,7 +2,9 @@
 
 use core::ffi::CStr;
 
-use crate::fs::{FileTimes, FileType, LockKind, Metadata, OpenOptions, RawDirEntry};
+use crate::fs::{
+    FileTimes, FileType, LockKind, Metadata, OpenOptions, RawDirEntry, Space, UnixMetadata,
+};
 use crate::path::with_cstr;
 use crate::sys::{errno, syscall};
 use crate::time::Timestamp;
@@ -198,13 +200,16 @@ fn statx(dirfd: i32, path: &CStr, flags: usize) -> Result<Metadata> {
         secs: t.sec,
         nanos: t.nsec,
     };
-    // The device number as libc's `makedev` packs it into `st_dev`, so that
-    // it compares equal to what other programs report.
-    let (major, minor) = (stx.dev_major as u64, stx.dev_minor as u64);
-    let device = (major & 0xffff_f000) << 32
-        | (major & 0xfff) << 8
-        | (minor & 0xffff_ff00) << 12
-        | (minor & 0xff);
+    // The device numbers as libc's `makedev` packs them into `st_dev` and
+    // `st_rdev`, so that they compare equal to what other programs report.
+    let makedev = |major: u32, minor: u32| {
+        let (major, minor) = (major as u64, minor as u64);
+        (major & 0xffff_f000) << 32
+            | (major & 0xfff) << 8
+            | (minor & 0xffff_ff00) << 12
+            | (minor & 0xff)
+    };
+    let device = makedev(stx.dev_major, stx.dev_minor);
     let mode = stx.mode as u32;
     Ok(Metadata {
         file_type: file_type(mode),
@@ -217,6 +222,13 @@ fn statx(dirfd: i32, path: &CStr, flags: usize) -> Result<Metadata> {
         device,
         inode: stx.ino,
         raw: mode,
+        unix: UnixMetadata {
+            uid: stx.uid,
+            gid: stx.gid,
+            rdev: makedev(stx.rdev_major, stx.rdev_minor),
+            blocks: stx.blocks,
+            block_size: stx.blksize,
+        },
     })
 }
 
@@ -249,6 +261,216 @@ pub(crate) fn set_len(handle: BorrowedHandle<'_>, len: u64) -> Result<()> {
     // SAFETY: no memory is involved.
     unsafe { syscall!(FTRUNCATE64, fd, len as u32, (len >> 32) as u32) }?;
     Ok(())
+}
+
+pub(crate) fn allocate(handle: BorrowedHandle<'_>, len: u64) -> Result<()> {
+    let fd = handle.as_raw();
+    // Mode 0: allocate, and extend the file if it is shorter.
+    #[cfg(target_pointer_width = "64")]
+    // SAFETY: no memory is involved.
+    unsafe { syscall!(FALLOCATE, fd, 0, 0, len) }?;
+    // On 32-bit targets the offset and the length take two registers each,
+    // low half first. After two arguments, the offset starts on an even
+    // register: arm needs no padding here, and the call is the same on
+    // every architecture.
+    #[cfg(target_pointer_width = "32")]
+    // SAFETY: no memory is involved.
+    unsafe { syscall!(FALLOCATE, fd, 0, 0, 0, len as u32, (len >> 32) as u32) }?;
+    Ok(())
+}
+
+/// `struct statfs` on 64-bit targets (include/uapi/asm-generic/statfs.h).
+#[cfg(target_pointer_width = "64")]
+#[derive(Default)]
+#[repr(C)]
+struct Statfs {
+    kind: i64,
+    bsize: i64,
+    blocks: u64,
+    bfree: u64,
+    bavail: u64,
+    files: u64,
+    ffree: u64,
+    fsid: [i32; 2],
+    namelen: i64,
+    frsize: i64,
+    flags: i64,
+    spare: [i64; 4],
+}
+
+/// `struct statfs64` on 32-bit targets. arm packs it, to have no padding at
+/// its end; x86 aligns 64-bit integers on 4 bytes and has none either;
+/// riscv32 has it, and the kernel checks the size it is given.
+#[cfg(target_pointer_width = "32")]
+#[derive(Default)]
+#[cfg_attr(target_arch = "arm", repr(C, packed(4)))]
+#[cfg_attr(not(target_arch = "arm"), repr(C))]
+struct Statfs {
+    kind: u32,
+    bsize: u32,
+    blocks: u64,
+    bfree: u64,
+    bavail: u64,
+    files: u64,
+    ffree: u64,
+    fsid: [i32; 2],
+    namelen: u32,
+    frsize: u32,
+    flags: u32,
+    spare: [u32; 4],
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Statfs>() == 120);
+#[cfg(all(target_pointer_width = "32", not(target_arch = "riscv32")))]
+const _: () = assert!(size_of::<Statfs>() == 84);
+#[cfg(target_arch = "riscv32")]
+const _: () = assert!(size_of::<Statfs>() == 88);
+
+fn to_space(stat: &Statfs) -> Space {
+    // Blocks are counted in fragments, which is what `f_frsize` is; a
+    // filesystem that does not fill it has blocks of `f_bsize`.
+    let (frsize, bsize) = (stat.frsize, stat.bsize);
+    let unit = if frsize > 0 { frsize } else { bsize } as u64;
+    let (blocks, bfree, bavail) = (stat.blocks, stat.bfree, stat.bavail);
+    Space {
+        total: blocks.saturating_mul(unit),
+        free: bfree.saturating_mul(unit),
+        available: bavail.saturating_mul(unit),
+    }
+}
+
+pub(crate) fn space(path: &[u8]) -> Result<Space> {
+    with_cstr(path, |path| {
+        let mut stat = Statfs::default();
+        #[cfg(target_pointer_width = "64")]
+        // SAFETY: `path` is a NUL-terminated string and `stat` the
+        // structure the call fills.
+        unsafe { syscall!(STATFS, path.as_ptr(), &raw mut stat) }?;
+        #[cfg(target_pointer_width = "32")]
+        // SAFETY: as above, with the size of the structure.
+        unsafe { syscall!(STATFS64, path.as_ptr(), size_of::<Statfs>(), &raw mut stat) }?;
+        Ok(to_space(&stat))
+    })
+}
+
+pub(crate) fn handle_space(handle: BorrowedHandle<'_>) -> Result<Space> {
+    let fd = handle.as_raw();
+    let mut stat = Statfs::default();
+    #[cfg(target_pointer_width = "64")]
+    // SAFETY: `stat` is the structure the call fills.
+    unsafe { syscall!(FSTATFS, fd, &raw mut stat) }?;
+    #[cfg(target_pointer_width = "32")]
+    // SAFETY: as above, with the size of the structure.
+    unsafe { syscall!(FSTATFS64, fd, size_of::<Statfs>(), &raw mut stat) }?;
+    Ok(to_space(&stat))
+}
+
+pub(crate) fn copy(from: &[u8], to: &[u8]) -> Result<u64> {
+    const READ: OpenOptions = OpenOptions::new().read(true);
+    /// What one call is asked to copy: it may copy less.
+    const CHUNK: usize = 1 << 30;
+
+    let source = open(from, &READ)?;
+    let source_meta = handle_metadata(source.as_handle())?;
+    if source_meta.is_dir() {
+        return Err(Error::from_raw_os_error(errno::EISDIR));
+    }
+    // The file is only emptied once it is known not to be the source.
+    let options = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .mode(source_meta.mode);
+    let dest = open(to, &options)?;
+    let dest_meta = handle_metadata(dest.as_handle())?;
+    if (source_meta.device, source_meta.inode) == (dest_meta.device, dest_meta.inode) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    // A device or a FIFO is written to, and nothing else.
+    if dest_meta.is_file() {
+        set_len(dest.as_handle(), 0)?;
+        // Whatever the umask says, and also when the file existed.
+        set_handle_permissions(dest.as_handle(), source_meta.mode)?;
+    }
+
+    let mut total = 0u64;
+    loop {
+        // SAFETY: without offsets, the call uses the positions of the two
+        // descriptors: no memory is involved.
+        let result = unsafe {
+            syscall!(
+                COPY_FILE_RANGE,
+                source.as_raw(),
+                0,
+                dest.as_raw(),
+                0,
+                CHUNK,
+                0
+            )
+        };
+        match result {
+            // The end of the file. Some files have content the kernel does
+            // not know the length of (those of procfs): when nothing at all
+            // was copied, reading is the way to know.
+            Ok(0) if total == 0 => break,
+            Ok(0) => return Ok(total),
+            Ok(copied) => total += copied as u64,
+            Err(error) if error.raw_os_error() == errno::EINTR => {}
+            // What the call does not do, it refuses before copying
+            // anything: another filesystem (before Linux 5.19, or between
+            // two types of them), a filesystem without it, a file that is
+            // not a regular one, a sandbox that knows nothing of the call.
+            Err(error)
+                if total == 0
+                    && matches!(
+                        error.raw_os_error(),
+                        errno::EXDEV
+                            | errno::ENOSYS
+                            | errno::EINVAL
+                            | errno::EPERM
+                            | errno::EOPNOTSUPP
+                    ) =>
+            {
+                break;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    crate::fs::copy_loop(source.as_handle(), dest.as_handle())
+}
+
+pub(crate) fn chown(path: &[u8], uid: u32, gid: u32, follow: bool) -> Result<()> {
+    let flags = if follow { 0 } else { AT_SYMLINK_NOFOLLOW };
+    with_cstr(path, |path| {
+        // SAFETY: `path` is a NUL-terminated string.
+        unsafe { syscall!(FCHOWNAT, AT_FDCWD, path.as_ptr(), uid, gid, flags) }?;
+        Ok(())
+    })
+}
+
+pub(crate) fn fchown(handle: BorrowedHandle<'_>, uid: u32, gid: u32) -> Result<()> {
+    // `fchown` itself takes 16-bit identifiers on the oldest architectures,
+    // which have `fchown32` next to it: this call is the same everywhere.
+    // SAFETY: the path is an empty NUL-terminated string.
+    unsafe {
+        syscall!(
+            FCHOWNAT,
+            handle.as_raw(),
+            c"".as_ptr(),
+            uid,
+            gid,
+            AT_EMPTY_PATH
+        )
+    }?;
+    Ok(())
+}
+
+pub(crate) fn mkfifo(path: &[u8], mode: u32) -> Result<()> {
+    with_cstr(path, |path| {
+        // SAFETY: `path` is a NUL-terminated string.
+        unsafe { syscall!(MKNODAT, AT_FDCWD, path.as_ptr(), S_IFIFO | mode, 0) }?;
+        Ok(())
+    })
 }
 
 pub(crate) fn sync(handle: BorrowedHandle<'_>, data_only: bool) -> Result<()> {

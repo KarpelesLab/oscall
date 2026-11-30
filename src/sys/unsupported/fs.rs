@@ -1,6 +1,6 @@
 //! `fs` without a system: there are no files.
 
-use crate::fs::{FileTimes, LockKind, Metadata, OpenOptions, RawDirEntry};
+use crate::fs::{FileTimes, LockKind, Metadata, OpenOptions, RawDirEntry, Space};
 use crate::{AsHandle, BorrowedHandle, ErrorKind, OwnedHandle, Result};
 
 fn unsupported<T>() -> Result<T> {
@@ -62,6 +62,22 @@ pub(crate) fn symlink_at(_: &[u8], _: BorrowedHandle<'_>, _: &[u8]) -> Result<()
 }
 
 pub(crate) fn read_link_at(_: BorrowedHandle<'_>, _: &[u8], _: &mut [u8]) -> Result<usize> {
+    unsupported()
+}
+
+pub(crate) fn allocate(_: BorrowedHandle<'_>, _: u64) -> Result<()> {
+    unsupported()
+}
+
+pub(crate) fn space(_: &[u8]) -> Result<Space> {
+    unsupported()
+}
+
+pub(crate) fn handle_space(_: BorrowedHandle<'_>) -> Result<Space> {
+    unsupported()
+}
+
+pub(crate) fn copy(_: &[u8], _: &[u8]) -> Result<u64> {
     unsupported()
 }
 

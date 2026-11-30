@@ -6,7 +6,9 @@
 //! under a name, and a path is looked up in the one whose name is its
 //! longest prefix. This is what `wasi-libc` does, and so `std`.
 
-use crate::fs::{FileTimes, FileType, LockKind, Metadata, OpenOptions, RawDirEntry};
+use crate::fs::{
+    FileTimes, FileType, LockKind, Metadata, OpenOptions, RawDirEntry, Space, UnixMetadata,
+};
 use crate::sys::{cvt, errno};
 use crate::time::Timestamp;
 use crate::{AsHandle, BorrowedHandle, Error, ErrorKind, OwnedHandle, Result};
@@ -67,6 +69,7 @@ unsafe extern "C" {
     ) -> i32;
     fn fd_filestat_get(fd: i32, stat: *mut Filestat) -> i32;
     fn fd_filestat_set_size(fd: i32, size: i64) -> i32;
+    fn fd_allocate(fd: i32, offset: i64, len: i64) -> i32;
     fn fd_filestat_set_times(fd: i32, atim: i64, mtim: i64, flags: i32) -> i32;
     fn fd_sync(fd: i32) -> i32;
     fn fd_datasync(fd: i32) -> i32;
@@ -382,6 +385,7 @@ fn to_metadata(stat: &Filestat) -> Metadata {
         device: stat.dev,
         inode: stat.ino,
         raw: 0,
+        unix: UnixMetadata::default(),
     }
 }
 
@@ -414,6 +418,43 @@ pub(crate) fn handle_metadata(handle: BorrowedHandle<'_>) -> Result<Metadata> {
 pub(crate) fn set_len(handle: BorrowedHandle<'_>, len: u64) -> Result<()> {
     // SAFETY: no memory is involved.
     cvt(unsafe { fd_filestat_set_size(handle.as_raw(), len as i64) })
+}
+
+pub(crate) fn allocate(handle: BorrowedHandle<'_>, len: u64) -> Result<()> {
+    // SAFETY: no memory is involved.
+    cvt(unsafe { fd_allocate(handle.as_raw(), 0, len as i64) })
+}
+
+pub(crate) fn space(_: &[u8]) -> Result<Space> {
+    unsupported()
+}
+
+pub(crate) fn handle_space(_: BorrowedHandle<'_>) -> Result<Space> {
+    unsupported()
+}
+
+pub(crate) fn copy(from: &[u8], to: &[u8]) -> Result<u64> {
+    const READ: OpenOptions = OpenOptions::new().read(true);
+    const WRITE: OpenOptions = OpenOptions::new().write(true).create(true);
+
+    let source = open(from, &READ)?;
+    let source_meta = handle_metadata(source.as_handle())?;
+    if source_meta.is_dir() {
+        return Err(Error::from_raw_os_error(errno::EISDIR));
+    }
+    // The file is only emptied once it is known not to be the source. (A
+    // host that numbers no file cannot tell.)
+    let dest = open(to, &WRITE)?;
+    let dest_meta = handle_metadata(dest.as_handle())?;
+    if source_meta.inode != 0
+        && (source_meta.device, source_meta.inode) == (dest_meta.device, dest_meta.inode)
+    {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    if dest_meta.is_file() {
+        set_len(dest.as_handle(), 0)?;
+    }
+    crate::fs::copy_loop(source.as_handle(), dest.as_handle())
 }
 
 pub(crate) fn sync(handle: BorrowedHandle<'_>, data_only: bool) -> Result<()> {
