@@ -5,7 +5,7 @@ use core::ptr;
 
 use crate::io::{IoSlice, IoSliceMut, SeekFrom};
 use crate::sys::{cvt, dll, last_error};
-use crate::{BorrowedHandle, OwnedHandle, Result};
+use crate::{BorrowedHandle, ErrorKind, OwnedHandle, Result};
 
 /// `OVERLAPPED`. On a synchronous handle it only carries the file offset.
 #[repr(C)]
@@ -65,10 +65,65 @@ dll!("kernel32.dll" {
     fn GetConsoleMode(handle: *mut c_void, mode: *mut u32) -> i32;
     fn SetHandleInformation(handle: *mut c_void, mask: u32, flags: u32) -> i32;
     fn GetHandleInformation(handle: *mut c_void, flags: *mut u32) -> i32;
+    fn GetNamedPipeHandleStateW(
+        handle: *mut c_void,
+        state: *mut u32,
+        instances: *mut u32,
+        max_collection: *mut u32,
+        collect_timeout: *mut u32,
+        user_name: *mut u16,
+        user_name_len: u32,
+    ) -> i32;
+    fn SetNamedPipeHandleState(
+        handle: *mut c_void,
+        mode: *const u32,
+        max_collection: *const u32,
+        collect_timeout: *const u32,
+    ) -> i32;
 });
+
+/// `IO_STATUS_BLOCK`.
+#[repr(C)]
+struct IoStatusBlock {
+    status: usize,
+    information: usize,
+}
+
+/// `FILE_PIPE_LOCAL_INFORMATION`.
+#[derive(Default)]
+#[repr(C)]
+struct FilePipeLocalInformation {
+    pipe_type: u32,
+    configuration: u32,
+    maximum_instances: u32,
+    current_instances: u32,
+    inbound_quota: u32,
+    read_data_available: u32,
+    outbound_quota: u32,
+    write_quota_available: u32,
+    state: u32,
+    end: u32,
+}
+
+dll!("ntdll.dll" {
+    fn NtQueryInformationFile(
+        handle: *mut c_void,
+        status: *mut IoStatusBlock,
+        info: *mut c_void,
+        len: u32,
+        class: i32,
+    ) -> i32;
+});
+
+// FILE_INFORMATION_CLASS
+const FILE_PIPE_LOCAL_INFORMATION: i32 = 24;
 
 const ERROR_HANDLE_EOF: i32 = 38;
 const ERROR_BROKEN_PIPE: i32 = 109;
+const ERROR_NO_DATA: i32 = 232;
+
+const PIPE_NOWAIT: u32 = 1;
+const PIPE_READMODE_MESSAGE: u32 = 2;
 
 const DUPLICATE_SAME_ACCESS: u32 = 2;
 const HANDLE_FLAG_INHERIT: u32 = 1;
@@ -118,6 +173,10 @@ fn read_result(ok: i32, done: u32) -> Result<usize> {
     let error = last_error();
     match error.raw_os_error() {
         ERROR_HANDLE_EOF | ERROR_BROKEN_PIPE => Ok(0),
+        // What a pipe that does not wait answers when it is empty; a write
+        // gets the same code for a pipe that is closed, which is what the
+        // code is classified as.
+        ERROR_NO_DATA => Err(ErrorKind::WouldBlock.into()),
         _ => Err(error),
     }
 }
@@ -137,7 +196,7 @@ pub(crate) fn read(handle: BorrowedHandle<'_>, buf: &mut [u8]) -> Result<usize> 
     read_result(ok, done)
 }
 
-pub(crate) fn write(handle: BorrowedHandle<'_>, buf: &[u8]) -> Result<usize> {
+fn write_file(handle: BorrowedHandle<'_>, buf: &[u8]) -> Result<usize> {
     let mut done = 0;
     // SAFETY: `buf` is readable for the length given.
     cvt(unsafe {
@@ -150,6 +209,56 @@ pub(crate) fn write(handle: BorrowedHandle<'_>, buf: &[u8]) -> Result<usize> {
         )
     })?;
     Ok(done as usize)
+}
+
+/// How many bytes the pipe `handle` writes to has room for, if the system
+/// tells.
+fn pipe_room(handle: BorrowedHandle<'_>) -> Option<usize> {
+    let mut info = FilePipeLocalInformation::default();
+    let mut status_block = IoStatusBlock {
+        status: 0,
+        information: 0,
+    };
+    // SAFETY: `info` is the structure of this class, of the size given.
+    let status = unsafe {
+        NtQueryInformationFile(
+            handle.as_raw(),
+            &raw mut status_block,
+            (&raw mut info).cast(),
+            size_of::<FilePipeLocalInformation>() as u32,
+            FILE_PIPE_LOCAL_INFORMATION,
+        )
+    };
+    (status >= 0).then_some(info.write_quota_available as usize)
+}
+
+pub(crate) fn write(handle: BorrowedHandle<'_>, buf: &[u8]) -> Result<usize> {
+    let done = write_file(handle, buf)?;
+    if done > 0 || buf.is_empty() {
+        return Ok(done);
+    }
+    // Writing nothing of something, with success, is what a pipe that does
+    // not wait does when the data does not fit: all of it, as the pipe
+    // takes a write whole or not at all. Elsewhere such a pipe takes what
+    // fits: write as much as it has room for, or, if the system does not
+    // tell how much that is, try shorter and shorter writes.
+    let room = pipe_room(handle);
+    let mut len = match room {
+        Some(room) => room.min(buf.len()),
+        None => buf.len() / 2,
+    };
+    while len > 0 {
+        let done = write_file(handle, &buf[..len])?;
+        if done > 0 {
+            return Ok(done);
+        }
+        if room.is_some() {
+            // The room was taken in between by another writer.
+            break;
+        }
+        len /= 2;
+    }
+    Err(ErrorKind::WouldBlock.into())
 }
 
 pub(crate) fn read_at(handle: BorrowedHandle<'_>, buf: &mut [u8], offset: u64) -> Result<usize> {
@@ -295,4 +404,35 @@ pub(crate) fn is_inheritable(handle: BorrowedHandle<'_>) -> Result<bool> {
     // SAFETY: `flags` is written by the call.
     cvt(unsafe { GetHandleInformation(handle.as_raw(), &raw mut flags) })?;
     Ok(flags & HANDLE_FLAG_INHERIT != 0)
+}
+
+pub(crate) fn set_nonblocking(handle: BorrowedHandle<'_>, nonblocking: bool) -> Result<()> {
+    // The mode is set as a whole: keep how the pipe is read. A write end
+    // may not be allowed to ask, and has nothing to keep.
+    let mut state = 0;
+    // SAFETY: `state` is written by the call; the other results are not
+    // asked for.
+    let known = unsafe {
+        GetNamedPipeHandleStateW(
+            handle.as_raw(),
+            &raw mut state,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            0,
+        )
+    } != 0;
+    let mut mode = if known {
+        state & PIPE_READMODE_MESSAGE
+    } else {
+        0
+    };
+    if nonblocking {
+        mode |= PIPE_NOWAIT;
+    }
+    // SAFETY: `mode` is read by the call; the other settings are left.
+    cvt(unsafe {
+        SetNamedPipeHandleState(handle.as_raw(), &raw const mode, ptr::null(), ptr::null())
+    })
 }

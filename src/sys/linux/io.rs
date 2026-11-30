@@ -10,6 +10,10 @@ const O_CLOEXEC: usize = 0o2000000;
 const IOV_MAX: usize = 1024;
 
 const F_GETFD: usize = 1;
+const F_GETFL: usize = 3;
+const F_SETFL: usize = 4;
+/// The same on every architecture oscall has (asm-generic/fcntl.h).
+const O_NONBLOCK: usize = 0o4000;
 const F_SETFD: usize = 2;
 const F_DUPFD_CLOEXEC: usize = 1030;
 const FD_CLOEXEC: usize = 1;
@@ -190,4 +194,20 @@ pub(crate) fn is_inheritable(handle: BorrowedHandle<'_>) -> Result<bool> {
     // SAFETY: the command takes no argument.
     let flags = unsafe { fcntl(handle.as_raw(), F_GETFD, 0) }?;
     Ok(flags & FD_CLOEXEC == 0)
+}
+
+pub(crate) fn set_nonblocking(handle: BorrowedHandle<'_>, nonblocking: bool) -> Result<()> {
+    // The flags are set as a whole: keep the others.
+    // SAFETY: the command takes no argument.
+    let flags = unsafe { fcntl(handle.as_raw(), F_GETFL, 0) }?;
+    let new = if nonblocking {
+        flags | O_NONBLOCK
+    } else {
+        flags & !O_NONBLOCK
+    };
+    if new != flags {
+        // SAFETY: the command takes an integer.
+        unsafe { fcntl(handle.as_raw(), F_SETFL, new) }?;
+    }
+    Ok(())
 }

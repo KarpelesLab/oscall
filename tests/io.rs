@@ -443,6 +443,138 @@ fn pipe() {
     assert_eq!(io::write(&writer, b"x").unwrap_err(), ErrorKind::BrokenPipe);
 }
 
+/// A pipe that does not wait says so instead, in both directions.
+#[cfg(not(target_os = "wasi"))]
+#[test]
+fn nonblocking_pipe() {
+    let (reader, writer) = io::pipe().unwrap();
+    let mut buf = [0u8; 4096];
+
+    // Reading.
+    io::set_nonblocking(&reader, true).unwrap();
+    let error = io::read(&reader, &mut buf).unwrap_err();
+    assert_eq!(error, ErrorKind::WouldBlock, "{error:?}");
+    let error = io::read_vectored(&reader, &mut [IoSliceMut::new(&mut buf)]).unwrap_err();
+    assert_eq!(error, ErrorKind::WouldBlock, "{error:?}");
+    write_all(&writer, b"some data");
+    let n = io::read(&reader, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"some data");
+    assert_eq!(
+        io::read(&reader, &mut buf).unwrap_err(),
+        ErrorKind::WouldBlock
+    );
+    // Setting it again changes nothing; a duplicate shares the mode.
+    io::set_nonblocking(&reader, true).unwrap();
+    let duplicate = io::duplicate(&reader).unwrap();
+    assert_eq!(
+        io::read(&duplicate, &mut buf).unwrap_err(),
+        ErrorKind::WouldBlock
+    );
+    drop(duplicate);
+
+    // Writing: each end has its own mode, and the write end still waits.
+    // Fill the pipe once it does not: what fits is written, then nothing.
+    io::set_nonblocking(&writer, true).unwrap();
+    let chunk = [0x5au8; 65536];
+    let mut written = 0usize;
+    let error = loop {
+        match io::write(&writer, &chunk) {
+            Ok(n) => {
+                assert!(n > 0 && n <= chunk.len(), "{n} after {written}");
+                written += n;
+                // No pipe holds this much.
+                assert!(written < 64 << 20, "the pipe never fills");
+            }
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(error, ErrorKind::WouldBlock, "{error:?} after {written}");
+    assert!(written > 0);
+    let error = io::write_vectored(&writer, &[IoSlice::new(&chunk)]).unwrap_err();
+    assert_eq!(error, ErrorKind::WouldBlock, "{error:?}");
+    // An empty write is not one that would wait.
+    assert_eq!(io::write(&writer, &[]).unwrap(), 0);
+
+    // Everything that went in comes out, then the pipe is empty again and
+    // takes more.
+    let mut read = 0usize;
+    let error = loop {
+        match io::read(&reader, &mut buf) {
+            Ok(n) => {
+                assert!(n > 0);
+                assert!(buf[..n].iter().all(|&byte| byte == 0x5a));
+                read += n;
+            }
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(error, ErrorKind::WouldBlock, "{error:?} after {read}");
+    assert_eq!(read, written);
+    assert_eq!(io::write(&writer, b"more").unwrap(), 4);
+    let n = io::read(&reader, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"more");
+
+    // Back to waiting: a read waits for the write of another thread.
+    io::set_nonblocking(&reader, false).unwrap();
+    io::set_nonblocking(&writer, false).unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            write_all(&writer, b"late");
+        });
+        let n = io::read(&reader, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"late");
+    });
+
+    // The end of the pipe is the end, not a wait; and a pipe nobody reads
+    // is broken, not full.
+    io::set_nonblocking(&reader, true).unwrap();
+    write_all(&writer, b"last");
+    drop(writer);
+    let n = io::read(&reader, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"last");
+    assert_eq!(io::read(&reader, &mut buf).unwrap(), 0);
+    assert_eq!(io::read(&reader, &mut buf).unwrap(), 0);
+
+    let (reader, writer) = io::pipe().unwrap();
+    io::set_nonblocking(&writer, true).unwrap();
+    drop(reader);
+    let error = io::write(&writer, b"x").unwrap_err();
+    assert_eq!(error, ErrorKind::BrokenPipe, "{error:?}");
+
+    assert_eq!(
+        io::set_nonblocking(invalid_handle(), true).unwrap_err(),
+        ErrorKind::BadHandle
+    );
+}
+
+/// On a file the mode means nothing: Linux, macOS and WASI take it and go
+/// on as before, Windows refuses it.
+#[test]
+fn nonblocking_file() {
+    let dir = common::tmp_dir("io-nonblocking-file");
+    let file = create(&dir.join("file"));
+    let handle = handle_of(&file);
+    let result = io::set_nonblocking(handle, true);
+    if cfg!(windows) {
+        let error = result.unwrap_err();
+        eprintln!("set_nonblocking on a file: {error:?}");
+    } else {
+        result.unwrap();
+        io::set_nonblocking(handle, false).unwrap();
+    }
+    write_all(handle, b"content");
+    io::seek(handle, SeekFrom::Start(0)).unwrap();
+    let mut buf = [0u8; 16];
+    assert_eq!(read_full(handle, &mut buf), 7);
+    // The end of a file is still its end.
+    assert_eq!(io::read(handle, &mut buf).unwrap(), 0);
+    assert_eq!(
+        io::set_nonblocking(invalid_handle(), false).unwrap_err(),
+        ErrorKind::BadHandle
+    );
+}
+
 #[cfg(not(target_os = "wasi"))]
 #[test]
 fn pipe_between_threads() {

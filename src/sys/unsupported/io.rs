@@ -91,3 +91,7 @@ pub(crate) fn set_inheritable(_: BorrowedHandle<'_>, _: bool) -> Result<()> {
 pub(crate) fn is_inheritable(_: BorrowedHandle<'_>) -> Result<bool> {
     unsupported()
 }
+
+pub(crate) fn set_nonblocking(_: BorrowedHandle<'_>, _: bool) -> Result<()> {
+    unsupported()
+}

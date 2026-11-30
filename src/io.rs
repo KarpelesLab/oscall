@@ -213,6 +213,42 @@ pub fn is_inheritable(handle: impl AsHandle) -> Result<bool> {
     sys::io::is_inheritable(handle.as_handle())
 }
 
+/// Sets whether [`read`] and [`write()`] on a pipe return at once instead of
+/// waiting: for data to read, or for room to write.
+///
+/// On a non-blocking pipe:
+///
+/// - reading an empty pipe fails with [`ErrorKind::WouldBlock`], unless
+///   its write end is closed, which is the end as ever: `Ok(0)`;
+/// - writing transfers what fits and returns that count, and fails with
+///   [`ErrorKind::WouldBlock`] when nothing fits.
+///
+/// The mode belongs to the end of the pipe, not to the handle: its
+/// [duplicates](duplicate) share it, and so does a process that inherited
+/// the handle. Each end of a [`pipe`] has its own, and both start blocking.
+///
+/// `fcntl(F_SETFL)` with `O_NONBLOCK` on Linux and macOS, where it works on
+/// the other handles that can make a call wait as well: FIFOs, terminals
+/// and devices (and has no effect on files). `SetNamedPipeHandleState`
+/// with `PIPE_NOWAIT` on Windows, where it only works on pipes, anonymous
+/// or named, and fails on anything else. Sockets have
+/// [`net::set_nonblocking`](crate::net::set_nonblocking).
+///
+/// On Windows the system reports a non-blocking read that would wait with
+/// the error it uses for a broken pipe: oscall makes it
+/// [`ErrorKind::WouldBlock`] (the code of `WSAEWOULDBLOCK`). And a pipe
+/// there takes a non-blocking write whole or not at all, which it reports
+/// as a write of nothing: oscall then asks how much room the pipe has
+/// (`NtQueryInformationFile`) and writes that much, so that a write is two
+/// or three system calls when the data does not fit, and one otherwise.
+///
+/// WASI has no pipes of its own, but its standard handles may be some:
+/// `fd_fdstat_set_flags`, which hosts honour as they can.
+#[inline]
+pub fn set_nonblocking(handle: impl AsHandle, nonblocking: bool) -> Result<()> {
+    sys::io::set_nonblocking(handle.as_handle(), nonblocking)
+}
+
 /// A buffer to write from, for [`write_vectored`].
 ///
 /// It is a `&[u8]` with the layout the system wants for vectored I/O:

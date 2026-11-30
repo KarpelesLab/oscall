@@ -24,6 +24,7 @@ unsafe extern "C" {
     ) -> i32;
     fn fd_seek(fd: i32, offset: i64, whence: i32, pos: *mut u64) -> i32;
     fn fd_fdstat_get(fd: i32, stat: *mut FdStat) -> i32;
+    fn fd_fdstat_set_flags(fd: i32, flags: i32) -> i32;
 }
 
 /// More buffers than this are not passed to one call.
@@ -189,4 +190,26 @@ pub(crate) fn set_inheritable(_: BorrowedHandle<'_>, _: bool) -> Result<()> {
 
 pub(crate) fn is_inheritable(_: BorrowedHandle<'_>) -> Result<bool> {
     unsupported()
+}
+
+/// `FDFLAGS_NONBLOCK`.
+const FDFLAGS_NONBLOCK: u16 = 1 << 2;
+
+pub(crate) fn set_nonblocking(handle: BorrowedHandle<'_>, nonblocking: bool) -> Result<()> {
+    let mut stat = FdStat {
+        filetype: 0,
+        flags: 0,
+        rights_base: 0,
+        rights_inheriting: 0,
+    };
+    // SAFETY: `stat` is the structure the call fills.
+    cvt(unsafe { fd_fdstat_get(handle.as_raw(), &raw mut stat) })?;
+    // The flags are set as a whole: keep the others.
+    let new = if nonblocking {
+        stat.flags | FDFLAGS_NONBLOCK
+    } else {
+        stat.flags & !FDFLAGS_NONBLOCK
+    };
+    // SAFETY: no memory is involved.
+    cvt(unsafe { fd_fdstat_set_flags(handle.as_raw(), new as i32) })
 }

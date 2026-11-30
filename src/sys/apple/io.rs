@@ -12,6 +12,9 @@ const IOV_MAX: usize = 1024;
 const MAX_LEN: usize = c_int::MAX as usize - 1;
 
 const F_GETFD: c_int = 1;
+const F_GETFL: c_int = 3;
+const F_SETFL: c_int = 4;
+const O_NONBLOCK: c_int = 0x4;
 const F_SETFD: c_int = 2;
 const F_DUPFD_CLOEXEC: c_int = 67;
 const FD_CLOEXEC: c_int = 1;
@@ -181,4 +184,21 @@ pub(crate) fn is_inheritable(handle: BorrowedHandle<'_>) -> Result<bool> {
     // SAFETY: the command takes no argument.
     let flags = cvt(unsafe { fcntl(handle.as_raw(), F_GETFD) })?;
     Ok(flags & FD_CLOEXEC == 0)
+}
+
+pub(crate) fn set_nonblocking(handle: BorrowedHandle<'_>, nonblocking: bool) -> Result<()> {
+    // The flags are set as a whole: keep the others.
+    // SAFETY: the command takes no argument.
+    let flags = cvt(unsafe { fcntl(handle.as_raw(), F_GETFL) })?;
+    let new = if nonblocking {
+        flags | O_NONBLOCK
+    } else {
+        flags & !O_NONBLOCK
+    };
+    if new != flags {
+        // SAFETY: the command takes an `int`, passed as the variadic
+        // argument.
+        cvt(unsafe { fcntl(handle.as_raw(), F_SETFL, new) })?;
+    }
+    Ok(())
 }
