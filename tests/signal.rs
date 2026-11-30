@@ -594,6 +594,44 @@ mod unix {
         unix::default_signal(unix::SIGUSR1).unwrap();
     }
 
+    /// The same for a signal that does nothing by default, with its
+    /// disposition set by hand in between: on macOS neither the end of a
+    /// subscription nor these calls may put "ignore" or "default" in the
+    /// place of a handler while the signal is being delivered, or the
+    /// process dies of it. Not under qemu-user, for the reason above.
+    #[test]
+    fn stress_ignored_by_default() {
+        if emulated() {
+            eprintln!("skipped: the emulator cannot change dispositions under load");
+            return;
+        }
+        let _guard = lock();
+        mark("stress_ignored_by_default");
+        let winch = Signal::from_raw(unix::SIGWINCH);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sender = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    raise(winch);
+                }
+            })
+        };
+        for round in 0..2000 {
+            let signals = Signals::new(&[winch]).unwrap();
+            assert_eq!(signals.wait(Some(LONG)), Ok(Some(winch)), "round {round}");
+            drop(signals);
+            match round % 4 {
+                1 => unix::default_signal(unix::SIGWINCH).unwrap(),
+                3 => unix::ignore_signal(unix::SIGWINCH).unwrap(),
+                _ => {}
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        sender.join().unwrap();
+        unix::default_signal(unix::SIGWINCH).unwrap();
+    }
+
     /// A child the system collected itself, because SIGCHLD is ignored:
     /// its status is lost, and it is never signalled again.
     #[test]
@@ -651,14 +689,19 @@ mod unix {
 
         let _guard = lock();
         mark("from_a_child");
-        let signals = Signals::new(&[usr1(), Signal::from_raw(unix::SIGCHLD)]).unwrap();
+        // Not SIGCHLD on macOS: once it has had a handler there, oscall
+        // does not really ignore it again (see `Signals`), and the test
+        // above needs that.
+        let expected = if cfg!(target_os = "macos") { 1 } else { 2 };
+        let all = [usr1(), Signal::from_raw(unix::SIGCHLD)];
+        let signals = Signals::new(&all[..expected]).unwrap();
         let mut child = Command::new("/bin/sh")
             .args(&["-c", "kill -s USR1 $PPID"])
             .stdin(Stdio::Null)
             .spawn()
             .unwrap();
         let mut seen = Vec::new();
-        while seen.len() < 2 {
+        while seen.len() < expected {
             let signal = signals
                 .wait(Some(LONG))
                 .unwrap()
@@ -668,6 +711,148 @@ mod unix {
             }
         }
         assert!(child.wait().unwrap().success());
+    }
+}
+
+/// Other code of the process that changes a disposition behind oscall's
+/// back, as C's `system` does: it saves the action, ignores the signal,
+/// and later puts the action back. The tests that play it run in a child
+/// process, where the default action of a signal can be let happen.
+/// (Not under fullrust, where there is no libc to play it with.)
+#[cfg(unix)]
+mod foreign {
+    use std::os::unix::process::ExitStatusExt;
+    use std::time::Duration;
+
+    use oscall::process::unix::{self, SignalExt};
+    use oscall::process::{self, Signal, Signals};
+
+    /// Room for the C library's `struct sigaction`, whatever it is.
+    #[repr(C, align(16))]
+    struct Saved([u8; 1024]);
+
+    const SIG_IGN: usize = 1;
+
+    unsafe extern "C" {
+        fn sigaction(signal: i32, new: *const Saved, old: *mut Saved) -> i32;
+        fn signal(signal: i32, handler: usize) -> usize;
+    }
+
+    fn save(number: i32) -> Saved {
+        let mut saved = Saved([0; 1024]);
+        // SAFETY: the buffer is larger than the structure the library
+        // writes.
+        assert_eq!(
+            unsafe { sigaction(number, std::ptr::null(), &raw mut saved) },
+            0
+        );
+        saved
+    }
+
+    fn restore(number: i32, saved: &Saved) {
+        // SAFETY: the buffer holds a structure the library wrote.
+        assert_eq!(unsafe { sigaction(number, saved, std::ptr::null_mut()) }, 0);
+    }
+
+    fn ignore(number: i32) {
+        // SAFETY: no memory is involved.
+        unsafe { signal(number, SIG_IGN) };
+    }
+
+    fn raise(number: i32) {
+        unix::send_signal(process::id(), number).unwrap();
+    }
+
+    /// The subscription ends while the other code has the signal ignored;
+    /// the other code then puts oscall's handler back, with nobody to
+    /// listen.
+    fn orphan(number: i32) {
+        let signals = Signals::new(&[Signal::from_raw(number)]).unwrap();
+        let saved = save(number);
+        ignore(number);
+        drop(signals);
+        restore(number, &saved);
+    }
+
+    /// The child: does what `OSCALL_TEST_HELPER` says, and nothing in an
+    /// ordinary run.
+    #[test]
+    fn helper_child_process() {
+        let Some(mode) = std::env::var_os("OSCALL_TEST_HELPER") else {
+            return;
+        };
+        let usr1 = unix::SIGUSR1;
+        match mode.to_str().unwrap() {
+            // The signal had its default action, which is to terminate:
+            // that is what it does again.
+            "default" => {
+                orphan(usr1);
+                raise(usr1);
+                std::thread::sleep(Duration::from_secs(20));
+                process::exit(9);
+            }
+            // The signal was ignored: it is again.
+            "ignored" => {
+                unix::ignore_signal(usr1).unwrap();
+                orphan(usr1);
+                for _ in 0..3 {
+                    raise(usr1);
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                process::exit(7);
+            }
+            // A new subscription takes over from the orphan, and ends as
+            // the first should have: with the default action.
+            "again" => {
+                orphan(usr1);
+                let signals = Signals::new(&[Signal::from_raw(usr1)]).unwrap();
+                raise(usr1);
+                if signals.wait(Some(Duration::from_secs(20))) != Ok(Some(Signal::from_raw(usr1))) {
+                    process::exit(8);
+                }
+                drop(signals);
+                raise(usr1);
+                std::thread::sleep(Duration::from_secs(20));
+                process::exit(9);
+            }
+            mode => panic!("unknown helper mode {mode}"),
+        }
+    }
+
+    /// Runs this binary as the helper `mode`. `None` where the system
+    /// cannot execute it.
+    fn helper(mode: &str) -> Option<std::process::ExitStatus> {
+        const ENOEXEC: i32 = 8;
+        let exe = std::env::current_exe().unwrap();
+        let result = std::process::Command::new(&exe)
+            .args(["--exact", "--nocapture", "foreign::helper_child_process"])
+            .env("OSCALL_TEST_HELPER", mode)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        match result {
+            Ok(status) => Some(status),
+            Err(error) if error.raw_os_error() == Some(ENOEXEC) => {
+                eprintln!("skipped: the system cannot execute {}", exe.display());
+                None
+            }
+            Err(error) => panic!("cannot run {}: {error}", exe.display()),
+        }
+    }
+
+    #[test]
+    fn orphaned_handler() {
+        // Another test makes the system collect the children itself.
+        let _guard = super::lock();
+        let Some(status) = helper("default") else {
+            return;
+        };
+        assert_eq!(status.signal(), Some(unix::SIGUSR1), "{status}");
+        let status = helper("ignored").unwrap();
+        assert_eq!(status.code(), Some(7), "{status}");
+        let status = helper("again").unwrap();
+        assert_eq!(status.signal(), Some(unix::SIGUSR1), "{status}");
     }
 }
 

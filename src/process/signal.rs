@@ -125,20 +125,35 @@ pub(crate) enum Wake {
 /// between and was not asked for is forgotten.
 ///
 /// - **Linux, macOS**: the previous action of each signal is restored
-///   (`sigaction`), unless other code has installed a handler of its own
-///   in the meantime, which is left alone. One exception, on macOS: a
-///   signal that was ignored before the subscription is not set to
-///   "ignore" again. oscall's handler stays in place and discards it,
-///   which is the same to this process (a program it starts otherwise
-///   than with `Command` finds the default action instead of "ignore").
-///   macOS cannot make a signal ignored while one is being delivered
-///   without risking the process, which jumps to the "handler" `SIG_IGN`. A handler that was there before
-///   does not run while the subscription exists: oscall does not chain. A
-///   signal that was ignored (as `nohup` does for `SIGHUP`) is listened to
-///   all the same. Signals are not blocked: a system call that one of them
-///   interrupts in another thread is restarted where the system can do it
+///   (`sigaction`). A handler that was there before does not run while
+///   the subscription exists: oscall does not chain. A signal that was
+///   ignored (as `nohup` does for `SIGHUP`) is listened to all the same.
+///   Signals are not blocked: a system call that one of them interrupts
+///   in another thread is restarted where the system can do it
 ///   (`SA_RESTART`), and fails with [`ErrorKind::Interrupted`] where it
 ///   cannot.
+///
+///   If other code has installed an action of its own in the meantime,
+///   that one is left alone. Should that code later put back what it had
+///   found, which is oscall's handler (C's `system` does this around the
+///   command it runs), the handler finds that nobody listens when the
+///   signal next comes: it then restores the previous action itself and
+///   sends the signal again, to the same thread, for that action to take
+///   it. A new `Signals` never takes oscall's own handler for the action
+///   to go back to.
+///
+///   **macOS** cannot safely turn a signal that has a handler into one
+///   that is ignored. Its kernel decides to deliver a signal, then reads
+///   the action again: if "ignore" has replaced the handler in between,
+///   the process jumps to address 1 and dies; if "default" has, the
+///   process is terminated, even by a signal whose default is to do
+///   nothing (`SIGCHLD`, `SIGWINCH`, `SIGURG`, `SIGIO`, `SIGINFO`,
+///   `SIGCONT`). So where the action to go back to amounts to ignoring
+///   the signal, oscall's handler stays in place on macOS and discards
+///   the signal. To the process that is the same, with two differences:
+///   a program it starts otherwise than with `Command` finds the default
+///   action instead of "ignore", and `SIGCHLD` discarded by a handler does
+///   not make the system collect the children, as ignoring it does.
 /// - **Windows**: the handler is added to the process's list
 ///   (`SetConsoleCtrlHandler`) with the first subscription and removed
 ///   with the last. It answers for the events subscribed to, and passes

@@ -5,7 +5,7 @@ use core::cell::UnsafeCell;
 use core::ffi::{c_int, c_void};
 use core::mem::ManuallyDrop;
 use core::sync::atomic::Ordering::SeqCst;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32};
 use core::time::Duration;
 
 use crate::process::Wake;
@@ -23,7 +23,13 @@ const SIGKILL: i32 = 9;
 const SIGBUS: i32 = 10;
 const SIGSEGV: i32 = 11;
 const SIGSYS: i32 = 12;
+const SIGURG: i32 = 16;
 const SIGSTOP: i32 = 17;
+const SIGCONT: i32 = 19;
+const SIGCHLD: i32 = 20;
+const SIGIO: i32 = 23;
+const SIGWINCH: i32 = 28;
+const SIGINFO: i32 = 29;
 /// The highest signal number (`NSIG - 1`).
 const SIGNALS: usize = 31;
 
@@ -71,6 +77,7 @@ unsafe extern "C" {
     fn read(fd: c_int, buf: *mut c_void, len: usize) -> isize;
     fn poll(fds: *mut PollFd, count: u32, timeout: c_int) -> c_int;
     fn sched_yield() -> c_int;
+    fn raise(signal: c_int) -> c_int;
 }
 
 fn sigaction(signal: i32, new: Option<&Action>, old: Option<&mut Action>) -> Result<()> {
@@ -83,24 +90,53 @@ fn sigaction(signal: i32, new: Option<&Action>, old: Option<&mut Action>) -> Res
 
 /// What the process knows about one signal.
 struct Slot {
-    /// Whether a `Signals`, or a call that changes the disposition, has
-    /// the signal for itself.
-    owned: AtomicBool,
+    /// Who has the signal for itself: nobody ([`FREE`]), a `Signals` or a
+    /// call that changes the disposition ([`OWNED`]), or for an instant
+    /// the handler, when it finds itself installed with nobody listening
+    /// ([`HANDLER`]).
+    state: AtomicU8,
     /// The write end of the pipe of the `Signals` that listens, or -1.
     wake: AtomicI32,
     /// Whether the signal was delivered since it was last asked about.
     pending: AtomicBool,
-    /// The action in place before the handler was installed. Only the
-    /// owner of the slot touches it.
+    /// The action the signal has when nobody listens: the one in place
+    /// before the handler was first installed, or set since by
+    /// [`set_disposition`]. It is never the handler itself. Only the one
+    /// that holds `state` touches it.
     previous: UnsafeCell<Action>,
 }
 
-// SAFETY: `previous` is only accessed by the one that set `owned`.
+const FREE: u8 = 0;
+const OWNED: u8 = 1;
+const HANDLER: u8 = 2;
+
+// SAFETY: `previous` is only accessed by the one that holds `state`.
 unsafe impl Sync for Slot {}
+
+/// Whether `action` cannot be put in the place of a handler, for
+/// `signal`.
+///
+/// The system decides that a signal is caught and reads its action again
+/// to deliver it, without checking it a second time (`issignal_locked`,
+/// then `postsig_locked`, in xnu's `kern_sig.c`). If the action became
+/// "ignore" in between, the process jumps to `SIG_IGN`, the address 1; if
+/// it became "default", the process is terminated, which is wrong for the
+/// signals whose default is to do nothing. So an action that amounts to
+/// ignoring the signal never replaces a handler: oscall's handler stays,
+/// or is installed, and discards the signal, which is the same to the
+/// process.
+fn discards(signal: i32, action: &Action) -> bool {
+    action.handler == SIG_IGN
+        || (action.handler == SIG_DFL
+            && matches!(
+                signal,
+                SIGURG | SIGCONT | SIGCHLD | SIGIO | SIGWINCH | SIGINFO
+            ))
+}
 
 static SLOTS: [Slot; SIGNALS + 1] = [const {
     Slot {
-        owned: AtomicBool::new(false),
+        state: AtomicU8::new(FREE),
         wake: AtomicI32::new(-1),
         pending: AtomicBool::new(false),
         previous: UnsafeCell::new(Action::new(SIG_DFL, 0)),
@@ -120,8 +156,6 @@ unsafe extern "C" fn handler(signal: c_int) {
     ACTIVE.fetch_add(1, SeqCst);
     if let Some(slot) = SLOTS.get(signal as usize) {
         let fd = slot.wake.load(SeqCst);
-        // Without a listener the delivery raced with the end of a
-        // subscription, and is dropped like those that came just before.
         if fd >= 0 {
             slot.pending.store(true, SeqCst);
             let byte = 0u8;
@@ -136,7 +170,43 @@ unsafe extern "C" fn handler(signal: c_int) {
                 let _ = write(fd, (&raw const byte).cast(), 1);
                 *errno = saved;
             }
+        } else if slot
+            .state
+            .compare_exchange(FREE, HANDLER, SeqCst, SeqCst)
+            .is_ok()
+        {
+            // Nobody listens and nobody is changing that. Either the
+            // signal is one to discard, and this is how it is discarded
+            // (see `discards`); or the handler is an orphan: the
+            // subscription ended while other code had put an action of
+            // its own in place, and that code has since put back what it
+            // had found, this handler. Then do now what the end of the
+            // subscription could not: give the signal the action it has
+            // without us, and send it again for that action to take it.
+            // It is blocked until this handler returns.
+            // SAFETY: `state` is held: nothing else accesses `previous`.
+            // `sigaction` and `raise` are async-signal-safe; `errno` is
+            // put back.
+            unsafe {
+                let previous = &*slot.previous.get();
+                if !discards(signal, previous) {
+                    let errno = __error();
+                    let saved = *errno;
+                    let mut current = Action::new(SIG_DFL, 0);
+                    if c_sigaction(signal, core::ptr::null(), &raw mut current) == 0
+                        && current.handler == handler as *const () as usize
+                        && c_sigaction(signal, previous, core::ptr::null_mut()) == 0
+                    {
+                        let _ = raise(signal);
+                    }
+                    *errno = saved;
+                }
+            }
+            slot.state.store(FREE, SeqCst);
         }
+        // Otherwise the delivery raced with the end of a subscription, or
+        // with the start of one, and is dropped like those that came just
+        // before.
     }
     ACTIVE.fetch_sub(1, SeqCst);
 }
@@ -164,18 +234,55 @@ fn claim(signal: i32) -> Result<&'static Slot> {
         return Err(ErrorKind::InvalidInput.into());
     }
     let slot = SLOTS.get(signal as usize).ok_or(ErrorKind::InvalidInput)?;
-    if slot.owned.swap(true, SeqCst) {
-        return Err(ErrorKind::ResourceBusy.into());
+    loop {
+        match slot.state.compare_exchange(FREE, OWNED, SeqCst, SeqCst) {
+            Ok(_) => return Ok(slot),
+            // The handler has it for the time of a few system calls.
+            Err(HANDLER) => core::hint::spin_loop(),
+            Err(_) => return Err(ErrorKind::ResourceBusy.into()),
+        }
     }
-    Ok(slot)
+}
+
+/// The action that makes [`handler`] run.
+fn handler_action() -> Action {
+    // SA_RESTART: a system call the signal interrupts in code that knows
+    // nothing of it is restarted, where the system can. SA_ONSTACK: on the
+    // thread's alternate stack if it has one, as runtimes with small
+    // stacks ask of every handler in the process.
+    let mut action = Action::new(handler as *const () as usize, SA_RESTART | SA_ONSTACK);
+    // Every signal is blocked while the handler runs: handlers do not pile
+    // up on one stack, each with the frame the system saves the thread's
+    // state in.
+    action.mask = u32::MAX;
+    action
 }
 
 /// Sets the disposition of `signal` to "ignore" or to its default.
 pub(crate) fn set_disposition(signal: i32, ignore: bool) -> Result<()> {
+    if matches!(signal, SIGKILL | SIGSTOP) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
     let slot = claim(signal)?;
     let action = Action::new(if ignore { SIG_IGN } else { SIG_DFL }, 0);
-    let result = sigaction(signal, Some(&action), None);
-    slot.owned.store(false, SeqCst);
+    let result = (|| {
+        let mut current = Action::new(SIG_DFL, 0);
+        sigaction(signal, None, Some(&mut current))?;
+        let caught = current.handler != SIG_DFL && current.handler != SIG_IGN;
+        if caught && discards(signal, &action) {
+            // Not in the place of a handler: ours discards the signal.
+            // (One handler replaces another safely.)
+            sigaction(signal, Some(&handler_action()), None)
+        } else {
+            sigaction(signal, Some(&action), None)
+        }
+    })();
+    if result.is_ok() {
+        // What the signal does from now on when nobody listens.
+        // SAFETY: the slot is ours; nothing else accesses `previous`.
+        unsafe { *slot.previous.get() = action };
+    }
+    slot.state.store(FREE, SeqCst);
     result
 }
 
@@ -203,15 +310,7 @@ impl Signals {
             write: ManuallyDrop::new(write),
             set: 0,
         };
-        // SA_RESTART: a system call the signal interrupts in code that
-        // knows nothing of it is restarted, where the system can.
-        // SA_ONSTACK: on the thread's alternate stack if it has one, as
-        // runtimes with small stacks ask of every handler in the process.
-        let mut action = Action::new(handler as *const () as usize, SA_RESTART | SA_ONSTACK);
-        // Every signal is blocked while the handler runs: handlers do not
-        // pile up on one stack, each with the frame the system saves the
-        // thread's state in.
-        action.mask = u32::MAX;
+        let action = handler_action();
         for &signal in signals {
             // What cannot be caught; and the faults of the thread itself,
             // which make no sense as notifications: returning from the
@@ -229,12 +328,16 @@ impl Signals {
             slot.pending.store(false, SeqCst);
             slot.wake.store(fd, SeqCst);
             this.set |= 1 << (signal - 1);
-            // SAFETY: the slot is ours; nothing else accesses `previous`.
-            sigaction(
-                signal,
-                Some(&action),
-                Some(unsafe { &mut *slot.previous.get() }),
-            )?;
+            let mut old = Action::new(SIG_DFL, 0);
+            sigaction(signal, Some(&action), Some(&mut old))?;
+            // The handler found in place is not what to go back to: it
+            // was left there with no subscription (see the handler), and
+            // the slot still has the action from before.
+            if old.handler != action.handler {
+                // SAFETY: the slot is ours; nothing else accesses
+                // `previous`.
+                unsafe { *slot.previous.get() = old };
+            }
         }
         Ok(this)
     }
@@ -322,13 +425,11 @@ impl Drop for Signals {
             // SAFETY: the slot is ours; nothing else accesses `previous`,
             // which was written when the handler was installed.
             let previous = unsafe { &*slot.previous.get() };
-            // A signal that was ignored is not set to "ignore" again: the
-            // handler stays, which drops it now that nobody listens. The
-            // system does not make the change safely: a signal it is
-            // delivering at that moment is delivered to the "handler"
-            // `SIG_IGN`, the address 1, and the process dies of the jump
-            // (seen under load on x86_64 and arm64).
-            if previous.handler != SIG_IGN
+            // An action that amounts to ignoring the signal is not put
+            // back: the handler stays, and discards the signal now that
+            // nobody listens (see `discards`; the jump to `SIG_IGN` was
+            // seen under load on x86_64 and arm64).
+            if !discards(signal, previous)
                 && sigaction(signal, None, Some(&mut current)).is_ok()
                 && current.handler == ours
             {
@@ -348,7 +449,7 @@ impl Drop for Signals {
         }
         for (_, slot) in self.slots() {
             slot.pending.store(false, SeqCst);
-            slot.owned.store(false, SeqCst);
+            slot.state.store(FREE, SeqCst);
         }
     }
 }

@@ -458,8 +458,9 @@ impl<'a> Command<'a> {
     ///
     /// Not a batch file: on Windows, [`spawn`](Self::spawn) fails with
     /// [`ErrorKind::InvalidInput`] when the name of the program ends in
-    /// `.bat` or `.cmd` (whatever the case, and whatever dots and spaces
-    /// follow, which the system drops). The system would run it with
+    /// `.bat` or `.cmd` (whatever the case, and however the name is
+    /// spelled: with dots and spaces after it, or as `x.bat\.`, which the
+    /// system all takes for `x.bat`). The system would run it with
     /// `cmd.exe`, which splits the command line by rules of its own:
     /// arguments quoted for an ordinary program can then run other
     /// commands. To run a batch file, name `cmd.exe` as the program and
@@ -1047,10 +1048,11 @@ pub mod unix {
     /// Makes the process ignore `signal` from now on: `sigaction` with
     /// `SIG_IGN`. A program that is given the signal does not know.
     ///
-    /// On macOS, call this while the signal cannot arrive, or has no
-    /// handler: the system may deliver a signal to the "handler" `SIG_IGN`
-    /// when the change happens during a delivery to a real one, which
-    /// ends the process.
+    /// On macOS a signal that has a handler, oscall's or another, is not
+    /// set to "ignore": oscall's handler takes its place and discards the
+    /// signal (see [`Signals`](super::Signals) for why, and for what it
+    /// changes: notably, [`SIGCHLD`] is only really ignored, and the
+    /// children collected by the system, when it had no handler).
     ///
     /// This replaces whatever handler the signal had, for the whole
     /// process, and nothing remembers it. Ignoring [`SIGCHLD`] has a
@@ -1077,6 +1079,10 @@ pub mod unix {
     /// This replaces whatever handler the signal had, for the whole
     /// process, and nothing remembers it: code that relies on a handler of
     /// its own (a runtime, a profiler) stops being told.
+    ///
+    /// On macOS, for a signal that has a handler and whose default is to
+    /// do nothing, oscall's handler takes the place of the other and
+    /// discards the signal, as for [`ignore_signal`].
     ///
     /// # Errors
     ///
