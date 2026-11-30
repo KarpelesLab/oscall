@@ -1494,8 +1494,14 @@ pub fn multicast_hops_v6<S: AsSocket + ?Sized>(socket: &S) -> Result<u32> {
 /// - On Windows only the unicast packets sent are affected: the socket
 ///   receives from every interface.
 ///
-/// An index that names no interface is refused by Linux and macOS;
-/// Windows reports a success and leaves the socket as it was.
+/// An index that names no interface is refused by macOS, and by Windows
+/// for an IPv6 socket. Linux takes any number, and the socket then has no
+/// interface to send through; so does Windows for an IPv4 socket. Take the
+/// index from [`interfaces`].
+///
+/// Linux and macOS can tell which interface a socket is bound to
+/// ([`unix::bound_interface`]); Windows cannot: reading `IP_UNICAST_IF`
+/// back does not give the index that was set.
 ///
 /// The socket must be an IPv4 or IPv6 one: another family fails with
 /// `InvalidInput` on macOS and Windows, which ask the socket for its family
@@ -1505,11 +1511,6 @@ pub fn bind_interface<S: AsSocket + ?Sized>(socket: &S, index: u32) -> Result<()
         return Err(ErrorKind::InvalidInput.into());
     }
     sys::net::bind_interface(raw(socket), index)
-}
-
-/// The index of the interface set by [`bind_interface`], or 0.
-pub fn bound_interface<S: AsSocket + ?Sized>(socket: &S) -> Result<u32> {
-    sys::net::bound_interface(raw(socket))
 }
 
 /// Returns the error pending on the socket, and clears it (`SO_ERROR`).
@@ -1918,6 +1919,13 @@ pub mod unix {
     pub fn peer_cred<S: AsSocket + ?Sized>(socket: &S) -> Result<PeerCred> {
         let (uid, gid, pid) = sys::net::peer_cred(raw(socket))?;
         Ok(PeerCred { uid, gid, pid })
+    }
+
+    /// The index of the interface set by [`bind_interface`], or 0 if the
+    /// socket is bound to none (`SO_BINDTOIFINDEX`; `IP_BOUND_IF` or
+    /// `IPV6_BOUND_IF`).
+    pub fn bound_interface<S: AsSocket + ?Sized>(socket: &S) -> Result<u32> {
+        sys::net::bound_interface(raw(socket))
     }
 
     /// Lets several sockets bind the same address and port, if each sets

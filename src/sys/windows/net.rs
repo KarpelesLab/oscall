@@ -693,17 +693,6 @@ pub(crate) fn bind_interface(socket: RawSocket, index: u32) -> Result<()> {
     }
 }
 
-pub(crate) fn bound_interface(socket: RawSocket) -> Result<u32> {
-    let (level, name) = if is_v6(socket)? {
-        (IPPROTO_IPV6, IPV6_UNICAST_IF)
-    } else {
-        (IPPROTO_IP, IP_UNICAST_IF)
-    };
-    // Both are read in host byte order, whatever the IPv4 one is set in.
-    // SAFETY: the two options are a DWORD.
-    unsafe { getsockopt(socket, level, name, 0u32) }
-}
-
 pub(crate) fn socket_type(socket: RawSocket) -> Result<Type> {
     // SAFETY: SO_TYPE is an int.
     match unsafe { getsockopt(socket, SOL_SOCKET, SO_TYPE, 0i32) }? {

@@ -1207,9 +1207,22 @@ mod sockets {
         assert!(!windows::reuse_addr(&a).unwrap());
     }
 
+    /// The interface a socket is bound to, where the system tells: Windows
+    /// does not.
+    #[cfg(not(windows))]
+    fn bound_interface(socket: &OwnedSocket) -> Option<u32> {
+        Some(net::unix::bound_interface(socket).unwrap())
+    }
+
+    #[cfg(windows)]
+    fn bound_interface(_: &OwnedSocket) -> Option<u32> {
+        None
+    }
+
     fn bind_interface_checks(socket: &OwnedSocket, peer: &OwnedSocket) {
         let loopback = loopback_index();
-        let initial = net::bound_interface(socket);
+        let told = |index: u32| cfg!(not(windows)).then_some(index);
+        let initial = bound_interface(socket);
         match net::bind_interface(socket, loopback) {
             Ok(()) => {}
             // qemu-user translates the socket options it knows and refuses
@@ -1221,8 +1234,8 @@ mod sockets {
             }
             Err(err) => panic!("{err} ({})", err.raw_os_error()),
         }
-        assert_eq!(initial.unwrap(), 0);
-        assert_eq!(net::bound_interface(socket).unwrap(), loopback);
+        assert_eq!(initial, told(0));
+        assert_eq!(bound_interface(socket), told(loopback));
         // The loopback is the way to a loopback address.
         let to = net::local_addr(peer).unwrap();
         assert_eq!(net::send_to(socket, b"through lo", &to, NONE).unwrap(), 10);
@@ -1230,19 +1243,35 @@ mod sockets {
         let (n, from) = net::recv_from(peer, &mut buf, PLAIN).unwrap();
         assert_eq!(&buf[..n], b"through lo");
         assert_eq!(from, net::local_addr(socket).unwrap());
-        // No interface has this index, which Linux and macOS say. Windows
-        // reports a success, and changes nothing.
-        if net::bind_interface(socket, 0x7fff_fff0).is_ok() && !cfg!(windows) {
-            panic!("bound to an interface that does not exist");
+        // No interface has this index. macOS says so, and Windows for an
+        // IPv6 socket; Linux takes any number, and so does Windows for an
+        // IPv4 socket. (On a socket of its own: Linux lets a socket that
+        // is bound change its interface only with a privilege.)
+        const MISSING: u32 = 0x7fff_fff0;
+        let family = net::local_addr(socket).unwrap().family();
+        let fresh = udp(family);
+        let refused = cfg!(target_os = "macos") || (cfg!(windows) && family == Family::Ipv6);
+        match net::bind_interface(&fresh, MISSING) {
+            Ok(()) => {
+                assert_eq!(bound_interface(&fresh), told(MISSING));
+                if refused {
+                    panic!("bound to an interface that does not exist");
+                }
+            }
+            Err(err) => {
+                if !refused {
+                    panic!("{err} ({})", err.raw_os_error());
+                }
+            }
         }
-        assert_eq!(net::bound_interface(socket).unwrap(), loopback);
+        assert_eq!(bound_interface(socket), told(loopback));
         assert_eq!(
             net::bind_interface(socket, u32::MAX).unwrap_err().kind(),
             ErrorKind::InvalidInput
         );
         // Letting go of the interface is a privilege on Linux.
         match net::bind_interface(socket, 0) {
-            Ok(()) => assert_eq!(net::bound_interface(socket).unwrap(), 0),
+            Ok(()) => assert_eq!(bound_interface(socket), told(0)),
             Err(err) => {
                 if !LINUX {
                     panic!("{err} ({})", err.raw_os_error());
@@ -2150,7 +2179,6 @@ mod wasi {
         unsupported(net::interfaces(|_| panic!("an interface")));
         unsupported(net::interface_addrs(|_| panic!("an address")));
         unsupported(net::bind_interface(&socket, 1));
-        unsupported(net::bound_interface(&socket));
         unsupported(net::set_broadcast(&socket, true));
         unsupported(net::broadcast(&socket));
         unsupported(net::set_linger(&socket, None));

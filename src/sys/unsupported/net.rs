@@ -109,10 +109,6 @@ pub(crate) fn bind_interface(_: RawSocket, _: u32) -> Result<()> {
     unsupported()
 }
 
-pub(crate) fn bound_interface(_: RawSocket) -> Result<u32> {
-    unsupported()
-}
-
 pub(crate) fn set_linger(_: RawSocket, _: Option<u32>) -> Result<()> {
     unsupported()
 }
