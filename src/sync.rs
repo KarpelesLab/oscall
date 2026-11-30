@@ -88,8 +88,8 @@ pub enum WaitOutcome {
 /// has passed on that clock. Where the system would do so, the wait ends as
 /// a spurious wake-up instead: on Windows, which counts in milliseconds
 /// (rounded up here) and in timer ticks, and can give up a tick early; and
-/// for a timeout longer than the system can count (49 days on Windows,
-/// centuries elsewhere), which is shortened.
+/// for a timeout longer than the system can count, which is shortened (49
+/// days on Windows) or taken as no timeout at all (centuries elsewhere).
 ///
 /// See [`WaitOutcome`] for what the result does and does not tell. Spurious
 /// wake-ups are rare but real on every system; an interruption by a signal

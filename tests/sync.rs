@@ -280,3 +280,62 @@ fn mutex_built_on_it() {
     });
     assert_eq!(counter.load(Ordering::Relaxed), THREADS * ROUNDS);
 }
+
+/// Timeouts longer than any system counts (`Duration::MAX` is 584 billion
+/// years): each is a wait that lasts until it is woken, not one that is
+/// over at once, with or without a timeout to report.
+#[cfg(not(target_os = "wasi"))]
+#[test]
+fn huge_timeouts() {
+    for timeout in [
+        Duration::MAX,
+        Duration::from_secs(u64::MAX),
+        Duration::from_secs(i64::MAX as u64),
+        Duration::from_nanos(u64::MAX) + Duration::from_nanos(1),
+        Duration::from_nanos(u64::MAX),
+        Duration::from_nanos(i64::MAX as u64 + 1),
+        Duration::from_nanos(i64::MAX as u64),
+        // Windows counts 49 days of milliseconds.
+        Duration::from_millis(u32::MAX as u64 + 1),
+        Duration::from_millis(u32::MAX as u64),
+        Duration::from_millis(u32::MAX as u64 - 1),
+    ] {
+        // How many times a wait that nobody wakes for a while returns
+        // with nothing changed.
+        let early_returns = || {
+            let atomic = AtomicU32::new(0);
+            std::thread::scope(|s| {
+                let waiter = s.spawn(|| {
+                    let mut early = 0u64;
+                    loop {
+                        let outcome = sync::wait(&atomic, 0, Some(timeout));
+                        let outcome = outcome.map_err(|e| e.raw_os_error());
+                        assert_eq!(outcome, Ok(WaitOutcome::Woken), "{timeout:?}");
+                        if atomic.load(Ordering::Acquire) != 0 {
+                            return early;
+                        }
+                        early += 1;
+                    }
+                });
+                std::thread::sleep(SETTLE);
+                assert!(!waiter.is_finished(), "{timeout:?}");
+                atomic.store(1, Ordering::Release);
+                sync::wake_all(&atomic);
+                waiter.join().unwrap()
+            })
+        };
+        // A spurious wake-up is allowed, and so are many of them while the
+        // other tests wake waiters of their own thousands of times a
+        // second: Windows finds waiters by a hash of the address, and wakes
+        // those of another address that has the same one. That ends with
+        // those tests; a wait that does not wait never stops returning.
+        let mut early = early_returns();
+        for _ in 0..50 {
+            if early < 100 {
+                break;
+            }
+            early = early_returns();
+        }
+        assert!(early < 100, "{timeout:?}: {early} waits returned early");
+    }
+}

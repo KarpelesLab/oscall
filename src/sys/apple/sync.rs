@@ -21,6 +21,12 @@ const ULF_WAKE_ALL: u32 = 0x0000_0100;
 /// Return errors as negative values instead of setting `errno`.
 const ULF_NO_ERRNO: u32 = 0x0100_0000;
 
+/// The longest timeout given to the system: 292 years. The kernel adds the
+/// timeout to its clock, and has not always checked that the sum fits in
+/// 64 bits: a longer one could be over at once. Longer than this is
+/// forever.
+const MAX_TIMEOUT_NANOS: u64 = i64::MAX as u64;
+
 unsafe extern "C" {
     /// `timeout` is in nanoseconds, 0 for none. Returns the number of other
     /// waiters, or a negative error number with `ULF_NO_ERRNO`.
@@ -36,13 +42,15 @@ unsafe extern "C" {
 
 /// Whether the wait ended otherwise than by its timeout.
 pub(crate) fn wait(atomic: &AtomicU32, expected: u32, timeout: Option<Duration>) -> Result<bool> {
-    let (nanos, shortened) = match timeout {
-        None => (0, false),
+    // In nanoseconds, zero for none.
+    let nanos = match timeout {
+        None => 0,
         // The system call takes 0 to mean no timeout: compare here.
         Some(Duration::ZERO) => return Ok(atomic.load(Ordering::SeqCst) != expected),
         Some(timeout) => match u64::try_from(timeout.as_nanos()) {
-            Ok(nanos) => (nanos, false),
-            Err(_) => (u64::MAX, true),
+            Ok(nanos) if nanos <= MAX_TIMEOUT_NANOS => nanos,
+            // Nobody waits that long: no timeout.
+            _ => 0,
         },
     };
     // SAFETY: the kernel reads the atomic, which is borrowed.
@@ -62,8 +70,7 @@ pub(crate) fn wait(atomic: &AtomicU32, expected: u32, timeout: Option<Duration>)
     match -ret {
         // A signal handler ran: a spurious wake-up.
         errno::EINTR => Ok(true),
-        // After 584 years, a timeout that was shortened is one as well.
-        errno::ETIMEDOUT => Ok(shortened),
+        errno::ETIMEDOUT => Ok(false),
         code => Err(Error::from_raw_os_error(code)),
     }
 }

@@ -360,3 +360,39 @@ fn sleep_until() {
     // And again, now that it has passed.
     time::sleep_until(deadline).unwrap();
 }
+
+/// Sleeps longer than any system counts (`Duration::MAX` is 584 billion
+/// years) do sleep: they neither fail nor return at once. The threads are
+/// left asleep, which the end of the process ends. WASI has no threads to
+/// leave behind.
+#[cfg(not(target_os = "wasi"))]
+#[test]
+fn huge_sleeps() {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let durations = [
+        Duration::MAX,
+        Duration::from_secs(u64::MAX),
+        Duration::from_secs(i64::MAX as u64),
+        Duration::from_nanos(u64::MAX),
+        Duration::from_nanos(i64::MAX as u64),
+        Duration::from_secs(u32::MAX as u64 + 1),
+    ];
+    for duration in durations {
+        for until in [false, true] {
+            let sender = sender.clone();
+            std::thread::spawn(move || {
+                let result = if until {
+                    time::sleep_until(duration)
+                } else {
+                    time::sleep(duration)
+                };
+                let _ = sender.send((duration, until, result.map_err(|e| e.raw_os_error())));
+            });
+        }
+    }
+    drop(sender);
+    match receiver.recv_timeout(Duration::from_millis(500)) {
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        woke => panic!("a sleep is over: {woke:?}"),
+    }
+}

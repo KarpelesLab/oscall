@@ -13,6 +13,9 @@ const EPOCH_DIFFERENCE: i64 = 11_644_473_600;
 /// The 100 ns units of `FILETIME` and of the interrupt time, per second.
 const UNITS_PER_SEC: u64 = 10_000_000;
 
+/// The longest wait asked of a timer at once: 14,000 years.
+const MAX_TIMER_UNITS: u64 = i64::MAX as u64 / 2;
+
 const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 2;
 const TIMER_ALL_ACCESS: u32 = 0x1F0003;
 const INFINITE: u32 = u32::MAX;
@@ -206,7 +209,9 @@ fn sleep_until_units(deadline: u64) -> Result<()> {
         if now >= deadline {
             return Ok(());
         }
-        let left = deadline - now;
+        // No more at a time than the timer surely counts: it adds the
+        // wait to a clock of its own, in 63 bits.
+        let left = (deadline - now).min(MAX_TIMER_UNITS);
         if high_resolution && timer_sleep(left).is_err() {
             high_resolution = false;
         }

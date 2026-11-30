@@ -2106,3 +2106,77 @@ mod poller_wasi {
         assert_waited(start, timeout);
     }
 }
+
+/// Timeouts longer than any system counts (`Duration::MAX` is 584 billion
+/// years): they are waits that last, not waits that are over at once, and
+/// what the wait is for ends them. (WebAssembly has nothing here that is
+/// ready, and nobody to wake.)
+#[cfg(not(target_family = "wasm"))]
+mod huge_timeouts {
+    use super::*;
+
+    const HUGE: [Duration; 4] = [
+        Duration::MAX,
+        Duration::from_secs(i64::MAX as u64),
+        Duration::from_nanos(u64::MAX),
+        Duration::from_secs(u32::MAX as u64 + 1),
+    ];
+
+    #[test]
+    fn poll_ready() {
+        use oscall::event::PollEntry;
+
+        let socket = sockets::udp();
+        for timeout in HUGE {
+            let mut entries = [PollEntry::new(&socket, Interest::WRITABLE)];
+            let start = Instant::now();
+            let ready = event::poll(&mut entries, Some(timeout));
+            let ready = ready.map_err(|e| e.raw_os_error());
+            assert_eq!(ready, Ok(1), "{timeout:?}");
+            assert_eq!(entries[0].readiness(), Readiness::WRITABLE);
+            assert!(start.elapsed() < LONG);
+        }
+    }
+
+    // Not on macOS for now: `kevent` refuses a timeout whose seconds are
+    // near `i64::MAX` (EINVAL), which is what the backend gives it for
+    // these, so that `Poller::wait` fails there instead of waiting.
+    #[cfg(all(feature = "alloc", not(target_os = "macos")))]
+    #[test]
+    fn poller_woken() {
+        use oscall::event::{Event, Poller};
+
+        /// Long enough for a thread to be in its wait.
+        const SETTLE: Duration = Duration::from_millis(200);
+
+        for timeout in HUGE {
+            let poller = Poller::new().unwrap();
+            // Pending already.
+            poller.wake().unwrap();
+            let mut events = [Event::EMPTY; 4];
+            let count = poller.wait(&mut events, Some(timeout));
+            let count = count.map_err(|e| e.raw_os_error());
+            assert_eq!(count, Ok(1), "{timeout:?}");
+            assert!(events[0].is_wake());
+
+            // And while it waits: the wait must not be over before.
+            std::thread::scope(|scope| {
+                let waiter = scope.spawn(|| {
+                    let start = Instant::now();
+                    let mut events = [Event::EMPTY; 4];
+                    let count = poller.wait(&mut events, Some(timeout));
+                    let elapsed = start.elapsed();
+                    let count = count.map_err(|e| e.raw_os_error());
+                    assert_eq!(count, Ok(1), "{timeout:?} after {elapsed:?}");
+                    assert!(events[0].is_wake());
+                    elapsed
+                });
+                std::thread::sleep(SETTLE);
+                assert!(!waiter.is_finished(), "{timeout:?}");
+                poller.wake().unwrap();
+                let elapsed = waiter.join().unwrap();
+                assert!(elapsed < LONG, "{timeout:?}: {elapsed:?}");
+            });
+        }
+    }
+}
