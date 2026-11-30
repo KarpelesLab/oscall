@@ -41,6 +41,7 @@ const MSG_WAITALL: i32 = 0x8;
 
 const FIONBIO: i32 = 0x8004667e_u32 as i32;
 
+const WSAEINVAL: i32 = 10022;
 const WSAEWOULDBLOCK: i32 = 10035;
 const WSAEINPROGRESS: i32 = 10036;
 const WSAEMSGSIZE: i32 = 10040;
@@ -61,6 +62,7 @@ const SO_SNDTIMEO: i32 = 0x1005;
 const SO_RCVTIMEO: i32 = 0x1006;
 const SO_ERROR: i32 = 0x1007;
 const SO_TYPE: i32 = 0x1008;
+const SO_PROTOCOL_INFOW: i32 = 0x2005;
 
 const TCP_NODELAY: i32 = 1;
 const IP_TTL: i32 = 4;
@@ -366,9 +368,27 @@ pub(crate) fn shutdown(socket: RawSocket, how: Shutdown) -> Result<()> {
 pub(crate) fn local_addr(socket: RawSocket, addr: &mut RawAddr) -> Result<()> {
     let mut len = RawAddr::CAPACITY as i32;
     // SAFETY: the system writes at most `len` bytes to `addr`.
-    cvt(unsafe { ws2::getsockname(socket, addr.as_mut_ptr(), &raw mut len) })?;
-    addr.set_len(len.max(0) as usize);
-    Ok(())
+    match cvt(unsafe { ws2::getsockname(socket, addr.as_mut_ptr(), &raw mut len) }) {
+        Ok(()) => {
+            addr.set_len(len.max(0) as usize);
+            Ok(())
+        }
+        // Windows alone refuses to name a socket that is not bound, where
+        // the others report the unspecified address of its family.
+        Err(err) if err.raw_os_error() == WSAEINVAL => {
+            // `WSAPROTOCOL_INFOW`, 628 bytes, as 32-bit words: the socket's
+            // family (`iAddressFamily`) is the twentieth.
+            let info = [0u32; 157];
+            // SAFETY: SO_PROTOCOL_INFOW yields a WSAPROTOCOL_INFOW, which is
+            // plain data of this size and alignment.
+            let info = unsafe { getsockopt(socket, SOL_SOCKET, SO_PROTOCOL_INFOW, info) };
+            match info {
+                Ok(info) if addr.set_unspecified(info[19] as u16) => Ok(()),
+                _ => Err(err),
+            }
+        }
+        Err(err) => Err(err),
+    }
 }
 
 pub(crate) fn peer_addr(socket: RawSocket, addr: &mut RawAddr) -> Result<()> {

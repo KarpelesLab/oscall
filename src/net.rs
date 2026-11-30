@@ -578,6 +578,27 @@ impl RawAddr {
         self.len = len.min(Self::CAPACITY) as u32;
     }
 
+    /// Makes this the unspecified address of `family`, a system value: all
+    /// zeros, the address of a socket that is not bound. `false` if the
+    /// family is not one of the three.
+    pub(crate) fn set_unspecified(&mut self, family: u16) -> bool {
+        let len = match family {
+            sys::net::AF_INET => SIZE_V4,
+            sys::net::AF_INET6 => SIZE_V6,
+            sys::net::AF_UNIX => 2,
+            _ => return false,
+        };
+        self.bytes = [0; Self::CAPACITY];
+        if sys::net::SOCKADDR_LEN_BYTE {
+            self.bytes[0] = len as u8;
+            self.bytes[1] = family as u8;
+        } else {
+            self.bytes[..2].copy_from_slice(&family.to_ne_bytes());
+        }
+        self.len = len as u32;
+        true
+    }
+
     fn encode(addr: &Address) -> Result<Self> {
         let mut raw = Self::new();
         let b = &mut raw.bytes;
@@ -902,6 +923,10 @@ pub fn shutdown<S: AsSocket + ?Sized>(socket: &S, how: Shutdown) -> Result<()> {
 }
 
 /// The address the socket is bound to (`getsockname`).
+///
+/// A socket that is not bound has the unspecified address of its family:
+/// `0.0.0.0:0`, `[::]:0` or [`UnixAddr::unnamed`]. (Windows reports an error
+/// instead; oscall then asks for the socket's family, `SO_PROTOCOL_INFOW`.)
 ///
 /// A socket of a family oscall has no address type for fails with
 /// `Unsupported`, as does every socket on WASI.

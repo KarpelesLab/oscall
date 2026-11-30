@@ -114,18 +114,23 @@ mod sockets {
         tcp_trio(listener)
     }
 
-    /// Sends all of `data`, then reads it back whole at the other end.
+    /// Sends all of `data` and reads it back at the other end, a piece at a
+    /// time: the test has one thread, and a socket holds only so much (8 KiB
+    /// for a Unix-domain socket on macOS) before sending waits for a reader.
     fn echo(from: &OwnedSocket, to: &OwnedSocket, data: &[u8]) {
-        let mut sent = 0;
-        while sent < data.len() {
-            sent += net::send(from, &data[sent..], NONE).unwrap();
-        }
         let mut buf = vec![0; data.len()];
         let mut got = 0;
-        while got < buf.len() {
-            let n = net::recv(to, &mut buf[got..], PLAIN).unwrap();
-            assert_ne!(n, 0);
-            got += n;
+        for piece in data.chunks(2048) {
+            let mut sent = 0;
+            while sent < piece.len() {
+                sent += net::send(from, &piece[sent..], NONE).unwrap();
+            }
+            let end = got + piece.len();
+            while got < end {
+                let n = net::recv(to, &mut buf[got..end], PLAIN).unwrap();
+                assert_ne!(n, 0);
+                got += n;
+            }
         }
         assert_eq!(buf, data);
     }
@@ -863,6 +868,17 @@ mod sockets {
     fn errors() {
         let socket = tcp(Family::Ipv4);
         let mut buf = [0; 4];
+        // Not bound: the unspecified address, on every system.
+        assert_eq!(
+            net::local_addr(&socket).unwrap(),
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)).into()
+        );
+        if let Ok(socket) = net::socket(Family::Ipv6, Type::Datagram, Protocol::Default) {
+            assert_eq!(
+                net::local_addr(&socket).unwrap(),
+                SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)).into()
+            );
+        }
         assert_eq!(
             net::recv(&socket, &mut buf, PLAIN).unwrap_err().kind(),
             ErrorKind::NotConnected
