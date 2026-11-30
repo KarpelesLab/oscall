@@ -84,14 +84,29 @@ fn timestamp(time: SystemTime) -> Timestamp {
 /// allowed to: on Windows it takes a privilege or the developer mode, which
 /// a test runner may lack. Any other failure is a failure.
 fn symlink(target: &str, link: &Path) -> bool {
-    match fs::symlink(target, s(link)) {
+    symlink_allowed(fs::symlink(target, s(link)), target, s(link))
+}
+
+/// As [`symlink`], for a link in an open directory.
+fn symlink_at(target: &str, dir: &OwnedHandle, link: &str) -> bool {
+    symlink_allowed(fs::symlink_at(target, dir, link), target, link)
+}
+
+fn symlink_allowed(result: oscall::Result<()>, target: &str, link: &str) -> bool {
+    match result {
         Ok(()) => true,
         // ERROR_PRIVILEGE_NOT_HELD
         Err(error) if cfg!(windows) && error.raw_os_error() == 1314 => {
+            // The runners of GitHub have the privilege: there, the tests
+            // of symbolic links are not to be skipped without a word.
+            assert!(
+                std::env::var_os("GITHUB_ACTIONS").is_none(),
+                "symbolic links need a privilege the runner lacks"
+            );
             eprintln!("symbolic links need a privilege: not tested");
             false
         }
-        Err(error) => panic!("symlink({target:?}, {link:?}): {error}"),
+        Err(error) => panic!("symlink({target:?}, {link:?}): {error:?}"),
     }
 }
 
@@ -1599,6 +1614,826 @@ fn read_dir_large() {
     }
     let entries = list(&mut Dir::open(s(&dir)).unwrap());
     assert_eq!(entries.len(), 10);
+}
+
+/// The functions that work from an open directory do what those that take
+/// a path do.
+#[test]
+fn at_open_and_metadata() {
+    let (dir, _guard) = tmp("fs-at-open");
+    let root = fs::open(s(&dir), &DIRECTORY).unwrap();
+    std::fs::create_dir(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("sub").join("file"), b"content").unwrap();
+
+    // Opening, with every form a relative path takes.
+    for path in ["sub/file", "./sub/file", "sub/./file", "sub//file"] {
+        let file = fs::open_at(&root, path, &READ).unwrap();
+        assert_eq!(read_all(&file), b"content", "{path}");
+    }
+    // A `Dir` is a directory handle too, and so is one opened from one.
+    let listing = Dir::open(s(&dir)).unwrap();
+    let sub = fs::open_at(&listing, "sub", &DIRECTORY).unwrap();
+    assert_eq!(
+        read_all(&fs::open_at(&sub, "file", &READ).unwrap()),
+        b"content"
+    );
+    let mut inner = Dir::open_at(&root, "sub").unwrap();
+    assert_eq!(inner.next().unwrap().unwrap().name(), b"file");
+    assert!(inner.next().unwrap().is_none());
+
+    // Creating, truncating, appending.
+    let new = fs::open_at(&root, "sub/new", &CREATE_NEW).unwrap();
+    write_all(&new, b"first");
+    drop(new);
+    assert_eq!(
+        std::fs::read(dir.join("sub").join("new")).unwrap(),
+        b"first"
+    );
+    assert_eq!(
+        fs::open_at(&root, "sub/new", &CREATE_NEW).unwrap_err(),
+        ErrorKind::AlreadyExists
+    );
+    let append = OpenOptions::new().append(true).create(true);
+    write_all(&fs::open_at(&sub, "new", &append).unwrap(), b" second");
+    assert_eq!(
+        std::fs::read(dir.join("sub").join("new")).unwrap(),
+        b"first second"
+    );
+    write_all(&fs::open_at(&sub, "new", &CREATE).unwrap(), b"3");
+    assert_eq!(std::fs::read(dir.join("sub").join("new")).unwrap(), b"3");
+    write_all(&fs::open_at(&sub, "other", &CREATE).unwrap(), b"4");
+    assert_eq!(std::fs::read(dir.join("sub").join("other")).unwrap(), b"4");
+    let truncate = OpenOptions::new().write(true).truncate(true);
+    drop(fs::open_at(&sub, "other", &truncate).unwrap());
+    assert_eq!(std::fs::read(dir.join("sub").join("other")).unwrap(), b"");
+    assert_eq!(
+        fs::open_at(&sub, "nothing", &truncate).unwrap_err(),
+        ErrorKind::NotFound
+    );
+
+    // What the path names, and what was asked for.
+    assert_eq!(
+        fs::open_at(&root, "missing", &READ).unwrap_err(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        fs::open_at(&root, "missing/file", &CREATE).unwrap_err(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        fs::open_at(&root, "sub", &READ_WRITE).unwrap_err(),
+        ErrorKind::IsADirectory
+    );
+    assert_eq!(
+        fs::open_at(&root, "sub/file", &DIRECTORY).unwrap_err(),
+        ErrorKind::NotADirectory
+    );
+    // Windows says of a file used as a directory that the path is not
+    // found, as it does to `open`.
+    assert_eq!(
+        fs::open_at(&root, "sub/file/more", &READ).unwrap_err(),
+        if cfg!(windows) {
+            ErrorKind::NotFound
+        } else {
+            ErrorKind::NotADirectory
+        }
+    );
+    assert_eq!(
+        fs::open_at(&root, "sub", &OpenOptions::new()).unwrap_err(),
+        ErrorKind::InvalidInput
+    );
+
+    // Metadata: the same as by path, and as `std` sees it.
+    let by_path = fs::metadata(s(&dir.join("sub").join("file"))).unwrap();
+    assert_eq!(fs::metadata_at(&root, "sub/file").unwrap(), by_path);
+    assert_eq!(fs::metadata_at(&sub, "file").unwrap(), by_path);
+    assert_eq!(fs::symlink_metadata_at(&sub, "file").unwrap(), by_path);
+    check_metadata(
+        &fs::metadata_at(&root, "sub/file").unwrap(),
+        &std::fs::metadata(dir.join("sub").join("file")).unwrap(),
+    );
+    check_metadata(
+        &fs::metadata_at(&root, "sub").unwrap(),
+        &std::fs::metadata(dir.join("sub")).unwrap(),
+    );
+    // `.` is the directory itself, and a trailing separator asks for a
+    // directory.
+    let itself = fs::metadata_at(&root, ".").unwrap();
+    assert!(itself.is_dir());
+    let expected = fs::metadata(s(&dir)).unwrap();
+    assert_eq!(
+        (itself.device(), itself.inode()),
+        (expected.device(), expected.inode())
+    );
+    assert!(fs::metadata_at(&root, "sub/").unwrap().is_dir());
+    assert!(fs::metadata_at(&root, "sub/.").unwrap().is_dir());
+    assert_eq!(
+        fs::metadata_at(&root, "sub/file/").unwrap_err(),
+        ErrorKind::NotADirectory
+    );
+    assert_eq!(
+        fs::metadata_at(&root, "missing").unwrap_err(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        fs::symlink_metadata_at(&root, "sub/missing").unwrap_err(),
+        ErrorKind::NotFound
+    );
+
+    // What is not a directory is not a place to look from.
+    let file = fs::open_at(&root, "sub/file", &READ).unwrap();
+    assert!(fs::metadata_at(&file, "file").is_err());
+    assert!(fs::open_at(&file, "file", &READ).is_err());
+    assert_eq!(
+        fs::metadata_at(invalid_handle(), "file").unwrap_err(),
+        ErrorKind::BadHandle
+    );
+    assert_eq!(
+        fs::open_at(invalid_handle(), "file", &READ).unwrap_err(),
+        ErrorKind::BadHandle
+    );
+}
+
+/// The paths the `_at` functions refuse are the same everywhere, whatever
+/// the function.
+#[test]
+fn at_paths() {
+    let (dir, _guard) = tmp("fs-at-paths");
+    let root = fs::open(s(&dir), &DIRECTORY).unwrap();
+    std::fs::create_dir(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("file"), b"x").unwrap();
+    let absolute = std::env::current_dir()
+        .map(|current| current.join(&dir).join("file"))
+        .unwrap_or_else(|_| PathBuf::from("/file"));
+    let mut buf = [0u8; 64];
+    let times = FileTimes::new();
+    let permissions = Permissions::from_mode(0o644);
+
+    let mut refused = vec![
+        "/file".to_string(),
+        "/".to_string(),
+        "..".to_string(),
+        "../file".to_string(),
+        "sub/..".to_string(),
+        "sub/../file".to_string(),
+        "./../file".to_string(),
+        "fi\0le".to_string(),
+        s(&absolute).to_string(),
+    ];
+    if cfg!(windows) {
+        refused.extend(
+            ["\\file", "sub\\..\\file", "..\\file", "C:file", "C:\\file"].map(String::from),
+        );
+    }
+    for path in &refused {
+        let path = path.as_str();
+        let check = |result: oscall::Result<()>| {
+            assert_eq!(result.unwrap_err(), ErrorKind::InvalidInput, "{path:?}");
+        };
+        check(fs::open_at(&root, path, &READ).map(drop));
+        check(fs::open_at(&root, path, &CREATE).map(drop));
+        check(Dir::open_at(&root, path).map(drop));
+        check(fs::metadata_at(&root, path).map(drop));
+        check(fs::symlink_metadata_at(&root, path).map(drop));
+        check(fs::set_permissions_at(&root, path, permissions));
+        check(fs::set_times_at(&root, path, times));
+        check(fs::create_dir_at(&root, path));
+        check(fs::create_dir_at_with_mode(&root, path, 0o700));
+        check(fs::remove_dir_at(&root, path));
+        check(fs::remove_file_at(&root, path));
+        check(fs::rename_at(&root, path, &root, "new"));
+        check(fs::rename_at(&root, "file", &root, path));
+        check(fs::hard_link_at(&root, path, &root, "new"));
+        check(fs::hard_link_at(&root, "file", &root, path));
+        check(fs::symlink_at("file", &root, path));
+        check(fs::read_link_at(&root, path, &mut buf).map(drop));
+        #[cfg(feature = "alloc")]
+        check(fs::read_link_at_vec(&root, path).map(drop));
+    }
+    // The empty path names nothing.
+    assert_eq!(
+        fs::open_at(&root, "", &READ).unwrap_err(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(fs::metadata_at(&root, "").unwrap_err(), ErrorKind::NotFound);
+    assert_eq!(
+        fs::remove_file_at(&root, "").unwrap_err(),
+        ErrorKind::NotFound
+    );
+    // A name that merely starts with dots is a name.
+    for name in ["..file", "...", ".hidden", "sub/..x"] {
+        drop(fs::open_at(&root, name, &CREATE_NEW).unwrap());
+        assert!(fs::metadata_at(&root, name).unwrap().is_file(), "{name}");
+        fs::remove_file_at(&root, name).unwrap();
+    }
+    // Nothing was created, renamed or removed by the calls refused.
+    let mut names: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["file", "sub"]);
+    assert!(std::fs::read_dir(dir.join("sub")).unwrap().next().is_none());
+
+    // The directory itself is not something to create, remove or rename
+    // through its own handle.
+    assert!(fs::create_dir_at(&root, ".").is_err());
+    assert!(fs::remove_dir_at(&root, ".").is_err());
+    assert!(fs::remove_file_at(&root, ".").is_err());
+    assert!(fs::rename_at(&root, ".", &root, "moved").is_err());
+    assert!(fs::rename_at(&root, "file", &root, ".").is_err());
+    assert!(fs::hard_link_at(&root, "file", &root, ".").is_err());
+    assert!(dir.join("file").exists() && dir.join("sub").exists());
+}
+
+#[test]
+fn at_directories() {
+    let (dir, _guard) = tmp("fs-at-directories");
+    let root = fs::open(s(&dir), &DIRECTORY).unwrap();
+    std::fs::write(dir.join("file"), b"x").unwrap();
+
+    fs::create_dir_at(&root, "sub").unwrap();
+    assert!(std::fs::metadata(dir.join("sub")).unwrap().is_dir());
+    assert_eq!(
+        fs::create_dir_at(&root, "sub").unwrap_err(),
+        ErrorKind::AlreadyExists
+    );
+    assert_eq!(
+        fs::create_dir_at(&root, "file").unwrap_err(),
+        ErrorKind::AlreadyExists
+    );
+    assert_eq!(
+        fs::create_dir_at(&root, "a/b").unwrap_err(),
+        ErrorKind::NotFound
+    );
+    fs::create_dir_at_with_mode(&root, "sub/inner", 0o755).unwrap();
+    assert!(
+        std::fs::metadata(dir.join("sub").join("inner"))
+            .unwrap()
+            .is_dir()
+    );
+    // In a directory just created, through a handle to it.
+    let sub = fs::open_at(&root, "sub", &DIRECTORY).unwrap();
+    fs::create_dir_at(&sub, "second/").unwrap();
+    assert!(
+        std::fs::metadata(dir.join("sub").join("second"))
+            .unwrap()
+            .is_dir()
+    );
+    #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+    {
+        fs::create_dir_at_with_mode(&root, "private", 0o700).unwrap();
+        let mode = fs::metadata_at(&root, "private")
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0);
+        assert_ne!(mode & 0o400, 0);
+        fs::remove_dir_at(&root, "private").unwrap();
+    }
+
+    // Removing: each kind with its own function.
+    assert_eq!(
+        fs::remove_dir_at(&root, "sub").unwrap_err(),
+        ErrorKind::DirectoryNotEmpty
+    );
+    assert_eq!(
+        fs::remove_dir_at(&root, "file").unwrap_err(),
+        ErrorKind::NotADirectory
+    );
+    assert_eq!(
+        fs::remove_file_at(&root, "sub").unwrap_err(),
+        ErrorKind::IsADirectory
+    );
+    assert_eq!(
+        fs::remove_dir_at(&root, "missing").unwrap_err(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        fs::remove_file_at(&root, "missing").unwrap_err(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        fs::remove_file_at(&root, "missing/file").unwrap_err(),
+        ErrorKind::NotFound
+    );
+    assert!(dir.join("sub").exists() && dir.join("file").exists());
+
+    fs::remove_dir_at(&root, "sub/inner").unwrap();
+    fs::remove_dir_at(&sub, "second").unwrap();
+    fs::remove_dir_at(&root, "sub").unwrap();
+    assert!(!dir.join("sub").exists());
+    fs::remove_file_at(&root, "file").unwrap();
+    assert!(!dir.join("file").exists());
+    assert_eq!(
+        fs::remove_file_at(&root, "file").unwrap_err(),
+        ErrorKind::NotFound
+    );
+
+    // A file that is open can be removed, as by path.
+    let handle = fs::open_at(&root, "file", &READ_WRITE.create_new(true)).unwrap();
+    write_all(&handle, b"still here");
+    fs::remove_file_at(&root, "file").unwrap();
+    assert_eq!(
+        fs::metadata_at(&root, "file").unwrap_err(),
+        ErrorKind::NotFound
+    );
+    io::seek(&handle, SeekFrom::Start(0)).unwrap();
+    assert_eq!(read_all(&handle), b"still here");
+
+    assert_eq!(
+        fs::create_dir_at(invalid_handle(), "x").unwrap_err(),
+        ErrorKind::BadHandle
+    );
+    assert_eq!(
+        fs::remove_dir_at(invalid_handle(), "x").unwrap_err(),
+        ErrorKind::BadHandle
+    );
+    assert_eq!(
+        fs::remove_file_at(invalid_handle(), "x").unwrap_err(),
+        ErrorKind::BadHandle
+    );
+}
+
+/// A directory handle names the directory, not its path: what is done
+/// through it lands in the directory wherever it has been moved to.
+// Not on WASI: the host decides. Node's keeps the path each descriptor was
+// opened with, and looks paths up from it again.
+#[cfg(not(target_os = "wasi"))]
+#[test]
+fn at_follows_the_directory() {
+    let (dir, _guard) = tmp("fs-at-follows");
+    std::fs::create_dir(dir.join("before")).unwrap();
+    let handle = fs::open(s(&dir.join("before")), &DIRECTORY).unwrap();
+    std::fs::rename(dir.join("before"), dir.join("after")).unwrap();
+    // Another directory takes the name.
+    std::fs::create_dir(dir.join("before")).unwrap();
+
+    write_all(&fs::open_at(&handle, "file", &CREATE_NEW).unwrap(), b"x");
+    fs::create_dir_at(&handle, "sub").unwrap();
+    assert_eq!(std::fs::read(dir.join("after").join("file")).unwrap(), b"x");
+    assert!(dir.join("after").join("sub").is_dir());
+    assert!(
+        std::fs::read_dir(dir.join("before"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    assert!(fs::metadata_at(&handle, "file").unwrap().is_file());
+    fs::remove_file_at(&handle, "file").unwrap();
+    fs::remove_dir_at(&handle, "sub").unwrap();
+    assert!(
+        std::fs::read_dir(dir.join("after"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+}
+
+#[test]
+fn at_rename_and_hard_link() {
+    let (dir, _guard) = tmp("fs-at-rename");
+    let root = fs::open(s(&dir), &DIRECTORY).unwrap();
+    std::fs::create_dir(dir.join("one")).unwrap();
+    std::fs::create_dir(dir.join("two")).unwrap();
+    let one = fs::open_at(&root, "one", &DIRECTORY).unwrap();
+    let two = fs::open_at(&root, "two", &DIRECTORY).unwrap();
+    std::fs::write(dir.join("one").join("a"), b"A").unwrap();
+
+    // In one directory.
+    fs::rename_at(&one, "a", &one, "b").unwrap();
+    assert!(!dir.join("one").join("a").exists());
+    assert_eq!(std::fs::read(dir.join("one").join("b")).unwrap(), b"A");
+    // An existing file is replaced.
+    std::fs::write(dir.join("one").join("a"), b"new A").unwrap();
+    fs::rename_at(&one, "a", &one, "b").unwrap();
+    assert!(!dir.join("one").join("a").exists());
+    assert_eq!(std::fs::read(dir.join("one").join("b")).unwrap(), b"new A");
+    // From a directory to another, with paths of several components.
+    fs::rename_at(&one, "b", &two, "c").unwrap();
+    assert!(!dir.join("one").join("b").exists());
+    assert_eq!(std::fs::read(dir.join("two").join("c")).unwrap(), b"new A");
+    fs::rename_at(&root, "two/c", &root, "one/d").unwrap();
+    assert_eq!(std::fs::read(dir.join("one").join("d")).unwrap(), b"new A");
+    // A directory itself.
+    fs::rename_at(&root, "two", &one, "moved").unwrap();
+    assert!(!dir.join("two").exists());
+    assert!(dir.join("one").join("moved").is_dir());
+    // The handle of what was moved still names it.
+    #[cfg(not(target_os = "wasi"))]
+    {
+        drop(fs::open_at(&two, "inside", &CREATE_NEW).unwrap());
+        assert!(dir.join("one").join("moved").join("inside").is_file());
+        fs::remove_file_at(&two, "inside").unwrap();
+    }
+
+    assert_eq!(
+        fs::rename_at(&one, "a", &one, "b").unwrap_err(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        fs::rename_at(&one, "d", &one, "no/d").unwrap_err(),
+        ErrorKind::NotFound
+    );
+    // A file does not replace a directory.
+    assert!(fs::rename_at(&one, "d", &one, "moved").is_err());
+    assert!(dir.join("one").join("d").is_file() && dir.join("one").join("moved").is_dir());
+    assert_eq!(
+        fs::rename_at(invalid_handle(), "d", &one, "e").unwrap_err(),
+        ErrorKind::BadHandle
+    );
+    assert_eq!(
+        fs::rename_at(&one, "d", invalid_handle(), "e").unwrap_err(),
+        ErrorKind::BadHandle
+    );
+    assert!(dir.join("one").join("d").is_file());
+
+    // Hard links.
+    let moved = fs::open_at(&one, "moved", &DIRECTORY).unwrap();
+    fs::hard_link_at(&one, "d", &moved, "link").unwrap();
+    let link = dir.join("one").join("moved").join("link");
+    assert_eq!(std::fs::read(&link).unwrap(), b"new A");
+    let (a, b) = (
+        fs::metadata_at(&one, "d").unwrap(),
+        fs::metadata_at(&moved, "link").unwrap(),
+    );
+    assert_eq!(a.links(), 2);
+    assert_eq!((a.device(), a.inode()), (b.device(), b.inode()));
+    std::fs::write(&link, b"changed").unwrap();
+    assert_eq!(
+        std::fs::read(dir.join("one").join("d")).unwrap(),
+        b"changed"
+    );
+    fs::remove_file_at(&one, "d").unwrap();
+    assert_eq!(std::fs::read(&link).unwrap(), b"changed");
+    assert_eq!(fs::metadata_at(&root, "one/moved/link").unwrap().links(), 1);
+
+    fs::hard_link_at(&root, "one/moved/link", &root, "one/d").unwrap();
+    assert_eq!(
+        fs::hard_link_at(&moved, "link", &one, "d").unwrap_err(),
+        ErrorKind::AlreadyExists
+    );
+    assert_eq!(
+        fs::hard_link_at(&one, "missing", &one, "new").unwrap_err(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        fs::hard_link_at(invalid_handle(), "d", &one, "new").unwrap_err(),
+        ErrorKind::BadHandle
+    );
+    assert_eq!(
+        fs::hard_link_at(&one, "d", invalid_handle(), "new").unwrap_err(),
+        ErrorKind::BadHandle
+    );
+    assert!(!dir.join("one").join("new").exists());
+}
+
+#[test]
+fn at_times_and_permissions() {
+    let (dir, _guard) = tmp("fs-at-times");
+    let root = fs::open(s(&dir), &DIRECTORY).unwrap();
+    std::fs::create_dir(dir.join("sub")).unwrap();
+    let path = dir.join("sub").join("file");
+    std::fs::write(&path, b"x").unwrap();
+
+    let accessed = Timestamp {
+        secs: 1_000_000_000,
+        nanos: 0,
+    };
+    let modified = Timestamp {
+        secs: 1_234_567_890,
+        nanos: 0,
+    };
+    let times = FileTimes::new().accessed(accessed).modified(modified);
+    fs::set_times_at(&root, "sub/file", times).unwrap();
+    let meta = fs::metadata_at(&root, "sub/file").unwrap();
+    assert_eq!((meta.accessed(), meta.modified()), (accessed, modified));
+    let std_meta = std::fs::metadata(&path).unwrap();
+    assert_eq!(timestamp(std_meta.modified().unwrap()), modified);
+    assert_eq!(timestamp(std_meta.accessed().unwrap()), accessed);
+    // One at a time, and of a directory.
+    let later = Timestamp {
+        secs: 1_500_000_000,
+        nanos: 0,
+    };
+    fs::set_times_at(&root, "sub/file", FileTimes::new().modified(later)).unwrap();
+    let meta = fs::metadata_at(&root, "sub/file").unwrap();
+    assert_eq!((meta.accessed(), meta.modified()), (accessed, later));
+    fs::set_times_at(&root, "sub", times).unwrap();
+    assert_eq!(
+        timestamp(
+            std::fs::metadata(dir.join("sub"))
+                .unwrap()
+                .modified()
+                .unwrap()
+        ),
+        modified
+    );
+    assert_eq!(
+        fs::set_times_at(&root, "missing", times).unwrap_err(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        fs::set_times_at(invalid_handle(), "file", times).unwrap_err(),
+        ErrorKind::BadHandle
+    );
+    let bad = Timestamp {
+        secs: 0,
+        nanos: 1_000_000_000,
+    };
+    assert_eq!(
+        fs::set_times_at(&root, "sub/file", FileTimes::new().modified(bad)).unwrap_err(),
+        ErrorKind::InvalidInput
+    );
+
+    let readonly = Permissions::from_mode(0o444);
+    #[cfg(target_os = "wasi")]
+    assert_eq!(
+        fs::set_permissions_at(&root, "sub/file", readonly).unwrap_err(),
+        ErrorKind::Unsupported
+    );
+    #[cfg(not(target_os = "wasi"))]
+    {
+        let writable = Permissions::from_mode(0o644);
+        fs::set_permissions_at(&root, "sub/file", readonly).unwrap();
+        assert!(
+            fs::metadata_at(&root, "sub/file")
+                .unwrap()
+                .permissions()
+                .readonly()
+        );
+        assert!(std::fs::metadata(&path).unwrap().permissions().readonly());
+        fs::set_permissions_at(&root, "sub/file", writable).unwrap();
+        assert!(!std::fs::metadata(&path).unwrap().permissions().readonly());
+        #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+        {
+            fs::set_permissions_at(&root, "sub/file", Permissions::from_mode(0o640)).unwrap();
+            let mode = fs::metadata(s(&path)).unwrap().permissions().mode();
+            assert_eq!(mode, 0o640);
+        }
+        assert_eq!(
+            fs::set_permissions_at(&root, "missing", writable).unwrap_err(),
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            fs::set_permissions_at(invalid_handle(), "file", writable).unwrap_err(),
+            ErrorKind::BadHandle
+        );
+    }
+}
+
+#[test]
+fn at_symlinks() {
+    let (dir, _guard) = tmp("fs-at-symlinks");
+    let root = fs::open(s(&dir), &DIRECTORY).unwrap();
+    std::fs::write(dir.join("file"), b"content").unwrap();
+    std::fs::create_dir(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("sub").join("inner"), b"inner").unwrap();
+    let sub = fs::open_at(&root, "sub", &DIRECTORY).unwrap();
+    let sep = std::path::MAIN_SEPARATOR;
+    let mut buf = [0u8; 512];
+
+    // Reading a link that is none.
+    assert_eq!(
+        fs::read_link_at(&root, "file", &mut buf).unwrap_err(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        fs::read_link_at(&root, "sub", &mut buf).unwrap_err(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        fs::read_link_at(&root, "file", &mut []).unwrap_err(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        fs::read_link_at(&root, "missing", &mut buf).unwrap_err(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        fs::read_link_at(invalid_handle(), "file", &mut buf).unwrap_err(),
+        ErrorKind::BadHandle
+    );
+    assert_eq!(
+        fs::symlink_at("file", invalid_handle(), "link").unwrap_err(),
+        ErrorKind::BadHandle
+    );
+
+    if !symlink_at("file", &root, "link") {
+        return;
+    }
+    // The link works, and holds what it was given.
+    assert_eq!(std::fs::read(dir.join("link")).unwrap(), b"content");
+    assert_eq!(
+        std::fs::read_link(dir.join("link")).unwrap(),
+        Path::new("file")
+    );
+    let len = fs::read_link_at(&root, "link", &mut buf).unwrap();
+    assert_eq!(&buf[..len], b"file");
+    let len = fs::read_link(s(&dir.join("link")), &mut buf).unwrap();
+    assert_eq!(&buf[..len], b"file");
+    #[cfg(feature = "alloc")]
+    assert_eq!(fs::read_link_at_vec(&root, "link").unwrap(), b"file");
+    assert_eq!(
+        fs::symlink_at("sub", &root, "link").unwrap_err(),
+        ErrorKind::AlreadyExists
+    );
+    assert_eq!(
+        fs::symlink_at("file", &root, "file").unwrap_err(),
+        ErrorKind::AlreadyExists
+    );
+    assert_eq!(
+        fs::symlink_at("file", &root, "missing/link").unwrap_err(),
+        ErrorKind::NotFound
+    );
+    for size in 0..4 {
+        assert_eq!(
+            fs::read_link_at(&root, "link", &mut buf[..size]).unwrap_err(),
+            ErrorKind::BufferTooSmall,
+            "{size}"
+        );
+    }
+
+    // Followed or not.
+    assert!(fs::metadata_at(&root, "link").unwrap().is_file());
+    assert!(fs::symlink_metadata_at(&root, "link").unwrap().is_symlink());
+    check_metadata(
+        &fs::symlink_metadata_at(&root, "link").unwrap(),
+        &std::fs::symlink_metadata(dir.join("link")).unwrap(),
+    );
+    assert_eq!(
+        read_all(&fs::open_at(&root, "link", &READ).unwrap()),
+        b"content"
+    );
+    assert_eq!(
+        fs::open_at(&root, "link", &READ.no_follow(true)).unwrap_err(),
+        ErrorKind::FilesystemLoop
+    );
+    assert_eq!(
+        fs::open_at(&root, "link", &CREATE_NEW).unwrap_err(),
+        ErrorKind::AlreadyExists
+    );
+
+    // A link to a directory, which is a kind of its own on Windows.
+    assert!(symlink_at("sub", &root, "dir-link"));
+    assert!(fs::metadata_at(&root, "dir-link").unwrap().is_dir());
+    assert!(
+        fs::symlink_metadata_at(&root, "dir-link")
+            .unwrap()
+            .is_symlink()
+    );
+    assert_eq!(
+        std::fs::read(dir.join("dir-link").join("inner")).unwrap(),
+        b"inner"
+    );
+    assert_eq!(
+        read_all(&fs::open_at(&root, "dir-link/inner", &READ).unwrap()),
+        b"inner"
+    );
+    assert_eq!(
+        fs::open_at(&root, "dir-link", &DIRECTORY.no_follow(true)).unwrap_err(),
+        ErrorKind::FilesystemLoop
+    );
+    let through = fs::open_at(&root, "dir-link", &DIRECTORY).unwrap();
+    assert!(fs::metadata_at(&through, "inner").unwrap().is_file());
+
+    // Links in a subdirectory, to what is next to them and to what is
+    // above: the target is relative to where the link is. (Some WASI hosts
+    // refuse a target that goes up.)
+    assert!(symlink_at("inner", &root, "sub/next"));
+    assert_eq!(
+        std::fs::read(dir.join("sub").join("next")).unwrap(),
+        b"inner"
+    );
+    if !cfg!(target_os = "wasi") {
+        assert!(symlink_at(&format!("..{sep}file"), &sub, "up"));
+        assert_eq!(
+            std::fs::read(dir.join("sub").join("up")).unwrap(),
+            b"content"
+        );
+        assert_eq!(
+            read_all(&fs::open_at(&root, "sub/up", &READ).unwrap()),
+            b"content"
+        );
+        assert!(symlink_at("..", &root, "sub/parent"));
+        assert!(fs::metadata_at(&sub, "parent").unwrap().is_dir());
+        assert_eq!(
+            std::fs::read(dir.join("sub").join("parent").join("file")).unwrap(),
+            b"content"
+        );
+        assert!(symlink_at(&format!("..{sep}sub"), &root, "sub/again"));
+        assert_eq!(
+            std::fs::read(dir.join("sub").join("again").join("inner")).unwrap(),
+            b"inner"
+        );
+        // A target above the directory the link is made from.
+        assert!(symlink_at(&format!("..{sep}sub"), &sub, "above"));
+        assert_eq!(
+            std::fs::read(dir.join("sub").join("above").join("inner")).unwrap(),
+            b"inner"
+        );
+        assert!(fs::metadata_at(&sub, "above").unwrap().is_dir());
+        let len = fs::read_link_at(&sub, "up", &mut buf).unwrap();
+        assert_eq!(&buf[..len], format!("..{sep}file").as_bytes());
+        assert_eq!(
+            std::fs::read_link(dir.join("sub").join("up")).unwrap(),
+            Path::new(&format!("..{sep}file"))
+        );
+    }
+
+    // Absolute targets, to a file and to a directory: read back as `std`
+    // reads them, and as the link `symlink` makes of the same target.
+    #[cfg(not(target_os = "wasi"))]
+    {
+        let current = std::env::current_dir().unwrap();
+        for (name, target) in [("abs-file", "file"), ("abs-dir", "sub")] {
+            let target = current.join(&dir).join(target);
+            assert!(symlink_at(s(&target), &root, name));
+            let link = dir.join(name);
+            assert_eq!(
+                std::fs::metadata(&link).unwrap().is_dir(),
+                target.is_dir(),
+                "{name}"
+            );
+            let len = fs::read_link_at(&root, name, &mut buf).unwrap();
+            assert_eq!(
+                std::fs::read_link(&link).unwrap(),
+                Path::new(std::str::from_utf8(&buf[..len]).unwrap()),
+                "{name}"
+            );
+            let by_path = dir.join(format!("{name}-by-path"));
+            assert!(symlink(s(&target), &by_path));
+            assert_eq!(
+                std::fs::read_link(&by_path).unwrap(),
+                std::fs::read_link(&link).unwrap(),
+                "{name}"
+            );
+            assert_eq!(
+                fs::symlink_metadata(s(&by_path)).unwrap().file_type(),
+                fs::symlink_metadata(s(&link)).unwrap().file_type()
+            );
+            #[cfg(windows)]
+            {
+                use fs::windows::MetadataExt;
+                assert_eq!(
+                    fs::symlink_metadata(s(&by_path)).unwrap().file_attributes(),
+                    fs::symlink_metadata(s(&link)).unwrap().file_attributes(),
+                    "{name}"
+                );
+            }
+        }
+        assert_eq!(std::fs::read(dir.join("abs-file")).unwrap(), b"content");
+        assert_eq!(
+            std::fs::read(dir.join("abs-dir").join("inner")).unwrap(),
+            b"inner"
+        );
+    }
+    // The links `symlink_at` and `symlink` make of a relative target are
+    // the same too.
+    #[cfg(windows)]
+    {
+        use fs::windows::MetadataExt;
+        for (at, target) in [("link", "file"), ("dir-link", "sub")] {
+            let by_path = dir.join(format!("{at}-by-path"));
+            assert!(symlink(target, &by_path));
+            assert_eq!(
+                fs::symlink_metadata(s(&by_path)).unwrap().file_attributes(),
+                fs::symlink_metadata_at(&root, at)
+                    .unwrap()
+                    .file_attributes(),
+                "{at}"
+            );
+        }
+    }
+
+    // A dangling link is a link, removed like one; the others too.
+    assert!(symlink_at("nothing", &root, "dangling"));
+    assert!(
+        fs::symlink_metadata_at(&root, "dangling")
+            .unwrap()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::metadata_at(&root, "dangling").unwrap_err(),
+        ErrorKind::NotFound
+    );
+    fs::remove_file_at(&root, "dangling").unwrap();
+    fs::remove_file_at(&root, "link").unwrap();
+    // On Windows a link to a directory is a directory to remove.
+    if cfg!(windows) {
+        fs::remove_dir_at(&root, "dir-link").unwrap();
+    } else {
+        fs::remove_file_at(&root, "dir-link").unwrap();
+    }
+    assert!(std::fs::symlink_metadata(dir.join("link")).is_err());
+    assert!(std::fs::symlink_metadata(dir.join("dir-link")).is_err());
+    assert!(std::fs::symlink_metadata(dir.join("dangling")).is_err());
+    // What they pointed to is still there.
+    assert_eq!(std::fs::read(dir.join("file")).unwrap(), b"content");
+    assert_eq!(
+        std::fs::read(dir.join("sub").join("inner")).unwrap(),
+        b"inner"
+    );
 }
 
 /// What WASI lacks says so.

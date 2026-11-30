@@ -12,6 +12,30 @@
 //! the `alloc` feature, a `_vec` variant returns a `Vec<u8>` of the right
 //! size instead.
 //!
+//! # Working under a directory
+//!
+//! The functions whose name ends in `_at` ([`open_at`], [`metadata_at`],
+//! [`rename_at`]...) take an open directory and a path relative to it,
+//! instead of a path relative to the current directory. The directory is
+//! any handle open on one: a [`Dir`], or what [`open`] returns with
+//! [`OpenOptions::directory`]. A handle keeps naming the same directory
+//! whatever is renamed or replaced above it, so a tree can be walked, filled
+//! or removed without ever looking a whole path up again: that is what
+//! makes these functions free of the races paths have.
+//!
+//! The path must be relative, and must have no `..` component:
+//! [`ErrorKind::InvalidInput`] otherwise, on every system (`.` components
+//! are fine, and `.` alone names the directory itself). That is the part
+//! that can be promised everywhere. It does **not** confine the lookup to
+//! the directory: a symbolic link found on the way is followed wherever it
+//! leads, except in the last component where the function says so.
+//!
+//! `openat`, `statx`, `mkdirat`, `unlinkat`... on Linux, the same family on
+//! macOS, and the native model of WASI. On Windows, `NtCreateFile` with a
+//! root directory, which takes the path as the kernel does: oscall turns
+//! `/` into `\` and drops the `.` components, and a path that starts with
+//! a drive (`C:`) is refused like an absolute one.
+//!
 //! # WebAssembly
 //!
 //! On WASI, a path is resolved against the directories the host preopened
@@ -202,6 +226,49 @@ impl Default for OpenOptions {
 pub fn open<P: AsPath + ?Sized>(path: &P, options: &OpenOptions) -> Result<OwnedHandle> {
     options.check()?;
     sys::fs::open(path.as_path_bytes(), options)
+}
+
+/// Checks the path given to one of the `_at` functions: relative, and
+/// without `..`.
+fn relative(path: &[u8]) -> Result<&[u8]> {
+    // As everywhere else: the empty path names nothing.
+    let Some(&first) = path.first() else {
+        return Err(ErrorKind::NotFound.into());
+    };
+    if path.contains(&0)
+        || sys::fs::is_separator(first)
+        || path
+            .split(|&c| sys::fs::is_separator(c))
+            .any(|component| component == b"..")
+    {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    Ok(path)
+}
+
+/// As [`open`], with `path` relative to the open directory `dir`: see
+/// [the module's documentation](self#working-under-a-directory) for what
+/// the path may be.
+///
+/// With [`OpenOptions::no_follow`], or a name `dir` was just listed to
+/// have, what is opened is what `dir` holds: this is how a tree is walked
+/// without following a link out of it.
+///
+/// `openat` on Linux and macOS, `path_open` on WASI, `NtCreateFile` on
+/// Windows.
+///
+/// # Errors
+///
+/// As [`open`], and [`ErrorKind::InvalidInput`] for a path that is absolute
+/// or has a `..` component.
+#[inline]
+pub fn open_at<P: AsPath + ?Sized>(
+    dir: impl AsHandle,
+    path: &P,
+    options: &OpenOptions,
+) -> Result<OwnedHandle> {
+    options.check()?;
+    sys::fs::open_at(dir.as_handle(), relative(path.as_path_bytes())?, options)
 }
 
 /// What kind of object a path or a handle names.
@@ -399,6 +466,23 @@ pub fn symlink_metadata<P: AsPath + ?Sized>(path: &P) -> Result<Metadata> {
     sys::fs::metadata(path.as_path_bytes(), false)
 }
 
+/// As [`metadata`], with `path` relative to the open directory `dir`: see
+/// [the module's documentation](self#working-under-a-directory).
+///
+/// `statx` on Linux, `fstatat` on macOS, `path_filestat_get` on WASI. On
+/// Windows the file is opened (`NtCreateFile`) to be queried.
+#[inline]
+pub fn metadata_at<P: AsPath + ?Sized>(dir: impl AsHandle, path: &P) -> Result<Metadata> {
+    sys::fs::metadata_at(dir.as_handle(), relative(path.as_path_bytes())?, true)
+}
+
+/// As [`symlink_metadata`], with `path` relative to the open directory
+/// `dir`: see [the module's documentation](self#working-under-a-directory).
+#[inline]
+pub fn symlink_metadata_at<P: AsPath + ?Sized>(dir: impl AsHandle, path: &P) -> Result<Metadata> {
+    sys::fs::metadata_at(dir.as_handle(), relative(path.as_path_bytes())?, false)
+}
+
 /// The metadata of an open file or directory.
 ///
 /// A pipe or a terminal is described too, as far as its type goes.
@@ -451,6 +535,26 @@ pub fn sync_data(handle: impl AsHandle) -> Result<()> {
 #[inline]
 pub fn set_permissions<P: AsPath + ?Sized>(path: &P, permissions: Permissions) -> Result<()> {
     sys::fs::set_permissions(path.as_path_bytes(), permissions.0)
+}
+
+/// As [`set_permissions`], with `path` relative to the open directory
+/// `dir`: see [the module's documentation](self#working-under-a-directory).
+///
+/// `fchmodat` on Linux and macOS. On Windows the file is opened
+/// (`NtCreateFile`) to have its read-only attribute changed.
+///
+/// WASI has no permissions: fails with [`ErrorKind::Unsupported`].
+#[inline]
+pub fn set_permissions_at<P: AsPath + ?Sized>(
+    dir: impl AsHandle,
+    path: &P,
+    permissions: Permissions,
+) -> Result<()> {
+    sys::fs::set_permissions_at(
+        dir.as_handle(),
+        relative(path.as_path_bytes())?,
+        permissions.0,
+    )
 }
 
 /// Sets the permissions of an open file.
@@ -521,6 +625,18 @@ impl FileTimes {
 pub fn set_times<P: AsPath + ?Sized>(path: &P, times: FileTimes) -> Result<()> {
     times.check()?;
     sys::fs::set_times(path.as_path_bytes(), &times)
+}
+
+/// As [`set_times`], with `path` relative to the open directory `dir`: see
+/// [the module's documentation](self#working-under-a-directory).
+#[inline]
+pub fn set_times_at<P: AsPath + ?Sized>(
+    dir: impl AsHandle,
+    path: &P,
+    times: FileTimes,
+) -> Result<()> {
+    times.check()?;
+    sys::fs::set_times_at(dir.as_handle(), relative(path.as_path_bytes())?, &times)
 }
 
 /// Sets the access and modification times of an open file: see
@@ -606,6 +722,27 @@ pub fn create_dir_with_mode<P: AsPath + ?Sized>(path: &P, mode: u32) -> Result<(
     sys::fs::create_dir(path.as_path_bytes(), mode)
 }
 
+/// As [`create_dir`], with `path` relative to the open directory `dir`: see
+/// [the module's documentation](self#working-under-a-directory).
+///
+/// `mkdirat` on Linux and macOS, `path_create_directory` on WASI,
+/// `NtCreateFile` on Windows.
+#[inline]
+pub fn create_dir_at<P: AsPath + ?Sized>(dir: impl AsHandle, path: &P) -> Result<()> {
+    sys::fs::create_dir_at(dir.as_handle(), relative(path.as_path_bytes())?, 0o777)
+}
+
+/// As [`create_dir_at`], with the Unix permission bits of the new
+/// directory: see [`create_dir_with_mode`].
+#[inline]
+pub fn create_dir_at_with_mode<P: AsPath + ?Sized>(
+    dir: impl AsHandle,
+    path: &P,
+    mode: u32,
+) -> Result<()> {
+    sys::fs::create_dir_at(dir.as_handle(), relative(path.as_path_bytes())?, mode)
+}
+
 /// Removes an empty directory.
 ///
 /// Fails with [`ErrorKind::DirectoryNotEmpty`] if it has entries, and with
@@ -615,6 +752,16 @@ pub fn create_dir_with_mode<P: AsPath + ?Sized>(path: &P, mode: u32) -> Result<(
 #[inline]
 pub fn remove_dir<P: AsPath + ?Sized>(path: &P) -> Result<()> {
     sys::fs::remove_dir(path.as_path_bytes())
+}
+
+/// As [`remove_dir`], with `path` relative to the open directory `dir`: see
+/// [the module's documentation](self#working-under-a-directory).
+///
+/// `unlinkat` on Linux and macOS, `path_remove_directory` on WASI. On
+/// Windows the directory is opened (`NtCreateFile`) and marked for deletion.
+#[inline]
+pub fn remove_dir_at<P: AsPath + ?Sized>(dir: impl AsHandle, path: &P) -> Result<()> {
+    sys::fs::remove_dir_at(dir.as_handle(), relative(path.as_path_bytes())?)
 }
 
 /// Removes a file: the name, and the file itself once it has no other name
@@ -629,6 +776,16 @@ pub fn remove_dir<P: AsPath + ?Sized>(path: &P) -> Result<()> {
 #[inline]
 pub fn remove_file<P: AsPath + ?Sized>(path: &P) -> Result<()> {
     sys::fs::remove_file(path.as_path_bytes())
+}
+
+/// As [`remove_file`], with `path` relative to the open directory `dir`:
+/// see [the module's documentation](self#working-under-a-directory).
+///
+/// `unlinkat` on Linux and macOS, `path_unlink_file` on WASI. On Windows
+/// the file is opened (`NtCreateFile`) and marked for deletion.
+#[inline]
+pub fn remove_file_at<P: AsPath + ?Sized>(dir: impl AsHandle, path: &P) -> Result<()> {
+    sys::fs::remove_file_at(dir.as_handle(), relative(path.as_path_bytes())?)
 }
 
 /// Renames a file or a directory, moving it between directories of the same
@@ -649,6 +806,29 @@ pub fn rename<P: AsPath + ?Sized, Q: AsPath + ?Sized>(from: &P, to: &Q) -> Resul
     sys::fs::rename(from.as_path_bytes(), to.as_path_bytes())
 }
 
+/// As [`rename`], with `from` relative to the open directory `from_dir` and
+/// `to` to the open directory `to_dir`, which may be the same: see
+/// [the module's documentation](self#working-under-a-directory).
+///
+/// `renameat2` on Linux, `renameat` on macOS, `path_rename` on WASI. On
+/// Windows, `from` is opened (`NtCreateFile`) and renamed with
+/// `NtSetInformationFile` (`FileRenameInformation`), which is what
+/// `MoveFileExW` does.
+#[inline]
+pub fn rename_at<P: AsPath + ?Sized, Q: AsPath + ?Sized>(
+    from_dir: impl AsHandle,
+    from: &P,
+    to_dir: impl AsHandle,
+    to: &Q,
+) -> Result<()> {
+    sys::fs::rename_at(
+        from_dir.as_handle(),
+        relative(from.as_path_bytes())?,
+        to_dir.as_handle(),
+        relative(to.as_path_bytes())?,
+    )
+}
+
 /// Gives the file `original` a second name, `link`, on the same filesystem.
 /// The two names are then equals: the file lives until both are removed.
 ///
@@ -657,6 +837,28 @@ pub fn rename<P: AsPath + ?Sized, Q: AsPath + ?Sized>(from: &P, to: &Q) -> Resul
 #[inline]
 pub fn hard_link<P: AsPath + ?Sized, Q: AsPath + ?Sized>(original: &P, link: &Q) -> Result<()> {
     sys::fs::hard_link(original.as_path_bytes(), link.as_path_bytes())
+}
+
+/// As [`hard_link`], with `original` relative to the open directory
+/// `original_dir` and `link` to the open directory `link_dir`, which may be
+/// the same: see [the module's documentation](self#working-under-a-directory).
+///
+/// `linkat` on Linux and macOS, `path_link` on WASI. On Windows, `original`
+/// is opened (`NtCreateFile`) and named again with `NtSetInformationFile`
+/// (`FileLinkInformation`).
+#[inline]
+pub fn hard_link_at<P: AsPath + ?Sized, Q: AsPath + ?Sized>(
+    original_dir: impl AsHandle,
+    original: &P,
+    link_dir: impl AsHandle,
+    link: &Q,
+) -> Result<()> {
+    sys::fs::hard_link_at(
+        original_dir.as_handle(),
+        relative(original.as_path_bytes())?,
+        link_dir.as_handle(),
+        relative(link.as_path_bytes())?,
+    )
 }
 
 /// Creates the symbolic link `link`, which points to `target`.
@@ -680,6 +882,29 @@ pub fn symlink<P: AsPath + ?Sized, Q: AsPath + ?Sized>(target: &P, link: &Q) -> 
     sys::fs::symlink(target.as_path_bytes(), link.as_path_bytes())
 }
 
+/// As [`symlink`], with `link` relative to the open directory `dir`: see
+/// [the module's documentation](self#working-under-a-directory). `target`
+/// is stored as it is given, whatever it is: only `link` is checked.
+///
+/// `symlinkat` on Linux and macOS, `path_symlink` on WASI. Windows has no
+/// call for this: the link is created as an empty file or directory
+/// (`NtCreateFile`), then made a link (`FSCTL_SET_REPARSE_POINT`), and
+/// removed again if that fails. What [`symlink`] says of Windows holds
+/// here too: the kind of the link is chosen by looking at `target`, and a
+/// privilege or the developer mode is needed.
+#[inline]
+pub fn symlink_at<P: AsPath + ?Sized, Q: AsPath + ?Sized>(
+    target: &P,
+    dir: impl AsHandle,
+    link: &Q,
+) -> Result<()> {
+    sys::fs::symlink_at(
+        target.as_path_bytes(),
+        dir.as_handle(),
+        relative(link.as_path_bytes())?,
+    )
+}
+
 /// Reads what the symbolic link `path` points to into `buf`, and returns
 /// its length.
 ///
@@ -695,6 +920,20 @@ pub fn symlink<P: AsPath + ?Sized, Q: AsPath + ?Sized>(target: &P, link: &Q) -> 
 #[inline]
 pub fn read_link<P: AsPath + ?Sized>(path: &P, buf: &mut [u8]) -> Result<usize> {
     sys::fs::read_link(path.as_path_bytes(), buf)
+}
+
+/// As [`read_link`], with `path` relative to the open directory `dir`: see
+/// [the module's documentation](self#working-under-a-directory).
+///
+/// `readlinkat` on Linux and macOS, `path_readlink` on WASI. On Windows the
+/// link is opened (`NtCreateFile`) to be read.
+#[inline]
+pub fn read_link_at<P: AsPath + ?Sized>(
+    dir: impl AsHandle,
+    path: &P,
+    buf: &mut [u8],
+) -> Result<usize> {
+    sys::fs::read_link_at(dir.as_handle(), relative(path.as_path_bytes())?, buf)
 }
 
 /// Writes the absolute path of what `path` names into `buf`, with every
@@ -769,6 +1008,16 @@ pub fn read_link_vec<P: AsPath + ?Sized>(path: &P) -> Result<alloc::vec::Vec<u8>
     to_vec(|buf| read_link(path, buf))
 }
 
+/// As [`read_link_at`], returning the target in a `Vec`.
+#[cfg(feature = "alloc")]
+pub fn read_link_at_vec<P: AsPath + ?Sized>(
+    dir: impl AsHandle,
+    path: &P,
+) -> Result<alloc::vec::Vec<u8>> {
+    let dir = dir.as_handle();
+    to_vec(|buf| read_link_at(dir, path, buf))
+}
+
 /// As [`canonicalize`], returning the path in a `Vec`.
 #[cfg(feature = "alloc")]
 pub fn canonicalize_vec<P: AsPath + ?Sized>(path: &P) -> Result<alloc::vec::Vec<u8>> {
@@ -809,6 +1058,13 @@ impl Dir {
     pub fn open<P: AsPath + ?Sized>(path: &P) -> Result<Self> {
         const OPTIONS: OpenOptions = OpenOptions::new().read(true).directory(true);
         Ok(Self::from_handle(open(path, &OPTIONS)?))
+    }
+
+    /// Opens the directory `path`, relative to the open directory `dir`, to
+    /// list it: see [`open_at`].
+    pub fn open_at<P: AsPath + ?Sized>(dir: impl AsHandle, path: &P) -> Result<Self> {
+        const OPTIONS: OpenOptions = OpenOptions::new().read(true).directory(true);
+        Ok(Self::from_handle(open_at(dir, path, &OPTIONS)?))
     }
 
     /// Lists the directory `handle` is open on: see

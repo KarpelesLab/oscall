@@ -7,6 +7,64 @@ fn unsupported<T>() -> Result<T> {
     Err(ErrorKind::Unsupported.into())
 }
 
+pub(crate) fn is_separator(c: u8) -> bool {
+    c == b'/'
+}
+
+pub(crate) fn open_at(_: BorrowedHandle<'_>, _: &[u8], _: &OpenOptions) -> Result<OwnedHandle> {
+    unsupported()
+}
+
+pub(crate) fn metadata_at(_: BorrowedHandle<'_>, _: &[u8], _: bool) -> Result<Metadata> {
+    unsupported()
+}
+
+pub(crate) fn set_permissions_at(_: BorrowedHandle<'_>, _: &[u8], _: u32) -> Result<()> {
+    unsupported()
+}
+
+pub(crate) fn set_times_at(_: BorrowedHandle<'_>, _: &[u8], _: &FileTimes) -> Result<()> {
+    unsupported()
+}
+
+pub(crate) fn create_dir_at(_: BorrowedHandle<'_>, _: &[u8], _: u32) -> Result<()> {
+    unsupported()
+}
+
+pub(crate) fn remove_dir_at(_: BorrowedHandle<'_>, _: &[u8]) -> Result<()> {
+    unsupported()
+}
+
+pub(crate) fn remove_file_at(_: BorrowedHandle<'_>, _: &[u8]) -> Result<()> {
+    unsupported()
+}
+
+pub(crate) fn rename_at(
+    _: BorrowedHandle<'_>,
+    _: &[u8],
+    _: BorrowedHandle<'_>,
+    _: &[u8],
+) -> Result<()> {
+    unsupported()
+}
+
+pub(crate) fn hard_link_at(
+    _: BorrowedHandle<'_>,
+    _: &[u8],
+    _: BorrowedHandle<'_>,
+    _: &[u8],
+) -> Result<()> {
+    unsupported()
+}
+
+pub(crate) fn symlink_at(_: &[u8], _: BorrowedHandle<'_>, _: &[u8]) -> Result<()> {
+    unsupported()
+}
+
+pub(crate) fn read_link_at(_: BorrowedHandle<'_>, _: &[u8], _: &mut [u8]) -> Result<usize> {
+    unsupported()
+}
+
 pub(crate) fn open(_: &[u8], _: &OpenOptions) -> Result<OwnedHandle> {
     unsupported()
 }

@@ -273,7 +273,24 @@ fn resolve<R>(path: &[u8], f: impl FnOnce(i32, &[u8]) -> Result<R>) -> Result<R>
     f(fd, relative)
 }
 
+pub(crate) fn is_separator(c: u8) -> bool {
+    c == b'/'
+}
+
 pub(crate) fn open(path: &[u8], options: &OpenOptions) -> Result<OwnedHandle> {
+    resolve(path, |dir, path| open_in(dir, path, options))
+}
+
+pub(crate) fn open_at(
+    dir: BorrowedHandle<'_>,
+    path: &[u8],
+    options: &OpenOptions,
+) -> Result<OwnedHandle> {
+    open_in(dir.as_raw(), path, options)
+}
+
+/// `path_open`, with `path` relative to the directory `dir`.
+fn open_in(dir: i32, path: &[u8], options: &OpenOptions) -> Result<OwnedHandle> {
     let mut open_flags = 0;
     if options.create_new {
         open_flags |= OFLAGS_CREAT | OFLAGS_EXCL;
@@ -301,33 +318,33 @@ pub(crate) fn open(path: &[u8], options: &OpenOptions) -> Result<OwnedHandle> {
     } else {
         LOOKUP_SYMLINK_FOLLOW
     };
-    resolve(path, |dir, path| {
-        // Hosts disagree on a link that is not to be followed: most refuse
-        // it as they should, some say "not a directory" when a directory
-        // is asked for, and Node opens what it points to. Look first.
-        if options.no_follow && filestat(dir, path, 0).is_ok_and(|found| found.is_symlink()) {
-            return Err(Error::from_raw_os_error(errno::ELOOP));
-        }
-        let mut fd = -1;
-        // SAFETY: `path` is readable for its length and `fd` is written by
-        // the call.
-        let result = cvt(unsafe {
-            path_open(
-                dir,
-                lookup_flags,
-                path.as_ptr(),
-                path.len(),
-                open_flags,
-                rights,
-                rights,
-                fd_flags,
-                &raw mut fd,
-            )
-        });
-        result?;
-        // SAFETY: the descriptor was just created.
-        Ok(unsafe { OwnedHandle::from_raw(fd) })
-    })
+    // Hosts disagree on a link that is not to be followed: most refuse it
+    // as they should, some say "not a directory" when a directory is asked
+    // for, and Node opens what it points to. Look first.
+    if options.no_follow && filestat(dir, path, 0).is_ok_and(|found| found.is_symlink()) {
+        return Err(Error::from_raw_os_error(errno::ELOOP));
+    }
+    let mut fd = -1;
+    // SAFETY: `path` is readable for its length and `fd` is written by the
+    // call.
+    let result = cvt(unsafe {
+        path_open(
+            dir,
+            lookup_flags,
+            path.as_ptr(),
+            path.len(),
+            open_flags,
+            rights,
+            // What is opened from a directory opened here may be opened
+            // for anything: a directory handle does not limit `open_at`.
+            RIGHTS_COMMON | RIGHTS_READ | RIGHTS_WRITE,
+            fd_flags,
+            &raw mut fd,
+        )
+    });
+    result?;
+    // SAFETY: the descriptor was just created.
+    Ok(unsafe { OwnedHandle::from_raw(fd) })
 }
 
 fn file_type(filetype: u8) -> FileType {
@@ -382,6 +399,11 @@ pub(crate) fn metadata(path: &[u8], follow: bool) -> Result<Metadata> {
     resolve(path, |dir, path| filestat(dir, path, flags))
 }
 
+pub(crate) fn metadata_at(dir: BorrowedHandle<'_>, path: &[u8], follow: bool) -> Result<Metadata> {
+    let flags = if follow { LOOKUP_SYMLINK_FOLLOW } else { 0 };
+    filestat(dir.as_raw(), path, flags)
+}
+
 pub(crate) fn handle_metadata(handle: BorrowedHandle<'_>) -> Result<Metadata> {
     let mut stat = Filestat::default();
     // SAFETY: `stat` is the structure the call fills.
@@ -406,6 +428,10 @@ pub(crate) fn sync(handle: BorrowedHandle<'_>, data_only: bool) -> Result<()> {
 }
 
 pub(crate) fn set_permissions(_: &[u8], _: u32) -> Result<()> {
+    unsupported()
+}
+
+pub(crate) fn set_permissions_at(_: BorrowedHandle<'_>, _: &[u8], _: u32) -> Result<()> {
     unsupported()
 }
 
@@ -436,20 +462,26 @@ fn times_args(times: &FileTimes) -> Result<(i64, i64, i32)> {
 }
 
 pub(crate) fn set_times(path: &[u8], times: &FileTimes) -> Result<()> {
+    resolve(path, |dir, path| set_times_in(dir, path, times))
+}
+
+pub(crate) fn set_times_at(dir: BorrowedHandle<'_>, path: &[u8], times: &FileTimes) -> Result<()> {
+    set_times_in(dir.as_raw(), path, times)
+}
+
+fn set_times_in(dir: i32, path: &[u8], times: &FileTimes) -> Result<()> {
     let (atim, mtim, flags) = times_args(times)?;
-    resolve(path, |dir, path| {
-        // SAFETY: `path` is readable for its length.
-        cvt(unsafe {
-            path_filestat_set_times(
-                dir,
-                LOOKUP_SYMLINK_FOLLOW,
-                path.as_ptr(),
-                path.len(),
-                atim,
-                mtim,
-                flags,
-            )
-        })
+    // SAFETY: `path` is readable for its length.
+    cvt(unsafe {
+        path_filestat_set_times(
+            dir,
+            LOOKUP_SYMLINK_FOLLOW,
+            path.as_ptr(),
+            path.len(),
+            atim,
+            mtim,
+            flags,
+        )
     })
 }
 
@@ -468,120 +500,174 @@ pub(crate) fn unlock(_: BorrowedHandle<'_>) -> Result<()> {
 }
 
 pub(crate) fn create_dir(path: &[u8], _mode: u32) -> Result<()> {
-    resolve(path, |dir, path| {
-        // SAFETY: `path` is readable for its length.
-        cvt(unsafe { path_create_directory(dir, path.as_ptr(), path.len()) })
-    })
+    resolve(path, create_dir_in)
+}
+
+pub(crate) fn create_dir_at(dir: BorrowedHandle<'_>, path: &[u8], _mode: u32) -> Result<()> {
+    create_dir_in(dir.as_raw(), path)
+}
+
+fn create_dir_in(dir: i32, path: &[u8]) -> Result<()> {
+    // SAFETY: `path` is readable for its length.
+    cvt(unsafe { path_create_directory(dir, path.as_ptr(), path.len()) })
 }
 
 pub(crate) fn remove_dir(path: &[u8]) -> Result<()> {
-    resolve(path, |dir, path| {
-        // SAFETY: `path` is readable for its length.
-        cvt(unsafe { path_remove_directory(dir, path.as_ptr(), path.len()) })
-    })
+    resolve(path, remove_dir_in)
+}
+
+pub(crate) fn remove_dir_at(dir: BorrowedHandle<'_>, path: &[u8]) -> Result<()> {
+    remove_dir_in(dir.as_raw(), path)
+}
+
+fn remove_dir_in(dir: i32, path: &[u8]) -> Result<()> {
+    // SAFETY: `path` is readable for its length.
+    cvt(unsafe { path_remove_directory(dir, path.as_ptr(), path.len()) })
 }
 
 pub(crate) fn remove_file(path: &[u8]) -> Result<()> {
-    resolve(path, |dir, path| {
-        // SAFETY: `path` is readable for its length.
-        cvt(unsafe { path_unlink_file(dir, path.as_ptr(), path.len()) })
-    })
+    resolve(path, remove_file_in)
+}
+
+pub(crate) fn remove_file_at(dir: BorrowedHandle<'_>, path: &[u8]) -> Result<()> {
+    remove_file_in(dir.as_raw(), path)
+}
+
+fn remove_file_in(dir: i32, path: &[u8]) -> Result<()> {
+    // SAFETY: `path` is readable for its length.
+    cvt(unsafe { path_unlink_file(dir, path.as_ptr(), path.len()) })
 }
 
 pub(crate) fn rename(from: &[u8], to: &[u8]) -> Result<()> {
     resolve(from, |from_dir, from| {
-        resolve(to, |to_dir, to| {
-            // SAFETY: both paths are readable for their lengths.
-            cvt(unsafe {
-                path_rename(
-                    from_dir,
-                    from.as_ptr(),
-                    from.len(),
-                    to_dir,
-                    to.as_ptr(),
-                    to.len(),
-                )
-            })
-        })
+        resolve(to, |to_dir, to| rename_in(from_dir, from, to_dir, to))
+    })
+}
+
+pub(crate) fn rename_at(
+    from_dir: BorrowedHandle<'_>,
+    from: &[u8],
+    to_dir: BorrowedHandle<'_>,
+    to: &[u8],
+) -> Result<()> {
+    rename_in(from_dir.as_raw(), from, to_dir.as_raw(), to)
+}
+
+fn rename_in(from_dir: i32, from: &[u8], to_dir: i32, to: &[u8]) -> Result<()> {
+    // SAFETY: both paths are readable for their lengths.
+    cvt(unsafe {
+        path_rename(
+            from_dir,
+            from.as_ptr(),
+            from.len(),
+            to_dir,
+            to.as_ptr(),
+            to.len(),
+        )
     })
 }
 
 pub(crate) fn hard_link(original: &[u8], link: &[u8]) -> Result<()> {
     resolve(original, |original_dir, original| {
         resolve(link, |link_dir, link| {
-            // SAFETY: both paths are readable for their lengths.
-            cvt(unsafe {
-                path_link(
-                    original_dir,
-                    0,
-                    original.as_ptr(),
-                    original.len(),
-                    link_dir,
-                    link.as_ptr(),
-                    link.len(),
-                )
-            })
+            hard_link_in(original_dir, original, link_dir, link)
         })
+    })
+}
+
+pub(crate) fn hard_link_at(
+    original_dir: BorrowedHandle<'_>,
+    original: &[u8],
+    link_dir: BorrowedHandle<'_>,
+    link: &[u8],
+) -> Result<()> {
+    hard_link_in(original_dir.as_raw(), original, link_dir.as_raw(), link)
+}
+
+fn hard_link_in(original_dir: i32, original: &[u8], link_dir: i32, link: &[u8]) -> Result<()> {
+    // SAFETY: both paths are readable for their lengths.
+    cvt(unsafe {
+        path_link(
+            original_dir,
+            0,
+            original.as_ptr(),
+            original.len(),
+            link_dir,
+            link.as_ptr(),
+            link.len(),
+        )
     })
 }
 
 pub(crate) fn symlink(target: &[u8], link: &[u8]) -> Result<()> {
+    // The target is stored as it is: only the link is looked up.
+    resolve(link, |dir, link| symlink_in(target, dir, link))
+}
+
+pub(crate) fn symlink_at(target: &[u8], dir: BorrowedHandle<'_>, link: &[u8]) -> Result<()> {
+    symlink_in(target, dir.as_raw(), link)
+}
+
+fn symlink_in(target: &[u8], dir: i32, link: &[u8]) -> Result<()> {
     if target.contains(&0) {
         return Err(ErrorKind::InvalidInput.into());
     }
-    // The target is stored as it is: only the link is looked up.
-    resolve(link, |dir, link| {
-        // SAFETY: both paths are readable for their lengths.
-        cvt(unsafe {
-            path_symlink(
-                target.as_ptr(),
-                target.len(),
-                dir,
-                link.as_ptr(),
-                link.len(),
-            )
-        })
+    // SAFETY: both paths are readable for their lengths.
+    cvt(unsafe {
+        path_symlink(
+            target.as_ptr(),
+            target.len(),
+            dir,
+            link.as_ptr(),
+            link.len(),
+        )
     })
 }
 
 pub(crate) fn read_link(path: &[u8], buf: &mut [u8]) -> Result<usize> {
-    resolve(path, |dir, path| {
-        let readlink = |buf: &mut [u8]| -> Result<usize> {
-            let mut used = 0;
-            // SAFETY: `path` is readable and `buf` writable for their
-            // lengths; `used` is written by the call.
-            let result = cvt(unsafe {
-                path_readlink(
-                    dir,
-                    path.as_ptr(),
-                    path.len(),
-                    buf.as_mut_ptr(),
-                    buf.len(),
-                    &raw mut used,
-                )
-            });
-            match result {
-                Ok(()) => Ok(used),
-                // Some hosts say that the target does not fit.
-                Err(error) if error.raw_os_error() == errno::ENOBUFS => {
-                    Err(ErrorKind::BufferTooSmall.into())
-                }
-                Err(error) => Err(error),
+    resolve(path, |dir, path| read_link_in(dir, path, buf))
+}
+
+pub(crate) fn read_link_at(dir: BorrowedHandle<'_>, path: &[u8], buf: &mut [u8]) -> Result<usize> {
+    read_link_in(dir.as_raw(), path, buf)
+}
+
+fn read_link_in(dir: i32, path: &[u8], buf: &mut [u8]) -> Result<usize> {
+    let readlink = |buf: &mut [u8]| -> Result<usize> {
+        let mut used = 0;
+        // SAFETY: `path` is readable and `buf` writable for their lengths;
+        // `used` is written by the call.
+        let result = cvt(unsafe {
+            path_readlink(
+                dir,
+                path.as_ptr(),
+                path.len(),
+                buf.as_mut_ptr(),
+                buf.len(),
+                &raw mut used,
+            )
+        });
+        match result {
+            Ok(()) => Ok(used),
+            // Some hosts say that the target does not fit.
+            Err(error) if error.raw_os_error() == errno::ENOBUFS => {
+                Err(ErrorKind::BufferTooSmall.into())
             }
-        };
-        if buf.is_empty() {
-            // Find out what the path is with a buffer of our own.
-            readlink(&mut [0])?;
-            return Err(ErrorKind::BufferTooSmall.into());
+            Err(error) => Err(error),
         }
-        let len = readlink(buf)?;
-        // The others cut the target to fit without a word: a full buffer
-        // may be a target that was cut.
-        if len >= buf.len() {
-            return Err(ErrorKind::BufferTooSmall.into());
-        }
-        Ok(len)
-    })
+    };
+    if buf.is_empty() {
+        // Find out what the path is with a buffer of our own.
+        readlink(&mut [0])?;
+        return Err(ErrorKind::BufferTooSmall.into());
+    }
+    let len = readlink(buf)?;
+    // The others cut the target to fit without a word: a full buffer may be
+    // a target that was cut.
+    if len >= buf.len() {
+        return Err(ErrorKind::BufferTooSmall.into());
+    }
+    Ok(len)
 }
 
 pub(crate) fn canonicalize(_: &[u8], _: &mut [u8]) -> Result<usize> {

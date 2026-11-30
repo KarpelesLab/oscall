@@ -110,7 +110,24 @@ struct Statx {
 
 const _: () = assert!(size_of::<Statx>() == 256);
 
+pub(crate) fn is_separator(c: u8) -> bool {
+    c == b'/'
+}
+
 pub(crate) fn open(path: &[u8], options: &OpenOptions) -> Result<OwnedHandle> {
+    open_in(AT_FDCWD, path, options)
+}
+
+pub(crate) fn open_at(
+    dir: BorrowedHandle<'_>,
+    path: &[u8],
+    options: &OpenOptions,
+) -> Result<OwnedHandle> {
+    open_in(dir.as_raw(), path, options)
+}
+
+/// `openat`: `path` is relative to the directory `dirfd`, unless absolute.
+fn open_in(dirfd: i32, path: &[u8], options: &OpenOptions) -> Result<OwnedHandle> {
     let mut flags = O_BASE;
     flags |= match (options.read, options.write || options.append) {
         (_, false) => 0, // O_RDONLY
@@ -138,7 +155,7 @@ pub(crate) fn open(path: &[u8], options: &OpenOptions) -> Result<OwnedHandle> {
     }
     with_cstr(path, |path| {
         // SAFETY: `path` is a NUL-terminated string.
-        match unsafe { syscall!(OPENAT, AT_FDCWD, path.as_ptr(), flags, options.mode) } {
+        match unsafe { syscall!(OPENAT, dirfd, path.as_ptr(), flags, options.mode) } {
             // SAFETY: the descriptor was just created.
             Ok(fd) => Ok(unsafe { OwnedHandle::from_raw(fd as i32) }),
             // A link that is not followed is "not a directory" when a
@@ -148,7 +165,7 @@ pub(crate) fn open(path: &[u8], options: &OpenOptions) -> Result<OwnedHandle> {
                 if error.raw_os_error() == errno::ENOTDIR
                     && options.directory
                     && options.no_follow
-                    && statx(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW)
+                    && statx(dirfd, path, AT_SYMLINK_NOFOLLOW)
                         .is_ok_and(|found| found.is_symlink()) =>
             {
                 Err(Error::from_raw_os_error(errno::ELOOP))
@@ -208,6 +225,11 @@ pub(crate) fn metadata(path: &[u8], follow: bool) -> Result<Metadata> {
     with_cstr(path, |path| statx(AT_FDCWD, path, flags))
 }
 
+pub(crate) fn metadata_at(dir: BorrowedHandle<'_>, path: &[u8], follow: bool) -> Result<Metadata> {
+    let flags = if follow { 0 } else { AT_SYMLINK_NOFOLLOW };
+    with_cstr(path, |path| statx(dir.as_raw(), path, flags))
+}
+
 pub(crate) fn handle_metadata(handle: BorrowedHandle<'_>) -> Result<Metadata> {
     statx(handle.as_raw(), c"", AT_EMPTY_PATH)
 }
@@ -241,9 +263,17 @@ pub(crate) fn sync(handle: BorrowedHandle<'_>, data_only: bool) -> Result<()> {
 }
 
 pub(crate) fn set_permissions(path: &[u8], mode: u32) -> Result<()> {
+    chmod_in(AT_FDCWD, path, mode)
+}
+
+pub(crate) fn set_permissions_at(dir: BorrowedHandle<'_>, path: &[u8], mode: u32) -> Result<()> {
+    chmod_in(dir.as_raw(), path, mode)
+}
+
+fn chmod_in(dirfd: i32, path: &[u8], mode: u32) -> Result<()> {
     with_cstr(path, |path| {
         // SAFETY: `path` is a NUL-terminated string.
-        unsafe { syscall!(FCHMODAT, AT_FDCWD, path.as_ptr(), mode) }?;
+        unsafe { syscall!(FCHMODAT, dirfd, path.as_ptr(), mode) }?;
         Ok(())
     })
 }
@@ -289,6 +319,12 @@ pub(crate) fn set_times(path: &[u8], times: &FileTimes) -> Result<()> {
     with_cstr(path, |path| utimens(AT_FDCWD, path.as_ptr().cast(), times))
 }
 
+pub(crate) fn set_times_at(dir: BorrowedHandle<'_>, path: &[u8], times: &FileTimes) -> Result<()> {
+    with_cstr(path, |path| {
+        utimens(dir.as_raw(), path.as_ptr().cast(), times)
+    })
+}
+
 pub(crate) fn set_handle_times(handle: BorrowedHandle<'_>, times: &FileTimes) -> Result<()> {
     // Without a path, the call applies to the descriptor itself.
     utimens(handle.as_raw(), core::ptr::null(), times)
@@ -317,50 +353,92 @@ pub(crate) fn unlock(handle: BorrowedHandle<'_>) -> Result<()> {
 }
 
 pub(crate) fn create_dir(path: &[u8], mode: u32) -> Result<()> {
+    mkdir_in(AT_FDCWD, path, mode)
+}
+
+pub(crate) fn create_dir_at(dir: BorrowedHandle<'_>, path: &[u8], mode: u32) -> Result<()> {
+    mkdir_in(dir.as_raw(), path, mode)
+}
+
+fn mkdir_in(dirfd: i32, path: &[u8], mode: u32) -> Result<()> {
     with_cstr(path, |path| {
         // SAFETY: `path` is a NUL-terminated string.
-        unsafe { syscall!(MKDIRAT, AT_FDCWD, path.as_ptr(), mode) }?;
+        unsafe { syscall!(MKDIRAT, dirfd, path.as_ptr(), mode) }?;
         Ok(())
     })
 }
 
 pub(crate) fn remove_dir(path: &[u8]) -> Result<()> {
-    with_cstr(path, |path| {
-        // SAFETY: `path` is a NUL-terminated string.
-        unsafe { syscall!(UNLINKAT, AT_FDCWD, path.as_ptr(), AT_REMOVEDIR) }?;
-        Ok(())
-    })
+    unlink_in(AT_FDCWD, path, AT_REMOVEDIR)
+}
+
+pub(crate) fn remove_dir_at(dir: BorrowedHandle<'_>, path: &[u8]) -> Result<()> {
+    unlink_in(dir.as_raw(), path, AT_REMOVEDIR)
 }
 
 pub(crate) fn remove_file(path: &[u8]) -> Result<()> {
+    unlink_in(AT_FDCWD, path, 0)
+}
+
+pub(crate) fn remove_file_at(dir: BorrowedHandle<'_>, path: &[u8]) -> Result<()> {
+    unlink_in(dir.as_raw(), path, 0)
+}
+
+fn unlink_in(dirfd: i32, path: &[u8], flags: usize) -> Result<()> {
     with_cstr(path, |path| {
         // SAFETY: `path` is a NUL-terminated string.
-        unsafe { syscall!(UNLINKAT, AT_FDCWD, path.as_ptr(), 0) }?;
+        unsafe { syscall!(UNLINKAT, dirfd, path.as_ptr(), flags) }?;
         Ok(())
     })
 }
 
 pub(crate) fn rename(from: &[u8], to: &[u8]) -> Result<()> {
+    rename_in(AT_FDCWD, from, AT_FDCWD, to)
+}
+
+pub(crate) fn rename_at(
+    from_dir: BorrowedHandle<'_>,
+    from: &[u8],
+    to_dir: BorrowedHandle<'_>,
+    to: &[u8],
+) -> Result<()> {
+    rename_in(from_dir.as_raw(), from, to_dir.as_raw(), to)
+}
+
+fn rename_in(from_dir: i32, from: &[u8], to_dir: i32, to: &[u8]) -> Result<()> {
     with_cstr(from, |from| {
         with_cstr(to, |to| {
             // `renameat` does not exist on the newer architectures.
             // SAFETY: both paths are NUL-terminated strings.
-            unsafe { syscall!(RENAMEAT2, AT_FDCWD, from.as_ptr(), AT_FDCWD, to.as_ptr(), 0) }?;
+            unsafe { syscall!(RENAMEAT2, from_dir, from.as_ptr(), to_dir, to.as_ptr(), 0) }?;
             Ok(())
         })
     })
 }
 
 pub(crate) fn hard_link(original: &[u8], link: &[u8]) -> Result<()> {
+    link_in(AT_FDCWD, original, AT_FDCWD, link)
+}
+
+pub(crate) fn hard_link_at(
+    original_dir: BorrowedHandle<'_>,
+    original: &[u8],
+    link_dir: BorrowedHandle<'_>,
+    link: &[u8],
+) -> Result<()> {
+    link_in(original_dir.as_raw(), original, link_dir.as_raw(), link)
+}
+
+fn link_in(original_dir: i32, original: &[u8], link_dir: i32, link: &[u8]) -> Result<()> {
     with_cstr(original, |original| {
         with_cstr(link, |link| {
             // SAFETY: both paths are NUL-terminated strings.
             unsafe {
                 syscall!(
                     LINKAT,
-                    AT_FDCWD,
+                    original_dir,
                     original.as_ptr(),
-                    AT_FDCWD,
+                    link_dir,
                     link.as_ptr(),
                     0
                 )
@@ -371,22 +449,30 @@ pub(crate) fn hard_link(original: &[u8], link: &[u8]) -> Result<()> {
 }
 
 pub(crate) fn symlink(target: &[u8], link: &[u8]) -> Result<()> {
+    symlink_in(target, AT_FDCWD, link)
+}
+
+pub(crate) fn symlink_at(target: &[u8], dir: BorrowedHandle<'_>, link: &[u8]) -> Result<()> {
+    symlink_in(target, dir.as_raw(), link)
+}
+
+fn symlink_in(target: &[u8], dirfd: i32, link: &[u8]) -> Result<()> {
     with_cstr(target, |target| {
         with_cstr(link, |link| {
             // SAFETY: both paths are NUL-terminated strings.
-            unsafe { syscall!(SYMLINKAT, target.as_ptr(), AT_FDCWD, link.as_ptr()) }?;
+            unsafe { syscall!(SYMLINKAT, target.as_ptr(), dirfd, link.as_ptr()) }?;
             Ok(())
         })
     })
 }
 
-fn readlink(path: &CStr, buf: &mut [u8]) -> Result<usize> {
+fn readlink_in(dirfd: i32, path: &CStr, buf: &mut [u8]) -> Result<usize> {
     // SAFETY: `path` is a NUL-terminated string and `buf` is writable for
     // its length.
     unsafe {
         syscall!(
             READLINKAT,
-            AT_FDCWD,
+            dirfd,
             path.as_ptr(),
             buf.as_mut_ptr(),
             buf.len()
@@ -394,16 +480,28 @@ fn readlink(path: &CStr, buf: &mut [u8]) -> Result<usize> {
     }
 }
 
+fn readlink(path: &CStr, buf: &mut [u8]) -> Result<usize> {
+    readlink_in(AT_FDCWD, path, buf)
+}
+
 pub(crate) fn read_link(path: &[u8], buf: &mut [u8]) -> Result<usize> {
+    read_link_in(AT_FDCWD, path, buf)
+}
+
+pub(crate) fn read_link_at(dir: BorrowedHandle<'_>, path: &[u8], buf: &mut [u8]) -> Result<usize> {
+    read_link_in(dir.as_raw(), path, buf)
+}
+
+fn read_link_in(dirfd: i32, path: &[u8], buf: &mut [u8]) -> Result<usize> {
     with_cstr(path, |path| {
         if buf.is_empty() {
             // The kernel refuses an empty buffer as an invalid argument,
             // which would read as "not a link": find out what the path is
             // with a buffer of our own.
-            readlink(path, &mut [0])?;
+            readlink_in(dirfd, path, &mut [0])?;
             return Err(ErrorKind::BufferTooSmall.into());
         }
-        let len = readlink(path, buf)?;
+        let len = readlink_in(dirfd, path, buf)?;
         // The target is cut to fit without a word: a full buffer may be a
         // target that was cut.
         if len >= buf.len() {

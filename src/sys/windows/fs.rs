@@ -121,7 +121,59 @@ dll!("kernel32.dll" {
     fn GetFinalPathNameByHandleW(handle: *mut c_void, path: *mut u16, len: u32, flags: u32)
     -> u32;
     fn GetCurrentDirectoryW(len: u32, path: *mut u16) -> u32;
+    fn GetFullPathNameW(path: *const u16, len: u32, buf: *mut u16, file_part: *mut *mut u16)
+    -> u32;
     fn SetCurrentDirectoryW(path: *const u16) -> i32;
+});
+
+/// `UNICODE_STRING`: a counted wide string, with its lengths in bytes.
+#[repr(C)]
+struct UnicodeString {
+    len: u16,
+    capacity: u16,
+    buf: *const u16,
+}
+
+/// `OBJECT_ATTRIBUTES`.
+#[repr(C)]
+struct ObjectAttributes {
+    len: u32,
+    root: *mut c_void,
+    name: *const UnicodeString,
+    attributes: u32,
+    security_descriptor: *const c_void,
+    security_qos: *const c_void,
+}
+
+/// `IO_STATUS_BLOCK`.
+#[repr(C)]
+struct IoStatusBlock {
+    status: usize,
+    information: usize,
+}
+
+dll!("ntdll.dll" {
+    fn NtCreateFile(
+        handle: *mut *mut c_void,
+        access: u32,
+        attributes: *const ObjectAttributes,
+        status: *mut IoStatusBlock,
+        allocation_size: *const i64,
+        file_attributes: u32,
+        share: u32,
+        disposition: u32,
+        options: u32,
+        ea: *const c_void,
+        ea_len: u32,
+    ) -> i32;
+    fn NtSetInformationFile(
+        handle: *mut c_void,
+        status: *mut IoStatusBlock,
+        info: *const c_void,
+        len: u32,
+        class: i32,
+    ) -> i32;
+    fn RtlNtStatusToDosError(status: i32) -> u32;
 });
 
 const GENERIC_READ: u32 = 0x8000_0000;
@@ -131,7 +183,36 @@ const FILE_READ_ATTRIBUTES: u32 = 0x80;
 const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
 const FILE_GENERIC_WRITE: u32 = 0x12_0116;
 
+const FILE_LIST_DIRECTORY: u32 = 0x1;
+const DELETE: u32 = 0x1_0000;
+const SYNCHRONIZE: u32 = 0x10_0000;
+
 const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4; // read, write, delete
+
+// The dispositions of `NtCreateFile`, and what it answers.
+const FILE_OPEN: u32 = 1;
+const FILE_CREATE: u32 = 2;
+const FILE_OPEN_IF: u32 = 3;
+const FILE_OVERWRITE: u32 = 4;
+const FILE_OPENED: usize = 1;
+
+// Its options.
+const FILE_DIRECTORY_FILE: u32 = 0x1;
+const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
+const FILE_NON_DIRECTORY_FILE: u32 = 0x40;
+const FILE_OPEN_FOR_BACKUP_INTENT: u32 = 0x4000;
+const FILE_OPEN_REPARSE_POINT: u32 = 0x20_0000;
+
+const OBJ_CASE_INSENSITIVE: u32 = 0x40;
+
+const STATUS_FILE_IS_A_DIRECTORY: i32 = 0xc000_00ba_u32 as i32;
+
+// FILE_INFORMATION_CLASS
+const FILE_RENAME_INFORMATION: i32 = 10;
+const FILE_LINK_INFORMATION: i32 = 11;
+
+const FILE_DISPOSITION_DELETE: u32 = 0x1;
+const FILE_DISPOSITION_POSIX_SEMANTICS: u32 = 0x2;
 
 const CREATE_NEW: u32 = 1;
 const OPEN_EXISTING: u32 = 3;
@@ -149,9 +230,11 @@ const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
 
 // FILE_INFO_BY_HANDLE_CLASS
 const FILE_BASIC_INFO: i32 = 0;
+const FILE_DISPOSITION_INFO: i32 = 4;
 const FILE_END_OF_FILE_INFO: i32 = 6;
 const FILE_ATTRIBUTE_TAG_INFO: i32 = 9;
 const FILE_ID_BOTH_DIRECTORY_INFO: i32 = 10;
+const FILE_DISPOSITION_INFO_EX: i32 = 21;
 
 const FILE_TYPE_DISK: u32 = 1;
 const FILE_TYPE_CHAR: u32 = 2;
@@ -165,6 +248,7 @@ const MOVEFILE_REPLACE_EXISTING: u32 = 1;
 const SYMBOLIC_LINK_FLAG_DIRECTORY: u32 = 1;
 const SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE: u32 = 2;
 
+const FSCTL_SET_REPARSE_POINT: u32 = 0x9_00a4;
 const FSCTL_GET_REPARSE_POINT: u32 = 0x9_00a8;
 const MAXIMUM_REPARSE_DATA_BUFFER_SIZE: usize = 16384;
 const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xa000_0003;
@@ -173,8 +257,13 @@ const IO_REPARSE_TAG_SYMLINK: u32 = 0xa000_000c;
 /// name: a symbolic link or a junction, as opposed to, say, a cloud file.
 const REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
 const SYMLINK_FLAG_RELATIVE: u32 = 1;
+/// What `SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE` becomes in the
+/// reparse data `CreateSymbolicLinkW` writes.
+const SYMLINK_FLAG_ALLOW_UNPRIVILEGED_CREATE: u32 = 2;
 
+const ERROR_INVALID_FUNCTION: i32 = 1;
 const ERROR_ACCESS_DENIED: i32 = 5;
+const ERROR_NOT_SUPPORTED: i32 = 50;
 const ERROR_NO_MORE_FILES: i32 = 18;
 const ERROR_LOCK_VIOLATION: i32 = 33;
 const ERROR_INVALID_PARAMETER: i32 = 87;
@@ -607,7 +696,7 @@ pub(crate) fn hard_link(original: &[u8], link: &[u8]) -> Result<()> {
     })
 }
 
-fn is_separator(c: u8) -> bool {
+pub(crate) fn is_separator(c: u8) -> bool {
     c == b'\\' || c == b'/'
 }
 
@@ -679,6 +768,11 @@ fn to_wtf8(wide: &[u16], buf: &mut [u8]) -> Result<usize> {
 
 pub(crate) fn read_link(path: &[u8], buf: &mut [u8]) -> Result<usize> {
     let handle = open_for(path, 0, false)?;
+    read_link_of(handle.as_handle(), buf)
+}
+
+/// Reads the target of the link `handle` is open on.
+fn read_link_of(handle: BorrowedHandle<'_>, buf: &mut [u8]) -> Result<usize> {
     // `REPARSE_DATA_BUFFER`, read as 16-bit units: the tag (two units), the
     // length of the data and a reserved field (one each), then for a link
     // the offset and length in bytes of the substitute name and of the
@@ -889,4 +983,666 @@ impl Dir {
             inode,
         }))
     }
+}
+
+// Directory-relative operations. Win32 has none: they are made with the
+// calls Win32 itself is built on, which take a root directory next to the
+// name. The name is then the kernel's business alone: `\` is the only
+// separator, and `.` and `..` are names like any other.
+
+/// The error for an `NTSTATUS`.
+fn nt_error(status: i32) -> Error {
+    // Win32 turns this one into "access denied": say what the other systems
+    // say, as `open` does.
+    if status == STATUS_FILE_IS_A_DIRECTORY {
+        return Error::from_raw_os_error(ERROR_DIRECTORY_NOT_SUPPORTED);
+    }
+    // SAFETY: no memory is involved.
+    Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32)
+}
+
+/// Calls `f` with `path` as the kernel wants a relative name: in UTF-16,
+/// with `\` between its components and no `.` component. The second
+/// argument says whether the path asks for a directory, by ending with a
+/// separator or with `.`. The name is empty when the path is the directory
+/// it is relative to, which only some callers can do something with
+/// (`or_self`).
+fn with_nt_name<R>(
+    path: &[u8],
+    or_self: bool,
+    f: impl FnOnce(&[u16], bool) -> Result<R>,
+) -> Result<R> {
+    const SEPARATORS: [u16; 2] = [b'\\' as u16, b'/' as u16];
+    // The longest name a `UNICODE_STRING` holds, in units.
+    const MAX: usize = 0x7fff;
+
+    // A drive would make the kernel look for a stream of a file.
+    if path.get(1) == Some(&b':') {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    with_wide(path, |wide| {
+        // Without the NUL: the kernel counts.
+        let wide = &wide[..wide.len() - 1];
+        let mut stack = [0u16; 512];
+        #[cfg(feature = "alloc")]
+        let mut heap = alloc::vec::Vec::new();
+        let name = match stack.get_mut(..wide.len()) {
+            Some(name) => name,
+            #[cfg(feature = "alloc")]
+            None => {
+                heap.try_reserve_exact(wide.len())
+                    .map_err(|_| ErrorKind::OutOfMemory)?;
+                heap.resize(wide.len(), 0u16);
+                &mut heap[..]
+            }
+            #[cfg(not(feature = "alloc"))]
+            None => return Err(ErrorKind::InvalidFilename.into()),
+        };
+        let mut len = 0;
+        let mut directory = false;
+        for component in wide.split(|c| SEPARATORS.contains(c)) {
+            // Whatever comes last decides.
+            directory = matches!(component, [] | [0x2e]);
+            if directory {
+                continue;
+            }
+            if len > 0 {
+                name[len] = SEPARATORS[0];
+                len += 1;
+            }
+            name[len..len + component.len()].copy_from_slice(component);
+            len += component.len();
+        }
+        if len == 0 && !or_self {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        if len > MAX {
+            return Err(ErrorKind::InvalidFilename.into());
+        }
+        f(&name[..len], directory)
+    })
+}
+
+/// `NtCreateFile` on `name` in the directory `root`, with every sharing
+/// mode and no inheritance. Returns the handle and what was done to get it
+/// (`FILE_OPENED`, `FILE_CREATED`...).
+fn nt_create(
+    root: BorrowedHandle<'_>,
+    name: &[u16],
+    access: u32,
+    disposition: u32,
+    options: u32,
+) -> Result<(OwnedHandle, usize)> {
+    let name = UnicodeString {
+        len: (name.len() * 2) as u16,
+        capacity: (name.len() * 2) as u16,
+        buf: name.as_ptr(),
+    };
+    // Names are compared as Win32 compares them. Without OBJ_INHERIT the
+    // handle is not inheritable.
+    let attributes = ObjectAttributes {
+        len: size_of::<ObjectAttributes>() as u32,
+        root: root.as_raw(),
+        name: &raw const name,
+        attributes: OBJ_CASE_INSENSITIVE,
+        security_descriptor: ptr::null(),
+        security_qos: ptr::null(),
+    };
+    let mut handle = ptr::null_mut();
+    let mut status_block = IoStatusBlock {
+        status: 0,
+        information: 0,
+    };
+    // SAFETY: the structures are those the call reads and writes, and the
+    // name they point to lives until it returns.
+    let status = unsafe {
+        NtCreateFile(
+            &raw mut handle,
+            access,
+            &raw const attributes,
+            &raw mut status_block,
+            ptr::null(),
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_ALL,
+            disposition,
+            options | FILE_SYNCHRONOUS_IO_NONALERT,
+            ptr::null(),
+            0,
+        )
+    };
+    if status < 0 {
+        return Err(nt_error(status));
+    }
+    // SAFETY: the handle was just created.
+    Ok((
+        unsafe { OwnedHandle::from_raw(handle) },
+        status_block.information,
+    ))
+}
+
+/// What `open_in` is to find.
+#[derive(Clone, Copy, PartialEq)]
+enum Want {
+    Anything,
+    NotADirectory,
+    Directory,
+}
+
+/// Opens what `path` names in the directory `dir`, for something else than
+/// its content.
+fn open_in(
+    dir: BorrowedHandle<'_>,
+    path: &[u8],
+    or_self: bool,
+    access: u32,
+    follow: bool,
+    want: Want,
+) -> Result<OwnedHandle> {
+    with_nt_name(path, or_self, |name, directory| {
+        let mut options = FILE_OPEN_FOR_BACKUP_INTENT;
+        if !follow {
+            options |= FILE_OPEN_REPARSE_POINT;
+        }
+        match (want, directory) {
+            (Want::Directory, _) | (Want::Anything, true) => options |= FILE_DIRECTORY_FILE,
+            (Want::Anything, false) => {}
+            (Want::NotADirectory, false) => options |= FILE_NON_DIRECTORY_FILE,
+            (Want::NotADirectory, true) => {
+                // `file/`: not a directory if it is a file, and a directory
+                // if it is not.
+                let access = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+                nt_create(dir, name, access, FILE_OPEN, options | FILE_DIRECTORY_FILE)?;
+                return Err(Error::from_raw_os_error(ERROR_DIRECTORY_NOT_SUPPORTED));
+            }
+        }
+        let (handle, _) = nt_create(dir, name, access | SYNCHRONIZE, FILE_OPEN, options)?;
+        Ok(handle)
+    })
+}
+
+pub(crate) fn open_at(
+    dir: BorrowedHandle<'_>,
+    path: &[u8],
+    options: &OpenOptions,
+) -> Result<OwnedHandle> {
+    // As in `open`, in the kernel's words. Win32 adds the two other rights
+    // to every open.
+    let mut access = SYNCHRONIZE | FILE_READ_ATTRIBUTES;
+    if options.read {
+        access |= GENERIC_READ;
+    }
+    if options.append {
+        access |= FILE_GENERIC_WRITE & !FILE_WRITE_DATA;
+    } else if options.write {
+        access |= GENERIC_WRITE;
+    }
+    let creates = options.create || options.create_new;
+    let truncate_existing = options.create && options.truncate && !options.create_new;
+    let disposition = if options.create_new {
+        FILE_CREATE
+    } else {
+        match (options.create, options.truncate) {
+            (false, false) => FILE_OPEN,
+            (false, true) => FILE_OVERWRITE,
+            (true, _) => FILE_OPEN_IF,
+        }
+    };
+    let mut flags = if options.directory {
+        FILE_DIRECTORY_FILE | FILE_OPEN_FOR_BACKUP_INTENT
+    } else {
+        FILE_NON_DIRECTORY_FILE
+    };
+    if options.no_follow || options.create_new {
+        flags |= FILE_OPEN_REPARSE_POINT;
+    }
+
+    with_nt_name(path, true, |name, directory| {
+        if directory && !options.directory {
+            // `name/` is a directory or nothing, and a directory is not
+            // opened without being asked for.
+            if !creates {
+                let access = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+                let flags = FILE_DIRECTORY_FILE | FILE_OPEN_FOR_BACKUP_INTENT;
+                nt_create(dir, name, access, FILE_OPEN, flags)?;
+            }
+            return Err(Error::from_raw_os_error(ERROR_DIRECTORY_NOT_SUPPORTED));
+        }
+        let (handle, done) = nt_create(dir, name, access, disposition, flags)?;
+        if truncate_existing && done == FILE_OPENED {
+            set_len(handle.as_handle(), 0)?;
+        }
+        if options.no_follow {
+            let info = attribute_tag(handle.as_handle())?;
+            if is_link(info.attributes, info.reparse_tag) {
+                return Err(Error::from_raw_os_error(ERROR_CANT_RESOLVE_FILENAME));
+            }
+        }
+        Ok(handle)
+    })
+}
+
+pub(crate) fn metadata_at(dir: BorrowedHandle<'_>, path: &[u8], follow: bool) -> Result<Metadata> {
+    let handle = open_in(
+        dir,
+        path,
+        true,
+        FILE_READ_ATTRIBUTES,
+        follow,
+        Want::Anything,
+    )?;
+    handle_metadata(handle.as_handle())
+}
+
+pub(crate) fn set_permissions_at(dir: BorrowedHandle<'_>, path: &[u8], mode: u32) -> Result<()> {
+    let access = FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES;
+    let handle = open_in(dir, path, true, access, true, Want::Anything)?;
+    set_handle_permissions(handle.as_handle(), mode)
+}
+
+pub(crate) fn set_times_at(dir: BorrowedHandle<'_>, path: &[u8], times: &FileTimes) -> Result<()> {
+    let handle = open_in(dir, path, true, FILE_WRITE_ATTRIBUTES, true, Want::Anything)?;
+    set_handle_times(handle.as_handle(), times)
+}
+
+pub(crate) fn create_dir_at(dir: BorrowedHandle<'_>, path: &[u8], _mode: u32) -> Result<()> {
+    with_nt_name(path, false, |name, _| {
+        // What `CreateDirectoryW` does.
+        let options = FILE_DIRECTORY_FILE | FILE_OPEN_FOR_BACKUP_INTENT | FILE_OPEN_REPARSE_POINT;
+        let access = FILE_LIST_DIRECTORY | SYNCHRONIZE;
+        nt_create(dir, name, access, FILE_CREATE, options)?;
+        Ok(())
+    })
+}
+
+/// Removes what `handle`, opened with the right to delete, is open on: now
+/// if the system can, when the last handle to it is closed otherwise.
+fn delete(handle: BorrowedHandle<'_>) -> Result<()> {
+    // As `DeleteFileW` and `RemoveDirectoryW` do on the systems that have
+    // it: the name goes away at once, even if the file is open elsewhere.
+    let flags = FILE_DISPOSITION_DELETE | FILE_DISPOSITION_POSIX_SEMANTICS;
+    // SAFETY: the information of this class is one `ULONG` of flags.
+    let result = cvt(unsafe {
+        SetFileInformationByHandle(
+            handle.as_raw(),
+            FILE_DISPOSITION_INFO_EX,
+            (&raw const flags).cast(),
+            size_of::<u32>() as u32,
+        )
+    });
+    match result {
+        // Windows before 10.0.17134, or a filesystem that is not NTFS.
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                ERROR_INVALID_PARAMETER | ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED
+            ) => {}
+        result => return result,
+    }
+    let delete = 1u8;
+    // SAFETY: the information of this class is one `BOOLEAN`.
+    cvt(unsafe {
+        SetFileInformationByHandle(
+            handle.as_raw(),
+            FILE_DISPOSITION_INFO,
+            (&raw const delete).cast(),
+            size_of::<u8>() as u32,
+        )
+    })
+}
+
+pub(crate) fn remove_dir_at(dir: BorrowedHandle<'_>, path: &[u8]) -> Result<()> {
+    let handle = open_in(dir, path, false, DELETE, false, Want::Directory)?;
+    delete(handle.as_handle())
+}
+
+pub(crate) fn remove_file_at(dir: BorrowedHandle<'_>, path: &[u8]) -> Result<()> {
+    let handle = open_in(dir, path, false, DELETE, false, Want::NotADirectory)?;
+    delete(handle.as_handle())
+}
+
+/// Gives the file `handle` is open on the name `name` in the directory
+/// `root`: as its only name (`FILE_RENAME_INFORMATION`) or as one more
+/// (`FILE_LINK_INFORMATION`). The two structures are the same.
+fn set_name(
+    handle: BorrowedHandle<'_>,
+    class: i32,
+    replace: bool,
+    root: BorrowedHandle<'_>,
+    name: &[u16],
+) -> Result<()> {
+    const STACK: usize = 512;
+    #[repr(C)]
+    struct Info {
+        // A `BOOLEAN`, in a union with 32 bits of flags.
+        replace: u32,
+        root: *mut c_void,
+        // In bytes.
+        len: u32,
+        name: [u16; STACK],
+    }
+    const HEADER: usize = core::mem::offset_of!(Info, name);
+
+    let call = |info: *const c_void, size: usize| {
+        let mut status_block = IoStatusBlock {
+            status: 0,
+            information: 0,
+        };
+        // SAFETY: `info` is the structure of this class, readable for
+        // `size` bytes.
+        let status = unsafe {
+            NtSetInformationFile(
+                handle.as_raw(),
+                &raw mut status_block,
+                info,
+                size as u32,
+                class,
+            )
+        };
+        if status < 0 {
+            return Err(nt_error(status));
+        }
+        Ok(())
+    };
+    if name.len() <= STACK {
+        let mut info = Info {
+            replace: replace as u32,
+            root: root.as_raw(),
+            len: (name.len() * 2) as u32,
+            name: [0; STACK],
+        };
+        info.name[..name.len()].copy_from_slice(name);
+        // The system wants at least the structure with a name of one unit,
+        // padding included.
+        let size = (HEADER + name.len() * 2).max(HEADER + 4);
+        return call((&raw const info).cast(), size);
+    }
+    #[cfg(feature = "alloc")]
+    {
+        // 64-bit units, to be aligned for the structure.
+        let size = HEADER + name.len() * 2;
+        let mut buf = alloc::vec::Vec::<u64>::new();
+        buf.try_reserve_exact(size.div_ceil(8))
+            .map_err(|_| ErrorKind::OutOfMemory)?;
+        buf.resize(size.div_ceil(8), 0);
+        let info = buf.as_mut_ptr().cast::<Info>();
+        // SAFETY: the buffer is aligned for `Info` and holds its header and
+        // `name.len()` units after it; only those are written, through
+        // pointers, as the buffer is shorter than an `Info`.
+        unsafe {
+            (&raw mut (*info).replace).write(replace as u32);
+            (&raw mut (*info).root).write(root.as_raw());
+            (&raw mut (*info).len).write((name.len() * 2) as u32);
+            (&raw mut (*info).name)
+                .cast::<u16>()
+                .copy_from_nonoverlapping(name.as_ptr(), name.len());
+        }
+        call(info.cast_const().cast(), size)
+    }
+    #[cfg(not(feature = "alloc"))]
+    Err(ErrorKind::InvalidFilename.into())
+}
+
+pub(crate) fn rename_at(
+    from_dir: BorrowedHandle<'_>,
+    from: &[u8],
+    to_dir: BorrowedHandle<'_>,
+    to: &[u8],
+) -> Result<()> {
+    // What `MoveFileExW` does with `MOVEFILE_REPLACE_EXISTING`.
+    let handle = open_in(from_dir, from, false, DELETE, false, Want::Anything)?;
+    with_nt_name(to, false, |to, _| {
+        set_name(
+            handle.as_handle(),
+            FILE_RENAME_INFORMATION,
+            true,
+            to_dir,
+            to,
+        )
+    })
+}
+
+pub(crate) fn hard_link_at(
+    original_dir: BorrowedHandle<'_>,
+    original: &[u8],
+    link_dir: BorrowedHandle<'_>,
+    link: &[u8],
+) -> Result<()> {
+    // What `CreateHardLinkW` does.
+    let access = FILE_WRITE_ATTRIBUTES;
+    let handle = open_in(original_dir, original, false, access, false, Want::Anything)?;
+    with_nt_name(link, false, |link, _| {
+        set_name(
+            handle.as_handle(),
+            FILE_LINK_INFORMATION,
+            false,
+            link_dir,
+            link,
+        )
+    })
+}
+
+pub(crate) fn read_link_at(dir: BorrowedHandle<'_>, path: &[u8], buf: &mut [u8]) -> Result<usize> {
+    let handle = open_in(dir, path, true, FILE_READ_ATTRIBUTES, false, Want::Anything)?;
+    read_link_of(handle.as_handle(), buf)
+}
+
+/// Appends the directory of `link` and then `target` to `buf[..base]`, less
+/// what `.` and `..` cancel, which the kernel does not know: each component
+/// that remains with a `\` in front. `None` if `..` leads above the base,
+/// or if the result does not fit.
+fn join_target(buf: &mut [u16], base: usize, link: &[u16], target: &[u16]) -> Option<usize> {
+    const SEPARATORS: [u16; 2] = [b'\\' as u16, b'/' as u16];
+    const DOT: u16 = b'.' as u16;
+
+    let parent = match link.iter().rposition(|&c| c == SEPARATORS[0]) {
+        Some(at) => &link[..at],
+        None => &[],
+    };
+    let mut len = base;
+    for component in parent
+        .split(|&c| c == SEPARATORS[0])
+        .chain(target.split(|c| SEPARATORS.contains(c)))
+    {
+        match component {
+            [] | [DOT] => {}
+            [DOT, DOT] => {
+                if len == base && base == 0 {
+                    return None;
+                }
+                len = buf[..len].iter().rposition(|&c| c == SEPARATORS[0])?;
+            }
+            _ => {
+                let room = buf.get_mut(len..len + 1 + component.len())?;
+                room[0] = SEPARATORS[0];
+                room[1..].copy_from_slice(component);
+                len += room.len();
+            }
+        }
+    }
+    Some(len)
+}
+
+/// Whether `target`, the relative target of a link to be created as `link`
+/// in the directory `dir`, is a directory right now.
+fn relative_target_is_dir(dir: BorrowedHandle<'_>, link: &[u16], target: &[u16]) -> bool {
+    let mut joined = [0u16; 1024];
+    if let Some(len) = join_target(&mut joined, 0, link, target) {
+        // Under `dir`: looked at from it. The first separator is not part
+        // of a relative name.
+        let name = joined[..len].get(1..).unwrap_or(&[]);
+        let access = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+        let options = FILE_DIRECTORY_FILE | FILE_OPEN_FOR_BACKUP_INTENT;
+        return nt_create(dir, name, access, FILE_OPEN, options).is_ok();
+    }
+    // Above `dir`, which only a path can tell: the one `dir` has now.
+    // SAFETY: the pointer and the length are those of a writable buffer.
+    let base = unsafe {
+        GetFinalPathNameByHandleW(dir.as_raw(), joined.as_mut_ptr(), joined.len() as u32, 0)
+    } as usize;
+    if base == 0 || base >= joined.len() {
+        return false;
+    }
+    match join_target(&mut joined, base, link, target) {
+        // With the NUL that ends it.
+        Some(len) if len < joined.len() => {
+            joined[len] = 0;
+            is_dir(&joined[..=len])
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn symlink_at(target: &[u8], dir: BorrowedHandle<'_>, link: &[u8]) -> Result<()> {
+    const SEPARATORS: [u16; 2] = [b'\\' as u16, b'/' as u16];
+    // `\??\`, which starts an absolute path for the kernel, and `UNC\`,
+    // which follows it for a path on a server.
+    const NT_PREFIX: [u16; 4] = [b'\\' as u16, b'?' as u16, b'?' as u16, b'\\' as u16];
+    const UNC: [u16; 4] = [b'U' as u16, b'N' as u16, b'C' as u16, b'\\' as u16];
+    // `REPARSE_DATA_BUFFER` in 16-bit units, as in `read_link_of`: the
+    // header takes 4 units, the offsets and the flags 6, and the two names
+    // follow.
+    const HEADER: usize = 4;
+    const NAMES: usize = 10;
+
+    let mut data = [0u16; MAXIMUM_REPARSE_DATA_BUFFER_SIZE / 2];
+    let too_long = || Error::from(ErrorKind::InvalidFilename);
+    with_nt_name(link, false, |link, _| {
+        // The reparse data and whether the link is one to a directory.
+        let (len, directory) = with_wide(target, |wide| {
+            let target = &wide[..wide.len() - 1];
+            let is = |at: usize, c: u8| target.get(at) == Some(&(c as u16));
+            let separator = |at: usize| target.get(at).is_some_and(|c| SEPARATORS.contains(c));
+            // What Win32 calls relative, for a link: no drive, and at most
+            // one separator in front (the root of the drive the link is
+            // on).
+            let relative = !is(1, b':') && !(separator(0) && separator(1));
+            let names = &mut data[NAMES..];
+            let (substitute, print, directory);
+            if relative {
+                // The same name twice.
+                let len = target.len();
+                let both = names.get_mut(..2 * len).ok_or_else(too_long)?;
+                both[..len].copy_from_slice(target);
+                both[len..].copy_from_slice(target);
+                (substitute, print) = ((0, len), (len, len));
+                directory = if separator(0) {
+                    is_dir(wide)
+                } else {
+                    relative_target_is_dir(dir, link, target)
+                };
+            } else {
+                // The substitute name is the full path as the kernel takes
+                // it, and the print name the full path as Win32 does. Room
+                // is left in front of the latter for the prefix that makes
+                // it the former: `\\server\share` gains the most, six units
+                // (`\??\UNC\server\share`).
+                const ROOM: usize = 6;
+                let room = names.len() / 2;
+                // SAFETY: `wide` is a NUL-terminated wide string, and the
+                // buffer is writable for the length given.
+                let full = unsafe {
+                    GetFullPathNameW(
+                        wide.as_ptr(),
+                        (room - ROOM) as u32,
+                        names[ROOM..].as_mut_ptr(),
+                        ptr::null_mut(),
+                    )
+                } as usize;
+                if full == 0 {
+                    return Err(last_error());
+                }
+                if full >= room - ROOM {
+                    return Err(too_long());
+                }
+                let path = ROOM..ROOM + full;
+                let at = |i: usize, c: u8| names[ROOM + i] == c as u16;
+                // What of the path follows the kernel's prefix, and what
+                // comes in between.
+                let (skip, middle): (usize, &[u16]) =
+                    if full >= 4 && at(0, b'\\') && at(1, b'\\') && at(3, b'\\') {
+                        if at(2, b'?') || at(2, b'.') {
+                            // `\\?\C:\dir`, `\\.\device`.
+                            (4, &[])
+                        } else {
+                            (2, &UNC)
+                        }
+                    } else if full >= 2 && at(0, b'\\') && at(1, b'\\') {
+                        (2, &UNC)
+                    } else {
+                        (0, &[])
+                    };
+                let rest = full - skip;
+                let substitute_len = NT_PREFIX.len() + middle.len() + rest;
+                let start = path.end;
+                let end = start + substitute_len;
+                if end > names.len() {
+                    return Err(too_long());
+                }
+                names[start..start + 4].copy_from_slice(&NT_PREFIX);
+                names[start + 4..start + 4 + middle.len()].copy_from_slice(middle);
+                names.copy_within(path.start + skip..path.end, start + 4 + middle.len());
+                (substitute, print) = ((start, substitute_len), (path.start, full));
+                directory = is_dir(wide);
+            }
+            let end = substitute.0 + substitute.1;
+            let end = end.max(print.0 + print.1);
+            // Offsets and lengths are in bytes, from the first name.
+            let bytes = |units: usize| (units * 2) as u16;
+            let flags = if relative { SYMLINK_FLAG_RELATIVE } else { 0 }
+                | SYMLINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
+            data[0] = IO_REPARSE_TAG_SYMLINK as u16;
+            data[1] = (IO_REPARSE_TAG_SYMLINK >> 16) as u16;
+            data[2] = bytes(NAMES - HEADER + end);
+            data[3] = 0;
+            data[4] = bytes(substitute.0);
+            data[5] = bytes(substitute.1);
+            data[6] = bytes(print.0);
+            data[7] = bytes(print.1);
+            data[8] = flags as u16;
+            data[9] = (flags >> 16) as u16;
+            Ok((NAMES + end, directory))
+        })?;
+
+        // A link is an empty file, or an empty directory, with the data
+        // that says where it leads.
+        let options = FILE_OPEN_REPARSE_POINT
+            | FILE_OPEN_FOR_BACKUP_INTENT
+            | if directory {
+                FILE_DIRECTORY_FILE
+            } else {
+                FILE_NON_DIRECTORY_FILE
+            };
+        let access = FILE_WRITE_ATTRIBUTES | DELETE | SYNCHRONIZE;
+        let (handle, _) = nt_create(dir, link, access, FILE_CREATE, options)?;
+        let set = |data: &[u16]| {
+            let mut returned = 0;
+            // SAFETY: `data` is readable for the size given.
+            cvt(unsafe {
+                DeviceIoControl(
+                    handle.as_raw(),
+                    FSCTL_SET_REPARSE_POINT,
+                    data.as_ptr().cast(),
+                    (len * 2) as u32,
+                    ptr::null_mut(),
+                    0,
+                    &raw mut returned,
+                    ptr::null_mut(),
+                )
+            })
+        };
+        let mut result = set(&data);
+        // As in `symlink`: Windows before 10.0.15063 does not know the flag
+        // that lets the developer mode create links.
+        if result.is_err_and(|error| error.raw_os_error() == ERROR_INVALID_PARAMETER) {
+            data[8] &= !(SYMLINK_FLAG_ALLOW_UNPRIVILEGED_CREATE as u16);
+            if set(&data).is_ok() {
+                result = Ok(());
+            }
+        }
+        if result.is_err() {
+            // Not a link: nothing is left behind.
+            let _ = delete(handle.as_handle());
+        }
+        result
+    })
 }
