@@ -1,0 +1,1691 @@
+//! `oscall::fs`: files, directories and metadata, checked against `std`.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{RwLock, RwLockReadGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use oscall::fs::{self, Dir, FileTimes, FileType, LockKind, OpenOptions, Permissions};
+use oscall::io::{self, SeekFrom};
+use oscall::time::Timestamp;
+use oscall::{AsHandle, BorrowedHandle, ErrorKind, OwnedHandle, RawHandle};
+
+const READ: OpenOptions = OpenOptions::new().read(true);
+const WRITE: OpenOptions = OpenOptions::new().write(true);
+const READ_WRITE: OpenOptions = OpenOptions::new().read(true).write(true);
+/// What `std::fs::File::create` does.
+const CREATE: OpenOptions = OpenOptions::new().write(true).create(true).truncate(true);
+const CREATE_NEW: OpenOptions = OpenOptions::new().write(true).create_new(true);
+const DIRECTORY: OpenOptions = OpenOptions::new().read(true).directory(true);
+
+/// The tests use relative paths, and one of them changes the current
+/// directory: it takes this lock for writing, the others for reading.
+static CURRENT_DIR: RwLock<()> = RwLock::new(());
+
+/// A fresh directory for the test `name`, and the guard that keeps the
+/// current directory where it is while the test runs.
+fn tmp(name: &str) -> (PathBuf, RwLockReadGuard<'static, ()>) {
+    let guard = CURRENT_DIR.read().unwrap_or_else(|e| e.into_inner());
+    (common::tmp_dir(name), guard)
+}
+
+/// A path as a `&str`, which is a path for oscall with or without its `std`
+/// feature.
+fn s(path: &Path) -> &str {
+    path.to_str().unwrap()
+}
+
+fn write_all(handle: &OwnedHandle, mut buf: &[u8]) {
+    while !buf.is_empty() {
+        let n = io::write(handle, buf).unwrap();
+        assert!(n > 0);
+        buf = &buf[n..];
+    }
+}
+
+fn read_all(handle: &OwnedHandle) -> Vec<u8> {
+    let mut all = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match io::read(handle, &mut buf).unwrap() {
+            0 => return all,
+            n => all.extend_from_slice(&buf[..n]),
+        }
+    }
+}
+
+/// A handle value that is never open.
+fn invalid_handle() -> BorrowedHandle<'static> {
+    // A WASI descriptor is unsigned: take one that is merely not open.
+    #[cfg(target_os = "wasi")]
+    let raw: RawHandle = 123_456;
+    // On Windows -1 is a pseudo-handle, of the current process: take a
+    // value no handle of a test process has.
+    #[cfg(windows)]
+    let raw = 0x7ffc_0000usize as RawHandle;
+    #[cfg(not(any(windows, target_os = "wasi")))]
+    let raw: RawHandle = -1;
+    // SAFETY: the value is not an open handle, and is only used to check
+    // that the system refuses it.
+    unsafe { BorrowedHandle::borrow_raw(raw) }
+}
+
+fn timestamp(time: SystemTime) -> Timestamp {
+    let since = time.duration_since(UNIX_EPOCH).unwrap();
+    Timestamp {
+        secs: since.as_secs() as i64,
+        nanos: since.subsec_nanos(),
+    }
+}
+
+/// Creates a symbolic link, or returns `false` where the process is not
+/// allowed to: on Windows it takes a privilege or the developer mode, which
+/// a test runner may lack. Any other failure is a failure.
+fn symlink(target: &str, link: &Path) -> bool {
+    match fs::symlink(target, s(link)) {
+        Ok(()) => true,
+        // ERROR_PRIVILEGE_NOT_HELD
+        Err(error) if cfg!(windows) && error.raw_os_error() == 1314 => {
+            eprintln!("symbolic links need a privilege: not tested");
+            false
+        }
+        Err(error) => panic!("symlink({target:?}, {link:?}): {error}"),
+    }
+}
+
+#[test]
+fn open_options() {
+    let (dir, _guard) = tmp("fs-open-options");
+    let path = dir.join("file");
+    std::fs::write(&path, b"x").unwrap();
+    let path = s(&path);
+
+    // What makes no sense is refused before the system is asked.
+    let new = OpenOptions::new;
+    for invalid in [
+        new(),
+        new().create(true),
+        new().read(true).create(true),
+        new().read(true).create_new(true),
+        new().read(true).truncate(true),
+        new().append(true).truncate(true),
+        new().write(true).append(true).truncate(true),
+        new().read(true).write(true).directory(true),
+        new().directory(true),
+        new().read(true).create(true).directory(true),
+        new().read(true).append(true).directory(true),
+    ] {
+        assert_eq!(
+            fs::open(path, &invalid).unwrap_err(),
+            ErrorKind::InvalidInput,
+            "{invalid:?}"
+        );
+    }
+    assert_eq!(OpenOptions::default(), new());
+    // The file was not touched.
+    assert_eq!(std::fs::read(path).unwrap(), b"x");
+
+    for valid in [
+        new().read(true),
+        new().write(true),
+        new().append(true),
+        new().read(true).append(true),
+        new().write(true).create(true),
+        new().append(true).create(true),
+        new().read(true).write(true).no_follow(true),
+        new().write(true).mode(0o600),
+    ] {
+        fs::open(path, &valid).unwrap_or_else(|e| panic!("{valid:?}: {e}"));
+    }
+}
+
+#[test]
+fn open_read_write() {
+    let (dir, _guard) = tmp("fs-open-read-write");
+    let path = dir.join("file");
+    let p = s(&path);
+
+    assert_eq!(fs::open(p, &READ).unwrap_err(), ErrorKind::NotFound);
+    assert_eq!(fs::open(p, &WRITE).unwrap_err(), ErrorKind::NotFound);
+    assert_eq!(
+        fs::open(s(&dir.join("missing").join("file")), &CREATE).unwrap_err(),
+        ErrorKind::NotFound
+    );
+
+    // Created and written by oscall, read by std.
+    let file = fs::open(p, &CREATE_NEW).unwrap();
+    write_all(&file, b"hello");
+    assert_eq!(std::fs::read(&path).unwrap(), b"hello");
+    assert_eq!(
+        fs::open(p, &CREATE_NEW).unwrap_err(),
+        ErrorKind::AlreadyExists
+    );
+    // A handle open for writing only cannot read.
+    assert!(io::read(&file, &mut [0u8; 4]).is_err());
+    drop(file);
+
+    // Written by std, read by oscall.
+    std::fs::write(&path, b"from std").unwrap();
+    let file = fs::open(p, &READ).unwrap();
+    assert_eq!(read_all(&file), b"from std");
+    // A handle open for reading only cannot write.
+    assert!(io::write(&file, b"x").is_err());
+    assert!(fs::set_len(&file, 0).is_err());
+    drop(file);
+    assert_eq!(std::fs::read(&path).unwrap(), b"from std");
+
+    // Without truncation, what is not overwritten stays.
+    let file = fs::open(p, &WRITE.create(true)).unwrap();
+    write_all(&file, b"FROM");
+    drop(file);
+    assert_eq!(std::fs::read(&path).unwrap(), b"FROM std");
+
+    // With it, nothing does: on a file that exists and on one that does not.
+    let file = fs::open(p, &CREATE).unwrap();
+    assert_eq!(fs::handle_metadata(&file).unwrap().len(), 0);
+    write_all(&file, b"new");
+    drop(file);
+    assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    let file = fs::open(p, &WRITE.truncate(true)).unwrap();
+    drop(file);
+    assert_eq!(std::fs::read(&path).unwrap(), b"");
+    let other = dir.join("other");
+    drop(fs::open(s(&other), &CREATE).unwrap());
+    assert_eq!(std::fs::read(&other).unwrap(), b"");
+    assert_eq!(
+        fs::open(s(&dir.join("none")), &WRITE.truncate(true)).unwrap_err(),
+        ErrorKind::NotFound
+    );
+
+    // Reading and writing through one handle.
+    let file = fs::open(p, &READ_WRITE).unwrap();
+    write_all(&file, b"0123456789");
+    assert_eq!(io::seek(&file, SeekFrom::Start(2)).unwrap(), 2);
+    let mut buf = [0u8; 3];
+    assert_eq!(io::read(&file, &mut buf).unwrap(), 3);
+    assert_eq!(&buf, b"234");
+    drop(file);
+
+    // Appending: every write goes to the end, wherever the position is.
+    let file = fs::open(p, &OpenOptions::new().append(true)).unwrap();
+    write_all(&file, b"ab");
+    io::seek(&file, SeekFrom::Start(0)).unwrap();
+    write_all(&file, b"cd");
+    drop(file);
+    assert_eq!(std::fs::read(&path).unwrap(), b"0123456789abcd");
+    let file = fs::open(p, &READ.append(true)).unwrap();
+    assert_eq!(io::read(&file, &mut buf).unwrap(), 3);
+    assert_eq!(&buf, b"012");
+    write_all(&file, b"!");
+    drop(file);
+    assert_eq!(std::fs::read(&path).unwrap(), b"0123456789abcd!");
+    // Appending creates too.
+    let log = dir.join("log");
+    let file = fs::open(s(&log), &OpenOptions::new().append(true).create(true)).unwrap();
+    write_all(&file, b"line");
+    drop(file);
+    assert_eq!(std::fs::read(&log).unwrap(), b"line");
+}
+
+#[test]
+fn path_types() {
+    let (dir, _guard) = tmp("fs-path-types");
+    let path = dir.join("h\u{e9}llo \u{4e16}\u{754c}");
+    std::fs::write(&path, b"x").unwrap();
+    let text = s(&path);
+
+    assert_eq!(fs::metadata(text).unwrap().len(), 1);
+    assert_eq!(fs::metadata(&text).unwrap().len(), 1);
+    assert_eq!(fs::metadata(text.as_bytes()).unwrap().len(), 1);
+    #[cfg(feature = "alloc")]
+    {
+        assert_eq!(fs::metadata(&text.to_string()).unwrap().len(), 1);
+        assert_eq!(fs::metadata(&text.as_bytes().to_vec()).unwrap().len(), 1);
+    }
+    let c_string = std::ffi::CString::new(text).unwrap();
+    assert_eq!(fs::metadata(c_string.as_c_str()).unwrap().len(), 1);
+    #[cfg(feature = "std")]
+    {
+        assert_eq!(fs::metadata(&path).unwrap().len(), 1);
+        assert_eq!(fs::metadata(path.as_path()).unwrap().len(), 1);
+        assert_eq!(fs::metadata(path.as_os_str()).unwrap().len(), 1);
+    }
+
+    // A NUL cannot be in a path.
+    assert_eq!(fs::metadata("a\0b").unwrap_err(), ErrorKind::InvalidInput);
+    assert_eq!(fs::metadata("").unwrap_err(), ErrorKind::NotFound);
+}
+
+#[test]
+fn open_directory() {
+    let (dir, _guard) = tmp("fs-open-directory");
+    let sub = dir.join("sub");
+    let file = dir.join("file");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::write(&file, b"x").unwrap();
+
+    let handle = fs::open(s(&sub), &DIRECTORY).unwrap();
+    assert!(fs::handle_metadata(&handle).unwrap().is_dir());
+    assert_eq!(
+        fs::open(s(&file), &DIRECTORY).unwrap_err(),
+        ErrorKind::NotADirectory
+    );
+    assert_eq!(
+        fs::open(s(&dir.join("missing")), &DIRECTORY).unwrap_err(),
+        ErrorKind::NotFound
+    );
+
+    // A directory is not a file to write to.
+    assert_eq!(
+        fs::open(s(&sub), &WRITE).unwrap_err(),
+        ErrorKind::IsADirectory
+    );
+    assert_eq!(
+        fs::open(s(&sub), &READ_WRITE).unwrap_err(),
+        ErrorKind::IsADirectory
+    );
+    // Reading: only Windows refuses, the others open it.
+    #[cfg(windows)]
+    assert_eq!(
+        fs::open(s(&sub), &READ).unwrap_err(),
+        ErrorKind::IsADirectory
+    );
+    #[cfg(not(windows))]
+    assert!(
+        fs::handle_metadata(fs::open(s(&sub), &READ).unwrap())
+            .unwrap()
+            .is_dir()
+    );
+}
+
+#[test]
+fn no_follow() {
+    let (dir, _guard) = tmp("fs-no-follow");
+    let file = dir.join("file");
+    let sub = dir.join("sub");
+    std::fs::write(&file, b"content").unwrap();
+    std::fs::create_dir(&sub).unwrap();
+
+    // Not a link: no difference.
+    let handle = fs::open(s(&file), &READ.no_follow(true)).unwrap();
+    assert_eq!(read_all(&handle), b"content");
+    fs::open(s(&sub), &DIRECTORY.no_follow(true)).unwrap();
+
+    let link = dir.join("link");
+    if symlink("file", &link) {
+        assert_eq!(read_all(&fs::open(s(&link), &READ).unwrap()), b"content");
+        assert_eq!(
+            fs::open(s(&link), &READ.no_follow(true)).unwrap_err(),
+            ErrorKind::FilesystemLoop
+        );
+        assert_eq!(
+            fs::open(s(&link), &READ_WRITE.no_follow(true)).unwrap_err(),
+            ErrorKind::FilesystemLoop
+        );
+        // Creating does not go through a link either.
+        assert_eq!(
+            fs::open(s(&link), &CREATE_NEW).unwrap_err(),
+            ErrorKind::AlreadyExists
+        );
+    }
+    let dir_link = dir.join("dir-link");
+    if symlink("sub", &dir_link) {
+        fs::open(s(&dir_link), &DIRECTORY).unwrap();
+        assert_eq!(
+            fs::open(s(&dir_link), &DIRECTORY.no_follow(true)).unwrap_err(),
+            ErrorKind::FilesystemLoop
+        );
+        // Links on the way are followed.
+        let through = dir_link.join("inner");
+        std::fs::write(sub.join("inner"), b"in").unwrap();
+        let handle = fs::open(s(&through), &READ.no_follow(true)).unwrap();
+        assert_eq!(read_all(&handle), b"in");
+    }
+}
+
+/// Compares what oscall and `std` say of one file.
+fn check_metadata(meta: &fs::Metadata, std_meta: &std::fs::Metadata) {
+    assert_eq!(meta.is_file(), std_meta.is_file());
+    assert_eq!(meta.is_dir(), std_meta.is_dir());
+    assert_eq!(meta.is_symlink(), std_meta.is_symlink());
+    if std_meta.is_file() {
+        assert_eq!(meta.len(), std_meta.len());
+    }
+    assert_eq!(meta.modified(), timestamp(std_meta.modified().unwrap()));
+    assert_eq!(meta.accessed(), timestamp(std_meta.accessed().unwrap()));
+    // Not every system, filesystem and libc has the time of creation. WASI
+    // has none: what std calls so there is the time of the last change of
+    // status, which is something else.
+    #[cfg(not(target_os = "wasi"))]
+    if let Ok(created) = std_meta.created() {
+        assert_eq!(meta.created(), Some(timestamp(created)));
+    }
+    // WASI has no permissions, which std reports as "read-only" for every
+    // file and oscall as "writable".
+    #[cfg(not(target_os = "wasi"))]
+    assert_eq!(
+        meta.permissions().readonly(),
+        std_meta.permissions().readonly()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(meta.permissions().mode(), std_meta.mode() & 0o7777);
+        assert_eq!(fs::unix::MetadataExt::raw_mode(meta), std_meta.mode());
+        assert_eq!(meta.links(), std_meta.nlink());
+        assert_eq!(meta.device(), std_meta.dev());
+        assert_eq!(meta.inode(), std_meta.ino());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        assert_eq!(
+            fs::windows::MetadataExt::file_attributes(meta),
+            std_meta.file_attributes()
+        );
+    }
+}
+
+#[test]
+fn metadata() {
+    let (dir, _guard) = tmp("fs-metadata");
+    let path = dir.join("file");
+    std::fs::write(&path, b"twelve bytes").unwrap();
+    let std_file = std::fs::File::open(&path).unwrap();
+
+    let meta = fs::metadata(s(&path)).unwrap();
+    assert_eq!(meta.file_type(), FileType::File);
+    assert!(meta.is_file() && !meta.is_dir() && !meta.is_symlink());
+    assert_eq!(meta.len(), 12);
+    assert_eq!(meta.links(), 1);
+    assert!(!meta.permissions().readonly());
+    // Written a moment ago.
+    let now = timestamp(SystemTime::now());
+    assert!((now.secs - meta.modified().secs).abs() < 300, "{meta:?}");
+    assert!(meta.modified().nanos < 1_000_000_000);
+    if let Some(created) = meta.created() {
+        assert!((now.secs - created.secs).abs() < 300, "{meta:?}");
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    assert!(meta.created().is_some());
+    check_metadata(&meta, &std::fs::metadata(&path).unwrap());
+
+    // By path without following, and by handle: the same file, the same
+    // answer.
+    assert_eq!(fs::symlink_metadata(s(&path)).unwrap(), meta);
+    let by_handle = fs::handle_metadata(common::handle_of(&std_file)).unwrap();
+    assert_eq!(by_handle, meta);
+    check_metadata(&by_handle, &std_file.metadata().unwrap());
+    let handle = fs::open(s(&path), &READ).unwrap();
+    assert_eq!(fs::handle_metadata(&handle).unwrap(), meta);
+    assert_eq!(fs::handle_metadata(handle).unwrap(), meta);
+
+    // A directory.
+    let meta = fs::metadata(s(&dir)).unwrap();
+    assert_eq!(meta.file_type(), FileType::Directory);
+    assert!(meta.is_dir() && !meta.is_file() && !meta.is_symlink());
+    check_metadata(&meta, &std::fs::metadata(&dir).unwrap());
+    let other = fs::metadata(s(&path)).unwrap();
+    assert_ne!(meta.inode(), other.inode());
+    assert_eq!(meta.device(), other.device());
+    let handle = fs::open(s(&dir), &DIRECTORY).unwrap();
+    let by_handle = fs::handle_metadata(&handle).unwrap();
+    assert!(by_handle.is_dir());
+    assert_eq!(by_handle.inode(), meta.inode());
+
+    // Two names of one file are one file.
+    let second = dir.join("second");
+    std::fs::hard_link(&path, &second).unwrap();
+    let (a, b) = (
+        fs::metadata(s(&path)).unwrap(),
+        fs::metadata(s(&second)).unwrap(),
+    );
+    assert_eq!(a, b);
+    assert_eq!(a.links(), 2);
+    let unrelated = dir.join("unrelated");
+    std::fs::write(&unrelated, b"twelve bytes").unwrap();
+    assert_ne!(fs::metadata(s(&unrelated)).unwrap().inode(), a.inode());
+
+    let missing = dir.join("missing");
+    assert_eq!(fs::metadata(s(&missing)).unwrap_err(), ErrorKind::NotFound);
+    assert_eq!(
+        fs::symlink_metadata(s(&missing)).unwrap_err(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        fs::handle_metadata(invalid_handle()).unwrap_err(),
+        ErrorKind::BadHandle
+    );
+
+    // Links: followed or described.
+    let link = dir.join("link");
+    if symlink("file", &link) {
+        let followed = fs::metadata(s(&link)).unwrap();
+        assert_eq!(followed, a);
+        check_metadata(&followed, &std::fs::metadata(&link).unwrap());
+        let itself = fs::symlink_metadata(s(&link)).unwrap();
+        assert_eq!(itself.file_type(), FileType::Symlink);
+        assert!(itself.is_symlink() && !itself.is_file() && !itself.is_dir());
+        assert_ne!(itself.inode(), a.inode());
+        check_metadata(&itself, &std::fs::symlink_metadata(&link).unwrap());
+    }
+    let dangling = dir.join("dangling");
+    if symlink("nothing", &dangling) {
+        assert_eq!(fs::metadata(s(&dangling)).unwrap_err(), ErrorKind::NotFound);
+        assert!(fs::symlink_metadata(s(&dangling)).unwrap().is_symlink());
+    }
+}
+
+// WASI has no pipes.
+#[cfg(not(target_os = "wasi"))]
+#[test]
+fn metadata_of_pipe() {
+    let (reader, writer) = io::pipe().unwrap();
+    assert_eq!(
+        fs::handle_metadata(&reader).unwrap().file_type(),
+        FileType::Fifo
+    );
+    assert_eq!(
+        fs::handle_metadata(&writer).unwrap().file_type(),
+        FileType::Fifo
+    );
+}
+
+/// Marks a file sparse on Windows, where a file is not unless asked.
+#[cfg(windows)]
+fn make_sparse(file: &OwnedHandle) {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn DeviceIoControl(
+            handle: *mut core::ffi::c_void,
+            code: u32,
+            input: *const core::ffi::c_void,
+            input_len: u32,
+            output: *mut core::ffi::c_void,
+            output_len: u32,
+            returned: *mut u32,
+            overlapped: *mut core::ffi::c_void,
+        ) -> i32;
+    }
+    const FSCTL_SET_SPARSE: u32 = 0x000900c4;
+    let mut returned = 0;
+    // SAFETY: the request takes no buffer when it sets the flag.
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw(),
+            FSCTL_SET_SPARSE,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+}
+
+#[cfg(not(windows))]
+fn make_sparse(_: &OwnedHandle) {}
+
+#[test]
+fn set_len() {
+    let (dir, _guard) = tmp("fs-set-len");
+    let path = dir.join("file");
+    let file = fs::open(s(&path), &READ_WRITE.create_new(true)).unwrap();
+    write_all(&file, b"0123456789");
+
+    fs::set_len(&file, 4).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"0123");
+    // The position did not move: it is now after the end.
+    assert_eq!(io::seek(&file, SeekFrom::Current(0)).unwrap(), 10);
+    fs::set_len(&file, 8).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"0123\0\0\0\0");
+    fs::set_len(&file, 0).unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+
+    // A size that does not fit in 32 bits, to prove the 64-bit path of
+    // 32-bit targets. The file is sparse: it takes no room.
+    const FAR: u64 = (5 << 30) + 7;
+    make_sparse(&file);
+    fs::set_len(&file, FAR).unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), FAR);
+    assert_eq!(fs::handle_metadata(&file).unwrap().len(), FAR);
+    assert_eq!(fs::metadata(s(&path)).unwrap().len(), FAR);
+    let mut buf = [1u8; 8];
+    assert_eq!(io::read_at(&file, &mut buf, FAR - 4).unwrap(), 4);
+    assert_eq!(buf, [0, 0, 0, 0, 1, 1, 1, 1]);
+    // Cut between 4 GiB and the end, then below 4 GiB.
+    fs::set_len(&file, (4 << 30) + 1).unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), (4 << 30) + 1);
+    fs::set_len(&file, 3).unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 3);
+
+    assert_eq!(
+        fs::set_len(&file, u64::MAX).unwrap_err(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        fs::set_len(invalid_handle(), 0).unwrap_err(),
+        ErrorKind::BadHandle
+    );
+    drop(file);
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn sync() {
+    let (dir, _guard) = tmp("fs-sync");
+    let path = dir.join("file");
+    let file = fs::open(s(&path), &CREATE).unwrap();
+    write_all(&file, b"durable");
+    fs::sync_data(&file).unwrap();
+    fs::sync_all(&file).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"durable");
+
+    assert_eq!(
+        fs::sync_all(invalid_handle()).unwrap_err(),
+        ErrorKind::BadHandle
+    );
+    assert_eq!(
+        fs::sync_data(invalid_handle()).unwrap_err(),
+        ErrorKind::BadHandle
+    );
+}
+
+#[test]
+fn permissions_type() {
+    let mut permissions = Permissions::from_mode(0o100644);
+    assert_eq!(permissions.mode(), 0o644);
+    assert!(!permissions.readonly());
+    permissions.set_readonly(true);
+    assert_eq!(permissions.mode(), 0o444);
+    assert!(permissions.readonly());
+    permissions.set_readonly(true);
+    assert_eq!(permissions.mode(), 0o444);
+    // Only the owner gets the right to write back.
+    permissions.set_readonly(false);
+    assert_eq!(permissions.mode(), 0o644);
+    assert!(!permissions.readonly());
+    assert!(Permissions::from_mode(0o555).readonly());
+    assert!(!Permissions::from_mode(0o020).readonly());
+    assert_eq!(Permissions::from_mode(0o7777).mode(), 0o7777);
+    assert_eq!(format!("{permissions:?}"), "Permissions(0o644)");
+    assert_eq!(permissions, Permissions::from_mode(0o644));
+}
+
+// WASI has no permissions: see `unsupported`.
+#[cfg(not(target_os = "wasi"))]
+#[test]
+fn set_permissions() {
+    let (dir, _guard) = tmp("fs-set-permissions");
+    let path = dir.join("file");
+    std::fs::write(&path, b"x").unwrap();
+    let p = s(&path);
+
+    // By path.
+    let mut permissions = fs::metadata(p).unwrap().permissions();
+    assert!(!permissions.readonly());
+    permissions.set_readonly(true);
+    fs::set_permissions(p, permissions).unwrap();
+    assert!(std::fs::metadata(&path).unwrap().permissions().readonly());
+    assert!(fs::metadata(p).unwrap().permissions().readonly());
+    assert_eq!(fs::metadata(p).unwrap().permissions(), permissions);
+    permissions.set_readonly(false);
+    fs::set_permissions(p, permissions).unwrap();
+    assert!(!std::fs::metadata(&path).unwrap().permissions().readonly());
+    assert!(!fs::metadata(p).unwrap().permissions().readonly());
+
+    // By handle.
+    let file = fs::open(p, &READ_WRITE).unwrap();
+    permissions.set_readonly(true);
+    fs::set_handle_permissions(&file, permissions).unwrap();
+    assert!(std::fs::metadata(&path).unwrap().permissions().readonly());
+    assert!(fs::handle_metadata(&file).unwrap().permissions().readonly());
+    // The handle was opened for writing and stays so.
+    write_all(&file, b"y");
+    permissions.set_readonly(false);
+    fs::set_handle_permissions(&file, permissions).unwrap();
+    assert!(!std::fs::metadata(&path).unwrap().permissions().readonly());
+    drop(file);
+
+    // The Unix bits are stored exactly where there are Unix bits.
+    #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+    {
+        for mode in [0o600, 0o640, 0o755, 0o444, 0o4711, 0o000, 0o644] {
+            fs::set_permissions(p, Permissions::from_mode(mode)).unwrap();
+            assert_eq!(fs::metadata(p).unwrap().permissions().mode(), mode);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let std_mode = std::fs::metadata(&path).unwrap().permissions().mode();
+                assert_eq!(std_mode & 0o7777, mode);
+            }
+        }
+        let file = fs::open(p, &READ).unwrap();
+        fs::set_handle_permissions(&file, Permissions::from_mode(0o751)).unwrap();
+        assert_eq!(fs::metadata(p).unwrap().permissions().mode(), 0o751);
+        fs::set_permissions(p, Permissions::from_mode(0o644)).unwrap();
+    }
+
+    // The path is followed to what it names.
+    let link = dir.join("link");
+    if symlink("file", &link) {
+        let mut permissions = fs::metadata(p).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(s(&link), permissions).unwrap();
+        assert!(fs::metadata(p).unwrap().permissions().readonly());
+        permissions.set_readonly(false);
+        fs::set_permissions(s(&link), permissions).unwrap();
+        assert!(!fs::metadata(p).unwrap().permissions().readonly());
+    }
+
+    let permissions = Permissions::from_mode(0o644);
+    assert_eq!(
+        fs::set_permissions(s(&dir.join("missing")), permissions).unwrap_err(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        fs::set_handle_permissions(invalid_handle(), permissions).unwrap_err(),
+        ErrorKind::BadHandle
+    );
+}
+
+/// The permission bits given at creation, less the umask, are those of the
+/// new file or directory.
+#[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+#[test]
+fn creation_mode() {
+    let (dir, _guard) = tmp("fs-creation-mode");
+    // Whatever the umask is, it does not add bits: nothing for the group
+    // and the others stays nothing.
+    let private = dir.join("private");
+    drop(fs::open(s(&private), &CREATE_NEW.mode(0o600)).unwrap());
+    let mode = fs::metadata(s(&private)).unwrap().permissions().mode();
+    assert_eq!(mode & 0o077, 0);
+    assert_eq!(mode & 0o700, 0o600 & mode);
+    assert_ne!(mode & 0o400, 0);
+
+    let default = dir.join("default");
+    drop(fs::open(s(&default), &CREATE_NEW).unwrap());
+    let mode = fs::metadata(s(&default)).unwrap().permissions().mode();
+    assert_eq!(mode & 0o111, 0);
+    let std_default = dir.join("std-default");
+    std::fs::write(&std_default, b"").unwrap();
+    assert_eq!(
+        mode,
+        fs::metadata(s(&std_default)).unwrap().permissions().mode()
+    );
+
+    let private_dir = dir.join("private-dir");
+    fs::create_dir_with_mode(s(&private_dir), 0o700).unwrap();
+    let mode = fs::metadata(s(&private_dir)).unwrap().permissions().mode();
+    assert_eq!(mode & 0o077, 0);
+    assert_ne!(mode & 0o100, 0);
+
+    let default_dir = dir.join("default-dir");
+    fs::create_dir(s(&default_dir)).unwrap();
+    let std_default_dir = dir.join("std-default-dir");
+    std::fs::create_dir(&std_default_dir).unwrap();
+    assert_eq!(
+        fs::metadata(s(&default_dir)).unwrap().permissions().mode(),
+        fs::metadata(s(&std_default_dir))
+            .unwrap()
+            .permissions()
+            .mode()
+    );
+}
+
+#[test]
+fn set_times() {
+    let (dir, _guard) = tmp("fs-set-times");
+    let path = dir.join("file");
+    std::fs::write(&path, b"x").unwrap();
+    let p = s(&path);
+
+    // On WASI the host is in the way, and Node's only keeps whole seconds
+    // of the times it is given: finer times are tested below.
+    let half = if cfg!(target_os = "wasi") {
+        0
+    } else {
+        500_000_000
+    };
+    let accessed = Timestamp {
+        secs: 1_000_000_000,
+        nanos: half,
+    };
+    let modified = Timestamp {
+        secs: 1_234_567_890,
+        nanos: 0,
+    };
+    fs::set_times(p, FileTimes::new().accessed(accessed).modified(modified)).unwrap();
+    let meta = fs::metadata(p).unwrap();
+    assert_eq!(meta.modified(), modified);
+    assert_eq!(meta.accessed(), accessed);
+    let std_meta = std::fs::metadata(&path).unwrap();
+    assert_eq!(timestamp(std_meta.modified().unwrap()), modified);
+    assert_eq!(timestamp(std_meta.accessed().unwrap()), accessed);
+
+    // One at a time: the other stays.
+    let later = Timestamp {
+        secs: 1_500_000_000,
+        nanos: half,
+    };
+    fs::set_times(p, FileTimes::new().modified(later)).unwrap();
+    let meta = fs::metadata(p).unwrap();
+    assert_eq!(meta.modified(), later);
+    assert_eq!(meta.accessed(), accessed);
+    fs::set_times(p, FileTimes::new().accessed(later)).unwrap();
+    let meta = fs::metadata(p).unwrap();
+    assert_eq!(meta.modified(), later);
+    assert_eq!(meta.accessed(), later);
+    // None: nothing changes.
+    fs::set_times(p, FileTimes::new()).unwrap();
+    assert_eq!(fs::metadata(p).unwrap().modified(), later);
+    assert_eq!(FileTimes::default(), FileTimes::new());
+
+    // By handle.
+    let file = fs::open(p, &READ_WRITE).unwrap();
+    fs::set_handle_times(
+        &file,
+        FileTimes::new().accessed(accessed).modified(modified),
+    )
+    .unwrap();
+    let meta = fs::handle_metadata(&file).unwrap();
+    assert_eq!(meta.modified(), modified);
+    assert_eq!(meta.accessed(), accessed);
+    assert_eq!(
+        timestamp(std::fs::metadata(&path).unwrap().modified().unwrap()),
+        modified
+    );
+    drop(file);
+
+    // Finer than a second, where nothing in the way rounds it: 100 ns is
+    // what NTFS keeps.
+    #[cfg(not(target_os = "wasi"))]
+    {
+        let fine = Timestamp {
+            secs: 1_600_000_000,
+            nanos: 123_456_700,
+        };
+        fs::set_times(p, FileTimes::new().modified(fine).accessed(fine)).unwrap();
+        let meta = fs::metadata(p).unwrap();
+        // The filesystem of the test directory may be coarser than that.
+        assert_eq!(meta.modified().secs, fine.secs);
+        assert_eq!(
+            meta.modified(),
+            timestamp(std::fs::metadata(&path).unwrap().modified().unwrap())
+        );
+        // A directory has times too.
+        fs::set_times(s(&dir), FileTimes::new().modified(modified)).unwrap();
+        assert_eq!(fs::metadata(s(&dir)).unwrap().modified(), modified);
+    }
+
+    let invalid = Timestamp {
+        secs: 0,
+        nanos: 1_000_000_000,
+    };
+    assert_eq!(
+        fs::set_times(p, FileTimes::new().modified(invalid)).unwrap_err(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        fs::set_times(p, FileTimes::new().accessed(invalid)).unwrap_err(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        fs::set_times(s(&dir.join("missing")), FileTimes::new().modified(modified)).unwrap_err(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        fs::set_handle_times(invalid_handle(), FileTimes::new().modified(modified)).unwrap_err(),
+        ErrorKind::BadHandle
+    );
+}
+
+// WASI has no file locks: see `unsupported`.
+#[cfg(not(target_os = "wasi"))]
+#[test]
+fn locks() {
+    let (dir, _guard) = tmp("fs-locks");
+    let path = dir.join("file");
+    std::fs::write(&path, b"x").unwrap();
+    // Two opens of the file: locks are between them, not between threads.
+    let a = fs::open(s(&path), &READ_WRITE).unwrap();
+    let b = fs::open(s(&path), &READ_WRITE).unwrap();
+
+    // Exclusive keeps everyone out.
+    fs::lock(&a, LockKind::Exclusive).unwrap();
+    assert!(!fs::try_lock(&b, LockKind::Exclusive).unwrap());
+    assert!(!fs::try_lock(&b, LockKind::Shared).unwrap());
+    fs::unlock(&a).unwrap();
+
+    // Shared is shared, and keeps exclusive out.
+    assert!(fs::try_lock(&b, LockKind::Shared).unwrap());
+    assert!(fs::try_lock(&a, LockKind::Shared).unwrap());
+    let c = fs::open(s(&path), &READ).unwrap();
+    assert!(!fs::try_lock(&c, LockKind::Exclusive).unwrap());
+    fs::lock(&c, LockKind::Shared).unwrap();
+    fs::unlock(&c).unwrap();
+    fs::unlock(&a).unwrap();
+    assert!(!fs::try_lock(&c, LockKind::Exclusive).unwrap());
+    fs::unlock(&b).unwrap();
+    assert!(fs::try_lock(&c, LockKind::Exclusive).unwrap());
+    assert!(!fs::try_lock(&a, LockKind::Shared).unwrap());
+
+    // Closing the handle releases its lock.
+    drop(c);
+    assert!(fs::try_lock(&a, LockKind::Exclusive).unwrap());
+    fs::unlock(&a).unwrap();
+    // Unlocking what is not locked is fine.
+    fs::unlock(&a).unwrap();
+    fs::unlock(&b).unwrap();
+
+    // std's locks are the same locks.
+    let std_file = std::fs::File::open(&path).unwrap();
+    std_file.lock().unwrap();
+    assert!(!fs::try_lock(&a, LockKind::Shared).unwrap());
+    std_file.unlock().unwrap();
+    assert!(fs::try_lock(&a, LockKind::Exclusive).unwrap());
+    assert!(std_file.try_lock_shared().is_err());
+    fs::unlock(&a).unwrap();
+    std_file.try_lock_shared().unwrap();
+    assert!(fs::try_lock(&a, LockKind::Shared).unwrap());
+    assert!(!fs::try_lock(&b, LockKind::Exclusive).unwrap());
+    fs::unlock(&a).unwrap();
+    drop(std_file);
+
+    // A blocking lock waits for the holder to let go.
+    fs::lock(&a, LockKind::Exclusive).unwrap();
+    let released = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            fs::lock(&b, LockKind::Exclusive).unwrap();
+            let seen = released.load(std::sync::atomic::Ordering::SeqCst);
+            fs::unlock(&b).unwrap();
+            seen
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        released.store(true, std::sync::atomic::Ordering::SeqCst);
+        fs::unlock(&a).unwrap();
+        assert!(waiter.join().unwrap(), "the lock was taken while held");
+    });
+
+    assert_eq!(
+        fs::lock(invalid_handle(), LockKind::Shared).unwrap_err(),
+        ErrorKind::BadHandle
+    );
+    assert_eq!(
+        fs::try_lock(invalid_handle(), LockKind::Exclusive).unwrap_err(),
+        ErrorKind::BadHandle
+    );
+    assert_eq!(
+        fs::unlock(invalid_handle()).unwrap_err(),
+        ErrorKind::BadHandle
+    );
+}
+
+#[test]
+fn directories() {
+    let (dir, _guard) = tmp("fs-directories");
+    let sub = dir.join("sub");
+    let file = dir.join("file");
+    std::fs::write(&file, b"x").unwrap();
+
+    fs::create_dir(s(&sub)).unwrap();
+    assert!(std::fs::metadata(&sub).unwrap().is_dir());
+    assert_eq!(
+        fs::create_dir(s(&sub)).unwrap_err(),
+        ErrorKind::AlreadyExists
+    );
+    assert_eq!(
+        fs::create_dir(s(&file)).unwrap_err(),
+        ErrorKind::AlreadyExists
+    );
+    assert_eq!(
+        fs::create_dir(s(&dir.join("a").join("b"))).unwrap_err(),
+        ErrorKind::NotFound
+    );
+    fs::create_dir_with_mode(s(&sub.join("inner")), 0o755).unwrap();
+    assert!(std::fs::metadata(sub.join("inner")).unwrap().is_dir());
+
+    // Removing: each kind with its own function.
+    assert_eq!(
+        fs::remove_dir(s(&sub)).unwrap_err(),
+        ErrorKind::DirectoryNotEmpty
+    );
+    assert_eq!(
+        fs::remove_dir(s(&file)).unwrap_err(),
+        ErrorKind::NotADirectory
+    );
+    assert_eq!(
+        fs::remove_file(s(&sub)).unwrap_err(),
+        ErrorKind::IsADirectory
+    );
+    assert_eq!(
+        fs::remove_dir(s(&dir.join("missing"))).unwrap_err(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        fs::remove_file(s(&dir.join("missing"))).unwrap_err(),
+        ErrorKind::NotFound
+    );
+    assert!(sub.exists() && file.exists());
+
+    fs::remove_dir(s(&sub.join("inner"))).unwrap();
+    fs::remove_dir(s(&sub)).unwrap();
+    assert!(!sub.exists());
+    fs::remove_file(s(&file)).unwrap();
+    assert!(!file.exists());
+    assert_eq!(fs::remove_file(s(&file)).unwrap_err(), ErrorKind::NotFound);
+
+    // A file that is open can be removed, on every system; the handle goes
+    // on working.
+    let handle = fs::open(s(&file), &READ_WRITE.create_new(true)).unwrap();
+    write_all(&handle, b"still here");
+    fs::remove_file(s(&file)).unwrap();
+    assert_eq!(fs::metadata(s(&file)).unwrap_err(), ErrorKind::NotFound);
+    io::seek(&handle, SeekFrom::Start(0)).unwrap();
+    assert_eq!(read_all(&handle), b"still here");
+}
+
+#[test]
+fn rename() {
+    let (dir, _guard) = tmp("fs-rename");
+    let a = dir.join("a");
+    let b = dir.join("b");
+    std::fs::write(&a, b"A").unwrap();
+
+    fs::rename(s(&a), s(&b)).unwrap();
+    assert!(!a.exists());
+    assert_eq!(std::fs::read(&b).unwrap(), b"A");
+
+    // An existing file is replaced.
+    std::fs::write(&a, b"new A").unwrap();
+    fs::rename(s(&a), s(&b)).unwrap();
+    assert!(!a.exists());
+    assert_eq!(std::fs::read(&b).unwrap(), b"new A");
+
+    // To another directory, and a directory itself.
+    let sub = dir.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    fs::rename(s(&b), s(&sub.join("c"))).unwrap();
+    assert_eq!(std::fs::read(sub.join("c")).unwrap(), b"new A");
+    let moved = dir.join("moved");
+    fs::rename(s(&sub), s(&moved)).unwrap();
+    assert!(!sub.exists());
+    assert_eq!(std::fs::read(moved.join("c")).unwrap(), b"new A");
+
+    assert_eq!(fs::rename(s(&a), s(&b)).unwrap_err(), ErrorKind::NotFound);
+    assert_eq!(
+        fs::rename(s(&moved.join("c")), s(&dir.join("no").join("c"))).unwrap_err(),
+        ErrorKind::NotFound
+    );
+    // A file does not replace a directory.
+    std::fs::write(&a, b"A").unwrap();
+    assert!(fs::rename(s(&a), s(&moved)).is_err());
+    assert!(a.exists() && moved.join("c").exists());
+}
+
+#[test]
+fn hard_link() {
+    let (dir, _guard) = tmp("fs-hard-link");
+    let original = dir.join("original");
+    let link = dir.join("link");
+    std::fs::write(&original, b"shared").unwrap();
+
+    fs::hard_link(s(&original), s(&link)).unwrap();
+    assert_eq!(std::fs::read(&link).unwrap(), b"shared");
+    let (a, b) = (
+        fs::metadata(s(&original)).unwrap(),
+        fs::metadata(s(&link)).unwrap(),
+    );
+    assert_eq!(a.links(), 2);
+    assert_eq!((a.device(), a.inode()), (b.device(), b.inode()));
+    // One file: what is written through a name is read through the other.
+    std::fs::write(&link, b"changed").unwrap();
+    assert_eq!(std::fs::read(&original).unwrap(), b"changed");
+    // And it outlives its first name.
+    fs::remove_file(s(&original)).unwrap();
+    assert_eq!(std::fs::read(&link).unwrap(), b"changed");
+    assert_eq!(fs::metadata(s(&link)).unwrap().links(), 1);
+
+    std::fs::write(&original, b"other").unwrap();
+    assert_eq!(
+        fs::hard_link(s(&original), s(&link)).unwrap_err(),
+        ErrorKind::AlreadyExists
+    );
+    assert_eq!(
+        fs::hard_link(s(&dir.join("missing")), s(&dir.join("new"))).unwrap_err(),
+        ErrorKind::NotFound
+    );
+}
+
+#[test]
+fn symlinks() {
+    let (dir, _guard) = tmp("fs-symlinks");
+    let file = dir.join("file");
+    let sub = dir.join("sub");
+    std::fs::write(&file, b"content").unwrap();
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::write(sub.join("inner"), b"inner").unwrap();
+
+    // Reading a link that is none.
+    let mut buf = [0u8; 256];
+    assert_eq!(
+        fs::read_link(s(&file), &mut buf).unwrap_err(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        fs::read_link(s(&file), &mut []).unwrap_err(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        fs::read_link(s(&dir.join("missing")), &mut buf).unwrap_err(),
+        ErrorKind::NotFound
+    );
+
+    let link = dir.join("link");
+    if !symlink("file", &link) {
+        return;
+    }
+    // The link works, and holds what it was given.
+    assert_eq!(std::fs::read(&link).unwrap(), b"content");
+    assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("file"));
+    let len = fs::read_link(s(&link), &mut buf).unwrap();
+    assert_eq!(&buf[..len], b"file");
+    assert_eq!(
+        fs::symlink(s(&file), s(&link)).unwrap_err(),
+        ErrorKind::AlreadyExists
+    );
+
+    // A buffer that is too small says so, down to an empty one.
+    for size in 0..4 {
+        assert_eq!(
+            fs::read_link(s(&link), &mut buf[..size]).unwrap_err(),
+            ErrorKind::BufferTooSmall,
+            "{size}"
+        );
+    }
+    let len = fs::read_link(s(&link), &mut buf[..5]).unwrap();
+    assert_eq!(&buf[..len], b"file");
+    #[cfg(feature = "alloc")]
+    {
+        assert_eq!(fs::read_link_vec(s(&link)).unwrap(), b"file");
+        assert_eq!(
+            fs::read_link_vec(s(&file)).unwrap_err(),
+            ErrorKind::InvalidInput
+        );
+        // Longer than the first buffer tried.
+        let long_target = "x".repeat(700);
+        let long = dir.join("long");
+        assert!(symlink(&long_target, &long));
+        assert_eq!(fs::read_link_vec(s(&long)).unwrap(), long_target.as_bytes());
+        assert_eq!(
+            fs::read_link(s(&long), &mut buf).unwrap_err(),
+            ErrorKind::BufferTooSmall
+        );
+        fs::remove_file(s(&long)).unwrap();
+    }
+
+    // A link made by std reads the same.
+    #[cfg(unix)]
+    {
+        let std_link = dir.join("std-link");
+        std::os::unix::fs::symlink("sub/inner", &std_link).unwrap();
+        let len = fs::read_link(s(&std_link), &mut buf).unwrap();
+        assert_eq!(&buf[..len], b"sub/inner");
+    }
+
+    // A link to a directory is one the system can walk through: on Windows
+    // this proves it was created as a directory link.
+    let dir_link = dir.join("dir-link");
+    assert!(symlink("sub", &dir_link));
+    assert_eq!(std::fs::read(dir_link.join("inner")).unwrap(), b"inner");
+    let names: Vec<_> = std::fs::read_dir(&dir_link)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["inner"]);
+    assert!(fs::metadata(s(&dir_link)).unwrap().is_dir());
+    assert!(fs::symlink_metadata(s(&dir_link)).unwrap().is_symlink());
+    let len = fs::read_link(s(&dir_link), &mut buf).unwrap();
+    assert_eq!(&buf[..len], b"sub");
+
+    // A relative target is relative to the link, not to the process. (Not
+    // on WASI: Node's refuses a target that goes up, which it takes as
+    // relative to the preopened directory.)
+    #[cfg(not(target_os = "wasi"))]
+    {
+        let nested = sub.join("up");
+        let target = format!("..{}file", std::path::MAIN_SEPARATOR);
+        assert!(symlink(&target, &nested));
+        assert_eq!(std::fs::read(&nested).unwrap(), b"content");
+        let nested_dir = sub.join("self");
+        let target = format!("..{}sub", std::path::MAIN_SEPARATOR);
+        assert!(symlink(&target, &nested_dir));
+        assert_eq!(std::fs::read(nested_dir.join("inner")).unwrap(), b"inner");
+    }
+
+    // A link to nothing is still a link.
+    let dangling = dir.join("dangling");
+    assert!(symlink("nothing", &dangling));
+    let len = fs::read_link(s(&dangling), &mut buf).unwrap();
+    assert_eq!(&buf[..len], b"nothing");
+    assert_eq!(
+        fs::open(s(&dangling), &READ).unwrap_err(),
+        ErrorKind::NotFound
+    );
+
+    // Removing a link leaves what it points to.
+    fs::remove_file(s(&link)).unwrap();
+    fs::remove_file(s(&dangling)).unwrap();
+    // On Windows a link to a directory is removed as a directory.
+    #[cfg(windows)]
+    fs::remove_dir(s(&dir_link)).unwrap();
+    #[cfg(not(windows))]
+    fs::remove_file(s(&dir_link)).unwrap();
+    assert!(file.exists() && sub.join("inner").exists());
+    assert!(std::fs::symlink_metadata(&link).is_err());
+    assert!(std::fs::symlink_metadata(&dir_link).is_err());
+}
+
+/// Compares `fs::canonicalize` with `std`'s, result or failure.
+#[cfg(not(target_os = "wasi"))]
+fn check_canonicalize(path: &str) {
+    let mut buf = [0u8; 4096];
+    let ours = fs::canonicalize(path, &mut buf).map(|len| buf[..len].to_vec());
+    match (ours, std::fs::canonicalize(path)) {
+        (Ok(ours), Ok(theirs)) => {
+            assert_eq!(
+                String::from_utf8_lossy(&ours),
+                theirs.to_str().unwrap(),
+                "{path:?}"
+            );
+            // One byte less than it takes is not enough; just enough is.
+            let len = ours.len();
+            assert_eq!(
+                fs::canonicalize(path, &mut buf[..len - 1]).unwrap_err(),
+                ErrorKind::BufferTooSmall,
+                "{path:?}"
+            );
+            assert_eq!(fs::canonicalize(path, &mut buf[..len]).unwrap(), len);
+            #[cfg(feature = "alloc")]
+            assert_eq!(fs::canonicalize_vec(path).unwrap(), ours);
+        }
+        (Err(ours), Err(theirs)) => {
+            assert_eq!(Some(ours.raw_os_error()), theirs.raw_os_error(), "{path:?}");
+        }
+        (ours, theirs) => panic!("{path:?}: {ours:?} but std says {theirs:?}"),
+    }
+}
+
+// WASI has no absolute paths: see `unsupported`.
+#[cfg(not(target_os = "wasi"))]
+#[test]
+fn canonicalize() {
+    let (dir, _guard) = tmp("fs-canonicalize");
+    let sep = std::path::MAIN_SEPARATOR;
+    let sub = dir.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::create_dir(sub.join("deep")).unwrap();
+    std::fs::write(dir.join("file"), b"x").unwrap();
+    std::fs::write(sub.join("inner"), b"x").unwrap();
+    let d = s(&dir);
+
+    let mut paths = vec![
+        ".".to_string(),
+        "..".to_string(),
+        format!("..{sep}.."),
+        d.to_string(),
+        format!("{d}{sep}file"),
+        format!("{d}{sep}sub"),
+        format!("{d}{sep}sub{sep}"),
+        format!("{d}{sep}sub{sep}inner"),
+        format!("{d}{sep}sub{sep}..{sep}file"),
+        format!("{d}{sep}.{sep}sub{sep}.{sep}deep{sep}..{sep}..{sep}file"),
+        format!("{d}{sep}sub{sep}deep{sep}..{sep}inner"),
+        format!("{d}{sep}{sep}sub{sep}{sep}inner"),
+        format!("{d}{sep}missing"),
+        format!("{d}{sep}missing{sep}..{sep}file"),
+        format!("{d}{sep}file{sep}inner"),
+        format!("{d}{sep}sub{sep}missing{sep}x"),
+        "target".to_string(),
+        format!(".{sep}target{sep}..{sep}target"),
+    ];
+    // The same, from the root.
+    let absolute = std::fs::canonicalize(&dir).unwrap();
+    let a = absolute.to_str().unwrap();
+    paths.extend([
+        a.to_string(),
+        format!("{a}{sep}file"),
+        format!("{a}{sep}sub{sep}..{sep}sub{sep}inner"),
+        format!("{a}{sep}..{sep}..{sep}.."),
+        format!("{a}{sep}missing"),
+    ]);
+    #[cfg(not(windows))]
+    paths.extend(
+        [
+            "/",
+            "///",
+            "/..",
+            "/../..",
+            "/.",
+            "/./",
+            "../../../../../../../../../../../../../../../../..",
+            "../../../../../../../../../../../../../../../../../",
+        ]
+        .map(String::from),
+    );
+
+    // Through links: to a file, to a directory, relative and absolute,
+    // chained, dangling and looping.
+    if symlink("file", &dir.join("to-file")) {
+        assert!(symlink("sub", &dir.join("to-sub")));
+        assert!(symlink(&format!("..{sep}file"), &sub.join("up-file")));
+        assert!(symlink("..", &sub.join("up")));
+        assert!(symlink(a, &dir.join("to-absolute")));
+        assert!(symlink("to-sub", &dir.join("chain")));
+        assert!(symlink("nothing", &dir.join("dangling")));
+        paths.extend([
+            format!("{d}{sep}to-file"),
+            format!("{d}{sep}to-sub"),
+            format!("{d}{sep}to-sub{sep}inner"),
+            format!("{d}{sep}to-sub{sep}.."),
+            format!("{d}{sep}to-sub{sep}..{sep}file"),
+            format!("{d}{sep}to-sub{sep}up-file"),
+            format!("{d}{sep}to-sub{sep}up{sep}to-sub{sep}up{sep}file"),
+            format!("{d}{sep}to-absolute"),
+            format!("{d}{sep}to-absolute{sep}sub{sep}inner"),
+            format!("{d}{sep}to-absolute{sep}to-absolute{sep}chain{sep}deep"),
+            format!("{d}{sep}chain"),
+            format!("{d}{sep}chain{sep}deep{sep}..{sep}inner"),
+            format!("{d}{sep}dangling"),
+            format!("{d}{sep}dangling{sep}x"),
+            format!("{d}{sep}to-file{sep}x"),
+        ]);
+        // What only Unix-like systems let a link hold.
+        #[cfg(not(windows))]
+        {
+            assert!(symlink("sub/", &dir.join("slash")));
+            assert!(symlink("./sub//deep/..", &dir.join("messy")));
+            assert!(symlink("loop-b", &dir.join("loop-a")));
+            assert!(symlink("loop-a", &dir.join("loop-b")));
+            assert!(symlink("/", &dir.join("root")));
+            paths.extend([
+                format!("{d}/slash"),
+                format!("{d}/slash/inner"),
+                format!("{d}/messy"),
+                format!("{d}/messy/inner"),
+                format!("{d}/loop-a"),
+                format!("{d}/loop-a/x"),
+                format!("{d}/root"),
+                format!("{d}/root/"),
+                format!("{d}/to-file/"),
+                format!("{d}/file/"),
+                format!("{d}/file/."),
+                format!("{d}/file/.."),
+            ]);
+        }
+    }
+    for path in &paths {
+        check_canonicalize(path);
+    }
+
+    let mut buf = [0u8; 16];
+    // Two leading slashes are the root, whatever the libc behind std makes
+    // of them (musl keeps them).
+    #[cfg(not(windows))]
+    {
+        assert_eq!(fs::canonicalize("//", &mut buf).unwrap(), 1);
+        assert_eq!(buf[0], b'/');
+        let len = fs::canonicalize("//..//.", &mut buf).unwrap();
+        assert_eq!(&buf[..len], b"/");
+    }
+    assert_eq!(
+        fs::canonicalize("", &mut buf).unwrap_err(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        fs::canonicalize("a\0b", &mut buf).unwrap_err(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        fs::canonicalize(d, &mut []).unwrap_err(),
+        ErrorKind::BufferTooSmall
+    );
+}
+
+// WASI has no current directory: see `unsupported`.
+#[cfg(not(target_os = "wasi"))]
+#[test]
+fn current_dir() {
+    // Nothing else may use a relative path while this runs.
+    let _guard = CURRENT_DIR.write().unwrap_or_else(|e| e.into_inner());
+    let dir = common::tmp_dir("fs-current-dir");
+    std::fs::write(dir.join("here"), b"found").unwrap();
+
+    let original = std::env::current_dir().unwrap();
+    let mut buf = [0u8; 4096];
+    let len = fs::current_dir(&mut buf).unwrap();
+    assert_eq!(
+        std::str::from_utf8(&buf[..len]).unwrap(),
+        original.to_str().unwrap()
+    );
+    // Too small, by a lot and by one byte; the exact size may or may not
+    // do, as some systems want room for a NUL.
+    assert_eq!(
+        fs::current_dir(&mut []).unwrap_err(),
+        ErrorKind::BufferTooSmall
+    );
+    assert_eq!(
+        fs::current_dir(&mut buf[..1]).unwrap_err(),
+        ErrorKind::BufferTooSmall
+    );
+    assert_eq!(
+        fs::current_dir(&mut buf[..len - 1]).unwrap_err(),
+        ErrorKind::BufferTooSmall
+    );
+    assert_eq!(fs::current_dir(&mut buf[..len + 1]).unwrap(), len);
+    #[cfg(feature = "alloc")]
+    assert_eq!(
+        fs::current_dir_vec().unwrap(),
+        original.to_str().unwrap().as_bytes()
+    );
+
+    // Failures leave it where it is.
+    assert_eq!(
+        fs::set_current_dir(s(&dir.join("missing"))).unwrap_err(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        fs::set_current_dir(s(&dir.join("here"))).unwrap_err(),
+        ErrorKind::NotADirectory
+    );
+    assert_eq!(std::env::current_dir().unwrap(), original);
+
+    // Change it, and relative paths follow, for std as well.
+    let result = std::panic::catch_unwind(|| {
+        fs::set_current_dir(s(&dir)).unwrap();
+        let now = std::env::current_dir().unwrap();
+        assert_eq!(now, original.join(&dir));
+        let mut buf = [0u8; 4096];
+        let len = fs::current_dir(&mut buf).unwrap();
+        assert_eq!(
+            std::str::from_utf8(&buf[..len]).unwrap(),
+            now.to_str().unwrap()
+        );
+        assert_eq!(std::fs::read("here").unwrap(), b"found");
+        assert_eq!(fs::metadata("here").unwrap().len(), 5);
+        fs::set_current_dir("..").unwrap();
+        assert_eq!(std::env::current_dir().unwrap(), now.parent().unwrap());
+    });
+    // Whatever happened, the other tests need it back.
+    fs::set_current_dir(s(&original)).unwrap();
+    assert_eq!(std::env::current_dir().unwrap(), original);
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// Lists a directory with oscall: the names, with the type and the inode
+/// of each.
+fn list(dir: &mut Dir) -> BTreeMap<String, (Option<FileType>, u64)> {
+    let mut entries = BTreeMap::new();
+    while let Some(entry) = dir.next().unwrap() {
+        let name = String::from_utf8(entry.name().to_vec()).unwrap();
+        let copy = entry;
+        assert_eq!(copy.name(), entry.name());
+        assert!(format!("{entry:?}").contains("DirEntry"));
+        let previous = entries.insert(name.clone(), (entry.file_type(), entry.inode()));
+        assert!(previous.is_none(), "{name} listed twice");
+    }
+    // The end is the end.
+    assert!(dir.next().unwrap().is_none());
+    entries
+}
+
+/// Checks a listing against `std`'s and against the metadata of each entry.
+fn check_listing(path: &Path, entries: &BTreeMap<String, (Option<FileType>, u64)>) {
+    let mut expected = Vec::new();
+    for entry in std::fs::read_dir(path).unwrap() {
+        expected.push(entry.unwrap().file_name().into_string().unwrap());
+    }
+    expected.sort();
+    assert_eq!(entries.keys().cloned().collect::<Vec<_>>(), expected);
+
+    for (name, &(file_type, inode)) in entries {
+        let meta = fs::symlink_metadata(s(&path.join(name))).unwrap();
+        // The type may be missing, never wrong.
+        if let Some(file_type) = file_type {
+            assert_eq!(file_type, meta.file_type(), "{name}");
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        assert!(file_type.is_some(), "{name}");
+        if inode != 0 {
+            assert_eq!(inode, meta.inode(), "{name}");
+        }
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "fullrust",
+            target_os = "macos",
+            windows
+        ))]
+        assert_ne!(inode, 0, "{name}");
+    }
+}
+
+#[test]
+fn read_dir() {
+    let (dir, _guard) = tmp("fs-read-dir");
+
+    // An empty directory has no entries: `.` and `..` are not listed.
+    let mut empty = Dir::open(s(&dir)).unwrap();
+    assert!(empty.next().unwrap().is_none());
+    assert!(empty.next().unwrap().is_none());
+    assert!(format!("{empty:?}").starts_with("Dir("));
+    drop(empty);
+
+    std::fs::write(dir.join("file"), b"x").unwrap();
+    std::fs::create_dir(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("sub").join("inner"), b"x").unwrap();
+    std::fs::write(dir.join(".hidden"), b"x").unwrap();
+    std::fs::write(dir.join("h\u{e9}llo \u{4e16}\u{754c} \u{1f600}"), b"x").unwrap();
+    std::fs::write(dir.join("a".repeat(120)), b"x").unwrap();
+    let mut expected = 5;
+    if symlink("file", &dir.join("link")) {
+        assert!(symlink("sub", &dir.join("dir-link")));
+        assert!(symlink("nothing", &dir.join("dangling")));
+        expected += 3;
+    }
+
+    let mut listing = Dir::open(s(&dir)).unwrap();
+    let entries = list(&mut listing);
+    assert_eq!(entries.len(), expected);
+    check_listing(&dir, &entries);
+    // Where the system tells the type, it is the entry's own, not what a
+    // link points to.
+    let known = |name: &str, file_type| {
+        let (found, _) = entries[name];
+        assert!(
+            found.is_none() || found == Some(file_type),
+            "{name}: {found:?}"
+        );
+    };
+    known("file", FileType::File);
+    known("sub", FileType::Directory);
+    known(".hidden", FileType::File);
+    if expected == 8 {
+        known("link", FileType::Symlink);
+        known("dir-link", FileType::Symlink);
+        known("dangling", FileType::Symlink);
+    }
+
+    // The handle of the listing is the directory's.
+    let meta = fs::handle_metadata(&listing).unwrap();
+    assert!(meta.is_dir());
+    assert_eq!(meta.inode(), fs::metadata(s(&dir)).unwrap().inode());
+    assert_eq!(listing.as_handle().as_raw(), listing.as_handle().as_raw());
+    drop(listing);
+
+    // From a handle opened by hand.
+    let handle = fs::open(s(&dir.join("sub")), &DIRECTORY).unwrap();
+    let mut listing = Dir::from_handle(handle);
+    let entries = list(&mut listing);
+    assert_eq!(entries.keys().collect::<Vec<_>>(), ["inner"]);
+    drop(listing);
+
+    assert_eq!(
+        Dir::open(s(&dir.join("missing"))).unwrap_err(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        Dir::open(s(&dir.join("file"))).unwrap_err(),
+        ErrorKind::NotADirectory
+    );
+    // A handle that is no directory fails when listed.
+    let file = fs::open(s(&dir.join("file")), &READ).unwrap();
+    assert!(Dir::from_handle(file).next().is_err());
+}
+
+/// More entries than the buffer holds at once, with names of every length:
+/// the listing is refilled many times and loses nothing.
+#[test]
+fn read_dir_large() {
+    let (dir, _guard) = tmp("fs-read-dir-large");
+    let mut expected = Vec::new();
+    for i in 0..700usize {
+        let name = format!("{i:03}-{}", "n".repeat(i % 61 * 2));
+        if i % 50 == 0 {
+            std::fs::create_dir(dir.join(&name)).unwrap();
+        } else {
+            std::fs::write(dir.join(&name), b"").unwrap();
+        }
+        expected.push(name);
+    }
+    // The longest name a filesystem takes; on Windows, the longest that
+    // keeps the whole path within the 260 units of a classic path.
+    let longest = "L".repeat(if cfg!(windows) { 120 } else { 255 });
+    std::fs::write(dir.join(&longest), b"").unwrap();
+    expected.push(longest);
+    expected.sort();
+
+    let mut listing = Dir::open(s(&dir)).unwrap();
+    let entries = list(&mut listing);
+    assert_eq!(entries.keys().cloned().collect::<Vec<_>>(), expected);
+    check_listing(&dir, &entries);
+    for (name, (file_type, _)) in &entries {
+        let is_dir = name[..3].parse::<usize>().is_ok_and(|i| i % 50 == 0);
+        if let Some(file_type) = file_type {
+            let expected = if is_dir {
+                FileType::Directory
+            } else {
+                FileType::File
+            };
+            assert_eq!(*file_type, expected, "{name}");
+        }
+    }
+
+    // Entries removed and listed again.
+    for name in expected.iter().skip(10) {
+        let path = dir.join(name);
+        if path.is_dir() {
+            fs::remove_dir(s(&path)).unwrap();
+        } else {
+            fs::remove_file(s(&path)).unwrap();
+        }
+    }
+    let entries = list(&mut Dir::open(s(&dir)).unwrap());
+    assert_eq!(entries.len(), 10);
+}
+
+/// What WASI lacks says so.
+#[cfg(target_os = "wasi")]
+#[test]
+fn unsupported() {
+    let (dir, _guard) = tmp("fs-unsupported");
+    let path = dir.join("file");
+    std::fs::write(&path, b"x").unwrap();
+    let file = fs::open(s(&path), &READ_WRITE).unwrap();
+    let permissions = Permissions::from_mode(0o644);
+    let mut buf = [0u8; 64];
+
+    assert_eq!(
+        fs::set_permissions(s(&path), permissions).unwrap_err(),
+        ErrorKind::Unsupported
+    );
+    assert_eq!(
+        fs::set_handle_permissions(&file, permissions).unwrap_err(),
+        ErrorKind::Unsupported
+    );
+    assert_eq!(
+        fs::lock(&file, LockKind::Shared).unwrap_err(),
+        ErrorKind::Unsupported
+    );
+    assert_eq!(
+        fs::try_lock(&file, LockKind::Exclusive).unwrap_err(),
+        ErrorKind::Unsupported
+    );
+    assert_eq!(fs::unlock(&file).unwrap_err(), ErrorKind::Unsupported);
+    assert_eq!(
+        fs::canonicalize(s(&path), &mut buf).unwrap_err(),
+        ErrorKind::Unsupported
+    );
+    assert_eq!(
+        fs::current_dir(&mut buf).unwrap_err(),
+        ErrorKind::Unsupported
+    );
+    assert_eq!(
+        fs::set_current_dir(s(&dir)).unwrap_err(),
+        ErrorKind::Unsupported
+    );
+    #[cfg(feature = "alloc")]
+    {
+        assert_eq!(
+            fs::canonicalize_vec(s(&path)).unwrap_err(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(fs::current_dir_vec().unwrap_err(), ErrorKind::Unsupported);
+    }
+    // Permissions read as "everything allowed".
+    assert!(!fs::metadata(s(&path)).unwrap().permissions().readonly());
+    assert_eq!(fs::metadata(s(&path)).unwrap().created(), None);
+}
+
+/// Paths are looked up in the preopened directories on WASI: the forms a
+/// path to the same file can take all find it.
+#[cfg(target_os = "wasi")]
+#[test]
+fn preopens() {
+    let (dir, _guard) = tmp("fs-preopens");
+    let path = dir.join("file");
+    std::fs::write(&path, b"x").unwrap();
+    let p = s(&path);
+    let inode = fs::metadata(p).unwrap().inode();
+
+    for form in [
+        format!("./{p}"),
+        format!(".//{p}"),
+        format!("{p}/"),
+        format!("{}/../file", s(&dir.join("sub"))),
+    ] {
+        match fs::metadata(form.as_str()) {
+            Ok(meta) => assert_eq!(meta.inode(), inode, "{form}"),
+            // A host may refuse a trailing slash on a file or a component
+            // that does not exist, as a Unix system does.
+            Err(error) => assert!(
+                form.ends_with('/') || form.contains(".."),
+                "{form}: {error}"
+            ),
+        }
+    }
+    // The preopened directory itself.
+    assert!(fs::metadata(".").unwrap().is_dir());
+    assert!(fs::metadata("").is_err() || fs::metadata("").unwrap().is_dir());
+    let entries = list(&mut Dir::open(".").unwrap());
+    assert!(entries.contains_key("target"), "{entries:?}");
+    // Nothing is above it.
+    assert!(fs::metadata("..").is_err());
+}

@@ -1,1 +1,939 @@
 //! Files, directories and their metadata.
+//!
+//! [`open`] returns an [`OwnedHandle`], which the functions of
+//! [`io`](crate::io) read, write and seek, and which is closed when dropped.
+//! The functions here cover what is specific to files: metadata, size,
+//! durability, locks, and the directory tree.
+//!
+//! Paths are byte strings ([`AsPath`]): see that trait for their encoding.
+//! A relative path is relative to the current directory of the process. The
+//! functions that return a path write it into a buffer the caller provides,
+//! and fail with [`ErrorKind::BufferTooSmall`] when it does not fit; with
+//! the `alloc` feature, a `_vec` variant returns a `Vec<u8>` of the right
+//! size instead.
+//!
+//! # WebAssembly
+//!
+//! On WASI, a path is resolved against the directories the host preopened
+//! for the program, the way `wasi-libc` does: the preopened directory whose
+//! name is the longest prefix of the path is used, and a relative path is
+//! looked up in the one named `.`. WASI has no permissions, no file locks
+//! and no current directory: the functions that need them fail with
+//! [`ErrorKind::Unsupported`], as said in each. Without WASI, every
+//! function fails with that error.
+
+use core::fmt;
+
+use crate::time::Timestamp;
+use crate::{AsHandle, AsPath, BorrowedHandle, ErrorKind, OwnedHandle, Result, sys};
+
+/// How to open a file: see [`open`].
+///
+/// ```
+/// use oscall::fs::OpenOptions;
+///
+/// // What `std::fs::File::create` does.
+/// const CREATE: OpenOptions = OpenOptions::new().write(true).create(true).truncate(true);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct OpenOptions {
+    pub(crate) read: bool,
+    pub(crate) write: bool,
+    pub(crate) append: bool,
+    pub(crate) create: bool,
+    pub(crate) create_new: bool,
+    pub(crate) truncate: bool,
+    pub(crate) no_follow: bool,
+    pub(crate) directory: bool,
+    pub(crate) mode: u32,
+}
+
+impl OpenOptions {
+    /// Options that open nothing yet: at least one of [`read`](Self::read),
+    /// [`write`](Self::write) and [`append`](Self::append) must be set.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            read: false,
+            write: false,
+            append: false,
+            create: false,
+            create_new: false,
+            truncate: false,
+            no_follow: false,
+            directory: false,
+            mode: 0o666,
+        }
+    }
+
+    /// Opens the file for reading.
+    #[inline]
+    pub const fn read(mut self, read: bool) -> Self {
+        self.read = read;
+        self
+    }
+
+    /// Opens the file for writing.
+    #[inline]
+    pub const fn write(mut self, write: bool) -> Self {
+        self.write = write;
+        self
+    }
+
+    /// Opens the file for appending: every write goes to the end of the
+    /// file, atomically, wherever the handle's position is. Implies write
+    /// access, and cannot be combined with [`truncate`](Self::truncate).
+    #[inline]
+    pub const fn append(mut self, append: bool) -> Self {
+        self.append = append;
+        self
+    }
+
+    /// Creates the file if it does not exist. Needs write or append access.
+    #[inline]
+    pub const fn create(mut self, create: bool) -> Self {
+        self.create = create;
+        self
+    }
+
+    /// Creates the file, and fails with [`ErrorKind::AlreadyExists`] if
+    /// anything has that name already, a symbolic link included. The check
+    /// and the creation are one atomic step. Needs write or append access;
+    /// [`create`](Self::create) and [`truncate`](Self::truncate) are then
+    /// ignored.
+    #[inline]
+    pub const fn create_new(mut self, create_new: bool) -> Self {
+        self.create_new = create_new;
+        self
+    }
+
+    /// Empties the file if it exists. Needs write access.
+    #[inline]
+    pub const fn truncate(mut self, truncate: bool) -> Self {
+        self.truncate = truncate;
+        self
+    }
+
+    /// Fails with [`ErrorKind::FilesystemLoop`] if the last component of the
+    /// path is a symbolic link, instead of opening what it points to. Links
+    /// in the directories leading to it are still followed.
+    ///
+    /// `O_NOFOLLOW` on Linux and macOS. On Windows the link itself is opened
+    /// (`FILE_FLAG_OPEN_REPARSE_POINT`), recognised and refused. On WASI the
+    /// path is looked at before it is opened, as not every host refuses a
+    /// link by itself: the check and the open are two steps there.
+    #[inline]
+    pub const fn no_follow(mut self, no_follow: bool) -> Self {
+        self.no_follow = no_follow;
+        self
+    }
+
+    /// Opens a directory, and fails with [`ErrorKind::NotADirectory`] if the
+    /// path names anything else. Only read access may be asked for.
+    ///
+    /// The handle can be listed ([`Dir::from_handle`]), described
+    /// ([`handle_metadata`]) and synchronised, not read or written.
+    /// `O_DIRECTORY` on Linux, macOS and WASI, `FILE_FLAG_BACKUP_SEMANTICS`
+    /// on Windows.
+    ///
+    /// Without this option a directory is opened for reading by Linux,
+    /// macOS and WASI all the same, and refused by Windows
+    /// ([`ErrorKind::IsADirectory`]). Opening one for writing fails with
+    /// [`ErrorKind::IsADirectory`] everywhere.
+    #[inline]
+    pub const fn directory(mut self, directory: bool) -> Self {
+        self.directory = directory;
+        self
+    }
+
+    /// The Unix permission bits a file is created with, if it is created;
+    /// `0o666` by default. The process's `umask` is applied to them.
+    ///
+    /// Windows and WASI have no such permissions and ignore it.
+    #[inline]
+    pub const fn mode(mut self, mode: u32) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// The checks that are the same on every platform.
+    fn check(&self) -> Result<()> {
+        let writes = self.write || self.append;
+        let truncate = self.truncate && !self.create_new;
+        let valid = if self.directory {
+            self.read && !writes && !self.create && !self.create_new && !self.truncate
+        } else {
+            (self.read || writes)
+                && (writes || !(self.create || self.create_new || self.truncate))
+                && !(truncate && (self.append || !self.write))
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err(ErrorKind::InvalidInput.into())
+        }
+    }
+}
+
+impl Default for OpenOptions {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Opens a file, or a directory, and returns a handle to it.
+///
+/// The handle is private to the process (close-on-exec, not inheritable).
+/// On Windows the file is opened with every sharing mode, like `std` does:
+/// it can be opened again, renamed and deleted while the handle is open.
+///
+/// `openat` on Linux, `open` on macOS, `CreateFileW` on Windows,
+/// `path_open` on WASI.
+///
+/// # Errors
+///
+/// [`ErrorKind::InvalidInput`] if the options make no sense together: no
+/// access at all, creating or truncating without write access, truncating
+/// when appending, or more than read access to a directory. Otherwise what
+/// the system reports, [`ErrorKind::NotFound`], [`ErrorKind::AlreadyExists`]
+/// and [`ErrorKind::PermissionDenied`] being the common ones.
+#[inline]
+pub fn open<P: AsPath + ?Sized>(path: &P, options: &OpenOptions) -> Result<OwnedHandle> {
+    options.check()?;
+    sys::fs::open(path.as_path_bytes(), options)
+}
+
+/// What kind of object a path or a handle names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum FileType {
+    /// A regular file.
+    File,
+    /// A directory.
+    Directory,
+    /// A symbolic link. On Windows, a junction is one too.
+    Symlink,
+    /// A block device.
+    BlockDevice,
+    /// A character device: a terminal, `/dev/null`, a Windows console.
+    CharDevice,
+    /// A pipe or a FIFO.
+    Fifo,
+    /// A socket.
+    Socket,
+    /// Something else, or something the system did not identify.
+    Unknown,
+}
+
+/// The permissions of a file, as Unix permission bits.
+///
+/// Linux and macOS store these twelve bits (`rwxrwxrwx`, and set-user-ID,
+/// set-group-ID and sticky above them) with each file. Windows only has a
+/// read-only attribute: a file's permissions read as `0o666`, or `0o444`
+/// when it is read-only (`0o777` and `0o555` for a directory), and setting
+/// permissions makes the file read-only when no write bit is set. WASI has
+/// no permissions at all: they read as `0o666` or `0o777`, and cannot be
+/// set.
+///
+/// [`readonly`](Self::readonly) is the part every system agrees on.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Permissions(u32);
+
+impl Permissions {
+    /// Permissions from Unix permission bits; other bits are dropped.
+    #[inline]
+    pub const fn from_mode(mode: u32) -> Self {
+        Self(mode & 0o7777)
+    }
+
+    /// The Unix permission bits.
+    #[inline]
+    pub const fn mode(self) -> u32 {
+        self.0
+    }
+
+    /// Whether nobody is allowed to write: no write bit is set.
+    ///
+    /// The system may still let this process write (the superuser on Unix),
+    /// or stop it for other reasons.
+    #[inline]
+    pub const fn readonly(self) -> bool {
+        self.0 & 0o222 == 0
+    }
+
+    /// Removes every write bit (`true`), or gives the owner the right to
+    /// write (`false`). The other bits are kept.
+    #[inline]
+    pub const fn set_readonly(&mut self, readonly: bool) {
+        if readonly {
+            self.0 &= !0o222;
+        } else {
+            self.0 |= 0o200;
+        }
+    }
+}
+
+impl fmt::Debug for Permissions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Permissions({:#o})", self.0)
+    }
+}
+
+/// What the system knows about a file: see [`metadata`],
+/// [`symlink_metadata`] and [`handle_metadata`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Metadata {
+    pub(crate) file_type: FileType,
+    pub(crate) len: u64,
+    pub(crate) mode: u32,
+    pub(crate) modified: Timestamp,
+    pub(crate) accessed: Timestamp,
+    pub(crate) created: Option<Timestamp>,
+    pub(crate) links: u64,
+    pub(crate) device: u64,
+    pub(crate) inode: u64,
+    /// What the system has that is not portable: the whole `st_mode` on
+    /// Linux and macOS, the file attributes on Windows.
+    pub(crate) raw: u32,
+}
+
+impl Metadata {
+    /// The kind of object.
+    #[inline]
+    pub const fn file_type(&self) -> FileType {
+        self.file_type
+    }
+
+    /// Whether it is a regular file.
+    #[inline]
+    pub const fn is_file(&self) -> bool {
+        matches!(self.file_type, FileType::File)
+    }
+
+    /// Whether it is a directory.
+    #[inline]
+    pub const fn is_dir(&self) -> bool {
+        matches!(self.file_type, FileType::Directory)
+    }
+
+    /// Whether it is a symbolic link, which only [`symlink_metadata`]
+    /// reports.
+    #[inline]
+    pub const fn is_symlink(&self) -> bool {
+        matches!(self.file_type, FileType::Symlink)
+    }
+
+    /// The size of a file in bytes. For anything else the value is the
+    /// system's own and means little.
+    #[inline]
+    #[allow(clippy::len_without_is_empty)]
+    pub const fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// The permissions.
+    #[inline]
+    pub const fn permissions(&self) -> Permissions {
+        Permissions(self.mode)
+    }
+
+    /// When the content was last modified.
+    #[inline]
+    pub const fn modified(&self) -> Timestamp {
+        self.modified
+    }
+
+    /// When the content was last read. Most systems update it lazily, or
+    /// not at all.
+    #[inline]
+    pub const fn accessed(&self) -> Timestamp {
+        self.accessed
+    }
+
+    /// When the file was created, if the system and the filesystem record
+    /// it: always on Windows and macOS, on most filesystems on Linux, never
+    /// on WASI.
+    #[inline]
+    pub const fn created(&self) -> Option<Timestamp> {
+        self.created
+    }
+
+    /// The number of hard links to the file: of names it has.
+    #[inline]
+    pub const fn links(&self) -> u64 {
+        self.links
+    }
+
+    /// The identifier of the filesystem or volume the file is on: `st_dev`
+    /// on Linux and macOS (as `std` reports it), the volume serial number
+    /// on Windows.
+    #[inline]
+    pub const fn device(&self) -> u64 {
+        self.device
+    }
+
+    /// The identifier of the file within its [`device`](Self::device): the
+    /// inode number on Linux, macOS and WASI, the file index on Windows.
+    /// Two paths or handles with the same device and inode are the same
+    /// file.
+    #[inline]
+    pub const fn inode(&self) -> u64 {
+        self.inode
+    }
+}
+
+/// The metadata of what `path` names, following symbolic links.
+///
+/// `statx` on Linux, `stat` on macOS, `path_filestat_get` on WASI. On
+/// Windows the file is opened to be queried (`GetFileInformationByHandle`).
+#[inline]
+pub fn metadata<P: AsPath + ?Sized>(path: &P) -> Result<Metadata> {
+    sys::fs::metadata(path.as_path_bytes(), true)
+}
+
+/// The metadata of what `path` names, without following a symbolic link in
+/// its last component: a link is described itself.
+#[inline]
+pub fn symlink_metadata<P: AsPath + ?Sized>(path: &P) -> Result<Metadata> {
+    sys::fs::metadata(path.as_path_bytes(), false)
+}
+
+/// The metadata of an open file or directory.
+///
+/// A pipe or a terminal is described too, as far as its type goes.
+#[inline]
+pub fn handle_metadata(handle: impl AsHandle) -> Result<Metadata> {
+    sys::fs::handle_metadata(handle.as_handle())
+}
+
+/// Sets the size of an open file: it is cut, or extended with zeroes. The
+/// handle must be open for writing; its position does not move.
+///
+/// `ftruncate` on Linux and macOS, `SetFileInformationByHandle` on Windows,
+/// `fd_filestat_set_size` on WASI.
+#[inline]
+pub fn set_len(handle: impl AsHandle, len: u64) -> Result<()> {
+    if len > i64::MAX as u64 {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    sys::fs::set_len(handle.as_handle(), len)
+}
+
+/// Waits until the content and the metadata of an open file are on the
+/// storage device.
+///
+/// `fsync` on Linux, `FlushFileBuffers` on Windows, `fd_sync` on WASI. On
+/// macOS, `fcntl(F_FULLFSYNC)`, as `fsync` there does not ask the device to
+/// flush its cache; `fsync` is the fallback for the filesystems that lack
+/// it.
+#[inline]
+pub fn sync_all(handle: impl AsHandle) -> Result<()> {
+    sys::fs::sync(handle.as_handle(), false)
+}
+
+/// As [`sync_all`], but metadata that is not needed to read the content
+/// back (the timestamps) may be left for later, which can save a write.
+///
+/// `fdatasync` on Linux, `fd_datasync` on WASI. The same as [`sync_all`] on
+/// macOS and Windows.
+#[inline]
+pub fn sync_data(handle: impl AsHandle) -> Result<()> {
+    sys::fs::sync(handle.as_handle(), true)
+}
+
+/// Sets the permissions of what `path` names, following symbolic links.
+///
+/// `fchmodat` on Linux, `chmod` on macOS. On Windows only the read-only
+/// attribute is changed: see [`Permissions`].
+///
+/// WASI has no permissions: fails with [`ErrorKind::Unsupported`].
+#[inline]
+pub fn set_permissions<P: AsPath + ?Sized>(path: &P, permissions: Permissions) -> Result<()> {
+    sys::fs::set_permissions(path.as_path_bytes(), permissions.0)
+}
+
+/// Sets the permissions of an open file.
+///
+/// `fchmod` on Linux and macOS. On Windows only the read-only attribute is
+/// changed (see [`Permissions`]), and the handle must be open for writing.
+///
+/// WASI has no permissions: fails with [`ErrorKind::Unsupported`].
+#[inline]
+pub fn set_handle_permissions(handle: impl AsHandle, permissions: Permissions) -> Result<()> {
+    sys::fs::set_handle_permissions(handle.as_handle(), permissions.0)
+}
+
+/// The timestamps to give a file: see [`set_times`]. Those that are not
+/// set are left as they are.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FileTimes {
+    pub(crate) accessed: Option<Timestamp>,
+    pub(crate) modified: Option<Timestamp>,
+}
+
+impl FileTimes {
+    /// No timestamp to change.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            accessed: None,
+            modified: None,
+        }
+    }
+
+    /// Sets the time of last access.
+    #[inline]
+    pub const fn accessed(mut self, time: Timestamp) -> Self {
+        self.accessed = Some(time);
+        self
+    }
+
+    /// Sets the time of last modification.
+    #[inline]
+    pub const fn modified(mut self, time: Timestamp) -> Self {
+        self.modified = Some(time);
+        self
+    }
+
+    fn check(&self) -> Result<()> {
+        for time in [self.accessed, self.modified].into_iter().flatten() {
+            if time.nanos >= 1_000_000_000 {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Sets the access and modification times of what `path` names, following
+/// symbolic links.
+///
+/// The filesystem keeps what precision it has: 100 ns on NTFS, one
+/// nanosecond on most others, two seconds on FAT. A time the system cannot
+/// represent (before 1601 on Windows, before 1970 on WASI) fails with
+/// [`ErrorKind::InvalidInput`], as does a [`Timestamp`] whose nanoseconds
+/// are not below one second.
+///
+/// `utimensat` on Linux and macOS, `SetFileTime` on Windows,
+/// `path_filestat_set_times` on WASI.
+#[inline]
+pub fn set_times<P: AsPath + ?Sized>(path: &P, times: FileTimes) -> Result<()> {
+    times.check()?;
+    sys::fs::set_times(path.as_path_bytes(), &times)
+}
+
+/// Sets the access and modification times of an open file: see
+/// [`set_times`]. On Windows the handle must be open for writing.
+#[inline]
+pub fn set_handle_times(handle: impl AsHandle, times: FileTimes) -> Result<()> {
+    times.check()?;
+    sys::fs::set_handle_times(handle.as_handle(), &times)
+}
+
+/// The kind of a file lock: see [`lock`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LockKind {
+    /// A lock any number of holders can share, as long as nobody holds an
+    /// exclusive one.
+    Shared,
+    /// A lock only one holder can have, and only when nobody holds a shared
+    /// one.
+    Exclusive,
+}
+
+/// Locks an open file as a whole, waiting for as long as other holders
+/// are in the way.
+///
+/// The lock belongs to the open file: to this handle and to its
+/// [duplicates](crate::io::duplicate). It conflicts with the locks taken
+/// through any other open of the same file, in this process or in another,
+/// and is released by [`unlock`] or when the last of those handles is
+/// closed.
+///
+/// `flock` on Linux and macOS, `LockFileEx` on Windows. They differ in
+/// what could not be hidden:
+///
+/// - On Linux and macOS the lock is advisory: it only stops other lockers,
+///   and reads and writes ignore it. On Windows it is mandatory: reading or
+///   writing the file through another handle fails with
+///   [`ErrorKind::ResourceBusy`] while it is locked (writing only, under a
+///   shared lock).
+/// - On Linux and macOS, locking a handle that holds a lock already
+///   converts the lock to the kind asked. On Windows a second lock is
+///   stacked on the first, or waits for it forever if they conflict: unlock
+///   before locking again.
+///
+/// WASI has no file locks: fails with [`ErrorKind::Unsupported`].
+#[inline]
+pub fn lock(handle: impl AsHandle, kind: LockKind) -> Result<()> {
+    sys::fs::lock(handle.as_handle(), kind, true).map(drop)
+}
+
+/// As [`lock`], without waiting: returns `false` when the lock is held by
+/// someone else in a way that conflicts, and `true` once the lock is taken.
+#[inline]
+pub fn try_lock(handle: impl AsHandle, kind: LockKind) -> Result<bool> {
+    sys::fs::lock(handle.as_handle(), kind, false)
+}
+
+/// Releases the lock taken on an open file with [`lock`] or [`try_lock`].
+/// Unlocking a file that is not locked does nothing.
+///
+/// WASI has no file locks: fails with [`ErrorKind::Unsupported`].
+#[inline]
+pub fn unlock(handle: impl AsHandle) -> Result<()> {
+    sys::fs::unlock(handle.as_handle())
+}
+
+/// Creates a directory. Its parent must exist; fails with
+/// [`ErrorKind::AlreadyExists`] if anything has that name already.
+///
+/// On Linux and macOS the directory gets the permissions `0o777` less the
+/// process's `umask`: see [`create_dir_with_mode`].
+#[inline]
+pub fn create_dir<P: AsPath + ?Sized>(path: &P) -> Result<()> {
+    sys::fs::create_dir(path.as_path_bytes(), 0o777)
+}
+
+/// As [`create_dir`], with the Unix permission bits of the new directory
+/// (the process's `umask` is applied to them): `0o700` makes it private to
+/// its owner from the start.
+///
+/// Windows and WASI have no such permissions and ignore `mode`.
+#[inline]
+pub fn create_dir_with_mode<P: AsPath + ?Sized>(path: &P, mode: u32) -> Result<()> {
+    sys::fs::create_dir(path.as_path_bytes(), mode)
+}
+
+/// Removes an empty directory.
+///
+/// Fails with [`ErrorKind::DirectoryNotEmpty`] if it has entries, and with
+/// [`ErrorKind::NotADirectory`] if the path names something else. On
+/// Windows, a symbolic link to a directory is removed with this function,
+/// not with [`remove_file`].
+#[inline]
+pub fn remove_dir<P: AsPath + ?Sized>(path: &P) -> Result<()> {
+    sys::fs::remove_dir(path.as_path_bytes())
+}
+
+/// Removes a file: the name, and the file itself once it has no other name
+/// and nothing has it open. A symbolic link is removed itself, not what it
+/// points to.
+///
+/// Fails with [`ErrorKind::IsADirectory`] if the path names a directory.
+///
+/// On Windows a file with the read-only attribute cannot be removed
+/// ([`ErrorKind::PermissionDenied`]), while Linux and macOS only look at
+/// the permissions of the directory.
+#[inline]
+pub fn remove_file<P: AsPath + ?Sized>(path: &P) -> Result<()> {
+    sys::fs::remove_file(path.as_path_bytes())
+}
+
+/// Renames a file or a directory, moving it between directories of the same
+/// filesystem if need be.
+///
+/// If `to` exists and is a file, it is replaced, atomically: at every
+/// moment `to` names either the old file or the new one. On Linux and macOS
+/// an empty directory can be replaced by a directory in the same way;
+/// Windows refuses to replace a directory.
+///
+/// Fails with [`ErrorKind::CrossesDevices`] if the two paths are not on the
+/// same filesystem.
+///
+/// `renameat2` on Linux, `rename` on macOS, `MoveFileExW` with
+/// `MOVEFILE_REPLACE_EXISTING` on Windows, `path_rename` on WASI.
+#[inline]
+pub fn rename<P: AsPath + ?Sized, Q: AsPath + ?Sized>(from: &P, to: &Q) -> Result<()> {
+    sys::fs::rename(from.as_path_bytes(), to.as_path_bytes())
+}
+
+/// Gives the file `original` a second name, `link`, on the same filesystem.
+/// The two names are then equals: the file lives until both are removed.
+///
+/// A symbolic link is not followed on Linux, macOS and WASI: the new name
+/// is another name for the link itself.
+#[inline]
+pub fn hard_link<P: AsPath + ?Sized, Q: AsPath + ?Sized>(original: &P, link: &Q) -> Result<()> {
+    sys::fs::hard_link(original.as_path_bytes(), link.as_path_bytes())
+}
+
+/// Creates the symbolic link `link`, which points to `target`.
+///
+/// `target` is stored as it is given and need not exist; a relative one is
+/// relative to the directory `link` is in.
+///
+/// Windows has two kinds of symbolic links, for files and for directories,
+/// and a link of the wrong kind does not work. The kind is chosen by
+/// looking at `target` when the link is created: a directory link if it is
+/// a directory at that moment, a file link otherwise (so also when it does
+/// not exist yet). Creating a link there also needs a privilege, or the
+/// developer mode of Windows: without it the call fails with
+/// [`ErrorKind::PermissionDenied`]. And `target` should use `\` as its
+/// separator: Windows does not translate `/` in what a link holds.
+///
+/// On WASI, hosts refuse absolute targets, and some of them any target
+/// that goes up to a parent directory.
+#[inline]
+pub fn symlink<P: AsPath + ?Sized, Q: AsPath + ?Sized>(target: &P, link: &Q) -> Result<()> {
+    sys::fs::symlink(target.as_path_bytes(), link.as_path_bytes())
+}
+
+/// Reads what the symbolic link `path` points to into `buf`, and returns
+/// its length.
+///
+/// The target is returned as the link stores it. On Windows it is WTF-8,
+/// a junction is read like a link, and the `\??\` prefix of an absolute
+/// target is removed, as `std` does.
+///
+/// # Errors
+///
+/// [`ErrorKind::InvalidInput`] if `path` is not a symbolic link, and
+/// [`ErrorKind::BufferTooSmall`] if the target does not fit in `buf`, which
+/// on Linux, macOS and WASI needs one byte more than the target is long.
+#[inline]
+pub fn read_link<P: AsPath + ?Sized>(path: &P, buf: &mut [u8]) -> Result<usize> {
+    sys::fs::read_link(path.as_path_bytes(), buf)
+}
+
+/// Writes the absolute path of what `path` names into `buf`, with every
+/// symbolic link resolved and no `.` or `..` left, and returns its length.
+/// The path must exist.
+///
+/// On Windows the result is WTF-8 and in the extended form
+/// (`\\?\C:\dir\file`), as with `std`: `GetFinalPathNameByHandleW`. macOS
+/// uses `realpath`. Linux has no system call for this: the path is walked
+/// with `readlinkat`, one component at a time, and may be up to 4095 bytes
+/// long.
+///
+/// WASI has no absolute paths: fails with [`ErrorKind::Unsupported`].
+///
+/// # Errors
+///
+/// [`ErrorKind::BufferTooSmall`] if the result does not fit in `buf`.
+#[inline]
+pub fn canonicalize<P: AsPath + ?Sized>(path: &P, buf: &mut [u8]) -> Result<usize> {
+    sys::fs::canonicalize(path.as_path_bytes(), buf)
+}
+
+/// Writes the current directory of the process into `buf`, as an absolute
+/// path, and returns its length. On Windows it is WTF-8.
+///
+/// WASI has no current directory: fails with [`ErrorKind::Unsupported`].
+///
+/// # Errors
+///
+/// [`ErrorKind::BufferTooSmall`] if the path does not fit in `buf`, which
+/// on Linux and macOS needs one byte more than the path is long.
+#[inline]
+pub fn current_dir(buf: &mut [u8]) -> Result<usize> {
+    sys::fs::current_dir(buf)
+}
+
+/// Changes the current directory of the process, which relative paths are
+/// relative to. It is shared by every thread.
+///
+/// WASI has no current directory: fails with [`ErrorKind::Unsupported`].
+#[inline]
+pub fn set_current_dir<P: AsPath + ?Sized>(path: &P) -> Result<()> {
+    sys::fs::set_current_dir(path.as_path_bytes())
+}
+
+/// Calls `f` with larger and larger buffers until the path it returns fits.
+#[cfg(feature = "alloc")]
+fn to_vec(mut f: impl FnMut(&mut [u8]) -> Result<usize>) -> Result<alloc::vec::Vec<u8>> {
+    // No path is anywhere near this long.
+    const MAX: usize = 1 << 20;
+
+    let mut buf = alloc::vec::Vec::new();
+    let mut size = 256;
+    loop {
+        buf.try_reserve_exact(size - buf.len())
+            .map_err(|_| ErrorKind::OutOfMemory)?;
+        buf.resize(size, 0);
+        match f(&mut buf) {
+            Ok(len) => {
+                buf.truncate(len);
+                return Ok(buf);
+            }
+            Err(error) if error.kind() == ErrorKind::BufferTooSmall && size < MAX => size *= 2,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// As [`read_link`], returning the target in a `Vec`.
+#[cfg(feature = "alloc")]
+pub fn read_link_vec<P: AsPath + ?Sized>(path: &P) -> Result<alloc::vec::Vec<u8>> {
+    to_vec(|buf| read_link(path, buf))
+}
+
+/// As [`canonicalize`], returning the path in a `Vec`.
+#[cfg(feature = "alloc")]
+pub fn canonicalize_vec<P: AsPath + ?Sized>(path: &P) -> Result<alloc::vec::Vec<u8>> {
+    to_vec(|buf| canonicalize(path, buf))
+}
+
+/// As [`current_dir`], returning the path in a `Vec`.
+#[cfg(feature = "alloc")]
+pub fn current_dir_vec() -> Result<alloc::vec::Vec<u8>> {
+    to_vec(current_dir)
+}
+
+/// An open directory, to list its entries.
+///
+/// It owns the directory's handle and a buffer the system fills with
+/// several entries at a time, so that listing allocates nothing. The buffer
+/// makes it a few kilobytes large: keep it in place rather than move it
+/// around.
+///
+/// ```no_run
+/// # fn main() -> oscall::Result<()> {
+/// let mut dir = oscall::fs::Dir::open(".")?;
+/// while let Some(entry) = dir.next()? {
+///     println!("{}", String::from_utf8_lossy(entry.name()));
+/// }
+/// # Ok(())
+/// # }
+/// ```
+///
+/// `getdents64` on Linux, `getattrlistbulk` on macOS,
+/// `GetFileInformationByHandleEx` on Windows, `fd_readdir` on WASI.
+pub struct Dir(sys::fs::Dir);
+
+impl Dir {
+    /// Opens the directory `path` to list it.
+    ///
+    /// Fails with [`ErrorKind::NotADirectory`] if it is something else.
+    pub fn open<P: AsPath + ?Sized>(path: &P) -> Result<Self> {
+        const OPTIONS: OpenOptions = OpenOptions::new().read(true).directory(true);
+        Ok(Self::from_handle(open(path, &OPTIONS)?))
+    }
+
+    /// Lists the directory `handle` is open on: see
+    /// [`OpenOptions::directory`].
+    ///
+    /// The listing goes on from wherever the handle's own position in the
+    /// directory is, which is the start for a handle just opened. A handle
+    /// that is not a directory makes [`next`](Self::next) fail.
+    #[inline]
+    pub fn from_handle(handle: OwnedHandle) -> Self {
+        Self(sys::fs::Dir::new(handle))
+    }
+
+    /// The next entry of the directory, or `None` after the last one.
+    ///
+    /// The entries come in no particular order; `.` and `..` are not among
+    /// them. Whether an entry created or removed while listing is seen is
+    /// up to the system. The entry borrows from the `Dir`: copy what is to
+    /// be kept before asking for the next one.
+    ///
+    /// After an error the listing may be continued, but entries may have
+    /// been lost.
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Result<Option<DirEntry<'_>>> {
+        loop {
+            let Some(raw) = self.0.next()? else {
+                return Ok(None);
+            };
+            if !matches!(self.0.name(&raw), b"." | b"..") {
+                return Ok(Some(DirEntry {
+                    name: self.0.name(&raw),
+                    file_type: raw.file_type,
+                    inode: raw.inode,
+                }));
+            }
+        }
+    }
+}
+
+impl AsHandle for Dir {
+    #[inline]
+    fn as_handle(&self) -> BorrowedHandle<'_> {
+        self.0.handle()
+    }
+}
+
+impl fmt::Debug for Dir {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Dir").field(&self.0.handle()).finish()
+    }
+}
+
+/// An entry of a directory, as the system lists it: see [`Dir::next`].
+#[derive(Clone, Copy, Debug)]
+pub struct DirEntry<'a> {
+    name: &'a [u8],
+    file_type: Option<FileType>,
+    inode: u64,
+}
+
+impl<'a> DirEntry<'a> {
+    /// The name of the entry: one path component, not a path. WTF-8 on
+    /// Windows.
+    #[inline]
+    pub const fn name(&self) -> &'a [u8] {
+        self.name
+    }
+
+    /// The kind of the entry, when the system tells it while listing:
+    /// always on Windows and macOS, on most filesystems on Linux and WASI.
+    /// A symbolic link is reported as one, not as what it points to.
+    ///
+    /// When it is `None`, ask [`symlink_metadata`].
+    #[inline]
+    pub const fn file_type(&self) -> Option<FileType> {
+        self.file_type
+    }
+
+    /// The identifier of the file: see [`Metadata::inode`]. Zero when the
+    /// system does not tell it while listing.
+    #[inline]
+    pub const fn inode(&self) -> u64 {
+        self.inode
+    }
+}
+
+/// What a backend returns for a directory entry: where its name is in the
+/// backend's buffer, and what is known of it.
+pub(crate) struct RawDirEntry {
+    pub(crate) name: (usize, usize),
+    pub(crate) file_type: Option<FileType>,
+    pub(crate) inode: u64,
+}
+
+/// What only Windows has.
+#[cfg(windows)]
+pub mod windows {
+    /// Windows-specific metadata.
+    pub trait MetadataExt {
+        /// The file attributes (`FILE_ATTRIBUTE_*`), as the system returned
+        /// them. Zero for a handle that is not a file or a directory.
+        fn file_attributes(&self) -> u32;
+    }
+
+    impl MetadataExt for super::Metadata {
+        #[inline]
+        fn file_attributes(&self) -> u32 {
+            self.raw
+        }
+    }
+}
+
+/// What Linux and macOS have in common and the other systems lack.
+#[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+pub mod unix {
+    /// Unix-specific metadata.
+    pub trait MetadataExt {
+        /// The whole `st_mode`: the file type bits and the permission bits.
+        fn raw_mode(&self) -> u32;
+    }
+
+    impl MetadataExt for super::Metadata {
+        #[inline]
+        fn raw_mode(&self) -> u32 {
+            self.raw
+        }
+    }
+}

@@ -1,1 +1,721 @@
-//! `fs` on this backend.
+//! `fs` on Linux and fullrust.
+
+use core::ffi::CStr;
+
+use crate::fs::{FileTimes, FileType, LockKind, Metadata, OpenOptions, RawDirEntry};
+use crate::path::with_cstr;
+use crate::sys::{errno, syscall};
+use crate::time::Timestamp;
+use crate::{AsHandle, BorrowedHandle, Error, ErrorKind, OwnedHandle, Result};
+
+// The open flags that are the same on every architecture
+// (include/uapi/asm-generic/fcntl.h).
+const O_WRONLY: usize = 0o1;
+const O_RDWR: usize = 0o2;
+const O_CREAT: usize = 0o100;
+const O_EXCL: usize = 0o200;
+const O_TRUNC: usize = 0o1000;
+const O_APPEND: usize = 0o2000;
+const O_CLOEXEC: usize = 0o2000000;
+
+// Those that arm and aarch64 define differently
+// (arch/arm/include/uapi/asm/fcntl.h, arch/arm64/include/uapi/asm/fcntl.h).
+#[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+mod arch_flags {
+    pub(super) const O_DIRECTORY: usize = 0o40000;
+    pub(super) const O_NOFOLLOW: usize = 0o100000;
+    pub(super) const O_LARGEFILE: usize = 0o400000;
+}
+#[cfg(not(any(target_arch = "arm", target_arch = "aarch64")))]
+mod arch_flags {
+    pub(super) const O_DIRECTORY: usize = 0o200000;
+    pub(super) const O_NOFOLLOW: usize = 0o400000;
+    pub(super) const O_LARGEFILE: usize = 0o100000;
+}
+use arch_flags::*;
+
+/// What every open needs: private to the process and, on 32-bit targets,
+/// allowed to go past 2 GiB (64-bit kernels imply it).
+const O_BASE: usize = if cfg!(target_pointer_width = "32") {
+    O_CLOEXEC | O_LARGEFILE
+} else {
+    O_CLOEXEC
+};
+
+const AT_FDCWD: i32 = -100;
+const AT_SYMLINK_NOFOLLOW: usize = 0x100;
+const AT_REMOVEDIR: usize = 0x200;
+const AT_EMPTY_PATH: usize = 0x1000;
+
+const STATX_BASIC_STATS: u32 = 0x7ff;
+const STATX_BTIME: u32 = 0x800;
+
+const S_IFMT: u32 = 0o170000;
+const S_IFIFO: u32 = 0o010000;
+const S_IFCHR: u32 = 0o020000;
+const S_IFDIR: u32 = 0o040000;
+const S_IFBLK: u32 = 0o060000;
+const S_IFREG: u32 = 0o100000;
+const S_IFLNK: u32 = 0o120000;
+const S_IFSOCK: u32 = 0o140000;
+
+const UTIME_OMIT: i64 = (1 << 30) - 2;
+
+const LOCK_SH: usize = 1;
+const LOCK_EX: usize = 2;
+const LOCK_NB: usize = 4;
+const LOCK_UN: usize = 8;
+
+/// The longest path the kernel takes, with its NUL.
+const PATH_MAX: usize = 4096;
+/// How many symbolic links `canonicalize` follows before it gives up, as
+/// the kernel does.
+const SYMLOOP_MAX: usize = 40;
+
+/// `struct statx_timestamp`.
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct StatxTimestamp {
+    sec: i64,
+    nsec: u32,
+    reserved: i32,
+}
+
+/// `struct statx` (include/uapi/linux/stat.h): 256 bytes.
+#[derive(Default)]
+#[repr(C)]
+struct Statx {
+    mask: u32,
+    blksize: u32,
+    attributes: u64,
+    nlink: u32,
+    uid: u32,
+    gid: u32,
+    mode: u16,
+    spare0: u16,
+    ino: u64,
+    size: u64,
+    blocks: u64,
+    attributes_mask: u64,
+    atime: StatxTimestamp,
+    btime: StatxTimestamp,
+    ctime: StatxTimestamp,
+    mtime: StatxTimestamp,
+    rdev_major: u32,
+    rdev_minor: u32,
+    dev_major: u32,
+    dev_minor: u32,
+    spare: [u64; 14],
+}
+
+const _: () = assert!(size_of::<Statx>() == 256);
+
+pub(crate) fn open(path: &[u8], options: &OpenOptions) -> Result<OwnedHandle> {
+    let mut flags = O_BASE;
+    flags |= match (options.read, options.write || options.append) {
+        (_, false) => 0, // O_RDONLY
+        (false, true) => O_WRONLY,
+        (true, true) => O_RDWR,
+    };
+    if options.append {
+        flags |= O_APPEND;
+    }
+    if options.create_new {
+        flags |= O_CREAT | O_EXCL;
+    } else {
+        if options.create {
+            flags |= O_CREAT;
+        }
+        if options.truncate {
+            flags |= O_TRUNC;
+        }
+    }
+    if options.no_follow {
+        flags |= O_NOFOLLOW;
+    }
+    if options.directory {
+        flags |= O_DIRECTORY;
+    }
+    with_cstr(path, |path| {
+        // SAFETY: `path` is a NUL-terminated string.
+        match unsafe { syscall!(OPENAT, AT_FDCWD, path.as_ptr(), flags, options.mode) } {
+            // SAFETY: the descriptor was just created.
+            Ok(fd) => Ok(unsafe { OwnedHandle::from_raw(fd as i32) }),
+            // A link that is not followed is "not a directory" when a
+            // directory is asked for: say that it is a link, as when a
+            // file is asked for.
+            Err(error)
+                if error.raw_os_error() == errno::ENOTDIR
+                    && options.directory
+                    && options.no_follow
+                    && statx(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW)
+                        .is_ok_and(|found| found.is_symlink()) =>
+            {
+                Err(Error::from_raw_os_error(errno::ELOOP))
+            }
+            Err(error) => Err(error),
+        }
+    })
+}
+
+fn file_type(mode: u32) -> FileType {
+    match mode & S_IFMT {
+        S_IFREG => FileType::File,
+        S_IFDIR => FileType::Directory,
+        S_IFLNK => FileType::Symlink,
+        S_IFBLK => FileType::BlockDevice,
+        S_IFCHR => FileType::CharDevice,
+        S_IFIFO => FileType::Fifo,
+        S_IFSOCK => FileType::Socket,
+        _ => FileType::Unknown,
+    }
+}
+
+fn statx(dirfd: i32, path: &CStr, flags: usize) -> Result<Metadata> {
+    let mut stx = Statx::default();
+    let mask = STATX_BASIC_STATS | STATX_BTIME;
+    // SAFETY: `path` is a NUL-terminated string and `stx` the structure the
+    // call fills.
+    unsafe { syscall!(STATX, dirfd, path.as_ptr(), flags, mask, &raw mut stx) }?;
+    let time = |t: StatxTimestamp| Timestamp {
+        secs: t.sec,
+        nanos: t.nsec,
+    };
+    // The device number as libc's `makedev` packs it into `st_dev`, so that
+    // it compares equal to what other programs report.
+    let (major, minor) = (stx.dev_major as u64, stx.dev_minor as u64);
+    let device = (major & 0xffff_f000) << 32
+        | (major & 0xfff) << 8
+        | (minor & 0xffff_ff00) << 12
+        | (minor & 0xff);
+    let mode = stx.mode as u32;
+    Ok(Metadata {
+        file_type: file_type(mode),
+        len: stx.size,
+        mode: mode & 0o7777,
+        modified: time(stx.mtime),
+        accessed: time(stx.atime),
+        created: (stx.mask & STATX_BTIME != 0).then(|| time(stx.btime)),
+        links: stx.nlink as u64,
+        device,
+        inode: stx.ino,
+        raw: mode,
+    })
+}
+
+pub(crate) fn metadata(path: &[u8], follow: bool) -> Result<Metadata> {
+    let flags = if follow { 0 } else { AT_SYMLINK_NOFOLLOW };
+    with_cstr(path, |path| statx(AT_FDCWD, path, flags))
+}
+
+pub(crate) fn handle_metadata(handle: BorrowedHandle<'_>) -> Result<Metadata> {
+    statx(handle.as_raw(), c"", AT_EMPTY_PATH)
+}
+
+pub(crate) fn set_len(handle: BorrowedHandle<'_>, len: u64) -> Result<()> {
+    let fd = handle.as_raw();
+    #[cfg(target_pointer_width = "64")]
+    // SAFETY: no memory is involved.
+    unsafe { syscall!(FTRUNCATE, fd, len) }?;
+    // On 32-bit targets the length takes two registers, low half first on
+    // these little-endian architectures. arm wants a 64-bit argument to
+    // start on an even register, hence the padding; x86 and riscv32 do not.
+    #[cfg(all(target_pointer_width = "32", target_arch = "arm"))]
+    // SAFETY: no memory is involved.
+    unsafe { syscall!(FTRUNCATE64, fd, 0, len as u32, (len >> 32) as u32) }?;
+    #[cfg(all(target_pointer_width = "32", not(target_arch = "arm")))]
+    // SAFETY: no memory is involved.
+    unsafe { syscall!(FTRUNCATE64, fd, len as u32, (len >> 32) as u32) }?;
+    Ok(())
+}
+
+pub(crate) fn sync(handle: BorrowedHandle<'_>, data_only: bool) -> Result<()> {
+    if data_only {
+        // SAFETY: no memory is involved.
+        unsafe { syscall!(FDATASYNC, handle.as_raw()) }?;
+    } else {
+        // SAFETY: no memory is involved.
+        unsafe { syscall!(FSYNC, handle.as_raw()) }?;
+    }
+    Ok(())
+}
+
+pub(crate) fn set_permissions(path: &[u8], mode: u32) -> Result<()> {
+    with_cstr(path, |path| {
+        // SAFETY: `path` is a NUL-terminated string.
+        unsafe { syscall!(FCHMODAT, AT_FDCWD, path.as_ptr(), mode) }?;
+        Ok(())
+    })
+}
+
+pub(crate) fn set_handle_permissions(handle: BorrowedHandle<'_>, mode: u32) -> Result<()> {
+    // SAFETY: no memory is involved.
+    unsafe { syscall!(FCHMOD, handle.as_raw(), mode) }?;
+    Ok(())
+}
+
+/// `struct __kernel_timespec`: two 64-bit fields on every architecture,
+/// which is also what `struct timespec` is on the 64-bit ones.
+#[repr(C)]
+struct Timespec {
+    sec: i64,
+    nsec: i64,
+}
+
+fn utimens(dirfd: i32, path: *const u8, times: &FileTimes) -> Result<()> {
+    let spec = |time: Option<Timestamp>| match time {
+        Some(time) => Timespec {
+            sec: time.secs,
+            nsec: time.nanos as i64,
+        },
+        None => Timespec {
+            sec: 0,
+            nsec: UTIME_OMIT,
+        },
+    };
+    let times = [spec(times.accessed), spec(times.modified)];
+    // 32-bit targets have a call of their own for 64-bit times.
+    #[cfg(target_pointer_width = "32")]
+    // SAFETY: `path` is null or a NUL-terminated string; `times` is the two
+    // structures the call reads.
+    unsafe { syscall!(UTIMENSAT_TIME64, dirfd, path, times.as_ptr(), 0) }?;
+    #[cfg(target_pointer_width = "64")]
+    // SAFETY: as above.
+    unsafe { syscall!(UTIMENSAT, dirfd, path, times.as_ptr(), 0) }?;
+    Ok(())
+}
+
+pub(crate) fn set_times(path: &[u8], times: &FileTimes) -> Result<()> {
+    with_cstr(path, |path| utimens(AT_FDCWD, path.as_ptr().cast(), times))
+}
+
+pub(crate) fn set_handle_times(handle: BorrowedHandle<'_>, times: &FileTimes) -> Result<()> {
+    // Without a path, the call applies to the descriptor itself.
+    utimens(handle.as_raw(), core::ptr::null(), times)
+}
+
+pub(crate) fn lock(handle: BorrowedHandle<'_>, kind: LockKind, wait: bool) -> Result<bool> {
+    let mut operation = match kind {
+        LockKind::Shared => LOCK_SH,
+        LockKind::Exclusive => LOCK_EX,
+    };
+    if !wait {
+        operation |= LOCK_NB;
+    }
+    // SAFETY: no memory is involved.
+    match unsafe { syscall!(FLOCK, handle.as_raw(), operation) } {
+        Ok(_) => Ok(true),
+        Err(error) if !wait && error.raw_os_error() == errno::EAGAIN => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn unlock(handle: BorrowedHandle<'_>) -> Result<()> {
+    // SAFETY: no memory is involved.
+    unsafe { syscall!(FLOCK, handle.as_raw(), LOCK_UN) }?;
+    Ok(())
+}
+
+pub(crate) fn create_dir(path: &[u8], mode: u32) -> Result<()> {
+    with_cstr(path, |path| {
+        // SAFETY: `path` is a NUL-terminated string.
+        unsafe { syscall!(MKDIRAT, AT_FDCWD, path.as_ptr(), mode) }?;
+        Ok(())
+    })
+}
+
+pub(crate) fn remove_dir(path: &[u8]) -> Result<()> {
+    with_cstr(path, |path| {
+        // SAFETY: `path` is a NUL-terminated string.
+        unsafe { syscall!(UNLINKAT, AT_FDCWD, path.as_ptr(), AT_REMOVEDIR) }?;
+        Ok(())
+    })
+}
+
+pub(crate) fn remove_file(path: &[u8]) -> Result<()> {
+    with_cstr(path, |path| {
+        // SAFETY: `path` is a NUL-terminated string.
+        unsafe { syscall!(UNLINKAT, AT_FDCWD, path.as_ptr(), 0) }?;
+        Ok(())
+    })
+}
+
+pub(crate) fn rename(from: &[u8], to: &[u8]) -> Result<()> {
+    with_cstr(from, |from| {
+        with_cstr(to, |to| {
+            // `renameat` does not exist on the newer architectures.
+            // SAFETY: both paths are NUL-terminated strings.
+            unsafe { syscall!(RENAMEAT2, AT_FDCWD, from.as_ptr(), AT_FDCWD, to.as_ptr(), 0) }?;
+            Ok(())
+        })
+    })
+}
+
+pub(crate) fn hard_link(original: &[u8], link: &[u8]) -> Result<()> {
+    with_cstr(original, |original| {
+        with_cstr(link, |link| {
+            // SAFETY: both paths are NUL-terminated strings.
+            unsafe {
+                syscall!(
+                    LINKAT,
+                    AT_FDCWD,
+                    original.as_ptr(),
+                    AT_FDCWD,
+                    link.as_ptr(),
+                    0
+                )
+            }?;
+            Ok(())
+        })
+    })
+}
+
+pub(crate) fn symlink(target: &[u8], link: &[u8]) -> Result<()> {
+    with_cstr(target, |target| {
+        with_cstr(link, |link| {
+            // SAFETY: both paths are NUL-terminated strings.
+            unsafe { syscall!(SYMLINKAT, target.as_ptr(), AT_FDCWD, link.as_ptr()) }?;
+            Ok(())
+        })
+    })
+}
+
+fn readlink(path: &CStr, buf: &mut [u8]) -> Result<usize> {
+    // SAFETY: `path` is a NUL-terminated string and `buf` is writable for
+    // its length.
+    unsafe {
+        syscall!(
+            READLINKAT,
+            AT_FDCWD,
+            path.as_ptr(),
+            buf.as_mut_ptr(),
+            buf.len()
+        )
+    }
+}
+
+pub(crate) fn read_link(path: &[u8], buf: &mut [u8]) -> Result<usize> {
+    with_cstr(path, |path| {
+        if buf.is_empty() {
+            // The kernel refuses an empty buffer as an invalid argument,
+            // which would read as "not a link": find out what the path is
+            // with a buffer of our own.
+            readlink(path, &mut [0])?;
+            return Err(ErrorKind::BufferTooSmall.into());
+        }
+        let len = readlink(path, buf)?;
+        // The target is cut to fit without a word: a full buffer may be a
+        // target that was cut.
+        if len >= buf.len() {
+            return Err(ErrorKind::BufferTooSmall.into());
+        }
+        Ok(len)
+    })
+}
+
+fn getcwd(buf: &mut [u8]) -> Result<usize> {
+    // SAFETY: `buf` is writable for its length.
+    let len = unsafe { syscall!(GETCWD, buf.as_mut_ptr(), buf.len()) }?;
+    // The length counts the NUL that ends the path.
+    Ok(len.saturating_sub(1))
+}
+
+pub(crate) fn current_dir(buf: &mut [u8]) -> Result<usize> {
+    // The kernel fails with ERANGE, which is `BufferTooSmall`, by itself.
+    getcwd(buf)
+}
+
+pub(crate) fn set_current_dir(path: &[u8]) -> Result<()> {
+    with_cstr(path, |path| {
+        // SAFETY: `path` is a NUL-terminated string.
+        unsafe { syscall!(CHDIR, path.as_ptr()) }?;
+        Ok(())
+    })
+}
+
+/// Resolves `path` to an absolute path without links, `.` or `..`.
+///
+/// The kernel has no call for this. The algorithm is the one of musl's
+/// `realpath` (MIT license, Rich Felker): `stack` holds what remains to be
+/// resolved, at its end, and `output` what is resolved so far. Each
+/// component moves from the first to the second, unless it is a symbolic
+/// link, whose target is then pushed back on the stack.
+pub(crate) fn canonicalize(path: &[u8], buf: &mut [u8]) -> Result<usize> {
+    // The last byte of the stack is a NUL that is never overwritten, so
+    // that `stack[p]` is zero once everything has been consumed.
+    const END: usize = PATH_MAX;
+    let too_long = || Error::from_raw_os_error(errno::ENAMETOOLONG);
+
+    if path.contains(&0) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    if path.is_empty() {
+        return Err(ErrorKind::NotFound.into());
+    }
+    if path.len() >= PATH_MAX {
+        return Err(too_long());
+    }
+    let mut stack = [0u8; PATH_MAX + 1];
+    let mut output = [0u8; PATH_MAX];
+    // `stack[p..END]` is what remains; `output[..q]` is resolved.
+    let mut p = END - path.len();
+    let mut q = 0;
+    stack[p..END].copy_from_slice(path);
+    // How many links were followed.
+    let mut links = 0;
+    // How many `..` lead a relative result, to apply to the current
+    // directory at the end.
+    let mut nup = 0;
+    // Whether the last component must be checked to be a directory: it was
+    // followed by a slash.
+    let mut check_dir = false;
+    // Whether to skip the slashes that follow the component just consumed.
+    let mut skip_slashes = false;
+
+    loop {
+        if skip_slashes {
+            while stack[p] == b'/' {
+                p += 1;
+            }
+        }
+        skip_slashes = true;
+
+        // A slash here is the start of an absolute path, the one given or
+        // a link's target: the result starts over.
+        if stack[p] == b'/' {
+            check_dir = false;
+            nup = 0;
+            output[0] = b'/';
+            q = 1;
+            p += 1;
+            // (musl keeps exactly two leading slashes, which POSIX allows
+            // a meaning of their own. On Linux they have none.)
+            continue;
+        }
+
+        // The next component: up to a slash or to the end.
+        let l0 = stack[p..END]
+            .iter()
+            .position(|&c| c == b'/')
+            .unwrap_or(END - p);
+        let mut l = l0;
+        if l == 0 && !check_dir {
+            break;
+        }
+        if l == 1 && stack[p] == b'.' {
+            p += l;
+            continue;
+        }
+
+        // Append it to the output, for now: the position only advances once
+        // it is known not to be a link.
+        if q > 0 && output[q - 1] != b'/' {
+            if p == 0 {
+                return Err(too_long());
+            }
+            p -= 1;
+            stack[p] = b'/';
+            l += 1;
+        }
+        if q + l >= PATH_MAX {
+            return Err(too_long());
+        }
+        output[q..q + l].copy_from_slice(&stack[p..p + l]);
+        output[q + l] = 0;
+        p += l;
+
+        let mut up = false;
+        let mut is_link = None;
+        let mut ask = true;
+        if l0 == 2 && stack[p - 2] == b'.' && stack[p - 1] == b'.' {
+            up = true;
+            // With nothing but `..` so far in a relative result, there is
+            // nothing to cancel: keep it for the current directory.
+            if q <= 3 * nup {
+                nup += 1;
+                q += l;
+                continue;
+            }
+            // What precedes is known to be a directory: no need to ask.
+            ask = check_dir;
+        }
+        if ask {
+            // `output[..q + l]` holds no NUL (it was copied from paths that
+            // have none) and one follows it.
+            let name = CStr::from_bytes_with_nul(&output[..=q + l])
+                .map_err(|_| Error::from(ErrorKind::InvalidInput))?;
+            match readlink(name, &mut stack[..p]) {
+                Ok(k) => is_link = Some(k),
+                // Not a symbolic link: it stays in the output.
+                Err(error) if error.raw_os_error() == errno::EINVAL => {}
+                Err(error) => return Err(error),
+            }
+        }
+
+        let Some(k) = is_link else {
+            check_dir = false;
+            if up {
+                // Drop the `..` and the component before it.
+                while q > 0 && output[q - 1] != b'/' {
+                    q -= 1;
+                }
+                if q > 1 {
+                    q -= 1;
+                }
+                continue;
+            }
+            if l0 > 0 {
+                q += l;
+            }
+            check_dir = stack[p] != 0;
+            continue;
+        };
+
+        // A link: its target, read at the start of the stack, replaces it
+        // in front of what remains.
+        if k == p {
+            return Err(too_long());
+        }
+        if k == 0 {
+            return Err(ErrorKind::NotFound.into());
+        }
+        links += 1;
+        if links == SYMLOOP_MAX {
+            return Err(Error::from_raw_os_error(errno::ELOOP));
+        }
+        // A target that ends with a slash already has the one that
+        // separates it from the rest.
+        if stack[k - 1] == b'/' {
+            while stack[p] == b'/' {
+                p += 1;
+            }
+        }
+        p -= k;
+        stack.copy_within(0..k, p);
+        // The target may be absolute: look at its first byte as it is.
+        skip_slashes = false;
+    }
+
+    if q == 0 || output[0] != b'/' {
+        // A relative result: put the current directory in front of it, less
+        // one component for each leading `..`.
+        let mut l = match getcwd(&mut stack) {
+            Ok(l) => l,
+            Err(error) if error.raw_os_error() == errno::ERANGE => return Err(too_long()),
+            Err(error) => return Err(error),
+        };
+        if l == 0 {
+            return Err(ErrorKind::NotFound.into());
+        }
+        let mut p = 0;
+        for _ in 0..nup {
+            while l > 1 && stack[l - 1] != b'/' {
+                l -= 1;
+            }
+            if l > 1 {
+                l -= 1;
+            }
+            p += 2;
+            if p < q {
+                p += 1;
+            }
+        }
+        if q > p && stack[l - 1] != b'/' {
+            stack[l] = b'/';
+            l += 1;
+        }
+        if l + (q - p) + 1 >= PATH_MAX {
+            return Err(too_long());
+        }
+        output.copy_within(p..q, l);
+        output[..l].copy_from_slice(&stack[..l]);
+        q = l + q - p;
+    }
+
+    let out = buf.get_mut(..q).ok_or(ErrorKind::BufferTooSmall)?;
+    out.copy_from_slice(&output[..q]);
+    Ok(q)
+}
+
+/// The size of the buffer `getdents64` fills: room for a dozen entries with
+/// the longest names, and for a hundred ordinary ones.
+const DIR_BUF: usize = 4096;
+/// `offsetof(struct linux_dirent64, d_name)`: `d_ino` and `d_off` (8 bytes
+/// each), `d_reclen` (2) and `d_type` (1) come before it.
+const DIRENT_NAME: usize = 19;
+
+pub(crate) struct Dir {
+    handle: OwnedHandle,
+    buf: [u8; DIR_BUF],
+    /// Where the next entry starts in `buf`.
+    pos: usize,
+    /// Where what the kernel wrote ends.
+    end: usize,
+}
+
+impl Dir {
+    pub(crate) fn new(handle: OwnedHandle) -> Self {
+        Self {
+            handle,
+            buf: [0; DIR_BUF],
+            pos: 0,
+            end: 0,
+        }
+    }
+
+    pub(crate) fn handle(&self) -> BorrowedHandle<'_> {
+        self.handle.as_handle()
+    }
+
+    pub(crate) fn name(&self, entry: &RawDirEntry) -> &[u8] {
+        &self.buf[entry.name.0..entry.name.1]
+    }
+
+    pub(crate) fn next(&mut self) -> Result<Option<RawDirEntry>> {
+        if self.pos >= self.end {
+            self.pos = 0;
+            self.end = 0;
+            // SAFETY: `buf` is writable for its length.
+            let len = unsafe {
+                syscall!(
+                    GETDENTS64,
+                    self.handle.as_raw(),
+                    self.buf.as_mut_ptr(),
+                    DIR_BUF
+                )
+            }?;
+            if len == 0 {
+                return Ok(None);
+            }
+            self.end = len.min(DIR_BUF);
+        }
+        // What the kernel wrote is not trusted to be well formed: a record
+        // that does not fit in what was written is an error, not a panic.
+        let malformed = || Error::from(ErrorKind::Other);
+        let record = &self.buf[self.pos..self.end];
+        if record.len() <= DIRENT_NAME {
+            self.pos = self.end;
+            return Err(malformed());
+        }
+        let inode = u64::from_ne_bytes(record[..8].try_into().map_err(|_| malformed())?);
+        let reclen = u16::from_ne_bytes([record[16], record[17]]) as usize;
+        let kind = record[18];
+        if reclen <= DIRENT_NAME || reclen > record.len() {
+            self.pos = self.end;
+            return Err(malformed());
+        }
+        let name = &record[DIRENT_NAME..reclen];
+        let name_len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+        let start = self.pos + DIRENT_NAME;
+        self.pos += reclen;
+        Ok(Some(RawDirEntry {
+            name: (start, start + name_len),
+            // `DT_*`: the file type bits of `st_mode`, shifted.
+            file_type: match kind {
+                0 => None, // DT_UNKNOWN
+                kind => Some(file_type((kind as u32) << 12)),
+            },
+            inode,
+        }))
+    }
+}
