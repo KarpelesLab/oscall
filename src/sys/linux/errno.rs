@@ -1,134 +1,265 @@
 //! Linux error numbers. x86, arm, aarch64 and riscv all use the generic set.
 #![allow(dead_code)]
 
-pub(crate) const EPERM: i32 = 1;
-pub(crate) const ENOENT: i32 = 2;
-pub(crate) const ESRCH: i32 = 3;
-pub(crate) const EINTR: i32 = 4;
-pub(crate) const EIO: i32 = 5;
-pub(crate) const ENXIO: i32 = 6;
-pub(crate) const E2BIG: i32 = 7;
-pub(crate) const ENOEXEC: i32 = 8;
-pub(crate) const EBADF: i32 = 9;
-pub(crate) const ECHILD: i32 = 10;
-pub(crate) const EAGAIN: i32 = 11;
-pub(crate) const ENOMEM: i32 = 12;
-pub(crate) const EACCES: i32 = 13;
-pub(crate) const EFAULT: i32 = 14;
-pub(crate) const ENOTBLK: i32 = 15;
-pub(crate) const EBUSY: i32 = 16;
-pub(crate) const EEXIST: i32 = 17;
-pub(crate) const EXDEV: i32 = 18;
-pub(crate) const ENODEV: i32 = 19;
-pub(crate) const ENOTDIR: i32 = 20;
-pub(crate) const EISDIR: i32 = 21;
-pub(crate) const EINVAL: i32 = 22;
-pub(crate) const ENFILE: i32 = 23;
-pub(crate) const EMFILE: i32 = 24;
-pub(crate) const ENOTTY: i32 = 25;
-pub(crate) const ETXTBSY: i32 = 26;
-pub(crate) const EFBIG: i32 = 27;
-pub(crate) const ENOSPC: i32 = 28;
-pub(crate) const ESPIPE: i32 = 29;
-pub(crate) const EROFS: i32 = 30;
-pub(crate) const EMLINK: i32 = 31;
-pub(crate) const EPIPE: i32 = 32;
-pub(crate) const EDOM: i32 = 33;
-pub(crate) const ERANGE: i32 = 34;
-pub(crate) const EDEADLK: i32 = 35;
-pub(crate) const ENAMETOOLONG: i32 = 36;
-pub(crate) const ENOLCK: i32 = 37;
-pub(crate) const ENOSYS: i32 = 38;
-pub(crate) const ENOTEMPTY: i32 = 39;
-pub(crate) const ELOOP: i32 = 40;
-pub(crate) const ENOMSG: i32 = 42;
-pub(crate) const EIDRM: i32 = 43;
-pub(crate) const ECHRNG: i32 = 44;
-pub(crate) const EL2NSYNC: i32 = 45;
-pub(crate) const EL3HLT: i32 = 46;
-pub(crate) const EL3RST: i32 = 47;
-pub(crate) const ELNRNG: i32 = 48;
-pub(crate) const EUNATCH: i32 = 49;
-pub(crate) const ENOCSI: i32 = 50;
-pub(crate) const EL2HLT: i32 = 51;
-pub(crate) const EBADE: i32 = 52;
-pub(crate) const EBADR: i32 = 53;
-pub(crate) const EXFULL: i32 = 54;
-pub(crate) const ENOANO: i32 = 55;
-pub(crate) const EBADRQC: i32 = 56;
-pub(crate) const EBADSLT: i32 = 57;
-pub(crate) const EBFONT: i32 = 59;
-pub(crate) const ENOSTR: i32 = 60;
-pub(crate) const ENODATA: i32 = 61;
-pub(crate) const ETIME: i32 = 62;
-pub(crate) const ENOSR: i32 = 63;
-pub(crate) const ENONET: i32 = 64;
-pub(crate) const ENOPKG: i32 = 65;
-pub(crate) const EREMOTE: i32 = 66;
-pub(crate) const ENOLINK: i32 = 67;
-pub(crate) const EADV: i32 = 68;
-pub(crate) const ESRMNT: i32 = 69;
-pub(crate) const ECOMM: i32 = 70;
-pub(crate) const EPROTO: i32 = 71;
-pub(crate) const EMULTIHOP: i32 = 72;
-pub(crate) const EDOTDOT: i32 = 73;
-pub(crate) const EBADMSG: i32 = 74;
-pub(crate) const EOVERFLOW: i32 = 75;
-pub(crate) const ENOTUNIQ: i32 = 76;
-pub(crate) const EBADFD: i32 = 77;
-pub(crate) const EREMCHG: i32 = 78;
-pub(crate) const ELIBACC: i32 = 79;
-pub(crate) const ELIBBAD: i32 = 80;
-pub(crate) const ELIBSCN: i32 = 81;
-pub(crate) const ELIBMAX: i32 = 82;
-pub(crate) const ELIBEXEC: i32 = 83;
-pub(crate) const EILSEQ: i32 = 84;
-pub(crate) const ERESTART: i32 = 85;
-pub(crate) const ESTRPIPE: i32 = 86;
-pub(crate) const EUSERS: i32 = 87;
-pub(crate) const ENOTSOCK: i32 = 88;
-pub(crate) const EDESTADDRREQ: i32 = 89;
-pub(crate) const EMSGSIZE: i32 = 90;
-pub(crate) const EPROTOTYPE: i32 = 91;
-pub(crate) const ENOPROTOOPT: i32 = 92;
-pub(crate) const EPROTONOSUPPORT: i32 = 93;
-pub(crate) const ESOCKTNOSUPPORT: i32 = 94;
-pub(crate) const EOPNOTSUPP: i32 = 95;
-pub(crate) const EPFNOSUPPORT: i32 = 96;
-pub(crate) const EAFNOSUPPORT: i32 = 97;
-pub(crate) const EADDRINUSE: i32 = 98;
-pub(crate) const EADDRNOTAVAIL: i32 = 99;
-pub(crate) const ENETDOWN: i32 = 100;
-pub(crate) const ENETUNREACH: i32 = 101;
-pub(crate) const ENETRESET: i32 = 102;
-pub(crate) const ECONNABORTED: i32 = 103;
-pub(crate) const ECONNRESET: i32 = 104;
-pub(crate) const ENOBUFS: i32 = 105;
-pub(crate) const EISCONN: i32 = 106;
-pub(crate) const ENOTCONN: i32 = 107;
-pub(crate) const ESHUTDOWN: i32 = 108;
-pub(crate) const ETOOMANYREFS: i32 = 109;
-pub(crate) const ETIMEDOUT: i32 = 110;
-pub(crate) const ECONNREFUSED: i32 = 111;
-pub(crate) const EHOSTDOWN: i32 = 112;
-pub(crate) const EHOSTUNREACH: i32 = 113;
-pub(crate) const EALREADY: i32 = 114;
-pub(crate) const EINPROGRESS: i32 = 115;
-pub(crate) const ESTALE: i32 = 116;
-pub(crate) const EUCLEAN: i32 = 117;
-pub(crate) const ENOTNAM: i32 = 118;
-pub(crate) const ENAVAIL: i32 = 119;
-pub(crate) const EISNAM: i32 = 120;
-pub(crate) const EREMOTEIO: i32 = 121;
-pub(crate) const EDQUOT: i32 = 122;
-pub(crate) const ENOMEDIUM: i32 = 123;
-pub(crate) const EMEDIUMTYPE: i32 = 124;
-pub(crate) const ECANCELED: i32 = 125;
-pub(crate) const ENOKEY: i32 = 126;
-pub(crate) const EKEYEXPIRED: i32 = 127;
-pub(crate) const EKEYREVOKED: i32 = 128;
-pub(crate) const EKEYREJECTED: i32 = 129;
-pub(crate) const EOWNERDEAD: i32 = 130;
-pub(crate) const ENOTRECOVERABLE: i32 = 131;
-pub(crate) const ERFKILL: i32 = 132;
-pub(crate) const EHWPOISON: i32 = 133;
+/// Operation not permitted.
+pub const EPERM: i32 = 1;
+/// No such file or directory.
+pub const ENOENT: i32 = 2;
+/// No such process.
+pub const ESRCH: i32 = 3;
+/// Interrupted system call.
+pub const EINTR: i32 = 4;
+/// I/O error.
+pub const EIO: i32 = 5;
+/// No such device or address.
+pub const ENXIO: i32 = 6;
+/// Argument list too long.
+pub const E2BIG: i32 = 7;
+/// Exec format error.
+pub const ENOEXEC: i32 = 8;
+/// Bad file number.
+pub const EBADF: i32 = 9;
+/// No child processes.
+pub const ECHILD: i32 = 10;
+/// Try again.
+pub const EAGAIN: i32 = 11;
+/// Out of memory.
+pub const ENOMEM: i32 = 12;
+/// Permission denied.
+pub const EACCES: i32 = 13;
+/// Bad address.
+pub const EFAULT: i32 = 14;
+/// Block device required.
+pub const ENOTBLK: i32 = 15;
+/// Device or resource busy.
+pub const EBUSY: i32 = 16;
+/// File exists.
+pub const EEXIST: i32 = 17;
+/// Cross-device link.
+pub const EXDEV: i32 = 18;
+/// No such device.
+pub const ENODEV: i32 = 19;
+/// Not a directory.
+pub const ENOTDIR: i32 = 20;
+/// Is a directory.
+pub const EISDIR: i32 = 21;
+/// Invalid argument.
+pub const EINVAL: i32 = 22;
+/// File table overflow.
+pub const ENFILE: i32 = 23;
+/// Too many open files.
+pub const EMFILE: i32 = 24;
+/// Not a typewriter.
+pub const ENOTTY: i32 = 25;
+/// Text file busy.
+pub const ETXTBSY: i32 = 26;
+/// File too large.
+pub const EFBIG: i32 = 27;
+/// No space left on device.
+pub const ENOSPC: i32 = 28;
+/// Illegal seek.
+pub const ESPIPE: i32 = 29;
+/// Read-only file system.
+pub const EROFS: i32 = 30;
+/// Too many links.
+pub const EMLINK: i32 = 31;
+/// Broken pipe.
+pub const EPIPE: i32 = 32;
+/// Math argument out of domain of func.
+pub const EDOM: i32 = 33;
+/// Math result not representable.
+pub const ERANGE: i32 = 34;
+/// Resource deadlock would occur.
+pub const EDEADLK: i32 = 35;
+/// File name too long.
+pub const ENAMETOOLONG: i32 = 36;
+/// No record locks available.
+pub const ENOLCK: i32 = 37;
+/// Invalid system call number.
+pub const ENOSYS: i32 = 38;
+/// Directory not empty.
+pub const ENOTEMPTY: i32 = 39;
+/// Too many symbolic links encountered.
+pub const ELOOP: i32 = 40;
+/// No message of desired type.
+pub const ENOMSG: i32 = 42;
+/// Identifier removed.
+pub const EIDRM: i32 = 43;
+/// Channel number out of range.
+pub const ECHRNG: i32 = 44;
+/// Level 2 not synchronized.
+pub const EL2NSYNC: i32 = 45;
+/// Level 3 halted.
+pub const EL3HLT: i32 = 46;
+/// Level 3 reset.
+pub const EL3RST: i32 = 47;
+/// Link number out of range.
+pub const ELNRNG: i32 = 48;
+/// Protocol driver not attached.
+pub const EUNATCH: i32 = 49;
+/// No CSI structure available.
+pub const ENOCSI: i32 = 50;
+/// Level 2 halted.
+pub const EL2HLT: i32 = 51;
+/// Invalid exchange.
+pub const EBADE: i32 = 52;
+/// Invalid request descriptor.
+pub const EBADR: i32 = 53;
+/// Exchange full.
+pub const EXFULL: i32 = 54;
+/// No anode.
+pub const ENOANO: i32 = 55;
+/// Invalid request code.
+pub const EBADRQC: i32 = 56;
+/// Invalid slot.
+pub const EBADSLT: i32 = 57;
+/// Bad font file format.
+pub const EBFONT: i32 = 59;
+/// Device not a stream.
+pub const ENOSTR: i32 = 60;
+/// No data available.
+pub const ENODATA: i32 = 61;
+/// Timer expired.
+pub const ETIME: i32 = 62;
+/// Out of streams resources.
+pub const ENOSR: i32 = 63;
+/// Machine is not on the network.
+pub const ENONET: i32 = 64;
+/// Package not installed.
+pub const ENOPKG: i32 = 65;
+/// Object is remote.
+pub const EREMOTE: i32 = 66;
+/// Link has been severed.
+pub const ENOLINK: i32 = 67;
+/// Advertise error.
+pub const EADV: i32 = 68;
+/// Srmount error.
+pub const ESRMNT: i32 = 69;
+/// Communication error on send.
+pub const ECOMM: i32 = 70;
+/// Protocol error.
+pub const EPROTO: i32 = 71;
+/// Multihop attempted.
+pub const EMULTIHOP: i32 = 72;
+/// RFS specific error.
+pub const EDOTDOT: i32 = 73;
+/// Not a data message.
+pub const EBADMSG: i32 = 74;
+/// Value too large for defined data type.
+pub const EOVERFLOW: i32 = 75;
+/// Name not unique on network.
+pub const ENOTUNIQ: i32 = 76;
+/// File descriptor in bad state.
+pub const EBADFD: i32 = 77;
+/// Remote address changed.
+pub const EREMCHG: i32 = 78;
+/// Can not access a needed shared library.
+pub const ELIBACC: i32 = 79;
+/// Accessing a corrupted shared library.
+pub const ELIBBAD: i32 = 80;
+/// .lib section in a.out corrupted.
+pub const ELIBSCN: i32 = 81;
+/// Attempting to link in too many shared libraries.
+pub const ELIBMAX: i32 = 82;
+/// Cannot exec a shared library directly.
+pub const ELIBEXEC: i32 = 83;
+/// Illegal byte sequence.
+pub const EILSEQ: i32 = 84;
+/// Interrupted system call should be restarted.
+pub const ERESTART: i32 = 85;
+/// Streams pipe error.
+pub const ESTRPIPE: i32 = 86;
+/// Too many users.
+pub const EUSERS: i32 = 87;
+/// Socket operation on non-socket.
+pub const ENOTSOCK: i32 = 88;
+/// Destination address required.
+pub const EDESTADDRREQ: i32 = 89;
+/// Message too long.
+pub const EMSGSIZE: i32 = 90;
+/// Protocol wrong type for socket.
+pub const EPROTOTYPE: i32 = 91;
+/// Protocol not available.
+pub const ENOPROTOOPT: i32 = 92;
+/// Protocol not supported.
+pub const EPROTONOSUPPORT: i32 = 93;
+/// Socket type not supported.
+pub const ESOCKTNOSUPPORT: i32 = 94;
+/// Operation not supported on transport endpoint.
+pub const EOPNOTSUPP: i32 = 95;
+/// Protocol family not supported.
+pub const EPFNOSUPPORT: i32 = 96;
+/// Address family not supported by protocol.
+pub const EAFNOSUPPORT: i32 = 97;
+/// Address already in use.
+pub const EADDRINUSE: i32 = 98;
+/// Cannot assign requested address.
+pub const EADDRNOTAVAIL: i32 = 99;
+/// Network is down.
+pub const ENETDOWN: i32 = 100;
+/// Network is unreachable.
+pub const ENETUNREACH: i32 = 101;
+/// Network dropped connection because of reset.
+pub const ENETRESET: i32 = 102;
+/// Software caused connection abort.
+pub const ECONNABORTED: i32 = 103;
+/// Connection reset by peer.
+pub const ECONNRESET: i32 = 104;
+/// No buffer space available.
+pub const ENOBUFS: i32 = 105;
+/// Transport endpoint is already connected.
+pub const EISCONN: i32 = 106;
+/// Transport endpoint is not connected.
+pub const ENOTCONN: i32 = 107;
+/// Cannot send after transport endpoint shutdown.
+pub const ESHUTDOWN: i32 = 108;
+/// Too many references: cannot splice.
+pub const ETOOMANYREFS: i32 = 109;
+/// Connection timed out.
+pub const ETIMEDOUT: i32 = 110;
+/// Connection refused.
+pub const ECONNREFUSED: i32 = 111;
+/// Host is down.
+pub const EHOSTDOWN: i32 = 112;
+/// No route to host.
+pub const EHOSTUNREACH: i32 = 113;
+/// Operation already in progress.
+pub const EALREADY: i32 = 114;
+/// Operation now in progress.
+pub const EINPROGRESS: i32 = 115;
+/// Stale file handle.
+pub const ESTALE: i32 = 116;
+/// Structure needs cleaning.
+pub const EUCLEAN: i32 = 117;
+/// Not a XENIX named type file.
+pub const ENOTNAM: i32 = 118;
+/// No XENIX semaphores available.
+pub const ENAVAIL: i32 = 119;
+/// Is a named type file.
+pub const EISNAM: i32 = 120;
+/// Remote I/O error.
+pub const EREMOTEIO: i32 = 121;
+/// Quota exceeded.
+pub const EDQUOT: i32 = 122;
+/// No medium found.
+pub const ENOMEDIUM: i32 = 123;
+/// Wrong medium type.
+pub const EMEDIUMTYPE: i32 = 124;
+/// Operation Canceled.
+pub const ECANCELED: i32 = 125;
+/// Required key not available.
+pub const ENOKEY: i32 = 126;
+/// Key has expired.
+pub const EKEYEXPIRED: i32 = 127;
+/// Key has been revoked.
+pub const EKEYREVOKED: i32 = 128;
+/// Key was rejected by service.
+pub const EKEYREJECTED: i32 = 129;
+/// Owner died.
+pub const EOWNERDEAD: i32 = 130;
+/// State not recoverable.
+pub const ENOTRECOVERABLE: i32 = 131;
+/// Operation not possible due to RF-kill.
+pub const ERFKILL: i32 = 132;
+/// Memory page has hardware error.
+pub const EHWPOISON: i32 = 133;

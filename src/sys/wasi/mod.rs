@@ -14,7 +14,7 @@
 //! WASI has no memory mapping, no processes, no threads and no way to create
 //! a socket: the portable functions for those fail with `Unsupported`.
 
-pub(crate) mod errno;
+pub mod errno;
 
 pub(crate) mod event;
 pub(crate) mod fs;

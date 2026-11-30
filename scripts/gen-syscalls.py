@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Generate src/sys/linux/nr/*.rs, the system call numbers of each
-architecture, from the tables of a Linux kernel source tree.
+architecture, from the tables of a Linux kernel source tree. They are public
+as `oscall::raw::linux::nr`.
 
     scripts/gen-syscalls.py /usr/src/linux
 """
@@ -51,7 +52,8 @@ def main() -> None:
                 continue
             seen.add(name)
             assert not keyword.iskeyword(name)
-            lines.append(f"pub(crate) const {name}: usize = {fields[0]};")
+            lines.append(f"/// `{fields[2]}`.")
+            lines.append(f"pub const {name}: usize = {fields[0]};")
         (out / f"{arch}.rs").write_text("\n".join(lines) + "\n")
         print(f"{arch}: {len(seen)} system calls")
 

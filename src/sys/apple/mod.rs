@@ -11,7 +11,7 @@
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 compile_error!("oscall does not support this architecture on macOS");
 
-pub(crate) mod errno;
+pub mod errno;
 
 pub(crate) mod event;
 pub(crate) mod fs;
@@ -41,6 +41,15 @@ unsafe extern "C" {
 pub(crate) fn last_error() -> Error {
     // SAFETY: `__error` returns the address of the thread's errno.
     Error::from_raw_os_error(unsafe { *__error() })
+}
+
+/// Sets the calling thread's `errno`.
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn set_errno(value: c_int) {
+    // SAFETY: `__error` returns the address of the thread's errno, which
+    // only this thread reads and writes.
+    unsafe { *__error() = value };
 }
 
 /// Converts the `-1` and `errno` convention to a `Result`.

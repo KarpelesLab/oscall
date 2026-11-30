@@ -11,6 +11,7 @@ src/error.rs          Error, ErrorKind, Result
 src/handle.rs         OwnedHandle, BorrowedHandle, AsHandle, RawHandle
 src/path.rs           AsPath; with_cstr / with_wide path conversion
 src/macros.rs         flags!
+src/raw.rs            the public raw layer: thin wrappers over `sys`
 src/<module>.rs       the portable, public API of a module (mem, fs, io, ...)
 src/sys/mod.rs        selects the backend and re-exports it as `crate::sys`
 src/sys/<backend>/mod.rs        the backend's core
@@ -157,6 +158,18 @@ a `Result`.
   to preopened directories.
 - `unsupported`: same items as the other backends, failing with
   `ErrorKind::Unsupported`, except what needs no system.
+
+## The public raw layer
+
+`oscall::raw` (`src/raw.rs`) is what `sys` offers to everyone: a documented
+wrapper or re-export per item, in a sub-module per system. `sys` itself stays
+private and is free to change; what `raw` exposes is API. The system call
+numbers and the error numbers are the backends' own tables, whose constants
+are `pub` and documented for that reason (`scripts/gen-syscalls.py` writes
+the former). The two public macros (`raw::linux::syscall!`,
+`raw::windows::dll!`) are `#[macro_export]`ed under hidden names and
+re-exported in their module; they name `$crate::raw` paths only, since a
+macro expanded in another crate cannot reach `sys`.
 
 ## Checking
 

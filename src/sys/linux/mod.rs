@@ -38,9 +38,9 @@ pub(crate) mod arch;
 #[cfg_attr(target_arch = "riscv64", path = "nr/riscv64.rs")]
 #[allow(dead_code)]
 #[rustfmt::skip]
-pub(crate) mod nr;
+pub mod nr;
 
-pub(crate) mod errno;
+pub mod errno;
 
 pub(crate) mod event;
 pub(crate) mod fs;

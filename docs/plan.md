@@ -23,10 +23,14 @@ same result everywhere.
    (default) adds conversions only: `std::io::Error`, `OwnedFd`/`OwnedHandle`,
    `Path`.
 3. **Two layers.**
-   - `sys`: the raw platform layer, one backend per system. It is private for
-     now: handles convert to and from the system's raw handles, so anything
-     oscall lacks can be done next to it. Making the raw layer public is a
-     later decision, once it has settled.
+   - `sys`: the raw platform layer, one backend per system. The module is
+     private, and what a direct call to the system needs is public as
+     `oscall::raw`, one sub-module per system and `unsafe` where the system
+     is: the system call itself, its numbers and the error numbers on Linux;
+     `errno`, `GetLastError`, `NTSTATUS` and path conversions elsewhere,
+     where the functions are the system libraries' own. Handles convert to
+     and from the system's raw handles, so anything oscall lacks can be done
+     next to it, on the same handles and with the same errors.
    - Everything else: portable and safe wherever the operation allows it,
      built only on `sys`.
 4. **Portable by default, platform-specific by name.** A portable function
@@ -143,6 +147,7 @@ that run on every tested target.
 | `oscall::net` | sockets (IPv4, IPv6, Unix-domain), addresses, options, vectored I/O, interfaces |
 | `oscall::event` | stateless `poll`, and a `Poller` (epoll, kqueue, I/O completion port with AFD) |
 | `oscall::process` | ids, exit, spawning children, wait, kill, resource usage, termination requests (signals, console events) |
+| `oscall::raw` | the escape hatch, per system: `raw::linux` (`syscall0`..`syscall6`, `syscall!`, `check`, the system call numbers `nr`, `errno`), `raw::apple` (`errno`, `last_error`, `cvt`), `raw::windows` (`last_error`, `cvt`, `nt_error`, `with_wide`, `wide_to_wtf8`, `dll!`), `raw::wasi` (`errno`, `cvt`), and `raw::with_cstr` |
 
 What only one family of systems has is in extension modules named after it:
 `mem::linux` (remap, huge pages), `fs::unix` (owners, FIFOs), `net::unix`
@@ -153,7 +158,6 @@ What only one family of systems has is in extension modules named after it:
 
 ## Not there yet
 
-- **A public raw layer.** `sys` is private (design rule 3).
 - **A fast path for clocks on Linux.** Reading a clock is a system call; the
   vDSO is not used.
 - **Timers and signals as `event` sources**, and completion-based I/O

@@ -12,6 +12,13 @@
 //! needed to give the same result everywhere. There is no buffering, no
 //! global state and no hidden allocation.
 //!
+//! The modules are portable: a function does the same thing on every system,
+//! and what one system alone offers is in a sub-module named after it
+//! (`mem::linux`, `fs::unix`...). For what oscall does not cover, [`raw`]
+//! gives the layer underneath, which is specific to each system and
+//! `unsafe`: the system call itself on Linux, and the error conventions and
+//! string conversions the system libraries need elsewhere.
+//!
 //! [fullrust]: https://github.com/KarpelesLab/fullrust
 #![no_std]
 
@@ -34,6 +41,7 @@ pub mod mem;
 pub mod net;
 pub mod process;
 pub mod rand;
+pub mod raw;
 pub mod sync;
 pub mod thread;
 pub mod time;
