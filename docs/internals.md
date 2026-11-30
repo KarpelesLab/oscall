@@ -119,7 +119,8 @@ a `Result`.
   `$DARWIN_EXTSN` variants exist for some others. Check what the `libc` crate
   or Apple's headers do for each function.
 - The oldest macOS supported is 11. Do not use functions newer than that
-  without a fallback.
+  without a fallback: look them up with `dlsym(RTLD_DEFAULT, ..)` when
+  first needed, as `sys/apple/sync.rs` does, never by declaring them.
 - Structure layouts are the same on x86_64 and aarch64, but verify each one
   against Apple's headers (the `libc` crate's `src/unix/bsd/apple` is a good
   transcription).
@@ -134,7 +135,20 @@ a `Result`.
   `WSADATA` (its field order differs between 32 and 64 bits).
 - Winsock functions report errors through `WSAGetLastError`, and need
   `WSAStartup` once per process.
-- `NTSTATUS` results are converted with `RtlNtStatusToDosError`.
+- `NTSTATUS` results are converted with `RtlNtStatusToDosError`
+  (`sys::nt_error`).
+- **A handle may be open for overlapped operation** when oscall did not open
+  it (a `std` file opened with `FILE_FLAG_OVERLAPPED`, the pipe of a child
+  process, an inherited handle). On such a handle `ReadFile`, `WriteFile`,
+  `LockFileEx`, `DeviceIoControl` and the `Nt` calls that start an operation
+  (`NtReadFile`, `NtQueryDirectoryFile`, `NtFsControlFile`...) return while
+  the operation is pending, and the system writes the buffers and the status
+  block when it completes: a function that returned by then is unsound.
+  Give the operation a status block that says `STATUS_PENDING` and do not
+  return before it says otherwise: `sys::io::completed` and
+  `sys::io::wait_completion`. Calls that query or set information
+  (`NtQueryInformationFile`, `NtSetInformationFile`, `FlushFileBuffers`) are
+  waited for by the system itself. A handle oscall opened is synchronous.
 
 ## WebAssembly
 
