@@ -6,9 +6,30 @@
 //!   the processor time of the process and of the thread.
 //! - [`sleep`] and [`sleep_until`] suspend the calling thread.
 //!
-//! Every reading is one system call (Linux: `clock_gettime`, made as a real
-//! system call, not through the vDSO), so it costs more than
-//! `std::time::Instant::now` does on Linux.
+//! # Reading a clock on Linux
+//!
+//! Elsewhere a reading is one call into the system's library. On Linux and
+//! fullrust it is `clock_gettime`, and the kernel offers a version of it
+//! that runs in the process, in the vDSO, the small shared object it maps
+//! into every program: for the wall clock and the two monotonic clocks it
+//! reads the time without entering the kernel, in a few tens of
+//! nanoseconds, as `std::time::Instant::now` does through libc. oscall
+//! finds that function itself and calls it, on x86_64, x86, aarch64, arm and
+//! riscv64, and makes the system call otherwise:
+//!
+//! - when there is no vDSO, when it has no such function (riscv32 has none;
+//!   a 32-bit ARM kernel has none without a suitable timer; an emulator may
+//!   provide none) or when it cannot be found: it is looked for through
+//!   `/proc/self/auxv`, since nothing else tells a program without libc
+//!   where it is;
+//! - when that function does not answer, which the processor time clocks
+//!   never let it do and other clocks do not on some systems (a clock source
+//!   the vDSO cannot read, some virtual machines).
+//!
+//! The result is the same either way. The lookup happens once per process,
+//! at the first reading, and it opens `/proc/self/auxv` and makes a pipe
+//! for a moment: a program that confines itself with a seccomp filter
+//! should read a clock once before it installs the filter.
 
 use core::time::Duration;
 
@@ -174,8 +195,9 @@ impl TryFrom<Timestamp> for std::time::SystemTime {
 /// synchronisation, and can therefore jump in either direction. Measure
 /// intervals with a [`Clock`] instead.
 ///
-/// Linux: `clock_gettime(CLOCK_REALTIME)`; macOS: the same through
-/// `libSystem`; Windows: `GetSystemTimePreciseAsFileTime`; WASI:
+/// Linux: `clock_gettime(CLOCK_REALTIME)`, through the vDSO when it has it
+/// (see the [module documentation](self#reading-a-clock-on-linux)); macOS:
+/// the same function of `libSystem`; Windows: `GetSystemTimePreciseAsFileTime`; WASI:
 /// `clock_time_get(realtime)`.
 ///
 /// Fails with [`Unsupported`](ErrorKind::Unsupported) on WebAssembly without
@@ -232,6 +254,9 @@ pub enum Clock {
 
 impl Clock {
     /// Reads the clock.
+    ///
+    /// Linux: `clock_gettime`, through the vDSO when it has it (see the
+    /// [module documentation](self#reading-a-clock-on-linux)).
     ///
     /// Fails with [`Unsupported`](ErrorKind::Unsupported) on WebAssembly
     /// without WASI, and on WASI for the clocks the host does not have.

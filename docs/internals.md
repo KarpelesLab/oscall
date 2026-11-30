@@ -100,6 +100,14 @@ numbers.
   and layout from the kernel sources (`/usr/src/linux/arch/*/include/uapi`,
   `/usr/src/linux/include/uapi`), not from memory.
 - The oldest kernel supported is 5.10.
+- **The auxiliary vector** is read from `/proc/self/auxv` (`sys::auxv`):
+  nothing in a process without libc has a pointer to it. `/proc` may be
+  missing, so every user has a fallback.
+- **The vDSO** (`sys::vdso`) is used for `clock_gettime` only. The image is
+  checked to be readable before it is read (the kernel is asked to read it
+  into a pipe), then parsed as a byte slice by safe code; any failure means
+  the system call is made instead. Symbol names and versions differ per
+  architecture: take them from the kernel's `vdso.lds.S`.
 - A libc may be present in the process (plain Linux targets) and knows nothing
   of what oscall does. Do not touch what libc keeps state about: the program
   break, thread creation, `fork` without an immediate `exec`, signal

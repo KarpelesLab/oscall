@@ -63,8 +63,12 @@ One backend serves both, selected with
 - Known hazards to design around:
   - `arm` in Thumb mode and `x86` with PIC reserve `r7`/`ebx`, which the
     system call convention needs: the assembly must save and restore them.
-  - `clock_gettime` is only fast through the vDSO, which oscall does not use
-    yet: reading a clock is a system call.
+  - `clock_gettime` is only fast through the vDSO, and with no libc there is
+    no dynamic linker to find it: oscall reads `AT_SYSINFO_EHDR` from
+    `/proc/self/auxv`, checks that the image is readable before reading it,
+    parses it with bounds-checked code and calls its `clock_gettime`,
+    falling back to the system call whenever any of that fails or the
+    function does not answer. riscv32 has no clock in its vDSO.
   - When a libc is present in the process (plain Linux targets), oscall
     bypasses it. That is fine for most calls, but not for what libc keeps
     state about: thread creation and the program break are left alone;
@@ -140,7 +144,7 @@ that run on every tested target.
 | `oscall::mem` | page size; anonymous and file mappings, anywhere, at a free address or inside a placeholder (`MapOptions`); protect, reserve/commit/decommit, advise, flush, lock; an owning `Mapping` |
 | `oscall::io` | read/write, positional and vectored I/O, seek, pipes (blocking or not), duplicate, standard handles, inheritance |
 | `oscall::fs` | open, metadata, permissions, times, locks, links, rename, copy, space, preallocation, directory listing, and the same operations relative to a directory handle |
-| `oscall::time` | wall clock, monotonic, boot-time and CPU clocks, sleep |
+| `oscall::time` | wall clock, monotonic, boot-time and CPU clocks (through the vDSO on Linux), sleep |
 | `oscall::rand` | the system random generator |
 | `oscall::sync` | wait/wake on an address (futex, `os_sync_wait_on_address`, `WaitOnAddress`) |
 | `oscall::thread` | the current thread: id, yield, parallelism, name |
@@ -158,8 +162,6 @@ What only one family of systems has is in extension modules named after it:
 
 ## Not there yet
 
-- **A fast path for clocks on Linux.** Reading a clock is a system call; the
-  vDSO is not used.
 - **Timers and signals as `event` sources**, and completion-based I/O
   (io_uring, overlapped I/O) as an interface of its own.
 - **Name resolution.** Not an operating system service on Linux; out of scope.

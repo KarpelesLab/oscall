@@ -227,6 +227,43 @@ fn monotonic_clocks() {
     }
 }
 
+/// A tight loop of readings: on Linux they come from the vDSO, where a
+/// reading takes a few nanoseconds and consecutive ones are often equal.
+#[test]
+fn clocks_never_go_backwards() {
+    for clock in [Clock::Monotonic, Clock::Boottime] {
+        // WebAssembly has one monotonic clock only.
+        if cfg!(target_family = "wasm") && clock == Clock::Boottime {
+            continue;
+        }
+        let mut last = clock.now().unwrap();
+        for _ in 0..200_000 {
+            let now = clock.now().unwrap();
+            assert!(
+                now >= last,
+                "{clock:?} went backwards: {last:?} then {now:?}"
+            );
+            last = now;
+        }
+    }
+    // The CPU clocks count time spent, which only grows.
+    for clock in [Clock::ProcessCpu, Clock::ThreadCpu] {
+        // WASI hosts need not have these clocks: wasmtime does not.
+        if cfg!(target_os = "wasi") && clock.now().is_err() {
+            continue;
+        }
+        let mut last = clock.now().unwrap();
+        for _ in 0..2_000 {
+            let now = clock.now().unwrap();
+            assert!(
+                now >= last,
+                "{clock:?} went backwards: {last:?} then {now:?}"
+            );
+            last = now;
+        }
+    }
+}
+
 #[test]
 fn monotonic_matches_boottime_rate() {
     if cfg!(target_family = "wasm") {

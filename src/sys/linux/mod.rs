@@ -42,6 +42,9 @@ pub mod nr;
 
 pub mod errno;
 
+pub(crate) mod auxv;
+pub(crate) mod vdso;
+
 pub(crate) mod event;
 pub(crate) mod fs;
 pub(crate) mod io;
