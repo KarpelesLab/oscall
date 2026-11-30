@@ -120,25 +120,44 @@
 //!
 //! The rules that keep a program portable:
 //!
-//! - **Deregister a socket before closing it.** Linux and macOS forget a
-//!   socket when its last descriptor is closed (a duplicate, or a child
-//!   process that inherited it, keeps the registration alive). Windows
-//!   notices the closing most of the time, but not always, and until it does
-//!   the registration stands for whatever socket is given the same number
-//!   next.
-//! - **Register a socket once.** Registering a socket that is registered
-//!   already fails with [`AlreadyExists`](ErrorKind::AlreadyExists) on Linux
-//!   and WASI, and replaces the registration on macOS and Windows. Modifying
-//!   or deregistering one that is not registered fails with
-//!   [`NotFound`](ErrorKind::NotFound), except that macOS cannot tell for
-//!   [`modify`](Poller::modify), which registers it.
+//! - **A socket is registered once**, and the poller keeps count the same
+//!   way everywhere: registering a socket that is registered already fails
+//!   with [`AlreadyExists`](ErrorKind::AlreadyExists); modifying or
+//!   deregistering one that is not fails with
+//!   [`NotFound`](ErrorKind::NotFound).
+//! - **Deregister a socket before closing it**, on every system. A
+//!   registration is kept under the socket's number, which the system gives
+//!   to the next socket once this one is closed. Breaking the rule is never
+//!   unsound, but what follows differs:
+//!   - Linux forgets the registration when the socket is closed, unless a
+//!     duplicate of it is open somewhere (also in a child process): then
+//!     events keep coming with its token, and nothing can remove the
+//!     registration but closing the duplicates.
+//!   - macOS stops reporting the socket, but the poller still counts its
+//!     number as registered: registering the socket that gets the number
+//!     next fails with `AlreadyExists`, until that number is deregistered.
+//!   - Windows drops the registration if it was watching the socket at that
+//!     moment (which it is between a wait and the socket's next event), and
+//!     otherwise behaves like macOS; a wait in between may also report the
+//!     new socket of that number under the old token.
+//!   - WASI finds the closed descriptor at the next wait, which fails or
+//!     reports [`ERROR`](Readiness::ERROR) for its token, as the host
+//!     chooses, until it is deregistered.
+//!
+//!   Where a stale registration is in the way, deregistering the number
+//!   (through whatever socket has it now) removes it.
 //! - **Expect events that are no longer true**, as said above, and all the
 //!   more on Windows, where readiness is learnt from operations that
 //!   complete in the background: an event can describe the socket as it was
 //!   before the caller's last read.
 //! - **A socket that is ready in both directions** is one event with both
 //!   flags on Linux and Windows, and may be two events with the same token
-//!   on macOS.
+//!   on macOS, where each direction is a filter of its own with its own
+//!   event. (They are not merged: an event is the system's structure,
+//!   filled by the system, and finding the pairs would cost every wait a
+//!   search of its buffer. A [one-shot](Mode::ONESHOT) registration is the
+//!   exception that is made: it reports once.) Accumulate the flags by
+//!   token.
 //!
 //! # Not here
 //!
@@ -555,8 +574,13 @@ impl Poller {
     /// interest).
     ///
     /// A thread that is waiting takes the registration into account at
-    /// once. A socket already registered: see the
-    /// [module documentation](self#the-poller).
+    /// once.
+    ///
+    /// Fails with [`AlreadyExists`](ErrorKind::AlreadyExists) if the socket
+    /// is registered with this poller already: use [`modify`](Self::modify).
+    /// (That is said of the socket's number: see the
+    /// [module documentation](self#the-poller) for a socket closed while
+    /// registered.)
     ///
     /// Linux: `epoll_ctl(EPOLL_CTL_ADD)`. macOS: `kevent(EV_ADD)`, one
     /// filter for each direction. Windows: the socket's base handle is
@@ -585,7 +609,7 @@ impl Poller {
     /// whether or not it was reported before.
     ///
     /// Fails with [`NotFound`](ErrorKind::NotFound) if the socket is not
-    /// registered (macOS registers it instead).
+    /// registered.
     pub fn modify<S: AsSocket + ?Sized>(
         &self,
         socket: &S,

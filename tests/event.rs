@@ -934,8 +934,6 @@ mod poller_sockets {
             poller.deregister(&socket).unwrap_err().kind(),
             ErrorKind::NotFound
         );
-        // macOS cannot tell, and registers.
-        #[cfg(not(target_os = "macos"))]
         assert_eq!(
             poller
                 .modify(&socket, 1, BOTH, Mode::LEVEL)
@@ -947,15 +945,21 @@ mod poller_sockets {
         poller
             .register(&socket, 1, Interest::READABLE, Mode::LEVEL)
             .unwrap();
-        // Registered twice: an error where the system keeps count.
-        #[cfg(any(target_os = "linux", target_os = "fullrust"))]
-        assert_eq!(
-            poller
-                .register(&socket, 1, Interest::READABLE, Mode::LEVEL)
-                .unwrap_err()
-                .kind(),
-            ErrorKind::AlreadyExists
-        );
+        // Registered twice: an error, whatever the second registration
+        // asks for, and the first one stands.
+        for (token, interest, mode) in [
+            (1, Interest::READABLE, Mode::LEVEL),
+            (9, Interest::WRITABLE, Mode::ONESHOT),
+            (9, BOTH, Mode::LEVEL),
+        ] {
+            assert_eq!(
+                poller
+                    .register(&socket, token, interest, mode)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::AlreadyExists
+            );
+        }
         assert_quiet(&poller);
         assert_eq!(ready(&poller, ZERO), []);
 
@@ -1008,6 +1012,142 @@ mod poller_sockets {
             .unwrap();
         assert_eq!(ready_one(&poller, 5), Readiness::READABLE);
         poller.deregister(&socket).unwrap();
+    }
+
+    /// What is registered and what is not is the same on every system, in
+    /// every mode and for every interest.
+    #[test]
+    fn registration_contract() {
+        let poller = Poller::new().unwrap();
+        let other = Poller::new().unwrap();
+        let (a, b) = (udp(), udp());
+        let kind = |result: oscall::Result<()>| result.unwrap_err().kind();
+        let cases = [
+            (Interest::READABLE, Mode::LEVEL),
+            (Interest::WRITABLE, Mode::LEVEL),
+            (BOTH, Mode::LEVEL),
+            (Interest::READABLE, Mode::ONESHOT),
+            (Interest::WRITABLE, Mode::ONESHOT),
+            (BOTH, Mode::ONESHOT),
+        ];
+        for (interest, mode) in cases {
+            // Not registered: nothing to modify or to remove.
+            assert_eq!(
+                kind(poller.modify(&a, 1, interest, mode)),
+                ErrorKind::NotFound
+            );
+            assert_eq!(kind(poller.deregister(&a)), ErrorKind::NotFound);
+            // The failed `modify` registered nothing.
+            assert_eq!(kind(poller.deregister(&a)), ErrorKind::NotFound);
+
+            poller.register(&a, 1, interest, mode).unwrap();
+            for (again, mode_again) in cases {
+                assert_eq!(
+                    kind(poller.register(&a, 2, again, mode_again)),
+                    ErrorKind::AlreadyExists
+                );
+            }
+            // A registration is a poller's own, and a socket's own.
+            assert_eq!(
+                kind(other.modify(&a, 1, interest, mode)),
+                ErrorKind::NotFound
+            );
+            assert_eq!(kind(other.deregister(&a)), ErrorKind::NotFound);
+            assert_eq!(
+                kind(poller.modify(&b, 1, interest, mode)),
+                ErrorKind::NotFound
+            );
+            assert_eq!(kind(poller.deregister(&b)), ErrorKind::NotFound);
+            other.register(&a, 3, interest, mode).unwrap();
+            other.deregister(&a).unwrap();
+
+            // Modified as often as wanted, to anything.
+            for (next, mode_next) in cases {
+                poller.modify(&a, 4, next, mode_next).unwrap();
+                assert_eq!(
+                    kind(poller.register(&a, 5, next, mode_next)),
+                    ErrorKind::AlreadyExists
+                );
+            }
+            // A one-shot registration that has fired is still registered.
+            poller
+                .modify(&a, 6, Interest::WRITABLE, Mode::ONESHOT)
+                .unwrap();
+            assert_eq!(ready_one(&poller, 6), Readiness::WRITABLE);
+            assert_quiet(&poller);
+            assert_eq!(
+                kind(poller.register(&a, 7, interest, mode)),
+                ErrorKind::AlreadyExists
+            );
+
+            poller.deregister(&a).unwrap();
+            assert_eq!(kind(poller.deregister(&a)), ErrorKind::NotFound);
+            assert_eq!(
+                kind(poller.modify(&a, 1, interest, mode)),
+                ErrorKind::NotFound
+            );
+            assert_quiet(&poller);
+        }
+        // The refused registrations left nothing behind: the one that was
+        // made is the one that reports.
+        poller
+            .register(&a, 8, Interest::READABLE, Mode::LEVEL)
+            .unwrap();
+        let _ = poller.register(&a, 9, Interest::WRITABLE, Mode::LEVEL);
+        assert_quiet(&poller);
+        send_to(&a, b"x");
+        assert_eq!(ready_one(&poller, 8), Readiness::READABLE);
+    }
+
+    /// Threads that register and deregister the same socket at once: of
+    /// those that register one succeeds at a time, and the table stays
+    /// whole.
+    #[test]
+    fn registration_contract_concurrent() {
+        const ROUNDS: usize = if cfg!(debug_assertions) { 300 } else { 2000 };
+        let poller = Poller::new().unwrap();
+        let socket = udp();
+        // How many threads hold the registration: 0 or 1.
+        let holders = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for thread in 0..4 {
+                let (poller, socket, holders) = (&poller, &socket, &holders);
+                scope.spawn(move || {
+                    let mut registered = 0;
+                    for round in 0..ROUNDS {
+                        let mode = if round % 2 == 0 {
+                            Mode::LEVEL
+                        } else {
+                            Mode::ONESHOT
+                        };
+                        match poller.register(socket, thread, BOTH, mode) {
+                            Ok(()) => {
+                                assert_eq!(holders.fetch_add(1, Ordering::SeqCst), 0);
+                                registered += 1;
+                                poller
+                                    .modify(socket, thread, Interest::READABLE, mode)
+                                    .unwrap();
+                                assert_eq!(holders.fetch_sub(1, Ordering::SeqCst), 1);
+                                poller.deregister(socket).unwrap();
+                            }
+                            Err(err) => assert_eq!(err.kind(), ErrorKind::AlreadyExists),
+                        }
+                        if round % 16 == 0 {
+                            let _ = wait(poller, Some(ZERO));
+                        }
+                    }
+                    registered
+                });
+            }
+        });
+        assert_eq!(
+            poller.deregister(&socket).unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+        poller
+            .register(&socket, 1, Interest::READABLE, Mode::LEVEL)
+            .unwrap();
+        assert_quiet(&poller);
     }
 
     /// Whether the stateless poll finds the socket readable, in time.
@@ -1263,9 +1403,31 @@ mod poller_sockets {
     }
 
     /// Closing a registered socket (which a portable program does not do):
-    /// nothing is reported of it, and the poller goes on.
+    /// nothing is reported of it, and the poller goes on. What is left of
+    /// the registration is what the documentation says.
     #[test]
     fn close_registered() {
+        /// Registers a socket that may have been given the number of one
+        /// that was closed while registered. Linux has forgotten that one;
+        /// macOS, and Windows if it did not see the closing, still count
+        /// the number as registered, until it is deregistered.
+        fn register_reused(poller: &Poller, socket: &OwnedSocket, token: usize, mode: Mode) {
+            match poller.register(socket, token, Interest::READABLE, mode) {
+                Ok(()) => {}
+                Err(err) if cfg!(any(target_os = "linux", target_os = "fullrust")) => {
+                    panic!("{err}")
+                }
+                Err(err) => {
+                    eprintln!("the number of a closed socket: {err}");
+                    assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+                    poller.deregister(socket).unwrap();
+                    poller
+                        .register(socket, token, Interest::READABLE, mode)
+                        .unwrap();
+                }
+            }
+        }
+
         let poller = Poller::new().unwrap();
         let other = udp();
         poller
@@ -1273,9 +1435,7 @@ mod poller_sockets {
             .unwrap();
         for mode in [Mode::LEVEL, Mode::ONESHOT] {
             let socket = udp();
-            poller
-                .register(&socket, 50, Interest::READABLE, mode)
-                .unwrap();
+            register_reused(&poller, &socket, 50, mode);
             // Let the poller look at the socket once. (This is what makes
             // Windows notice the closing; another socket created meanwhile
             // by another test may otherwise be mistaken for this one.)
@@ -1286,15 +1446,25 @@ mod poller_sockets {
         // The poller still works.
         send_to(&other, b"still");
         assert_eq!(ready_one(&poller, 51), Readiness::READABLE);
-        // And a new socket is registered like any other, whatever its
-        // number.
+        assert_eq!(drain_blocking(&other), 5);
+        // And so does a new socket, whatever its number.
         let fresh = udp();
-        poller
-            .register(&fresh, 52, Interest::WRITABLE, Mode::ONESHOT)
-            .unwrap();
-        assert_eq!(wait_for(&poller, 52), Readiness::WRITABLE);
+        register_reused(&poller, &fresh, 52, Mode::ONESHOT);
+        assert_quiet(&poller);
+        send_to(&fresh, b"new");
+        assert_eq!(ready_one(&poller, 52), Readiness::READABLE);
         poller.deregister(&fresh).unwrap();
         poller.deregister(&other).unwrap();
+        assert_eq!(
+            poller.deregister(&fresh).unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+    }
+
+    /// Reads the one datagram a blocking socket is known to have.
+    fn drain_blocking(socket: &OwnedSocket) -> usize {
+        let mut buf = [0; 64];
+        net::recv(socket, &mut buf, PLAIN).unwrap()
     }
 
     /// Dropping a poller with registrations, some of them being watched,
@@ -1765,9 +1935,21 @@ mod poller_handles {
         assert_eq!(ready(&poller, SHORT), []);
         unix::modify(&poller, &writer, 3, Interest::WRITABLE, Mode::ONESHOT).unwrap();
         assert_eq!(ready(&poller, LONG), [(3, Readiness::WRITABLE)]);
+        assert_eq!(
+            unix::register(&poller, &writer, 4, BOTH, Mode::LEVEL)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::AlreadyExists
+        );
         unix::deregister(&poller, &writer).unwrap();
         assert_eq!(
             unix::deregister(&poller, &writer).unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            unix::modify(&poller, &writer, 4, Interest::WRITABLE, Mode::LEVEL)
+                .unwrap_err()
+                .kind(),
             ErrorKind::NotFound
         );
 

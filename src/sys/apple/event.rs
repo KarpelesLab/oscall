@@ -222,12 +222,20 @@ mod poller {
 
     pub(crate) struct Poller {
         kq: RawHandle,
-        /// The one-shot registrations of both directions, and whether each
-        /// is armed. kqueue has a filter for each direction, which it
-        /// disarms separately: this is what makes the two one registration,
-        /// that reports once.
-        oneshot: Lock<BTreeMap<RawHandle, bool>>,
-        /// How many there are, to leave the lock alone when there is none.
+        /// The descriptors that are registered: kqueue itself does not say
+        /// whether a filter existed before a change, and adds what it is
+        /// asked to modify.
+        ///
+        /// The value is `Some` for a one-shot registration of both
+        /// directions, and tells whether it is armed. kqueue has a filter
+        /// for each direction, which it disarms separately: this is what
+        /// makes the two one registration, that reports once.
+        ///
+        /// The lock is held across the changes made to the queue, so that
+        /// the table and the queue agree.
+        registered: Lock<BTreeMap<RawHandle, Option<bool>>>,
+        /// How many one-shot registrations of both directions there are,
+        /// to leave the lock alone in `wait` when there is none.
         tracked: AtomicUsize,
     }
 
@@ -253,7 +261,7 @@ mod poller {
             // From here the descriptor is closed by `drop`.
             let poller = Self {
                 kq,
-                oneshot: Lock::new(BTreeMap::new()),
+                registered: Lock::new(BTreeMap::new()),
                 tracked: AtomicUsize::new(0),
             };
             // SAFETY: `kq` is open; the third argument is the `int` the
@@ -304,24 +312,25 @@ mod poller {
             Ok(codes)
         }
 
-        /// Remembers, or forgets, that `fd` is a one-shot registration of
-        /// both directions.
-        fn track(
-            &self,
-            table: &mut BTreeMap<RawHandle, bool>,
-            fd: RawHandle,
-            interest: Option<(Interest, ModeKind)>,
-        ) {
+        /// What the table holds for a registration.
+        fn entry(interest: Interest, mode: ModeKind) -> Option<bool> {
             let both = Interest::READABLE | Interest::WRITABLE;
-            match interest {
-                Some((interest, ModeKind::OneShot)) if interest.contains(both) => {
-                    table.insert(fd, true);
-                }
-                _ => {
-                    table.remove(&fd);
-                }
-            }
-            self.tracked.store(table.len(), Ordering::Release);
+            (matches!(mode, ModeKind::OneShot) && interest.contains(both)).then_some(true)
+        }
+
+        /// Counts the registrations `wait` has to look at.
+        fn count(&self, table: &BTreeMap<RawHandle, Option<bool>>) {
+            let tracked = table.values().filter(|entry| entry.is_some()).count();
+            self.tracked.store(tracked, Ordering::Release);
+        }
+
+        /// Deletes both filters of a descriptor, whether or not they are
+        /// there.
+        fn delete(&self, fd: RawHandle) {
+            let _ = self.apply(&[
+                RawEvent::change(fd, EVFILT_READ, EV_DELETE, 0),
+                RawEvent::change(fd, EVFILT_WRITE, EV_DELETE, 0),
+            ]);
         }
 
         /// Adds the filters of a registration, after deleting those the
@@ -353,9 +362,7 @@ mod poller {
                     count += 1;
                 }
             }
-            let mut table = self.oneshot.lock();
-            self.track(&mut table, fd, Some((interest, mode)));
-            let failure = match self.apply(&changes[..count]) {
+            match self.apply(&changes[..count]) {
                 Ok(codes) => codes[..count]
                     .iter()
                     .enumerate()
@@ -363,19 +370,9 @@ mod poller {
                     .find(|&(index, &code)| {
                         code != 0 && !(index < deletions && code == errno::ENOENT)
                     })
-                    .map(|(_, &code)| Error::from_raw_os_error(code)),
-                Err(err) => Some(err),
-            };
-            let Some(err) = failure else {
-                return Ok(());
-            };
-            // Leave nothing behind: one filter may have been added.
-            self.track(&mut table, fd, None);
-            let _ = self.apply(&[
-                RawEvent::change(fd, EVFILT_READ, EV_DELETE, 0),
-                RawEvent::change(fd, EVFILT_WRITE, EV_DELETE, 0),
-            ]);
-            Err(err)
+                    .map_or(Ok(()), |(_, &code)| Err(Error::from_raw_os_error(code))),
+                Err(err) => Err(err),
+            }
         }
 
         pub(crate) fn register(
@@ -385,7 +382,21 @@ mod poller {
             interest: Interest,
             mode: ModeKind,
         ) -> Result<()> {
-            self.set(fd, token, interest, mode, false)
+            let mut table = self.registered.lock();
+            if table.contains_key(&fd) {
+                return Err(ErrorKind::AlreadyExists.into());
+            }
+            // In the table first: an event may come before `set` returns.
+            table.insert(fd, Self::entry(interest, mode));
+            self.count(&table);
+            let result = self.set(fd, token, interest, mode, false);
+            if result.is_err() {
+                // Leave nothing behind: one filter may have been added.
+                self.delete(fd);
+                table.remove(&fd);
+                self.count(&table);
+            }
+            result
         }
 
         pub(crate) fn modify(
@@ -395,25 +406,33 @@ mod poller {
             interest: Interest,
             mode: ModeKind,
         ) -> Result<()> {
-            self.set(fd, token, interest, mode, true)
+            let mut table = self.registered.lock();
+            let Some(entry) = table.get_mut(&fd) else {
+                return Err(ErrorKind::NotFound.into());
+            };
+            *entry = Self::entry(interest, mode);
+            self.count(&table);
+            let result = self.set(fd, token, interest, mode, true);
+            if result.is_err() {
+                // Still registered, as it is elsewhere when a modification
+                // fails, but watching nothing: one filter of the two may
+                // have been added.
+                self.delete(fd);
+            }
+            result
         }
 
         pub(crate) fn deregister(&self, fd: RawHandle) -> Result<()> {
-            let mut table = self.oneshot.lock();
-            self.track(&mut table, fd, None);
-            let codes = self.apply(&[
-                RawEvent::change(fd, EVFILT_READ, EV_DELETE, 0),
-                RawEvent::change(fd, EVFILT_WRITE, EV_DELETE, 0),
-            ])?;
-            let codes = [codes[0], codes[1]];
-            if let Some(&code) = codes.iter().find(|&&c| c != 0 && c != errno::ENOENT) {
-                Err(Error::from_raw_os_error(code))
-            } else if codes == [errno::ENOENT; 2] {
-                // Neither filter was there.
-                Err(ErrorKind::NotFound.into())
-            } else {
-                Ok(())
+            let mut table = self.registered.lock();
+            if table.remove(&fd).is_none() {
+                return Err(ErrorKind::NotFound.into());
             }
+            self.count(&table);
+            // A filter that is not there is no failure: the registration
+            // had one direction, or the descriptor was closed and the
+            // system dropped its filters then.
+            self.delete(fd);
+            Ok(())
         }
 
         pub(crate) fn wait(
@@ -458,11 +477,11 @@ mod poller {
                 // registration is armed again, is not one.
                 let mut kept = 0;
                 {
-                    let mut table = self.oneshot.lock();
+                    let mut table = self.registered.lock();
                     for index in 0..count {
                         let event = events[index];
                         if matches!(event.filter, EVFILT_READ | EVFILT_WRITE)
-                            && let Some(armed) = table.get_mut(&(event.ident as RawHandle))
+                            && let Some(Some(armed)) = table.get_mut(&(event.ident as RawHandle))
                         {
                             if !*armed {
                                 continue;

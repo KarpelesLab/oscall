@@ -36,8 +36,9 @@
 //! - A socket closed while an operation watches it completes the operation
 //!   with `AFD_POLL_LOCAL_CLOSE`: the registration is then dropped. With no
 //!   operation in flight the closing goes unnoticed until the next one is
-//!   issued, on what may be another socket by then: hence the rule to
-//!   deregister before closing.
+//!   issued, on what may be another socket by then, and the registration
+//!   stands in the way of registering a socket of the same number: hence
+//!   the rule to deregister before closing.
 //!
 //! Everything but the two kernel-written blocks of a registration is
 //! guarded by one lock, which is not held while waiting on the port.
@@ -843,6 +844,11 @@ impl Poller {
         };
         let base = base_socket(socket)? as *mut c_void;
         let mut state = self.state.lock();
+        if state.registrations.contains_key(&socket) {
+            // Registered already, or (the same number) a socket that was
+            // closed while registered and that no operation was watching.
+            return Err(ErrorKind::AlreadyExists.into());
+        }
         let helper = state.helper(self.port.0)?;
         state
             .queue
@@ -878,12 +884,7 @@ impl Poller {
             queued: Cell::new(false),
         }));
         state.helpers[helper].users += 1;
-        if let Some(old) = state.registrations.insert(socket, ptr) {
-            // Registered already, or (the same number) a socket that was
-            // closed while registered: the new registration replaces it.
-            // SAFETY: `old` was just removed from the table.
-            unsafe { state.retire(old) };
-        }
+        state.registrations.insert(socket, ptr);
         // SAFETY: `ptr` was just allocated.
         state.enqueue(unsafe { &*ptr });
         if state.waiters > 0 {
