@@ -548,6 +548,96 @@ fn nonblocking_pipe() {
     );
 }
 
+/// One end that waits and one that does not still move everything from one
+/// to the other, whichever is which and whatever the sizes they use.
+#[cfg(not(target_os = "wasi"))]
+#[test]
+fn nonblocking_end_to_blocking_end() {
+    use std::time::{Duration, Instant};
+
+    const TOTAL: usize = 1 << 20;
+    let data: Vec<u8> = (0..TOTAL).map(|i| (i % 253) as u8).collect();
+    // The reader's buffer and the writer's chunk: smaller than a pipe,
+    // larger, and one of each.
+    for (read_size, write_size) in [(4096, 65536), (65536, 4096), (300, 100_000), (100_000, 300)] {
+        // The writer does not wait, the reader does.
+        let (reader, writer) = io::pipe().unwrap();
+        io::set_nonblocking(&writer, true).unwrap();
+        std::thread::scope(|scope| {
+            let received = scope.spawn(|| {
+                let mut all = Vec::new();
+                let mut buf = vec![0u8; read_size];
+                loop {
+                    match io::read(&reader, &mut buf).unwrap() {
+                        0 => return all,
+                        n => all.extend_from_slice(&buf[..n]),
+                    }
+                }
+            });
+            let mut sent = 0;
+            let mut last_progress = Instant::now();
+            while sent < TOTAL {
+                let end = (sent + write_size).min(TOTAL);
+                match io::write(&writer, &data[sent..end]) {
+                    Ok(n) => {
+                        assert!(n > 0 && n <= end - sent);
+                        sent += n;
+                        last_progress = Instant::now();
+                    }
+                    Err(error) => {
+                        assert_eq!(error, ErrorKind::WouldBlock, "{error:?} after {sent}");
+                        assert!(
+                            last_progress.elapsed() < Duration::from_secs(20),
+                            "nothing written for 20 s after {sent} bytes \
+                             ({read_size}, {write_size})"
+                        );
+                        std::thread::yield_now();
+                    }
+                }
+            }
+            drop(writer);
+            assert!(
+                received.join().unwrap() == data,
+                "({read_size}, {write_size})"
+            );
+        });
+
+        // The reader does not wait, the writer does.
+        let (reader, writer) = io::pipe().unwrap();
+        io::set_nonblocking(&reader, true).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for chunk in data.chunks(write_size) {
+                    write_all(&writer, chunk);
+                }
+                drop(writer);
+            });
+            let mut all = Vec::new();
+            let mut buf = vec![0u8; read_size];
+            let mut last_progress = Instant::now();
+            loop {
+                match io::read(&reader, &mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        all.extend_from_slice(&buf[..n]);
+                        last_progress = Instant::now();
+                    }
+                    Err(error) => {
+                        assert_eq!(error, ErrorKind::WouldBlock, "{error:?}");
+                        assert!(
+                            last_progress.elapsed() < Duration::from_secs(20),
+                            "nothing read for 20 s after {} bytes ({read_size}, {write_size})",
+                            all.len()
+                        );
+                        std::thread::yield_now();
+                    }
+                }
+            }
+            assert!(all == data, "({read_size}, {write_size})");
+        });
+    }
+}
+
 /// On a file the mode means nothing: Linux, macOS and WASI take it and go
 /// on as before, Windows refuses it.
 #[test]

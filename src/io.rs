@@ -239,8 +239,10 @@ pub fn is_inheritable(handle: impl AsHandle) -> Result<bool> {
 /// [`ErrorKind::WouldBlock`] (the code of `WSAEWOULDBLOCK`). And a pipe
 /// there takes a non-blocking write whole or not at all, which it reports
 /// as a write of nothing: oscall then asks how much room the pipe has
-/// (`NtQueryInformationFile`) and writes that much, so that a write is two
-/// or three system calls when the data does not fit, and one otherwise.
+/// (`NtQueryInformationFile`) and writes that much, or tries shorter and
+/// shorter writes when the system reports none. A write is one system call
+/// when the data fits, a few when part of it does, and about as many as
+/// the length has bits before it reports a pipe that is full.
 ///
 /// WASI has no pipes of its own, but its standard handles may be some:
 /// `fd_fdstat_set_flags`, which hosts honour as they can.

@@ -240,21 +240,25 @@ pub(crate) fn write(handle: BorrowedHandle<'_>, buf: &[u8]) -> Result<usize> {
     // Writing nothing of something, with success, is what a pipe that does
     // not wait does when the data does not fit: all of it, as the pipe
     // takes a write whole or not at all. Elsewhere such a pipe takes what
-    // fits: write as much as it has room for, or, if the system does not
-    // tell how much that is, try shorter and shorter writes.
-    let room = pipe_room(handle);
-    let mut len = match room {
-        Some(room) => room.min(buf.len()),
-        None => buf.len() / 2,
-    };
+    // fits: write as much as it has room for.
+    if let Some(room) = pipe_room(handle)
+        && room > 0
+        && room < buf.len()
+    {
+        let done = write_file(handle, &buf[..room])?;
+        if done > 0 {
+            return Ok(done);
+        }
+    }
+    // No room, as far as the system tells. But it counts what a reader is
+    // waiting for as room taken, when that is the very room a write would
+    // go to: shorter and shorter writes find out, so that a writer that
+    // does not wait and a reader that does cannot starve each other.
+    let mut len = buf.len() / 2;
     while len > 0 {
         let done = write_file(handle, &buf[..len])?;
         if done > 0 {
             return Ok(done);
-        }
-        if room.is_some() {
-            // The room was taken in between by another writer.
-            break;
         }
         len /= 2;
     }
