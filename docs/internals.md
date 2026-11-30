@@ -155,3 +155,11 @@ macOS and Windows only run in CI. CI runs on `master`, on pull requests and
 on branches named `wip/**`: push work in progress to `wip/<topic>` to have
 it tested on every platform (`gh run list --branch wip/<topic>`,
 `gh run view <id> --log-failed`).
+
+## Handles are private to the process
+
+Every handle and socket oscall creates is close-on-exec (`O_CLOEXEC`,
+`SOCK_CLOEXEC`) or non-inheritable (Windows), atomically at creation where
+the system allows it. Passing one to a child process is an explicit request.
+Likewise, writing to a closed pipe or socket returns `BrokenPipe`; oscall
+never lets `SIGPIPE` be raised for a socket (`MSG_NOSIGNAL`, `SO_NOSIGPIPE`).

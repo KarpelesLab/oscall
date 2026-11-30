@@ -14,3 +14,14 @@ pub fn tmp_dir(name: &str) -> PathBuf {
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
+
+/// Borrows the handle of a `std` file, without needing the `std` feature of
+/// oscall (the tests also run without it).
+pub fn handle_of(file: &std::fs::File) -> oscall::BorrowedHandle<'_> {
+    #[cfg(windows)]
+    let raw = std::os::windows::io::AsRawHandle::as_raw_handle(file);
+    #[cfg(not(windows))]
+    let raw = std::os::fd::AsRawFd::as_raw_fd(file);
+    // SAFETY: the handle stays open as long as `file` is borrowed.
+    unsafe { oscall::BorrowedHandle::borrow_raw(raw) }
+}
