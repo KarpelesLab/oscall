@@ -46,8 +46,12 @@ fn invalid_handle() -> BorrowedHandle<'static> {
     // A WASI descriptor is unsigned: take one that is merely not open.
     #[cfg(target_os = "wasi")]
     let raw: RawHandle = 123_456;
-    #[cfg(not(target_os = "wasi"))]
-    let raw = -1isize as RawHandle;
+    // On Windows -1 is a pseudo-handle, of the current process: take a
+    // value no handle of a test process has.
+    #[cfg(windows)]
+    let raw = 0x7ffc_0000usize as RawHandle;
+    #[cfg(not(any(windows, target_os = "wasi")))]
+    let raw: RawHandle = -1;
     // SAFETY: the value is not an open handle, and is only used to check
     // that the system refuses it.
     unsafe { BorrowedHandle::borrow_raw(raw) }
