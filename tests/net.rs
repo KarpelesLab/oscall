@@ -637,6 +637,236 @@ mod sockets {
         );
     }
 
+    /// Whether the pipe whose read end is `read` has no write end left
+    /// anywhere: reading says the end, rather than that it would wait.
+    #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+    fn pipe_is_closed(read: &oscall::OwnedHandle) -> bool {
+        oscall::io::set_nonblocking(read, true).unwrap();
+        let mut buf = [0; 1];
+        match oscall::io::read(read, &mut buf) {
+            Ok(0) => true,
+            Err(err) if err == ErrorKind::WouldBlock => false,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+    #[test]
+    fn unix_handles() {
+        use oscall::net::unix::{self, ReceivedHandles};
+        use oscall::{AsHandle, OwnedHandle, io};
+
+        fn outcome(got: ReceivedHandles) -> (usize, bool, usize, bool) {
+            (got.len, got.truncated, got.handles, got.handles_truncated)
+        }
+
+        let (a, b) = unix::pair(Type::Stream).unwrap();
+        let (read, write) = io::pipe().unwrap();
+        let (c, d) = unix::pair(Type::Datagram).unwrap();
+        let bufs = [IoSlice::new(b"take"), IoSlice::new(b" these")];
+        let handles = [write.as_handle(), d.as_handle()];
+        assert_eq!(
+            unix::send_with_handles(&a, &bufs, &handles, NONE).unwrap(),
+            10
+        );
+        // The sender's own handles are its own to close.
+        drop((write, d));
+        assert!(!pipe_is_closed(&read));
+
+        let mut slots: [Option<OwnedHandle>; 4] = [None, None, None, None];
+        let mut buf = [0u8; 32];
+        let mut into = [IoSliceMut::new(&mut buf)];
+        let got = unix::recv_with_handles(&b, &mut into, &mut slots, PLAIN).unwrap();
+        assert_eq!(outcome(got), (10, false, 2, false));
+        assert_eq!(&buf[..10], b"take these");
+        assert!(slots[2].is_none() && slots[3].is_none());
+        let write = slots[0].take().unwrap();
+        let d = OwnedSocket::from(slots[1].take().unwrap());
+        // Like every handle of oscall, they are private to the process.
+        assert!(!io::is_inheritable(&write).unwrap());
+        assert!(!io::is_inheritable(d.as_handle()).unwrap());
+        // They are the same pipe and the same socket.
+        assert_eq!(io::write(&write, b"through").unwrap(), 7);
+        io::set_nonblocking(&read, false).unwrap();
+        assert_eq!(io::read(&read, &mut buf).unwrap(), 7);
+        assert_eq!(&buf[..7], b"through");
+        assert_eq!(net::send(&c, b"datagram", NONE).unwrap(), 8);
+        assert_eq!(net::recv(&d, &mut buf, PLAIN).unwrap(), 8);
+        assert_eq!(net::socket_type(&d).unwrap(), Type::Datagram);
+        // And the only ones left.
+        drop(write);
+        assert!(pipe_is_closed(&read));
+
+        // Without handles it is `send_vectored` and `recv_vectored`.
+        assert_eq!(unix::send_with_handles(&a, &bufs, &[], NONE).unwrap(), 10);
+        let mut into = [IoSliceMut::new(&mut buf)];
+        let got = unix::recv_with_handles(&b, &mut into, &mut slots, PLAIN).unwrap();
+        assert_eq!(outcome(got), (10, false, 0, false));
+        assert!(slots.iter().all(|slot| slot.is_none()));
+
+        // More handles than slots: the first ones are delivered, the others
+        // closed, and said to be. None stays open out of reach.
+        let pipes: Vec<_> = (0..3).map(|_| io::pipe().unwrap()).collect();
+        let handles: Vec<_> = pipes.iter().map(|(_, write)| write.as_handle()).collect();
+        let one = [IoSlice::new(b"!")];
+        for slots in 0..2 {
+            let (a, b) = unix::pair(Type::Stream).unwrap();
+            let pipes: Vec<_> = (0..3).map(|_| io::pipe().unwrap()).collect();
+            let handles: Vec<_> = pipes.iter().map(|(_, write)| write.as_handle()).collect();
+            assert_eq!(
+                unix::send_with_handles(&a, &one, &handles, NONE).unwrap(),
+                1
+            );
+            let reads: Vec<_> = pipes.into_iter().map(|(read, _)| read).collect();
+            let mut few = [None];
+            let mut into = [IoSliceMut::new(&mut buf)];
+            let got = unix::recv_with_handles(&b, &mut into, &mut few[..slots], PLAIN).unwrap();
+            assert_eq!(outcome(got), (1, false, slots, true));
+            assert_eq!(few[0].is_some(), slots == 1);
+            drop(few);
+            for read in &reads {
+                assert!(pipe_is_closed(read), "a handle leaked ({slots} slots)");
+            }
+        }
+
+        // A receiver that asks for no handle gets the data alone.
+        assert_eq!(
+            unix::send_with_handles(&a, &one, &handles, NONE).unwrap(),
+            1
+        );
+        drop(handles);
+        let reads: Vec<_> = pipes.into_iter().map(|(read, _)| read).collect();
+        assert_eq!(net::recv(&b, &mut buf, PLAIN).unwrap(), 1);
+        for read in &reads {
+            assert!(pipe_is_closed(read), "a handle leaked to recv");
+        }
+
+        // With a datagram, and one that is cut.
+        let (a, b) = unix::pair(Type::Datagram).unwrap();
+        let (read, write) = io::pipe().unwrap();
+        let data = [IoSlice::new(b"0123456789")];
+        let handles = [write.as_handle()];
+        assert_eq!(
+            unix::send_with_handles(&a, &data, &handles, NONE).unwrap(),
+            10
+        );
+        drop(write);
+        let mut small = [0u8; 4];
+        let mut into = [IoSliceMut::new(&mut small)];
+        let got = unix::recv_with_handles(&b, &mut into, &mut slots, PLAIN).unwrap();
+        assert_eq!(outcome(got), (4, true, 1, false));
+        assert!(!pipe_is_closed(&read));
+        slots[0] = None;
+        assert!(pipe_is_closed(&read));
+
+        // As many handles as a message takes, and one too many. (A process
+        // has few descriptors by default on macOS: fewer there.)
+        let count = if cfg!(target_os = "macos") {
+            32
+        } else {
+            unix::MAX_HANDLES
+        };
+        let (read, write) = io::pipe().unwrap();
+        let many = vec![write.as_handle(); unix::MAX_HANDLES + 1];
+        assert_eq!(
+            unix::send_with_handles(&a, &one, &many, NONE)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        let sent = unix::send_with_handles(&a, &one, &many[..count], NONE);
+        assert_eq!(sent.map_err(|err| err.raw_os_error()), Ok(1));
+        drop(many);
+        drop(write);
+        let mut all: Vec<Option<OwnedHandle>> = (0..count).map(|_| None).collect();
+        let mut into = [IoSliceMut::new(&mut buf)];
+        let got = unix::recv_with_handles(&b, &mut into, &mut all, PLAIN).unwrap();
+        assert_eq!(outcome(got), (1, false, count, false));
+        assert!(all.iter().all(|slot| slot.is_some()));
+        assert!(!pipe_is_closed(&read));
+        drop(all);
+        assert!(pipe_is_closed(&read));
+
+        // Peeking at handles is refused.
+        let mut into = [IoSliceMut::new(&mut buf)];
+        assert_eq!(
+            unix::recv_with_handles(&b, &mut into, &mut slots, RecvFlags::PEEK)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+
+    /// The effective user and group of this process, from the system.
+    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+    fn my_ids() -> (u32, u32) {
+        // `Uid:` and `Gid:` list the real, effective, saved and filesystem
+        // identifiers.
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let effective = |key: &str| -> u32 {
+            let line = status.lines().find(|line| line.starts_with(key)).unwrap();
+            line.split_whitespace().nth(2).unwrap().parse().unwrap()
+        };
+        (effective("Uid:"), effective("Gid:"))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn my_ids() -> (u32, u32) {
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+            fn getegid() -> u32;
+        }
+        // SAFETY: the two functions take nothing and cannot fail.
+        unsafe { (geteuid(), getegid()) }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+    #[test]
+    fn unix_peer_cred() {
+        use oscall::net::unix;
+
+        let (uid, gid) = my_ids();
+        let pid = Some(std::process::id());
+        let check = |socket: &OwnedSocket| {
+            let cred = unix::peer_cred(socket).unwrap();
+            assert_eq!((cred.uid, cred.gid, cred.pid), (uid, gid, pid), "{cred:?}");
+        };
+        let (a, b) = unix::pair(Type::Stream).unwrap();
+        check(&a);
+        check(&b);
+
+        let dir = common::tmp_dir("net-unix-cred");
+        let addr = unix(&dir.join("s"));
+        let listener = tcp(Family::Unix);
+        // Not connected: no peer.
+        let err = unix::peer_cred(&listener).unwrap_err();
+        assert!(
+            matches!(
+                err.kind(),
+                ErrorKind::NotConnected | ErrorKind::InvalidInput
+            ),
+            "{err}"
+        );
+        net::bind(&listener, &addr).unwrap();
+        net::listen(&listener, 8).unwrap();
+        let client = tcp(Family::Unix);
+        net::connect(&client, &addr).unwrap();
+        let (server, _) = net::accept(&listener).unwrap();
+        check(&client);
+        check(&server);
+
+        // Not a Unix-domain socket: no credentials.
+        let (_listener, client, _server) = tcp_v4_trio();
+        let err = unix::peer_cred(&client).unwrap_err();
+        assert!(
+            matches!(
+                err.kind(),
+                ErrorKind::NotConnected | ErrorKind::InvalidInput | ErrorKind::Unsupported
+            ),
+            "{err}"
+        );
+    }
+
     #[cfg(any(target_os = "linux", target_os = "fullrust"))]
     #[test]
     fn unix_abstract() {

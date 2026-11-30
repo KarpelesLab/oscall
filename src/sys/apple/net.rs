@@ -35,6 +35,7 @@ const MSG_OOB: c_int = 0x1;
 const MSG_PEEK: c_int = 0x2;
 const MSG_DONTROUTE: c_int = 0x4;
 const MSG_TRUNC: c_int = 0x10;
+const MSG_CTRUNC: c_int = 0x20;
 const MSG_WAITALL: c_int = 0x40;
 const MSG_DONTWAIT: c_int = 0x80;
 
@@ -46,6 +47,11 @@ const O_NONBLOCK: c_int = 0x4;
 const FIONBIO: u64 = 0x8004667e;
 
 const SOL_SOCKET: c_int = 0xffff;
+/// The level of the Unix-domain options (`<sys/un.h>`).
+const SOL_LOCAL: c_int = 0;
+const LOCAL_PEERCRED: c_int = 0x001;
+const LOCAL_PEERPID: c_int = 0x002;
+const XUCRED_VERSION: u32 = 0;
 const IPPROTO_IP: c_int = 0;
 const IPPROTO_TCP: c_int = 6;
 const IPPROTO_IPV6: c_int = 41;
@@ -104,14 +110,6 @@ mod c {
             flags: c_int,
             addr: *const u8,
             addr_len: u32,
-        ) -> isize;
-        pub(super) fn recvfrom(
-            socket: c_int,
-            buf: *mut u8,
-            len: usize,
-            flags: c_int,
-            addr: *mut u8,
-            addr_len: *mut u32,
         ) -> isize;
         pub(super) fn sendmsg(socket: c_int, msg: *const super::MsgHdr, flags: c_int) -> isize;
         pub(super) fn recvmsg(socket: c_int, msg: *mut super::MsgHdr, flags: c_int) -> isize;
@@ -307,31 +305,10 @@ pub(crate) fn recv(
     flags: RecvFlags,
     addr: Option<&mut RawAddr>,
 ) -> Result<usize> {
-    let raw = recv_flags(flags);
-    let (ptr, len) = (buf.as_mut_ptr(), buf.len().min(MAX_IO));
-    let n = match addr {
-        Some(addr) => {
-            let mut addr_len = RawAddr::CAPACITY as u32;
-            let from = addr.as_mut_ptr();
-            // SAFETY: the system writes at most `len` bytes to `buf`, at
-            // most `addr_len` to `addr`, and the address's length.
-            let n = unsafe { c::recvfrom(socket, ptr, len, raw, from, &raw mut addr_len) };
-            addr.set_len(addr_len as usize);
-            n
-        }
-        // SAFETY: the system writes at most `len` bytes to `buf`.
-        None => unsafe {
-            c::recvfrom(
-                socket,
-                ptr,
-                len,
-                raw,
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-            )
-        },
-    };
-    Ok(cvt_long(n as i64)? as usize)
+    let len = buf.len().min(MAX_IO);
+    let mut bufs = [IoSliceMut::new(&mut buf[..len])];
+    let (n, _) = recv_discarding(socket, &mut bufs, recv_flags(flags), addr)?;
+    Ok(n)
 }
 
 /// `struct msghdr` (`<sys/socket.h>`): unlike Linux's, the number of
@@ -387,19 +364,18 @@ fn sendmsg(
 /// `recvmsg`. Returns the number of bytes received, the flags of the
 /// message (`MSG_TRUNC`, `MSG_CTRUNC`) and the length of the control data
 /// written to `control`.
-///
-/// # Safety
-///
-/// `control` must be valid for writes of `control_len` bytes, and aligned
-/// for a `cmsghdr` unless the length is zero.
-unsafe fn recvmsg(
+fn recvmsg(
     socket: RawSocket,
     bufs: &mut [IoSliceMut<'_>],
     flags: c_int,
     addr: Option<&mut RawAddr>,
-    control: *mut u8,
-    control_len: usize,
+    control: &mut [u8],
 ) -> Result<(usize, c_int, usize)> {
+    let (control, control_len) = if control.is_empty() {
+        (core::ptr::null_mut(), 0)
+    } else {
+        (control.as_mut_ptr(), control.len().min(MAX_IO))
+    };
     let mut addr = addr;
     let (name, name_len) = match addr.as_deref_mut() {
         Some(addr) => (addr.as_mut_ptr(), RawAddr::CAPACITY as u32),
@@ -448,10 +424,147 @@ pub(crate) fn recv_vectored(
     flags: RecvFlags,
     addr: Option<&mut RawAddr>,
 ) -> Result<(usize, bool)> {
-    let flags = recv_flags(flags);
-    // SAFETY: no control data is asked for.
-    let (n, flags, _) = unsafe { recvmsg(socket, bufs, flags, addr, core::ptr::null_mut(), 0) }?;
+    let (n, flags) = recv_discarding(socket, bufs, recv_flags(flags), addr)?;
     Ok((n, flags & MSG_TRUNC != 0))
+}
+
+/// Room for the control data of any message a Unix-domain socket delivers:
+/// the system cannot queue a control message longer than this
+/// (`MCLBYTES`).
+const CONTROL_SIZE: usize = 2048;
+
+/// Control data: `cmsghdr`s, aligned as the system wants them.
+#[repr(C, align(4))]
+struct Control([u8; CONTROL_SIZE]);
+
+/// Receives for a caller that asked for no handles, and closes those that
+/// come all the same. Returns the number of bytes and the message's flags.
+///
+/// When a message carries descriptors (`SCM_RIGHTS`), macOS creates them in
+/// the receiving process before it looks at whether the caller gave room
+/// for their numbers, or any room at all: a plain `recvfrom` would leave
+/// them open, out of reach, as many as the peer cares to send. So every
+/// receive takes the control data, and closes what it did not ask for.
+fn recv_discarding(
+    socket: RawSocket,
+    bufs: &mut [IoSliceMut<'_>],
+    flags: c_int,
+    addr: Option<&mut RawAddr>,
+) -> Result<(usize, c_int)> {
+    // Peeking creates no descriptor (the control data it reports has zeros
+    // in their place): there is nothing to take.
+    if flags & MSG_PEEK != 0 {
+        let (n, flags, _) = recvmsg(socket, bufs, flags, addr, &mut [])?;
+        return Ok((n, flags));
+    }
+    let mut control = Control([0; CONTROL_SIZE]);
+    let (n, flags, len) = recvmsg(socket, bufs, flags, addr, &mut control.0)?;
+    close_rights(&control.0[..len]);
+    Ok((n, flags))
+}
+
+/// Closes the descriptors that control data just received carries.
+fn close_rights(control: &[u8]) {
+    /// `sizeof(struct cmsghdr)`: a `socklen_t` and two `int`s.
+    const HEADER: usize = 12;
+    let int_at = |bytes: &[u8], at: usize| {
+        i32::from_ne_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+    };
+    let mut at = 0;
+    while control.len() - at >= HEADER {
+        let message = &control[at..];
+        let len = int_at(message, 0) as u32 as usize;
+        if len < HEADER {
+            break;
+        }
+        if int_at(message, 4) == SOL_SOCKET && int_at(message, 8) == SCM_RIGHTS {
+            for fd in message[HEADER..len.min(message.len())].as_chunks::<4>().0 {
+                let fd = i32::from_ne_bytes(*fd);
+                if fd >= 0 {
+                    // SAFETY: the system just created this descriptor for
+                    // the process, and nothing else knows of it.
+                    unsafe { close(fd) };
+                }
+            }
+        }
+        // Messages are aligned to four bytes (`__DARWIN_ALIGN32`).
+        at = match at.checked_add(len.next_multiple_of(4)) {
+            Some(next) if next <= control.len() => next,
+            _ => break,
+        };
+    }
+}
+
+/// The size of `cmsg_len` in `struct cmsghdr`, a `socklen_t`, which is also
+/// what control messages are aligned to (`__DARWIN_ALIGN32`), on 64-bit
+/// targets too. Two `int`s follow it: the level and the type.
+pub(crate) const CMSG_LEN_BYTES: usize = 4;
+pub(crate) const CMSG_SOL_SOCKET: i32 = SOL_SOCKET;
+pub(crate) const SCM_RIGHTS: i32 = 1;
+
+pub(crate) fn send_control(
+    socket: RawSocket,
+    bufs: &[IoSlice<'_>],
+    flags: SendFlags,
+    control: &[u8],
+) -> Result<usize> {
+    sendmsg(socket, bufs, send_flags(flags), None, control)
+}
+
+/// Receives with control data. Returns the number of bytes received,
+/// whether the data and the control data were truncated, and the length of
+/// the control data.
+pub(crate) fn recv_control(
+    socket: RawSocket,
+    bufs: &mut [IoSliceMut<'_>],
+    flags: RecvFlags,
+    control: &mut [u8],
+) -> Result<(usize, bool, bool, usize)> {
+    let (n, flags, len) = recvmsg(socket, bufs, recv_flags(flags), None, control)?;
+    Ok((n, flags & MSG_TRUNC != 0, flags & MSG_CTRUNC != 0, len))
+}
+
+/// Makes a descriptor that `recv_control` received private to the process:
+/// macOS has no `MSG_CMSG_CLOEXEC`.
+pub(crate) fn received_handle(fd: i32) -> Result<()> {
+    set_cloexec(fd)
+}
+
+/// `struct xucred` (`<sys/ucred.h>`), 76 bytes.
+#[repr(C)]
+struct Xucred {
+    version: u32,
+    uid: u32,
+    ngroups: i16,
+    pad: i16,
+    groups: [u32; 16],
+}
+
+/// The user, the group and the process of the peer.
+pub(crate) fn peer_cred(socket: RawSocket) -> Result<(u32, u32, Option<u32>)> {
+    let mut cred = Xucred {
+        version: 0,
+        uid: 0,
+        ngroups: 0,
+        pad: 0,
+        groups: [0; 16],
+    };
+    let mut len = size_of::<Xucred>() as u32;
+    let ptr = (&raw mut cred).cast::<c_void>();
+    // SAFETY: the system writes at most `len` bytes at `cred`, plain data.
+    cvt(unsafe { c::getsockopt(socket, SOL_LOCAL, LOCAL_PEERCRED, ptr, &raw mut len) })?;
+    // `SOL_LOCAL` is 0, which is `IPPROTO_IP` to an Internet socket: what
+    // is not an `xucred` of the one version there is, is not credentials.
+    if len as usize != size_of::<Xucred>() || cred.version != XUCRED_VERSION || cred.ngroups < 1 {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    // The process is another option, which the socket of a peer that is
+    // gone may not answer.
+    // SAFETY: LOCAL_PEERPID yields a `pid_t`.
+    let pid = unsafe { getsockopt(socket, SOL_LOCAL, LOCAL_PEERPID, 0 as c_int) };
+    let pid = pid.ok().filter(|&pid| pid > 0).map(|pid| pid as u32);
+    // The first group is the effective one, as `getpeereid` has it.
+    Ok((cred.uid, cred.groups[0], pid))
 }
 
 pub(crate) fn shutdown(socket: RawSocket, how: Shutdown) -> Result<()> {

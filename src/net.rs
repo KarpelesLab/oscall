@@ -37,6 +37,11 @@
 //!   with [`BrokenPipe`](crate::ErrorKind::BrokenPipe) or
 //!   [`ConnectionReset`](crate::ErrorKind::ConnectionReset) and never raises
 //!   a signal (`MSG_NOSIGNAL` on Linux, `SO_NOSIGPIPE` on macOS).
+//! - **No handle arrives unasked**: the handles a peer sends over a
+//!   Unix-domain socket are given to [`unix::recv_with_handles`] alone.
+//!   Every other receive drops them (macOS would create them in the
+//!   process and leave them open, out of reach: oscall takes them there,
+//!   and closes them).
 //! - **A socket returned by [`accept`] is in blocking mode**, whatever the
 //!   mode of the listener (macOS and Windows would inherit it).
 //! - **A non-blocking [`connect`] that has not completed** fails with
@@ -61,7 +66,8 @@
 //! - **Name resolution** (DNS, `/etc/hosts`): on Linux it is not a service
 //!   of the operating system but of the C library, and oscall has none.
 //!   Addresses are numeric.
-//! - Ancillary data (passing descriptors).
+//! - Ancillary data other than handles, which [`unix`] passes between
+//!   processes.
 //! - Readiness polling: see [`event`](crate::event), which builds on
 //!   [`set_nonblocking`], [`take_error`] and the raw socket.
 //!
@@ -873,7 +879,8 @@ pub fn send_to<S: AsSocket + ?Sized>(
 }
 
 /// Receives data, and returns how many bytes were written to `buf`
-/// (`recvfrom`, `recv`, `sock_recv`).
+/// (`recvfrom`, `recv`, `sock_recv`; `recvmsg` on macOS, to close the
+/// handles a peer may have sent with the data).
 ///
 /// On a stream, 0 means the peer closed its side of the connection (or `buf`
 /// is empty). A datagram is received whole: if it is longer than `buf`, the
@@ -1410,6 +1417,225 @@ pub mod unix {
     /// For [`recv`] and [`recv_from`]: do not wait, whatever the mode of the
     /// socket, and fail with `WouldBlock` instead (`MSG_DONTWAIT`).
     pub const RECV_DONT_WAIT: RecvFlags = RecvFlags(DONT_WAIT);
+
+    /// The most handles one message carries (`SCM_MAX_FD` on Linux; macOS
+    /// would take one more).
+    pub const MAX_HANDLES: usize = 253;
+
+    /// Room for the control data of any message a Unix-domain socket
+    /// delivers: `MAX_HANDLES` descriptors need half of it on Linux, and
+    /// macOS cannot queue a control message longer than this (`MCLBYTES`).
+    const CONTROL_SIZE: usize = 2048;
+
+    /// Control data: `cmsghdr`s, aligned as the system wants them.
+    #[repr(C, align(8))]
+    struct Control([u8; CONTROL_SIZE]);
+
+    /// The size of `cmsg_len`, which differs between the systems and is
+    /// also what control messages are aligned to.
+    const LEN: usize = sys::net::CMSG_LEN_BYTES;
+    /// The size of `struct cmsghdr`: the length, the level and the type.
+    /// It is a multiple of the alignment on every target.
+    const HEADER: usize = LEN + 8;
+
+    /// `CMSG_ALIGN`.
+    const fn cmsg_align(len: usize) -> usize {
+        (len + LEN - 1) & !(LEN - 1)
+    }
+
+    fn put_cmsg_len(header: &mut [u8], len: usize) {
+        if LEN == size_of::<usize>() {
+            header[..LEN].copy_from_slice(&len.to_ne_bytes());
+        } else {
+            header[..4].copy_from_slice(&(len as u32).to_ne_bytes());
+        }
+    }
+
+    fn cmsg_len(header: &[u8]) -> usize {
+        if LEN == size_of::<usize>() {
+            let mut bytes = [0; size_of::<usize>()];
+            bytes.copy_from_slice(&header[..LEN]);
+            usize::from_ne_bytes(bytes)
+        } else {
+            u32::from_ne_bytes([header[0], header[1], header[2], header[3]]) as usize
+        }
+    }
+
+    fn int_at(bytes: &[u8], at: usize) -> i32 {
+        i32::from_ne_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+    }
+
+    /// What [`recv_with_handles`] received.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    #[non_exhaustive]
+    pub struct ReceivedHandles {
+        /// How many bytes were written to the buffers.
+        pub len: usize,
+        /// Whether the datagram was longer than the buffers, and its end
+        /// lost: see [`Received::truncated`].
+        pub truncated: bool,
+        /// How many handles were received: they are in the first slots.
+        pub handles: usize,
+        /// Whether the message carried handles that are not among them,
+        /// for lack of slots or because the system cut the control data
+        /// (`MSG_CTRUNC`). Those handles were closed; none is leaked.
+        pub handles_truncated: bool,
+    }
+
+    /// Sends the content of `bufs` like [`send_vectored`], and with it the
+    /// handles of `handles`: the receiver gets handles of its own to the
+    /// same open files, sockets or pipes, as if duplicated across the two
+    /// processes (`sendmsg` with an `SCM_RIGHTS` control message).
+    ///
+    /// The socket must be a Unix-domain one. The handles are only borrowed:
+    /// the sender keeps its own, and may close them as soon as the call
+    /// returns. Receive them with [`recv_with_handles`]; a receiver that
+    /// uses [`recv`] instead gets the data alone, and the handles are
+    /// dropped.
+    ///
+    /// At most [`MAX_HANDLES`] handles (`InvalidInput` beyond). On a stream,
+    /// send at least one byte with them: handles attached to no data are
+    /// not sent at all on Linux. The handles travel with the first byte of
+    /// the data they were sent with.
+    pub fn send_with_handles<S: AsSocket + ?Sized>(
+        socket: &S,
+        bufs: &[IoSlice<'_>],
+        handles: &[crate::BorrowedHandle<'_>],
+        flags: SendFlags,
+    ) -> Result<usize> {
+        check_buffers(bufs.len())?;
+        if handles.len() > MAX_HANDLES {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let mut control = Control([0; CONTROL_SIZE]);
+        let mut len = 0;
+        if !handles.is_empty() {
+            // One message: its header, then the descriptors.
+            let data = 4 * handles.len();
+            let buf = &mut control.0;
+            put_cmsg_len(buf, HEADER + data);
+            buf[LEN..LEN + 4].copy_from_slice(&sys::net::CMSG_SOL_SOCKET.to_ne_bytes());
+            buf[LEN + 4..HEADER].copy_from_slice(&sys::net::SCM_RIGHTS.to_ne_bytes());
+            let (slots, _) = buf[HEADER..].as_chunks_mut::<4>();
+            for (slot, handle) in slots.iter_mut().zip(handles) {
+                *slot = handle.as_raw().to_ne_bytes();
+            }
+            len = HEADER + cmsg_align(data);
+        }
+        sys::net::send_control(raw(socket), bufs, flags, &control.0[..len])
+    }
+
+    /// Receives data like [`recv_vectored`], and the handles that were sent
+    /// with it by [`send_with_handles`] (`recvmsg`).
+    ///
+    /// The handles are written to the first slots of `handles`, as `Some`;
+    /// what a slot held before is dropped, and the other slots are left
+    /// alone. They are owned by the caller and, like every handle of
+    /// oscall, not inherited by child processes (`MSG_CMSG_CLOEXEC` on
+    /// Linux; on macOS the flag is set right after the call, not
+    /// atomically).
+    ///
+    /// **No handle is ever leaked**: if the message carries more handles
+    /// than there are slots, the others are closed and
+    /// [`handles_truncated`](ReceivedHandles::handles_truncated) says so.
+    /// oscall always gives the system room for the control data of the
+    /// largest message, whatever the number of slots, since macOS would
+    /// otherwise leave the handles that did not fit open in the process,
+    /// out of reach.
+    ///
+    /// On a stream, one call does not read past the data a set of handles
+    /// was sent with, so that sets are not mixed.
+    ///
+    /// [`RecvFlags::PEEK`] fails with `InvalidInput`: peeking at a message
+    /// would create handles on Linux and report meaningless ones on macOS.
+    pub fn recv_with_handles<S: AsSocket + ?Sized>(
+        socket: &S,
+        bufs: &mut [IoSliceMut<'_>],
+        handles: &mut [Option<crate::OwnedHandle>],
+        flags: RecvFlags,
+    ) -> Result<ReceivedHandles> {
+        check_buffers(bufs.len())?;
+        if flags.contains(RecvFlags::PEEK) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let mut control = Control([0; CONTROL_SIZE]);
+        let (len, truncated, control_truncated, control_len) =
+            sys::net::recv_control(raw(socket), bufs, flags, &mut control.0)?;
+        let mut received = ReceivedHandles {
+            len,
+            truncated,
+            handles: 0,
+            handles_truncated: control_truncated,
+        };
+        let data = &control.0[..control_len.min(CONTROL_SIZE)];
+        let mut at = 0;
+        while data.len() - at >= HEADER {
+            let message = &data[at..];
+            let message_len = cmsg_len(message);
+            if message_len < HEADER {
+                break;
+            }
+            // A message cut by the system says its full length.
+            let end = message_len.min(message.len());
+            let is_rights = int_at(message, LEN) == sys::net::CMSG_SOL_SOCKET
+                && int_at(message, LEN + 4) == sys::net::SCM_RIGHTS;
+            if is_rights {
+                for fd in message[HEADER..end].as_chunks::<4>().0 {
+                    let fd = i32::from_ne_bytes(*fd);
+                    if fd < 0 {
+                        continue;
+                    }
+                    // SAFETY: the system just created this descriptor for
+                    // the process, and nothing else knows of it. Owning it
+                    // at once is what closes it on every path below.
+                    let handle = unsafe { crate::OwnedHandle::from_raw(fd) };
+                    let slot = handles.get_mut(received.handles);
+                    match (slot, sys::net::received_handle(fd)) {
+                        (Some(slot), Ok(())) => {
+                            *slot = Some(handle);
+                            received.handles += 1;
+                        }
+                        _ => received.handles_truncated = true,
+                    }
+                }
+            }
+            at = match at.checked_add(cmsg_align(message_len)) {
+                Some(next) if next <= data.len() => next,
+                _ => break,
+            };
+        }
+        Ok(received)
+    }
+
+    /// Who is at the other end of a Unix-domain socket.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    #[non_exhaustive]
+    pub struct PeerCred {
+        /// The effective user of the peer.
+        pub uid: u32,
+        /// The effective group of the peer.
+        pub gid: u32,
+        /// The process of the peer, when the system tells.
+        pub pid: Option<u32>,
+    }
+
+    /// The credentials of the process that connected the socket, or that
+    /// listened on the other end: its user, its group and its process, as
+    /// they were when it called [`connect`], [`listen`] or [`pair`]
+    /// (`SO_PEERCRED` on Linux; `LOCAL_PEERCRED` and `LOCAL_PEERPID` on
+    /// macOS). The system recorded them: the peer cannot forge them.
+    ///
+    /// The socket must be a connected Unix-domain stream socket: anything
+    /// else fails, with `NotConnected` or `InvalidInput`. (Linux also
+    /// answers for the datagram sockets of a [`pair`].)
+    ///
+    /// A handle can be passed to another process, and a process can change
+    /// its user after connecting: the credentials say who opened the
+    /// connection, not who is writing to it now.
+    pub fn peer_cred<S: AsSocket + ?Sized>(socket: &S) -> Result<PeerCred> {
+        let (uid, gid, pid) = sys::net::peer_cred(raw(socket))?;
+        Ok(PeerCred { uid, gid, pid })
+    }
 
     /// Creates two Unix-domain sockets connected to each other
     /// (`socketpair`). Neither has a name.

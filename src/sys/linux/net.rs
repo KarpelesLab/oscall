@@ -34,10 +34,12 @@ const SOCK_CLOEXEC: i32 = 0o2000000;
 const MSG_OOB: i32 = 1;
 const MSG_PEEK: i32 = 2;
 const MSG_DONTROUTE: i32 = 4;
+const MSG_CTRUNC: i32 = 8;
 const MSG_TRUNC: i32 = 0x20;
 const MSG_DONTWAIT: i32 = 0x40;
 const MSG_WAITALL: i32 = 0x100;
 const MSG_NOSIGNAL: i32 = 0x4000;
+const MSG_CMSG_CLOEXEC: i32 = 0x40000000;
 
 const FIONBIO: u32 = 0x5421;
 
@@ -54,6 +56,7 @@ const SO_SNDBUF: i32 = 7;
 const SO_RCVBUF: i32 = 8;
 const SO_KEEPALIVE: i32 = 9;
 const SO_LINGER: i32 = 13;
+const SO_PEERCRED: i32 = 17;
 // The timeouts are a `timeval` of two longs under the old names, and of two
 // 64-bit integers under the new ones: the same thing on 64-bit targets,
 // where the old names are the ones every kernel and emulator knows.
@@ -273,19 +276,18 @@ fn sendmsg(
 /// `recvmsg`. Returns the number of bytes received, the flags of the
 /// message (`MSG_TRUNC`, `MSG_CTRUNC`) and the length of the control data
 /// written to `control`.
-///
-/// # Safety
-///
-/// `control` must be valid for writes of `control_len` bytes, and aligned
-/// for a `cmsghdr` unless the length is zero.
-unsafe fn recvmsg(
+fn recvmsg(
     socket: RawSocket,
     bufs: &mut [IoSliceMut<'_>],
     flags: i32,
     addr: Option<&mut RawAddr>,
-    control: *mut u8,
-    control_len: usize,
+    control: &mut [u8],
 ) -> Result<(usize, i32, usize)> {
+    let (control, control_len) = if control.is_empty() {
+        (core::ptr::null_mut(), 0)
+    } else {
+        (control.as_mut_ptr(), control.len())
+    };
     let mut addr = addr;
     let (name, name_len) = match addr.as_deref_mut() {
         Some(addr) => (addr.as_mut_ptr(), RawAddr::CAPACITY as i32),
@@ -335,10 +337,74 @@ pub(crate) fn recv_vectored(
     flags: RecvFlags,
     addr: Option<&mut RawAddr>,
 ) -> Result<(usize, bool)> {
-    let flags = recv_flags(flags);
-    // SAFETY: no control data is asked for.
-    let (n, flags, _) = unsafe { recvmsg(socket, bufs, flags, addr, core::ptr::null_mut(), 0) }?;
+    let (n, flags, _) = recvmsg(socket, bufs, recv_flags(flags), addr, &mut [])?;
     Ok((n, flags & MSG_TRUNC != 0))
+}
+
+/// The size of `cmsg_len` in `struct cmsghdr`, a `size_t`, which is also
+/// what control messages are aligned to. Two `int`s follow it: the level
+/// and the type.
+pub(crate) const CMSG_LEN_BYTES: usize = size_of::<usize>();
+pub(crate) const CMSG_SOL_SOCKET: i32 = SOL_SOCKET;
+pub(crate) const SCM_RIGHTS: i32 = 1;
+
+pub(crate) fn send_control(
+    socket: RawSocket,
+    bufs: &[IoSlice<'_>],
+    flags: SendFlags,
+    control: &[u8],
+) -> Result<usize> {
+    sendmsg(socket, bufs, send_flags(flags), None, control)
+}
+
+/// Receives with control data. Returns the number of bytes received,
+/// whether the data and the control data were truncated, and the length of
+/// the control data.
+pub(crate) fn recv_control(
+    socket: RawSocket,
+    bufs: &mut [IoSliceMut<'_>],
+    flags: RecvFlags,
+    control: &mut [u8],
+) -> Result<(usize, bool, bool, usize)> {
+    // The descriptors received are close-on-exec from the start.
+    let flags = recv_flags(flags) | MSG_CMSG_CLOEXEC;
+    let (n, flags, len) = recvmsg(socket, bufs, flags, None, control)?;
+    Ok((n, flags & MSG_TRUNC != 0, flags & MSG_CTRUNC != 0, len))
+}
+
+/// Makes a descriptor that `recv_control` received private to the process:
+/// it already is.
+pub(crate) fn received_handle(_fd: i32) -> Result<()> {
+    Ok(())
+}
+
+/// `struct ucred`.
+#[repr(C)]
+struct Ucred {
+    pid: i32,
+    uid: u32,
+    gid: u32,
+}
+
+/// The user, the group and the process of the peer.
+pub(crate) fn peer_cred(socket: RawSocket) -> Result<(u32, u32, Option<u32>)> {
+    let value = Ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    // SAFETY: SO_PEERCRED yields a `struct ucred`.
+    let value = unsafe { getsockopt(socket, SOL_SOCKET, SO_PEERCRED, value) }?;
+    // A socket that has no peer, or is not a Unix-domain one, has "no
+    // credentials": no process, and the user and group -1.
+    if value.pid == 0 && value.uid == u32::MAX {
+        return Err(crate::Error::from_raw_os_error(crate::sys::errno::ENOTCONN));
+    }
+    Ok((
+        value.uid,
+        value.gid,
+        (value.pid > 0).then_some(value.pid as u32),
+    ))
 }
 
 pub(crate) fn shutdown(socket: RawSocket, how: Shutdown) -> Result<()> {
