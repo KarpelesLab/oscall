@@ -789,3 +789,249 @@ fn standard_handles() {
     let file = create(&dir.join("file"));
     assert!(!io::is_terminal(handle_of(&file)));
 }
+
+/// Handles open for overlapped (asynchronous) operation. oscall is given
+/// them without knowing, and each of its calls must still return only when
+/// its operation is complete: the system writes to the buffer until then.
+#[cfg(windows)]
+mod overlapped {
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::FromRawHandle;
+    use std::path::PathBuf;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use oscall::io;
+
+    use super::common::{self, handle_of};
+
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    const PIPE_ACCESS_DUPLEX: u32 = 3;
+    const PIPE_TYPE_MESSAGE: u32 = 4;
+    const PIPE_READMODE_MESSAGE: u32 = 2;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const OPEN_EXISTING: u32 = 3;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+
+    /// Long enough for a thread to be waiting in its call.
+    const SETTLE: Duration = Duration::from_millis(300);
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateNamedPipeW(
+            name: *const u16,
+            open_mode: u32,
+            pipe_mode: u32,
+            max_instances: u32,
+            out_buffer_size: u32,
+            in_buffer_size: u32,
+            default_timeout: u32,
+            security: *const c_void,
+        ) -> *mut c_void;
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            security: *const c_void,
+            creation: u32,
+            flags: u32,
+            template: *mut c_void,
+        ) -> *mut c_void;
+    }
+
+    /// The two ends of a named pipe that goes both ways: the server end,
+    /// made with `flags` and `mode`, and the client end, made with `flags`.
+    fn pipe_pair(name: &str, flags: u32, mode: u32) -> (File, File) {
+        let name = format!(r"\\.\pipe\oscall-test-{}-{name}", std::process::id());
+        let name: Vec<u16> = std::ffi::OsStr::new(&name)
+            .encode_wide()
+            .chain([0])
+            .collect();
+        // SAFETY: the name is NUL-terminated; the handles are new.
+        unsafe {
+            let server = CreateNamedPipeW(
+                name.as_ptr(),
+                PIPE_ACCESS_DUPLEX | flags,
+                mode,
+                1,
+                4096,
+                4096,
+                0,
+                std::ptr::null(),
+            );
+            assert_ne!(server as isize, -1, "{}", std::io::Error::last_os_error());
+            let server = File::from_raw_handle(server);
+            let client = CreateFileW(
+                name.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                flags,
+                std::ptr::null_mut(),
+            );
+            assert_ne!(client as isize, -1, "{}", std::io::Error::last_os_error());
+            (server, File::from_raw_handle(client))
+        }
+    }
+
+    fn overlapped_file(name: &str) -> (File, PathBuf) {
+        let path = common::tmp_dir(name).join("file");
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(FILE_FLAG_OVERLAPPED)
+            .open(&path)
+            .unwrap();
+        (file, path)
+    }
+
+    #[test]
+    fn file_at_offsets() {
+        let (file, path) = overlapped_file("io-overlapped-file");
+        let handle = handle_of(&file);
+        assert_eq!(io::write_at(handle, b"hello world", 0).unwrap(), 11);
+        assert_eq!(io::write_at(handle, b"HELLO", 100).unwrap(), 5);
+        let mut buf = [0xffu8; 32];
+        assert_eq!(io::read_at(handle, &mut buf, 0).unwrap(), 32);
+        assert_eq!(&buf[..11], b"hello world");
+        assert_eq!(&buf[11..], &[0; 21]);
+        assert_eq!(io::read_at(handle, &mut buf, 98).unwrap(), 7);
+        assert_eq!(&buf[..7], b"\0\0HELLO");
+        // The end of the file is an error of its own on such a handle.
+        assert_eq!(io::read_at(handle, &mut buf, 105).unwrap(), 0);
+        assert_eq!(io::read_at(handle, &mut buf, 1 << 40).unwrap(), 0);
+        assert_eq!(std::fs::metadata(path).unwrap().len(), 105);
+    }
+
+    /// A file open for overlapped operation has no position: the system
+    /// refuses a transfer that does not say where. What matters is that
+    /// the calls come back with an answer, and that the buffer is not
+    /// written afterwards.
+    #[test]
+    fn file_without_offset() {
+        let (file, _) = overlapped_file("io-overlapped-file-no-offset");
+        let handle = handle_of(&file);
+        assert_eq!(io::write_at(handle, b"0123456789", 0).unwrap(), 10);
+        let mut buf = [0xffu8; 4];
+        let read = io::read(handle, &mut buf).map_err(|e| e.raw_os_error());
+        assert_eq!(read, Err(ERROR_INVALID_PARAMETER), "read: {read:?}");
+        assert_eq!(buf, [0xff; 4]);
+        let written = io::write(handle, b"abcd").map_err(|e| e.raw_os_error());
+        assert_eq!(written, Err(ERROR_INVALID_PARAMETER), "write: {written:?}");
+        let mut buf = [0u8; 16];
+        assert_eq!(io::read_at(handle, &mut buf, 0).unwrap(), 10);
+        assert_eq!(&buf[..10], b"0123456789");
+    }
+
+    /// Several threads on one handle: the completion of one's operation
+    /// signals the handle for all of them.
+    #[test]
+    fn file_from_several_threads() {
+        let (file, _) = overlapped_file("io-overlapped-file-threads");
+        thread::scope(|scope| {
+            for thread in 0..4u8 {
+                let file = &file;
+                scope.spawn(move || {
+                    let handle = handle_of(file);
+                    let block = [b'a' + thread; 8192];
+                    let mut buf = [0u8; 8192];
+                    for round in 0..64u64 {
+                        let offset = (round * 4 + u64::from(thread)) * 8192;
+                        assert_eq!(io::write_at(handle, &block, offset).unwrap(), 8192);
+                        assert_eq!(io::read_at(handle, &mut buf, offset).unwrap(), 8192);
+                        assert!(buf == block, "thread {thread}, round {round}");
+                        buf.fill(0);
+                    }
+                });
+            }
+        });
+    }
+
+    /// A read that the system leaves pending, and that a writer satisfies
+    /// later: the call must wait for it.
+    #[test]
+    fn pipe_read_completes_later() {
+        let (server, client) = pipe_pair("later", FILE_FLAG_OVERLAPPED, 0);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(SETTLE);
+                assert_eq!(io::write(handle_of(&client), b"late").unwrap(), 4);
+            });
+            let start = Instant::now();
+            let mut buf = [0u8; 16];
+            let read = io::read(handle_of(&server), &mut buf);
+            let elapsed = start.elapsed();
+            let read = read.map_err(|e| e.raw_os_error());
+            assert_eq!(read, Ok(4), "read: {read:?} after {elapsed:?}");
+            assert_eq!(&buf[..4], b"late");
+            assert!(elapsed >= SETTLE - Duration::from_millis(50), "{elapsed:?}");
+        });
+        // The other way, and the end of the pipe.
+        assert_eq!(io::write(handle_of(&server), b"back").unwrap(), 4);
+        let mut buf = [0u8; 16];
+        assert_eq!(io::read(handle_of(&client), &mut buf).unwrap(), 4);
+        assert_eq!(&buf[..4], b"back");
+        drop(client);
+        assert_eq!(io::read(handle_of(&server), &mut buf).unwrap(), 0);
+    }
+
+    /// As above, while another thread completes operations on the same
+    /// handle: each signals the handle, and none of them is the read's.
+    #[test]
+    fn pipe_read_among_other_operations() {
+        let (server, client) = pipe_pair("among", FILE_FLAG_OVERLAPPED, 0);
+        thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let start = Instant::now();
+                let mut buf = [0u8; 16];
+                let read = io::read(handle_of(&server), &mut buf);
+                let elapsed = start.elapsed();
+                let read = read.map_err(|e| e.raw_os_error());
+                assert_eq!(read, Ok(4), "read: {read:?} after {elapsed:?}");
+                assert_eq!(&buf[..4], b"done");
+                elapsed
+            });
+            let start = Instant::now();
+            let mut buf = [0u8; 16];
+            while start.elapsed() < SETTLE {
+                assert_eq!(io::write(handle_of(&server), b"noise").unwrap(), 5);
+                assert_eq!(io::read(handle_of(&client), &mut buf).unwrap(), 5);
+                assert_eq!(&buf[..5], b"noise");
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!reader.is_finished());
+            assert_eq!(io::write(handle_of(&client), b"done").unwrap(), 4);
+            let elapsed = reader.join().unwrap();
+            assert!(elapsed >= SETTLE - Duration::from_millis(50), "{elapsed:?}");
+        });
+    }
+
+    /// A message longer than the buffer is read in pieces: the system
+    /// reports the first ones as "more data", which is not a failure.
+    #[test]
+    fn message_pipe_in_pieces() {
+        for (name, flags) in [("message", 0), ("message-ov", FILE_FLAG_OVERLAPPED)] {
+            let mode = PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE;
+            let (server, client) = pipe_pair(name, flags, mode);
+            assert_eq!(io::write(handle_of(&client), b"0123456789").unwrap(), 10);
+            assert_eq!(io::write(handle_of(&client), b"abc").unwrap(), 3);
+            let read = |len: usize| {
+                let mut buf = [0u8; 16];
+                let result = io::read(handle_of(&server), &mut buf[..len]);
+                let done = result.unwrap_or_else(|e| panic!("{name}: {}", e.raw_os_error()));
+                buf[..done].to_vec()
+            };
+            assert_eq!(read(4), b"0123");
+            assert_eq!(read(4), b"4567");
+            assert_eq!(read(4), b"89");
+            assert_eq!(read(16), b"abc");
+        }
+    }
+}

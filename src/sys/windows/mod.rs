@@ -83,6 +83,18 @@ pub(crate) fn cvt(ret: i32) -> Result<()> {
     if ret == 0 { Err(last_error()) } else { Ok(()) }
 }
 
+dll!("ntdll.dll" {
+    fn RtlNtStatusToDosError(status: i32) -> u32;
+});
+
+/// The error for an `NTSTATUS`: the code Win32 reports for it.
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn nt_error(status: i32) -> Error {
+    // SAFETY: no memory is involved.
+    Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32)
+}
+
 /// # Safety
 ///
 /// `handle` must be an open handle that nothing uses afterwards.

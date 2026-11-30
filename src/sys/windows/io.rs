@@ -4,10 +4,18 @@ use core::ffi::c_void;
 use core::ptr;
 
 use crate::io::{IoSlice, IoSliceMut, SeekFrom};
-use crate::sys::{cvt, dll, last_error};
+use crate::sys::{cvt, dll, nt_error};
 use crate::{BorrowedHandle, ErrorKind, OwnedHandle, Result};
 
-/// `OVERLAPPED`. On a synchronous handle it only carries the file offset.
+/// `OVERLAPPED`. Its first two members are the `IO_STATUS_BLOCK` of the
+/// operation: `internal` is its status, `STATUS_PENDING` until the
+/// operation is complete.
+///
+/// A handle may be open for overlapped (asynchronous) operation without
+/// oscall knowing: a call that takes this structure can then return while
+/// the operation is pending, and the system writes to the structure when it
+/// completes. Whoever passes one must not return before that: see
+/// [`wait_completion`].
 #[repr(C)]
 pub(crate) struct Overlapped {
     pub(crate) internal: usize,
@@ -30,20 +38,8 @@ impl Overlapped {
 }
 
 dll!("kernel32.dll" {
-    fn ReadFile(
-        handle: *mut c_void,
-        buf: *mut u8,
-        len: u32,
-        done: *mut u32,
-        overlapped: *mut Overlapped,
-    ) -> i32;
-    fn WriteFile(
-        handle: *mut c_void,
-        buf: *const u8,
-        len: u32,
-        done: *mut u32,
-        overlapped: *mut Overlapped,
-    ) -> i32;
+    fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+    fn Sleep(milliseconds: u32);
     fn SetFilePointerEx(handle: *mut c_void, distance: i64, pos: *mut i64, method: u32) -> i32;
     fn CreatePipe(
         read: *mut *mut c_void,
@@ -82,11 +78,20 @@ dll!("kernel32.dll" {
     ) -> i32;
 });
 
-/// `IO_STATUS_BLOCK`.
+/// `IO_STATUS_BLOCK`. Its first member is a union of the status and a
+/// pointer: pointer-sized, with the status in its low 32 bits.
 #[repr(C)]
-struct IoStatusBlock {
-    status: usize,
-    information: usize,
+pub(crate) struct IoStatusBlock {
+    pub(crate) status: usize,
+    pub(crate) information: usize,
+}
+
+impl IoStatusBlock {
+    /// The block of an operation that is not complete.
+    pub(crate) const PENDING: Self = Self {
+        status: STATUS_PENDING as usize,
+        information: 0,
+    };
 }
 
 /// `FILE_PIPE_LOCAL_INFORMATION`.
@@ -106,6 +111,30 @@ struct FilePipeLocalInformation {
 }
 
 dll!("ntdll.dll" {
+    // What `ReadFile` and `WriteFile` are made of. `offset` is null for the
+    // position of the handle.
+    fn NtReadFile(
+        handle: *mut c_void,
+        event: *mut c_void,
+        apc_routine: *const c_void,
+        apc_context: *const c_void,
+        status: *mut IoStatusBlock,
+        buf: *mut u8,
+        len: u32,
+        offset: *const i64,
+        key: *const u32,
+    ) -> i32;
+    fn NtWriteFile(
+        handle: *mut c_void,
+        event: *mut c_void,
+        apc_routine: *const c_void,
+        apc_context: *const c_void,
+        status: *mut IoStatusBlock,
+        buf: *const u8,
+        len: u32,
+        offset: *const i64,
+        key: *const u32,
+    ) -> i32;
     fn NtQueryInformationFile(
         handle: *mut c_void,
         status: *mut IoStatusBlock,
@@ -117,6 +146,13 @@ dll!("ntdll.dll" {
 
 // FILE_INFORMATION_CLASS
 const FILE_PIPE_LOCAL_INFORMATION: i32 = 24;
+
+pub(crate) const STATUS_PENDING: i32 = 0x103;
+/// The buffer was too small for a whole message: it holds the start of it.
+const STATUS_BUFFER_OVERFLOW: i32 = 0x8000_0005u32 as i32;
+
+const INFINITE: u32 = u32::MAX;
+const WAIT_TIMEOUT: u32 = 258;
 
 const ERROR_HANDLE_EOF: i32 = 38;
 const ERROR_BROKEN_PIPE: i32 = 109;
@@ -164,14 +200,119 @@ fn len32(len: usize) -> u32 {
     len.min(u32::MAX as usize) as u32
 }
 
-/// The end of a file or of a pipe is an error for `ReadFile` on some
-/// handles: make it the `Ok(0)` it is everywhere else.
-fn read_result(ok: i32, done: u32) -> Result<usize> {
-    if ok != 0 {
-        return Ok(done as usize);
+/// How long a wait for the completion of an operation relies on the signal
+/// of the handle the operation was made on, which other operations on the
+/// handle share, before looking at the status again.
+const SHARED_SIGNAL_MS: u32 = 20;
+
+/// Waits until the operation whose status the system writes to `status` is
+/// complete, and returns its status.
+///
+/// An operation that was started must not be left: the system writes to the
+/// status block, and to the buffers of the operation, when it completes,
+/// wherever the thread has gone by then. So this returns only once it is
+/// complete, whatever happens to the wait itself.
+///
+/// `signal` is what the system signals at completion: an event given to the
+/// operation alone (`own`), or the handle the operation was made on. The
+/// latter is signalled by every operation that completes on the handle, and
+/// reset by every one that starts: it cannot be relied upon when several
+/// threads use the handle. The status is what tells, and it is polled
+/// when the signal does not help: when it is set but the operation is not
+/// complete, when it may have been reset after the operation completed, and
+/// when it cannot be waited for at all (a handle without `SYNCHRONIZE`).
+///
+/// # Safety
+///
+/// `status` must point to the status of an `IO_STATUS_BLOCK` (or to the
+/// first member of an `OVERLAPPED`) that lives until this returns, and that
+/// was pending before the operation was started.
+pub(crate) unsafe fn wait_completion(signal: *mut c_void, own: bool, status: *const usize) -> i32 {
+    // The system writes the status from outside of what the compiler sees.
+    // SAFETY: `status` is valid, as the caller promised.
+    let current = || unsafe { ptr::read_volatile(status) } as i32;
+    loop {
+        let status = current();
+        if status != STATUS_PENDING {
+            return status;
+        }
+        let timeout = if own { INFINITE } else { SHARED_SIGNAL_MS };
+        // SAFETY: no memory is involved.
+        let waited = unsafe { WaitForSingleObject(signal, timeout) };
+        if waited != WAIT_TIMEOUT && current() == STATUS_PENDING {
+            // Signalled for something else, or the wait failed: do not spin.
+            // SAFETY: Sleep has no requirement; the wait is not alertable.
+            unsafe { Sleep(1) };
+        }
     }
-    let error = last_error();
+}
+
+/// An offset as the system takes it. Negative values have meanings of their
+/// own to it (the end of the file, the position of the handle).
+fn file_offset(offset: u64) -> Result<i64> {
+    i64::try_from(offset).map_err(|_| ErrorKind::InvalidInput.into())
+}
+
+/// The outcome of a call that starts an operation on `handle` and was given
+/// no event (`NtReadFile`, `NtWriteFile`, `NtQueryDirectoryFile`), which
+/// returned `status`: the final status, once the operation is complete, and
+/// the count of bytes transferred.
+///
+/// # Safety
+///
+/// `block` must be the block the call was given, pending before the call,
+/// and live.
+pub(crate) unsafe fn completed(
+    handle: BorrowedHandle<'_>,
+    status: i32,
+    block: *const IoStatusBlock,
+) -> (i32, usize) {
+    let status = if status == STATUS_PENDING {
+        // The handle is open for overlapped operation: the call does not
+        // wait for the operation, so wait here. The handle is the only
+        // signal there is, as the call was given no event.
+        // SAFETY: the block was pending before the call, and lives.
+        unsafe { wait_completion(handle.as_raw(), false, &raw const (*block).status) }
+    } else {
+        status
+    };
+    // SAFETY: the operation is complete: nothing writes to the block any
+    // more. An operation that failed at once has not written to it.
+    (status, unsafe {
+        ptr::read_volatile(&raw const (*block).information)
+    })
+}
+
+fn nt_read(handle: BorrowedHandle<'_>, buf: &mut [u8], offset: Option<u64>) -> Result<usize> {
+    let offset = offset.map(file_offset).transpose()?;
+    let mut block = IoStatusBlock::PENDING;
+    // SAFETY: `buf` is writable for the length given, and `offset` is null
+    // or points to a value that lives until the call returns, which is when
+    // the system has read it. `buf` and `block` are written until the
+    // operation is complete, which `completed` waits for.
+    let (status, done) = unsafe {
+        let status = NtReadFile(
+            handle.as_raw(),
+            ptr::null_mut(),
+            ptr::null(),
+            ptr::null(),
+            &raw mut block,
+            buf.as_mut_ptr(),
+            len32(buf.len()),
+            offset.as_ref().map_or(ptr::null(), ptr::from_ref),
+            ptr::null(),
+        );
+        completed(handle, status, &raw const block)
+    };
+    // The start of a message that is longer than the buffer was read, and
+    // the rest of it is for the next read: this is not a failure.
+    if status >= 0 || status == STATUS_BUFFER_OVERFLOW {
+        return Ok(done);
+    }
+    let error = nt_error(status);
     match error.raw_os_error() {
+        // The end of a file or of a pipe is an error on some handles: make
+        // it the `Ok(0)` it is everywhere else.
         ERROR_HANDLE_EOF | ERROR_BROKEN_PIPE => Ok(0),
         // What a pipe that does not wait answers when it is empty; a write
         // gets the same code for a pipe that is closed, which is what the
@@ -181,34 +322,47 @@ fn read_result(ok: i32, done: u32) -> Result<usize> {
     }
 }
 
-pub(crate) fn read(handle: BorrowedHandle<'_>, buf: &mut [u8]) -> Result<usize> {
-    let mut done = 0;
-    // SAFETY: `buf` is writable for the length given.
-    let ok = unsafe {
-        ReadFile(
+fn nt_write(handle: BorrowedHandle<'_>, buf: &[u8], offset: Option<u64>) -> Result<usize> {
+    let offset = offset.map(file_offset).transpose()?;
+    let mut block = IoStatusBlock::PENDING;
+    // SAFETY: `buf` is readable for the length given, and `offset` is null
+    // or points to a value that lives until the call returns, which is when
+    // the system has read it. `buf` is read and `block` written until the
+    // operation is complete, which `completed` waits for.
+    let (status, done) = unsafe {
+        let status = NtWriteFile(
             handle.as_raw(),
-            buf.as_mut_ptr(),
-            len32(buf.len()),
-            &raw mut done,
             ptr::null_mut(),
-        )
+            ptr::null(),
+            ptr::null(),
+            &raw mut block,
+            buf.as_ptr(),
+            len32(buf.len()),
+            offset.as_ref().map_or(ptr::null(), ptr::from_ref),
+            ptr::null(),
+        );
+        completed(handle, status, &raw const block)
     };
-    read_result(ok, done)
+    if status >= 0 {
+        Ok(done)
+    } else {
+        Err(nt_error(status))
+    }
+}
+
+// `ReadFile` and `WriteFile` would do on a handle that is known to be
+// synchronous. On one open for overlapped operation, which safe code can
+// hand over (a `std` file opened with `FILE_FLAG_OVERLAPPED`, the pipe of a
+// child process), they return while the operation is pending, and the
+// system later writes to the buffer and to a status block that are no
+// longer there. Like `std`, make the calls they are made of, and wait.
+
+pub(crate) fn read(handle: BorrowedHandle<'_>, buf: &mut [u8]) -> Result<usize> {
+    nt_read(handle, buf, None)
 }
 
 fn write_file(handle: BorrowedHandle<'_>, buf: &[u8]) -> Result<usize> {
-    let mut done = 0;
-    // SAFETY: `buf` is readable for the length given.
-    cvt(unsafe {
-        WriteFile(
-            handle.as_raw(),
-            buf.as_ptr(),
-            len32(buf.len()),
-            &raw mut done,
-            ptr::null_mut(),
-        )
-    })?;
-    Ok(done as usize)
+    nt_write(handle, buf, None)
 }
 
 /// How many bytes the pipe `handle` writes to has room for, if the system
@@ -266,39 +420,11 @@ pub(crate) fn write(handle: BorrowedHandle<'_>, buf: &[u8]) -> Result<usize> {
 }
 
 pub(crate) fn read_at(handle: BorrowedHandle<'_>, buf: &mut [u8], offset: u64) -> Result<usize> {
-    let mut done = 0;
-    let mut overlapped = Overlapped::at(offset);
-    // SAFETY: `buf` is writable for the length given; on a synchronous
-    // handle the call completes before it returns, so `overlapped` and
-    // `done` outlive the operation.
-    let ok = unsafe {
-        ReadFile(
-            handle.as_raw(),
-            buf.as_mut_ptr(),
-            len32(buf.len()),
-            &raw mut done,
-            &raw mut overlapped,
-        )
-    };
-    read_result(ok, done)
+    nt_read(handle, buf, Some(offset))
 }
 
 pub(crate) fn write_at(handle: BorrowedHandle<'_>, buf: &[u8], offset: u64) -> Result<usize> {
-    let mut done = 0;
-    let mut overlapped = Overlapped::at(offset);
-    // SAFETY: `buf` is readable for the length given; on a synchronous
-    // handle the call completes before it returns, so `overlapped` and
-    // `done` outlive the operation.
-    cvt(unsafe {
-        WriteFile(
-            handle.as_raw(),
-            buf.as_ptr(),
-            len32(buf.len()),
-            &raw mut done,
-            &raw mut overlapped,
-        )
-    })?;
-    Ok(done as usize)
+    nt_write(handle, buf, Some(offset))
 }
 
 // There is no vectored I/O on a synchronous file or pipe handle

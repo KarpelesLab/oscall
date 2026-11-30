@@ -1230,7 +1230,7 @@ pub fn current_dir_vec() -> Result<alloc::vec::Vec<u8>> {
 /// ```
 ///
 /// `getdents64` on Linux, `getattrlistbulk` on macOS,
-/// `GetFileInformationByHandleEx` on Windows, `fd_readdir` on WASI.
+/// `NtQueryDirectoryFile` on Windows, `fd_readdir` on WASI.
 pub struct Dir(sys::fs::Dir);
 
 impl Dir {

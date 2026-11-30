@@ -11,6 +11,15 @@
 //! [`ErrorKind::Interrupted`] and may be
 //! retried.
 //!
+//! On Windows a handle may be open for overlapped (asynchronous) operation,
+//! when it was not opened by oscall: a file opened with
+//! `FILE_FLAG_OVERLAPPED`, the pipe of a child process. The functions here
+//! are synchronous on such a handle too: each returns when its operation is
+//! complete, as `std`'s do (`NtReadFile`, `NtWriteFile`, and a wait). A
+//! file opened that way has no position, so that only [`read_at`] and
+//! [`write_at`] work on it; [`read()`] and [`write()`] fail with
+//! [`ErrorKind::InvalidInput`].
+//!
 //! On WebAssembly without WASI every function fails with
 //! [`ErrorKind::Unsupported`]. What WASI
 //! itself lacks is said in each function.

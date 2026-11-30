@@ -3186,3 +3186,107 @@ fn preopens() {
     // Nothing is above it.
     assert!(fs::metadata("..").is_err());
 }
+
+/// Handles open for overlapped (asynchronous) operation, which oscall is
+/// given without knowing: a call must still return only when its operation
+/// is complete.
+#[cfg(windows)]
+mod overlapped {
+    use std::fs::File;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use oscall::fs::{self, Dir, LockKind};
+    use oscall::io;
+
+    use super::common::handle_of;
+    use super::tmp;
+
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+    /// Long enough for a thread to be waiting in its call.
+    const SETTLE: Duration = Duration::from_millis(300);
+
+    fn raw<T>(result: oscall::Result<T>) -> Result<T, i32> {
+        result.map_err(|e| e.raw_os_error())
+    }
+
+    #[test]
+    fn locks() {
+        let (dir, _guard) = tmp("fs-locks-overlapped");
+        let path = dir.join("file");
+        std::fs::write(&path, b"x").unwrap();
+        let open = || {
+            File::options()
+                .read(true)
+                .write(true)
+                .custom_flags(FILE_FLAG_OVERLAPPED)
+                .open(&path)
+                .unwrap()
+        };
+        let (a, b) = (open(), open());
+        let try_lock = |file: &File, kind| raw(fs::try_lock(handle_of(file), kind));
+
+        assert_eq!(raw(fs::lock(handle_of(&a), LockKind::Exclusive)), Ok(()));
+        assert_eq!(try_lock(&b, LockKind::Exclusive), Ok(false));
+        assert_eq!(try_lock(&b, LockKind::Shared), Ok(false));
+
+        // A lock that has to wait: the system leaves the request pending.
+        thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                let start = Instant::now();
+                let locked = raw(fs::lock(handle_of(&b), LockKind::Exclusive));
+                let elapsed = start.elapsed();
+                assert_eq!(locked, Ok(()), "lock: {locked:?} after {elapsed:?}");
+                elapsed
+            });
+            thread::sleep(SETTLE);
+            assert!(!waiter.is_finished());
+            assert_eq!(raw(fs::unlock(handle_of(&a))), Ok(()));
+            let elapsed = waiter.join().unwrap();
+            assert!(elapsed >= SETTLE - Duration::from_millis(50), "{elapsed:?}");
+        });
+        // `b` has it now.
+        assert_eq!(try_lock(&a, LockKind::Shared), Ok(false));
+        assert_eq!(raw(fs::unlock(handle_of(&b))), Ok(()));
+        assert_eq!(try_lock(&a, LockKind::Shared), Ok(true));
+        assert_eq!(try_lock(&b, LockKind::Shared), Ok(true));
+        assert_eq!(try_lock(&b, LockKind::Exclusive), Ok(false));
+        assert_eq!(raw(fs::unlock(handle_of(&a))), Ok(()));
+        assert_eq!(raw(fs::unlock(handle_of(&b))), Ok(()));
+        // Unlocking what is not locked is fine.
+        assert_eq!(raw(fs::unlock(handle_of(&a))), Ok(()));
+        assert_eq!(try_lock(&a, LockKind::Exclusive), Ok(true));
+    }
+
+    #[test]
+    fn listing() {
+        let (dir, _guard) = tmp("fs-dir-overlapped");
+        let mut expected = Vec::new();
+        for i in 0..300 {
+            let name = format!("a-rather-long-name-to-fill-the-buffer-{i:03}");
+            std::fs::write(dir.join(&name), b"").unwrap();
+            expected.push(name);
+        }
+        let std_dir = File::options()
+            .read(true)
+            .custom_flags(FILE_FLAG_OVERLAPPED | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&dir)
+            .unwrap();
+        // The same open directory, in the same mode.
+        let handle = io::duplicate(handle_of(&std_dir)).unwrap();
+        let mut listing = Dir::from_handle(handle);
+        let mut names = Vec::new();
+        loop {
+            match listing.next() {
+                Ok(Some(entry)) => names.push(String::from_utf8(entry.name().to_vec()).unwrap()),
+                Ok(None) => break,
+                Err(error) => panic!("after {}: {}", names.len(), error.raw_os_error()),
+            }
+        }
+        names.sort();
+        assert_eq!(names, expected);
+    }
+}

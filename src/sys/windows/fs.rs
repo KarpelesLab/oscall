@@ -7,7 +7,7 @@ use crate::fs::{
     FileTimes, FileType, LockKind, Metadata, OpenOptions, RawDirEntry, Space, UnixMetadata,
 };
 use crate::path::{wide_to_wtf8, with_wide};
-use crate::sys::io::Overlapped;
+use crate::sys::io::{IoStatusBlock, Overlapped, STATUS_PENDING, completed, wait_completion};
 use crate::sys::{cvt, dll, last_error};
 use crate::time::Timestamp;
 use crate::{AsHandle, BorrowedHandle, Error, ErrorKind, OwnedHandle, Result};
@@ -95,6 +95,12 @@ dll!("kernel32.dll" {
         len_high: u32,
         overlapped: *mut Overlapped,
     ) -> i32;
+    fn CreateEventW(
+        security: *const c_void,
+        manual_reset: i32,
+        initial_state: i32,
+        name: *const u16,
+    ) -> *mut c_void;
     fn UnlockFile(
         handle: *mut c_void,
         offset_low: u32,
@@ -155,13 +161,6 @@ struct ObjectAttributes {
     security_qos: *const c_void,
 }
 
-/// `IO_STATUS_BLOCK`.
-#[repr(C)]
-struct IoStatusBlock {
-    status: usize,
-    information: usize,
-}
-
 dll!("ntdll.dll" {
     fn NtCreateFile(
         handle: *mut *mut c_void,
@@ -175,6 +174,20 @@ dll!("ntdll.dll" {
         options: u32,
         ea: *const c_void,
         ea_len: u32,
+    ) -> i32;
+    // What listing a directory is made of. The two `BOOLEAN`s are one byte.
+    fn NtQueryDirectoryFile(
+        handle: *mut c_void,
+        event: *mut c_void,
+        apc_routine: *const c_void,
+        apc_context: *const c_void,
+        status: *mut IoStatusBlock,
+        info: *mut c_void,
+        len: u32,
+        class: i32,
+        single_entry: u8,
+        name: *const UnicodeString,
+        restart: u8,
     ) -> i32;
     fn NtSetInformationFile(
         handle: *mut c_void,
@@ -190,7 +203,6 @@ dll!("ntdll.dll" {
         len: u32,
         class: i32,
     ) -> i32;
-    fn RtlNtStatusToDosError(status: i32) -> u32;
 });
 
 /// `LPPROGRESS_ROUTINE`.
@@ -290,7 +302,10 @@ const FILE_ALLOCATION_INFO: i32 = 5;
 const FILE_DISPOSITION_INFO: i32 = 4;
 const FILE_END_OF_FILE_INFO: i32 = 6;
 const FILE_ATTRIBUTE_TAG_INFO: i32 = 9;
-const FILE_ID_BOTH_DIRECTORY_INFO: i32 = 10;
+// FILE_INFORMATION_CLASS
+/// It writes `FILE_ID_BOTH_DIR_INFORMATION`, which is the
+/// `FILE_ID_BOTH_DIR_INFO` of Win32.
+const FILE_ID_BOTH_DIRECTORY_INFORMATION: i32 = 37;
 const FILE_DISPOSITION_INFO_EX: i32 = 21;
 
 const FILE_TYPE_DISK: u32 = 1;
@@ -919,11 +934,26 @@ pub(crate) fn lock(handle: BorrowedHandle<'_>, kind: LockKind, wait: bool) -> Re
     if !wait {
         flags |= LOCKFILE_FAIL_IMMEDIATELY;
     }
+    // The handle may be open for overlapped operation, without oscall
+    // knowing: the call then returns while the lock is still asked for, and
+    // the system writes to `overlapped` when the request completes. Give
+    // the request an event to signal then, as `std` does. Its low bit says
+    // that the completion is not for the completion port the handle may be
+    // associated with, where nobody knows of it.
+    // SAFETY: an unnamed event with default security, reset by hand.
+    let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+    if event.is_null() {
+        return Err(last_error());
+    }
+    // SAFETY: the event was just created.
+    let event = unsafe { OwnedHandle::from_raw(event) };
     // The whole file: every byte from offset zero.
     let mut overlapped = Overlapped::at(0);
-    // SAFETY: on a synchronous handle the call completes before it returns,
-    // so `overlapped` outlives the operation.
-    let result = cvt(unsafe {
+    overlapped.internal = STATUS_PENDING as usize;
+    overlapped.event = event.as_raw().map_addr(|addr| addr | 1);
+    // SAFETY: `overlapped` is written until the request is complete, which
+    // is waited for below before anything else is done.
+    let locked = unsafe {
         LockFileEx(
             handle.as_raw(),
             flags,
@@ -932,18 +962,29 @@ pub(crate) fn lock(handle: BorrowedHandle<'_>, kind: LockKind, wait: bool) -> Re
             u32::MAX,
             &raw mut overlapped,
         )
-    });
+    };
+    let result = if locked != 0 {
+        Ok(())
+    } else {
+        let error = last_error();
+        if error.raw_os_error() == ERROR_IO_PENDING {
+            // SAFETY: `overlapped` starts with the status block of the
+            // request, pending before the call, and lives; the event is
+            // for this request alone.
+            let status =
+                unsafe { wait_completion(event.as_raw(), true, &raw const overlapped.internal) };
+            if status >= 0 {
+                Ok(())
+            } else {
+                Err(nt_error(status))
+            }
+        } else {
+            Err(error)
+        }
+    };
     match result {
         Ok(()) => Ok(true),
-        Err(error)
-            if !wait
-                && matches!(
-                    error.raw_os_error(),
-                    ERROR_LOCK_VIOLATION | ERROR_IO_PENDING
-                ) =>
-        {
-            Ok(false)
-        }
+        Err(error) if !wait && error.raw_os_error() == ERROR_LOCK_VIOLATION => Ok(false),
         Err(error) => Err(error),
     }
 }
@@ -1095,7 +1136,9 @@ fn read_link_of(handle: BorrowedHandle<'_>, buf: &mut [u8]) -> Result<usize> {
     let mut data = [0u16; MAXIMUM_REPARSE_DATA_BUFFER_SIZE / 2];
     let mut returned = 0;
     // SAFETY: `data` is writable for the size given, which is the largest
-    // a reparse point can be.
+    // a reparse point can be. Both callers opened `handle` themselves, for
+    // synchronous operation: the call returns when the operation is
+    // complete.
     let result = cvt(unsafe {
         DeviceIoControl(
             handle.as_raw(),
@@ -1236,23 +1279,39 @@ impl Dir {
         let pos = match self.pos {
             Some(pos) => pos,
             None => {
+                // Not `GetFileInformationByHandleEx`, which is this call:
+                // the handle may be open for overlapped operation, as it
+                // can come from anywhere (`Dir::from_handle`), and the
+                // call then returns before the system has written the
+                // entries. `completed` waits for that.
+                let mut block = IoStatusBlock::PENDING;
                 // SAFETY: `buf` is writable for its size and aligned for
-                // the structures of this class.
-                let result = cvt(unsafe {
-                    GetFileInformationByHandleEx(
+                // the structures of this class; it and `block` are written
+                // until the operation is complete, which is waited for.
+                let (status, _) = unsafe {
+                    let status = NtQueryDirectoryFile(
                         self.handle.as_raw(),
-                        FILE_ID_BOTH_DIRECTORY_INFO,
+                        ptr::null_mut(),
+                        ptr::null(),
+                        ptr::null(),
+                        &raw mut block,
                         self.buf.0.as_mut_ptr().cast(),
                         DIR_BUF as u32,
-                    )
-                });
-                match result {
-                    Ok(()) => 0,
-                    Err(error) if error.raw_os_error() == ERROR_NO_MORE_FILES => {
+                        FILE_ID_BOTH_DIRECTORY_INFORMATION,
+                        0,
+                        ptr::null(),
+                        0,
+                    );
+                    completed(self.handle.as_handle(), status, &raw const block)
+                };
+                if status < 0 {
+                    let error = nt_error(status);
+                    if error.raw_os_error() == ERROR_NO_MORE_FILES {
                         return Ok(None);
                     }
-                    Err(error) => return Err(error),
+                    return Err(error);
                 }
+                0
             }
         };
         // What the system wrote is not trusted to be well formed.
@@ -1311,8 +1370,7 @@ fn nt_error(status: i32) -> Error {
     if status == STATUS_FILE_IS_A_DIRECTORY {
         return Error::from_raw_os_error(ERROR_DIRECTORY_NOT_SUPPORTED);
     }
-    // SAFETY: no memory is involved.
-    Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32)
+    crate::sys::nt_error(status)
 }
 
 /// Calls `f` with `path` as the kernel wants a relative name: in UTF-16,
@@ -1930,7 +1988,9 @@ pub(crate) fn symlink_at(target: &[u8], dir: BorrowedHandle<'_>, link: &[u8]) ->
         let (handle, _) = nt_create(dir, link, access, FILE_CREATE, options)?;
         let set = |data: &[u16]| {
             let mut returned = 0;
-            // SAFETY: `data` is readable for the size given.
+            // SAFETY: `data` is readable for the size given. `handle` was
+            // opened above for synchronous operation (`nt_create`): the
+            // call returns when the operation is complete.
             cvt(unsafe {
                 DeviceIoControl(
                     handle.as_raw(),
