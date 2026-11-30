@@ -10,15 +10,18 @@
 //! | System | Calls |
 //! |---|---|
 //! | Linux | `futex` (`FUTEX_WAIT`, `FUTEX_WAKE`, private to the process) |
-//! | macOS | `__ulock_wait2`, `__ulock_wake` (`UL_COMPARE_AND_WAIT`) |
+//! | macOS | `os_sync_wait_on_address`, `os_sync_wait_on_address_with_timeout`, `os_sync_wake_by_address_any`, `os_sync_wake_by_address_all`; before macOS 14.4, `__ulock_wait2`, `__ulock_wake` (`UL_COMPARE_AND_WAIT`) |
 //! | Windows | `WaitOnAddress`, `WakeByAddressSingle`, `WakeByAddressAll` |
 //!
 //! Waiters are found by address within the process: an atomic in memory
 //! shared with another process does not wake that process's waiters.
 //!
-//! On macOS these are the calls the system's own libc++ and Rust's `std`
-//! use; they are not part of the documented SDK, whose equivalent
-//! (`os_sync_wait_on_address`) needs macOS 14.4.
+//! On macOS the documented calls (`<os/os_sync_wait_on_address.h>`) need
+//! macOS 14.4: they are looked up in the running system the first time
+//! (`dlsym`), and used if all four are there. An older system is given the
+//! calls they are made of, which the system's own libc++ and Rust's `std`
+//! use, and which are not part of the documented SDK. Either way the
+//! thread's `errno` is left as it was.
 //!
 //! WebAssembly is single-threaded here: see [`wait`] for what waiting means
 //! when nobody can wake.

@@ -339,3 +339,28 @@ fn huge_timeouts() {
         assert!(early < 100, "{timeout:?}: {early} waits returned early");
     }
 }
+
+/// macOS: the documented calls report through `errno` what is no failure
+/// here (no waiter to wake, a timeout). A program that reads `errno` after
+/// an unlock must find what it was looking for.
+#[cfg(target_os = "macos")]
+#[test]
+fn errno_is_left_alone() {
+    let file = std::env::current_exe().unwrap();
+    // ENOTDIR, which nothing below reports.
+    let error = std::fs::read_dir(file.join("x")).unwrap_err();
+    let code = error.raw_os_error();
+    assert_eq!(code, Some(20));
+    let atomic = AtomicU32::new(0);
+    sync::wake_one(&atomic);
+    assert_eq!(std::io::Error::last_os_error().raw_os_error(), code);
+    sync::wake_all(&atomic);
+    assert_eq!(std::io::Error::last_os_error().raw_os_error(), code);
+    let outcome = sync::wait(&atomic, 0, Some(Duration::from_millis(1))).unwrap();
+    assert_eq!(std::io::Error::last_os_error().raw_os_error(), code);
+    // A spurious wake-up is allowed.
+    let _ = outcome;
+    let outcome = sync::wait(&atomic, 1, None).unwrap();
+    assert_eq!(outcome, WaitOutcome::Woken);
+    assert_eq!(std::io::Error::last_os_error().raw_os_error(), code);
+}
