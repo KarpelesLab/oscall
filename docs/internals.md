@@ -178,3 +178,26 @@ Every handle and socket oscall creates is close-on-exec (`O_CLOEXEC`,
 the system allows it. Passing one to a child process is an explicit request.
 Likewise, writing to a closed pipe or socket returns `BrokenPipe`; oscall
 never lets `SIGPIPE` be raised for a socket (`MSG_NOSIGNAL`, `SO_NOSIGPIPE`).
+
+## Landing a change
+
+1. `scripts/check.sh` passes (set nothing: it uses `./target`).
+2. Commit, then `git push -f origin HEAD:refs/heads/wip/<topic>`: CI runs the
+   jobs that cannot run locally (macOS, Windows, wasmtime). Read results per
+   job, without waiting for the whole run:
+   `gh run list -R KarpelesLab/oscall --branch wip/<topic> --limit 1`,
+   `gh run view <id> -R KarpelesLab/oscall --json jobs -q '.jobs[] | "\(.databaseId) \(.name) \(.status) \(.conclusion)"'`,
+   `gh run view -R KarpelesLab/oscall --job <jobId> --log-failed`.
+   Every job must be green; a `Test & lint (macos-latest)` job that is still
+   queued for want of a runner does not block (a failed one does), but must
+   be checked once it has run.
+3. `git fetch origin && git rebase origin/master`, check again if master
+   changed code the change uses, then `git push origin HEAD:master`. Never
+   force-push master; if the push is rejected, fetch, rebase, push again.
+4. Look at master's full CI run (it adds riscv64 and armv7 musl under qemu,
+   fullrust and the MSRV) and fix what it finds before starting anything else.
+
+Never `git add` anything under `.claude/`. A Windows function imported with
+`dll!` in two files must have the same signature and the same structure types
+in both. Do not weaken a test on a guess: establish the cause, keep the
+strongest assertion that holds, and document the difference.
