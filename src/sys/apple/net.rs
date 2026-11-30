@@ -1,1 +1,544 @@
-//! `net` on this backend.
+//! `net` on macOS: the BSD socket functions of `libSystem`.
+//!
+//! macOS has neither `SOCK_CLOEXEC` nor `accept4` nor `MSG_NOSIGNAL` (before
+//! macOS 14): a new socket is made close-on-exec with `fcntl` and immune to
+//! `SIGPIPE` with `SO_NOSIGPIPE`, right after it is created.
+//!
+//! Constants and layouts are those of `<sys/socket.h>`, `<netinet/in.h>`,
+//! `<netinet6/in6.h>` and `<netinet/tcp.h>`.
+
+use core::ffi::{c_int, c_void};
+use core::mem::size_of;
+use core::time::Duration;
+
+use crate::net::{Direction, Family, Opt, Protocol, RawAddr, RecvFlags, SendFlags, Shutdown, Type};
+use crate::sys::{cvt, cvt_long};
+use crate::{ErrorKind, Result};
+
+pub(crate) type RawSocket = i32;
+
+pub(crate) const AF_UNIX: u16 = 1;
+pub(crate) const AF_INET: u16 = 2;
+pub(crate) const AF_INET6: u16 = 30;
+/// `sockaddr` starts with a length byte, then an 8-bit family.
+pub(crate) const SOCKADDR_LEN_BYTE: bool = true;
+/// The size of `sun_path`.
+pub(crate) const UNIX_PATH_MAX: usize = 104;
+pub(crate) const UNIX_ABSTRACT: bool = false;
+
+const SOCK_STREAM: c_int = 1;
+const SOCK_DGRAM: c_int = 2;
+const SOCK_RAW: c_int = 3;
+
+const MSG_OOB: c_int = 0x1;
+const MSG_PEEK: c_int = 0x2;
+const MSG_DONTROUTE: c_int = 0x4;
+const MSG_WAITALL: c_int = 0x40;
+const MSG_DONTWAIT: c_int = 0x80;
+
+const F_SETFD: c_int = 2;
+const FD_CLOEXEC: c_int = 1;
+const F_GETFL: c_int = 3;
+const F_SETFL: c_int = 4;
+const O_NONBLOCK: c_int = 0x4;
+const FIONBIO: u64 = 0x8004667e;
+
+const SOL_SOCKET: c_int = 0xffff;
+const IPPROTO_IP: c_int = 0;
+const IPPROTO_TCP: c_int = 6;
+const IPPROTO_IPV6: c_int = 41;
+
+const SO_REUSEADDR: c_int = 0x0004;
+const SO_KEEPALIVE: c_int = 0x0008;
+const SO_BROADCAST: c_int = 0x0020;
+const SO_SNDBUF: c_int = 0x1001;
+const SO_RCVBUF: c_int = 0x1002;
+const SO_SNDTIMEO: c_int = 0x1005;
+const SO_RCVTIMEO: c_int = 0x1006;
+const SO_ERROR: c_int = 0x1007;
+const SO_TYPE: c_int = 0x1008;
+const SO_NOSIGPIPE: c_int = 0x1022;
+/// `SO_LINGER` counts in clock ticks on macOS; this one in seconds.
+const SO_LINGER_SEC: c_int = 0x1080;
+
+const TCP_NODELAY: c_int = 1;
+const IP_TTL: c_int = 4;
+const IP_MULTICAST_TTL: c_int = 10;
+const IP_MULTICAST_LOOP: c_int = 11;
+const IP_ADD_MEMBERSHIP: c_int = 12;
+const IP_DROP_MEMBERSHIP: c_int = 13;
+const IPV6_UNICAST_HOPS: c_int = 4;
+const IPV6_MULTICAST_HOPS: c_int = 10;
+const IPV6_MULTICAST_LOOP: c_int = 11;
+const IPV6_JOIN_GROUP: c_int = 12;
+const IPV6_LEAVE_GROUP: c_int = 13;
+const IPV6_V6ONLY: c_int = 27;
+
+/// The longest buffer passed to one call: more than `INT_MAX` bytes is an
+/// error for some of them.
+const MAX_IO: usize = i32::MAX as usize;
+
+// In a module of their own: several have the name of a function here. None
+// needs a symbol variant on 64-bit targets (`$UNIX2003` is for 32-bit x86).
+mod c {
+    use core::ffi::{c_int, c_ulong, c_void};
+
+    unsafe extern "C" {
+        pub(super) fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int;
+        pub(super) fn socketpair(
+            domain: c_int,
+            ty: c_int,
+            protocol: c_int,
+            fds: *mut c_int,
+        ) -> c_int;
+        pub(super) fn bind(socket: c_int, addr: *const u8, len: u32) -> c_int;
+        pub(super) fn connect(socket: c_int, addr: *const u8, len: u32) -> c_int;
+        pub(super) fn listen(socket: c_int, backlog: c_int) -> c_int;
+        pub(super) fn accept(socket: c_int, addr: *mut u8, len: *mut u32) -> c_int;
+        pub(super) fn sendto(
+            socket: c_int,
+            buf: *const u8,
+            len: usize,
+            flags: c_int,
+            addr: *const u8,
+            addr_len: u32,
+        ) -> isize;
+        pub(super) fn recvfrom(
+            socket: c_int,
+            buf: *mut u8,
+            len: usize,
+            flags: c_int,
+            addr: *mut u8,
+            addr_len: *mut u32,
+        ) -> isize;
+        pub(super) fn shutdown(socket: c_int, how: c_int) -> c_int;
+        pub(super) fn getsockname(socket: c_int, addr: *mut u8, len: *mut u32) -> c_int;
+        pub(super) fn getpeername(socket: c_int, addr: *mut u8, len: *mut u32) -> c_int;
+        pub(super) fn setsockopt(
+            socket: c_int,
+            level: c_int,
+            name: c_int,
+            value: *const c_void,
+            len: u32,
+        ) -> c_int;
+        pub(super) fn getsockopt(
+            socket: c_int,
+            level: c_int,
+            name: c_int,
+            value: *mut c_void,
+            len: *mut u32,
+        ) -> c_int;
+        // Variadic, and declared so: aarch64 passes variadic arguments on
+        // the stack.
+        pub(super) fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+        pub(super) fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+    }
+}
+
+/// # Safety
+///
+/// `socket` must be an open descriptor that nothing uses afterwards.
+pub(crate) unsafe fn close(socket: RawSocket) {
+    // SAFETY: the caller's contract is that of `sys::close`.
+    unsafe { crate::sys::close(socket) }
+}
+
+/// Owns a descriptor until it is known to be fit to return.
+struct Guard(RawSocket);
+
+impl Guard {
+    fn release(self) -> RawSocket {
+        core::mem::ManuallyDrop::new(self).0
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        // SAFETY: the descriptor is open and owned by the guard.
+        unsafe { close(self.0) };
+    }
+}
+
+fn set_cloexec(socket: RawSocket) -> Result<()> {
+    // SAFETY: F_SETFD takes an int.
+    cvt(unsafe { c::fcntl(socket, F_SETFD, FD_CLOEXEC) })?;
+    Ok(())
+}
+
+fn set_nosigpipe(socket: RawSocket) -> Result<()> {
+    // SAFETY: SO_NOSIGPIPE is an int.
+    unsafe { setsockopt(socket, SOL_SOCKET, SO_NOSIGPIPE, &(1 as c_int)) }
+}
+
+fn family(family: Family) -> c_int {
+    (match family {
+        Family::Ipv4 => AF_INET,
+        Family::Ipv6 => AF_INET6,
+        Family::Unix => AF_UNIX,
+    }) as c_int
+}
+
+fn socket_kind(ty: Type) -> c_int {
+    match ty {
+        Type::Stream => SOCK_STREAM,
+        Type::Datagram => SOCK_DGRAM,
+        Type::Raw => SOCK_RAW,
+    }
+}
+
+pub(crate) fn socket(domain: Family, ty: Type, protocol: Protocol) -> Result<RawSocket> {
+    // SAFETY: socket takes three integers.
+    let fd = cvt(unsafe { c::socket(family(domain), socket_kind(ty), protocol.number()) })?;
+    let guard = Guard(fd);
+    set_cloexec(fd)?;
+    set_nosigpipe(fd)?;
+    Ok(guard.release())
+}
+
+pub(crate) fn pair(ty: Type) -> Result<(RawSocket, RawSocket)> {
+    let mut fds = [0 as c_int; 2];
+    // SAFETY: socketpair writes two descriptors to `fds`.
+    cvt(unsafe { c::socketpair(AF_UNIX as c_int, socket_kind(ty), 0, fds.as_mut_ptr()) })?;
+    let (a, b) = (Guard(fds[0]), Guard(fds[1]));
+    for fd in fds {
+        set_cloexec(fd)?;
+        set_nosigpipe(fd)?;
+    }
+    Ok((a.release(), b.release()))
+}
+
+pub(crate) fn bind(socket: RawSocket, addr: &RawAddr) -> Result<()> {
+    // SAFETY: `addr` holds `len` initialized bytes.
+    cvt(unsafe { c::bind(socket, addr.as_ptr(), addr.len()) })?;
+    Ok(())
+}
+
+pub(crate) fn connect(socket: RawSocket, addr: &RawAddr) -> Result<()> {
+    // SAFETY: `addr` holds `len` initialized bytes.
+    cvt(unsafe { c::connect(socket, addr.as_ptr(), addr.len()) })?;
+    Ok(())
+}
+
+pub(crate) fn listen(socket: RawSocket, backlog: i32) -> Result<()> {
+    // SAFETY: listen takes two integers.
+    cvt(unsafe { c::listen(socket, backlog) })?;
+    Ok(())
+}
+
+pub(crate) fn accept(socket: RawSocket, addr: &mut RawAddr) -> Result<RawSocket> {
+    let mut len = RawAddr::CAPACITY as u32;
+    // SAFETY: the system writes at most `len` bytes to `addr`, and the
+    // address's real length to `len`.
+    let fd = cvt(unsafe { c::accept(socket, addr.as_mut_ptr(), &raw mut len) })?;
+    let guard = Guard(fd);
+    addr.set_len(len as usize);
+    set_cloexec(fd)?;
+    // The new socket inherits SO_NOSIGPIPE from a listener that has it, as
+    // those oscall creates do. For the others it is set here, which the
+    // system refuses (EINVAL) if the peer is already gone: nothing can be
+    // done then, and the socket is still good for reading what was sent.
+    let _ = set_nosigpipe(fd);
+    // It also inherits the listener's non-blocking mode.
+    // SAFETY: F_GETFL takes no argument.
+    let flags = cvt(unsafe { c::fcntl(fd, F_GETFL) })?;
+    if flags & O_NONBLOCK != 0 {
+        // SAFETY: F_SETFL takes an int.
+        cvt(unsafe { c::fcntl(fd, F_SETFL, flags & !O_NONBLOCK) })?;
+    }
+    Ok(guard.release())
+}
+
+pub(crate) fn send(
+    socket: RawSocket,
+    buf: &[u8],
+    flags: SendFlags,
+    addr: Option<&RawAddr>,
+) -> Result<usize> {
+    let mut raw = 0;
+    if flags.contains(SendFlags::OUT_OF_BAND) {
+        raw |= MSG_OOB;
+    }
+    if flags.contains(SendFlags::DONT_ROUTE) {
+        raw |= MSG_DONTROUTE;
+    }
+    if flags.contains(crate::net::unix::SEND_DONT_WAIT) {
+        raw |= MSG_DONTWAIT;
+    }
+    let (to, to_len) = match addr {
+        Some(addr) => (addr.as_ptr(), addr.len()),
+        None => (core::ptr::null(), 0),
+    };
+    let len = buf.len().min(MAX_IO);
+    // SAFETY: the system reads `len` bytes of `buf`, and `to_len` bytes at
+    // `to` when it is not null.
+    let n = unsafe { c::sendto(socket, buf.as_ptr(), len, raw, to, to_len) };
+    Ok(cvt_long(n as i64)? as usize)
+}
+
+pub(crate) fn recv(
+    socket: RawSocket,
+    buf: &mut [u8],
+    flags: RecvFlags,
+    addr: Option<&mut RawAddr>,
+) -> Result<usize> {
+    let mut raw = 0;
+    if flags.contains(RecvFlags::PEEK) {
+        raw |= MSG_PEEK;
+    }
+    if flags.contains(RecvFlags::OUT_OF_BAND) {
+        raw |= MSG_OOB;
+    }
+    if flags.contains(RecvFlags::WAIT_ALL) {
+        raw |= MSG_WAITALL;
+    }
+    if flags.contains(crate::net::unix::RECV_DONT_WAIT) {
+        raw |= MSG_DONTWAIT;
+    }
+    let (ptr, len) = (buf.as_mut_ptr(), buf.len().min(MAX_IO));
+    let n = match addr {
+        Some(addr) => {
+            let mut addr_len = RawAddr::CAPACITY as u32;
+            let from = addr.as_mut_ptr();
+            // SAFETY: the system writes at most `len` bytes to `buf`, at
+            // most `addr_len` to `addr`, and the address's length.
+            let n = unsafe { c::recvfrom(socket, ptr, len, raw, from, &raw mut addr_len) };
+            addr.set_len(addr_len as usize);
+            n
+        }
+        // SAFETY: the system writes at most `len` bytes to `buf`.
+        None => unsafe {
+            c::recvfrom(
+                socket,
+                ptr,
+                len,
+                raw,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            )
+        },
+    };
+    Ok(cvt_long(n as i64)? as usize)
+}
+
+pub(crate) fn shutdown(socket: RawSocket, how: Shutdown) -> Result<()> {
+    let how = match how {
+        Shutdown::Read => 0,  // SHUT_RD
+        Shutdown::Write => 1, // SHUT_WR
+        Shutdown::Both => 2,  // SHUT_RDWR
+    };
+    // SAFETY: shutdown takes two integers.
+    cvt(unsafe { c::shutdown(socket, how) })?;
+    Ok(())
+}
+
+pub(crate) fn local_addr(socket: RawSocket, addr: &mut RawAddr) -> Result<()> {
+    let mut len = RawAddr::CAPACITY as u32;
+    // SAFETY: the system writes at most `len` bytes to `addr`.
+    cvt(unsafe { c::getsockname(socket, addr.as_mut_ptr(), &raw mut len) })?;
+    addr.set_len(len as usize);
+    Ok(())
+}
+
+pub(crate) fn peer_addr(socket: RawSocket, addr: &mut RawAddr) -> Result<()> {
+    let mut len = RawAddr::CAPACITY as u32;
+    // SAFETY: the system writes at most `len` bytes to `addr`.
+    cvt(unsafe { c::getpeername(socket, addr.as_mut_ptr(), &raw mut len) })?;
+    addr.set_len(len as usize);
+    Ok(())
+}
+
+pub(crate) fn set_nonblocking(socket: RawSocket, nonblocking: bool) -> Result<()> {
+    let mut value = nonblocking as c_int;
+    // SAFETY: FIONBIO reads an int through the pointer.
+    cvt(unsafe { c::ioctl(socket, FIONBIO, &raw mut value) })?;
+    Ok(())
+}
+
+/// Sets an option whose value is a `T`.
+///
+/// # Safety
+///
+/// `T` must be the type the option takes.
+unsafe fn setsockopt<T>(socket: RawSocket, level: c_int, name: c_int, value: &T) -> Result<()> {
+    let ptr = (value as *const T).cast::<c_void>();
+    // SAFETY: the system reads `size_of::<T>()` bytes at `value`.
+    cvt(unsafe { c::setsockopt(socket, level, name, ptr, size_of::<T>() as u32) })?;
+    Ok(())
+}
+
+/// Reads an option whose value is a `T`, over the initial `value`.
+///
+/// # Safety
+///
+/// `T` must be the type the option yields, valid for any bit pattern.
+unsafe fn getsockopt<T>(socket: RawSocket, level: c_int, name: c_int, mut value: T) -> Result<T> {
+    let mut len = size_of::<T>() as u32;
+    let ptr = (&raw mut value).cast::<c_void>();
+    // SAFETY: the system writes at most `len` bytes at `value`.
+    cvt(unsafe { c::getsockopt(socket, level, name, ptr, &raw mut len) })?;
+    Ok(value)
+}
+
+/// The level and name of an integer option.
+fn option(opt: Opt) -> (c_int, c_int) {
+    match opt {
+        Opt::ReuseAddr => (SOL_SOCKET, SO_REUSEADDR),
+        Opt::KeepAlive => (SOL_SOCKET, SO_KEEPALIVE),
+        Opt::Broadcast => (SOL_SOCKET, SO_BROADCAST),
+        Opt::SendBuffer => (SOL_SOCKET, SO_SNDBUF),
+        Opt::RecvBuffer => (SOL_SOCKET, SO_RCVBUF),
+        Opt::Error => (SOL_SOCKET, SO_ERROR),
+        Opt::NoDelay => (IPPROTO_TCP, TCP_NODELAY),
+        Opt::Ttl => (IPPROTO_IP, IP_TTL),
+        // The two IPv4 multicast options were a `u_char` in BSD; macOS takes
+        // and returns an int as well.
+        Opt::MulticastTtlV4 => (IPPROTO_IP, IP_MULTICAST_TTL),
+        Opt::MulticastLoopV4 => (IPPROTO_IP, IP_MULTICAST_LOOP),
+        Opt::HopLimit => (IPPROTO_IPV6, IPV6_UNICAST_HOPS),
+        Opt::MulticastHopsV6 => (IPPROTO_IPV6, IPV6_MULTICAST_HOPS),
+        Opt::MulticastLoopV6 => (IPPROTO_IPV6, IPV6_MULTICAST_LOOP),
+        Opt::OnlyV6 => (IPPROTO_IPV6, IPV6_V6ONLY),
+    }
+}
+
+pub(crate) fn set_opt(socket: RawSocket, opt: Opt, value: i32) -> Result<()> {
+    let (level, name) = option(opt);
+    // SAFETY: these options are an int.
+    unsafe { setsockopt(socket, level, name, &value) }
+}
+
+pub(crate) fn get_opt(socket: RawSocket, opt: Opt) -> Result<i32> {
+    let (level, name) = option(opt);
+    // SAFETY: these options are an int.
+    unsafe { getsockopt(socket, level, name, 0 as c_int) }
+}
+
+pub(crate) fn socket_type(socket: RawSocket) -> Result<Type> {
+    // SAFETY: SO_TYPE is an int.
+    match unsafe { getsockopt(socket, SOL_SOCKET, SO_TYPE, 0 as c_int) }? {
+        SOCK_STREAM => Ok(Type::Stream),
+        SOCK_DGRAM => Ok(Type::Datagram),
+        SOCK_RAW => Ok(Type::Raw),
+        _ => Err(ErrorKind::Unsupported.into()),
+    }
+}
+
+/// `struct linger`.
+#[repr(C)]
+struct Linger {
+    onoff: c_int,
+    seconds: c_int,
+}
+
+pub(crate) fn set_linger(socket: RawSocket, seconds: Option<u32>) -> Result<()> {
+    let value = Linger {
+        onoff: seconds.is_some() as c_int,
+        seconds: seconds.unwrap_or(0).min(i32::MAX as u32) as c_int,
+    };
+    // SAFETY: SO_LINGER_SEC takes a `struct linger`.
+    unsafe { setsockopt(socket, SOL_SOCKET, SO_LINGER_SEC, &value) }
+}
+
+pub(crate) fn linger(socket: RawSocket) -> Result<Option<u32>> {
+    let value = Linger {
+        onoff: 0,
+        seconds: 0,
+    };
+    // SAFETY: SO_LINGER_SEC yields a `struct linger`.
+    let value = unsafe { getsockopt(socket, SOL_SOCKET, SO_LINGER_SEC, value) }?;
+    Ok((value.onoff != 0).then_some(value.seconds.max(0) as u32))
+}
+
+/// `struct timeval`: a 64-bit `time_t` and a 32-bit `suseconds_t` (the
+/// padding after it is spelled out so that no byte is left uninitialized).
+#[repr(C)]
+struct Timeval {
+    sec: i64,
+    usec: i32,
+    pad: i32,
+}
+
+fn timeout_name(direction: Direction) -> c_int {
+    match direction {
+        Direction::Send => SO_SNDTIMEO,
+        Direction::Recv => SO_RCVTIMEO,
+    }
+}
+
+pub(crate) fn set_timeout(
+    socket: RawSocket,
+    direction: Direction,
+    timeout: Option<Duration>,
+) -> Result<()> {
+    let (sec, usec) = match timeout {
+        None => (0, 0),
+        Some(time) => {
+            let sec = time.as_secs().min(i64::MAX as u64) as i64;
+            // Rounded up to the microsecond: zero would mean no timeout.
+            let usec = time.subsec_nanos().div_ceil(1000) as i32;
+            if usec == 1_000_000 {
+                (sec.saturating_add(1), 0)
+            } else {
+                (sec, usec)
+            }
+        }
+    };
+    let value = Timeval { sec, usec, pad: 0 };
+    // SAFETY: the option takes a `struct timeval`.
+    unsafe { setsockopt(socket, SOL_SOCKET, timeout_name(direction), &value) }
+}
+
+pub(crate) fn timeout(socket: RawSocket, direction: Direction) -> Result<Option<Duration>> {
+    let value = Timeval {
+        sec: 0,
+        usec: 0,
+        pad: 0,
+    };
+    // SAFETY: the option yields a `struct timeval`.
+    let value = unsafe { getsockopt(socket, SOL_SOCKET, timeout_name(direction), value) }?;
+    if value.sec <= 0 && value.usec <= 0 {
+        return Ok(None);
+    }
+    let micros = value.usec.clamp(0, 999_999) as u32;
+    Ok(Some(Duration::new(value.sec.max(0) as u64, micros * 1000)))
+}
+
+pub(crate) fn membership_v4(
+    socket: RawSocket,
+    join: bool,
+    group: [u8; 4],
+    interface: [u8; 4],
+) -> Result<()> {
+    // `struct ip_mreq`: the group, then the address of the interface.
+    let value = [group, interface];
+    let name = if join {
+        IP_ADD_MEMBERSHIP
+    } else {
+        IP_DROP_MEMBERSHIP
+    };
+    // SAFETY: the option takes a `struct ip_mreq`.
+    unsafe { setsockopt(socket, IPPROTO_IP, name, &value) }
+}
+
+/// `struct ipv6_mreq`.
+#[repr(C)]
+struct Ipv6Mreq {
+    group: [u8; 16],
+    interface: u32,
+}
+
+pub(crate) fn membership_v6(
+    socket: RawSocket,
+    join: bool,
+    group: [u8; 16],
+    interface: u32,
+) -> Result<()> {
+    let value = Ipv6Mreq { group, interface };
+    let name = if join {
+        IPV6_JOIN_GROUP
+    } else {
+        IPV6_LEAVE_GROUP
+    };
+    // SAFETY: the option takes a `struct ipv6_mreq`.
+    unsafe { setsockopt(socket, IPPROTO_IPV6, name, &value) }
+}

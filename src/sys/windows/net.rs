@@ -1,1 +1,555 @@
-//! `net` on this backend.
+//! `net` on Windows: Winsock 2 (`ws2_32.dll`).
+//!
+//! A socket is a `SOCKET` (a `usize`), not a file handle; errors come from
+//! `WSAGetLastError`; the library must be started once per process.
+//!
+//! Constants and layouts are those of `<winsock2.h>`, `<ws2def.h>`,
+//! `<ws2ipdef.h>` and `<afunix.h>`.
+
+use core::mem::size_of;
+use core::sync::atomic::{AtomicBool, Ordering};
+use core::time::Duration;
+
+use crate::net::{Direction, Family, Opt, Protocol, RawAddr, RecvFlags, SendFlags, Shutdown, Type};
+use crate::{Error, ErrorKind, Result};
+
+pub(crate) type RawSocket = usize;
+
+pub(crate) const AF_UNIX: u16 = 1;
+pub(crate) const AF_INET: u16 = 2;
+pub(crate) const AF_INET6: u16 = 23;
+/// `sockaddr` starts with a 16-bit family.
+pub(crate) const SOCKADDR_LEN_BYTE: bool = false;
+/// The size of `sun_path`.
+pub(crate) const UNIX_PATH_MAX: usize = 108;
+pub(crate) const UNIX_ABSTRACT: bool = false;
+
+const INVALID_SOCKET: usize = usize::MAX;
+const SOCKET_ERROR: i32 = -1;
+
+const SOCK_STREAM: i32 = 1;
+const SOCK_DGRAM: i32 = 2;
+const SOCK_RAW: i32 = 3;
+const WSA_FLAG_OVERLAPPED: u32 = 0x01;
+const WSA_FLAG_NO_HANDLE_INHERIT: u32 = 0x80;
+const HANDLE_FLAG_INHERIT: u32 = 1;
+
+const MSG_OOB: i32 = 0x1;
+const MSG_PEEK: i32 = 0x2;
+const MSG_DONTROUTE: i32 = 0x4;
+const MSG_WAITALL: i32 = 0x8;
+
+const FIONBIO: i32 = 0x8004667e_u32 as i32;
+
+const WSAEWOULDBLOCK: i32 = 10035;
+const WSAEINPROGRESS: i32 = 10036;
+const WSAEMSGSIZE: i32 = 10040;
+
+const SOL_SOCKET: i32 = 0xffff;
+const IPPROTO_IP: i32 = 0;
+const IPPROTO_TCP: i32 = 6;
+const IPPROTO_IPV6: i32 = 41;
+
+const SO_KEEPALIVE: i32 = 0x0008;
+const SO_BROADCAST: i32 = 0x0020;
+const SO_LINGER: i32 = 0x0080;
+/// `~SO_REUSEADDR`.
+const SO_EXCLUSIVEADDRUSE: i32 = -5;
+const SO_SNDBUF: i32 = 0x1001;
+const SO_RCVBUF: i32 = 0x1002;
+const SO_SNDTIMEO: i32 = 0x1005;
+const SO_RCVTIMEO: i32 = 0x1006;
+const SO_ERROR: i32 = 0x1007;
+const SO_TYPE: i32 = 0x1008;
+
+const TCP_NODELAY: i32 = 1;
+const IP_TTL: i32 = 4;
+const IP_MULTICAST_TTL: i32 = 10;
+const IP_MULTICAST_LOOP: i32 = 11;
+const IP_ADD_MEMBERSHIP: i32 = 12;
+const IP_DROP_MEMBERSHIP: i32 = 13;
+const IPV6_UNICAST_HOPS: i32 = 4;
+const IPV6_MULTICAST_HOPS: i32 = 10;
+const IPV6_MULTICAST_LOOP: i32 = 11;
+const IPV6_ADD_MEMBERSHIP: i32 = 12;
+const IPV6_DROP_MEMBERSHIP: i32 = 13;
+const IPV6_V6ONLY: i32 = 27;
+
+/// Buffer lengths are an `int`.
+const MAX_IO: usize = i32::MAX as usize;
+
+/// `WSADATA`: the order of its fields depends on the pointer size.
+#[repr(C)]
+struct WsaData {
+    version: u16,
+    high_version: u16,
+    #[cfg(target_pointer_width = "64")]
+    max_sockets: u16,
+    #[cfg(target_pointer_width = "64")]
+    max_udp_dg: u16,
+    #[cfg(target_pointer_width = "64")]
+    vendor_info: *mut u8,
+    description: [u8; 257],
+    system_status: [u8; 129],
+    #[cfg(target_pointer_width = "32")]
+    max_sockets: u16,
+    #[cfg(target_pointer_width = "32")]
+    max_udp_dg: u16,
+    #[cfg(target_pointer_width = "32")]
+    vendor_info: *mut u8,
+}
+
+// In a module of their own: several have the name of a function here.
+mod ws2 {
+    use core::ffi::c_void;
+
+    use super::WsaData;
+    use crate::sys::dll;
+
+    dll!("ws2_32.dll" {
+        pub(super) fn WSAStartup(version: u16, data: *mut WsaData) -> i32;
+        pub(super) fn WSAGetLastError() -> i32;
+        pub(super) fn WSASocketW(
+            family: i32,
+            ty: i32,
+            protocol: i32,
+            protocol_info: *const c_void,
+            group: u32,
+            flags: u32,
+        ) -> usize;
+        pub(super) fn closesocket(socket: usize) -> i32;
+        pub(super) fn bind(socket: usize, addr: *const u8, len: i32) -> i32;
+        pub(super) fn connect(socket: usize, addr: *const u8, len: i32) -> i32;
+        pub(super) fn listen(socket: usize, backlog: i32) -> i32;
+        pub(super) fn accept(socket: usize, addr: *mut u8, len: *mut i32) -> usize;
+        pub(super) fn send(socket: usize, buf: *const u8, len: i32, flags: i32) -> i32;
+        pub(super) fn recv(socket: usize, buf: *mut u8, len: i32, flags: i32) -> i32;
+        pub(super) fn sendto(
+            socket: usize,
+            buf: *const u8,
+            len: i32,
+            flags: i32,
+            addr: *const u8,
+            addr_len: i32,
+        ) -> i32;
+        pub(super) fn recvfrom(
+            socket: usize,
+            buf: *mut u8,
+            len: i32,
+            flags: i32,
+            addr: *mut u8,
+            addr_len: *mut i32,
+        ) -> i32;
+        pub(super) fn shutdown(socket: usize, how: i32) -> i32;
+        pub(super) fn getsockname(socket: usize, addr: *mut u8, len: *mut i32) -> i32;
+        pub(super) fn getpeername(socket: usize, addr: *mut u8, len: *mut i32) -> i32;
+        pub(super) fn setsockopt(
+            socket: usize,
+            level: i32,
+            name: i32,
+            value: *const u8,
+            len: i32,
+        ) -> i32;
+        pub(super) fn getsockopt(
+            socket: usize,
+            level: i32,
+            name: i32,
+            value: *mut u8,
+            len: *mut i32,
+        ) -> i32;
+        pub(super) fn ioctlsocket(socket: usize, command: i32, arg: *mut u32) -> i32;
+    });
+
+    dll!("kernel32.dll" {
+        pub(super) fn SetHandleInformation(handle: *mut c_void, mask: u32, flags: u32) -> i32;
+    });
+}
+
+/// The calling thread's last Winsock error.
+fn last_error() -> Error {
+    // SAFETY: WSAGetLastError only reads thread-local state.
+    Error::from_raw_os_error(unsafe { ws2::WSAGetLastError() })
+}
+
+/// Converts the result of the functions that return 0 or `SOCKET_ERROR`.
+fn cvt(ret: i32) -> Result<()> {
+    if ret == 0 { Ok(()) } else { Err(last_error()) }
+}
+
+/// Starts Winsock, once per process. It is never stopped: sockets may
+/// outlive any point where that could be done.
+fn startup() -> Result<()> {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    // SAFETY: WSADATA is plain data, for which zero is a valid value.
+    let mut data: WsaData = unsafe { core::mem::zeroed() };
+    // Version 2.2. Threads that race here each make the call, which only
+    // counts references.
+    // SAFETY: WSAStartup fills `data`.
+    let code = unsafe { ws2::WSAStartup(0x0202, &raw mut data) };
+    if code != 0 {
+        // The one function that returns its error.
+        return Err(Error::from_raw_os_error(code));
+    }
+    STARTED.store(true, Ordering::Release);
+    Ok(())
+}
+
+/// # Safety
+///
+/// `socket` must be an open socket that nothing uses afterwards.
+pub(crate) unsafe fn close(socket: RawSocket) {
+    // SAFETY: closing a socket the caller owns.
+    unsafe { ws2::closesocket(socket) };
+}
+
+fn family(family: Family) -> i32 {
+    (match family {
+        Family::Ipv4 => AF_INET,
+        Family::Ipv6 => AF_INET6,
+        Family::Unix => AF_UNIX,
+    }) as i32
+}
+
+pub(crate) fn socket(domain: Family, ty: Type, protocol: Protocol) -> Result<RawSocket> {
+    startup()?;
+    let ty = match ty {
+        Type::Stream => SOCK_STREAM,
+        Type::Datagram => SOCK_DGRAM,
+        Type::Raw => SOCK_RAW,
+    };
+    let flags = WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT;
+    // SAFETY: WSASocketW takes integers and an optional structure.
+    let socket = unsafe {
+        ws2::WSASocketW(
+            family(domain),
+            ty,
+            protocol.number(),
+            core::ptr::null(),
+            0,
+            flags,
+        )
+    };
+    if socket == INVALID_SOCKET {
+        return Err(last_error());
+    }
+    Ok(socket)
+}
+
+pub(crate) fn bind(socket: RawSocket, addr: &RawAddr) -> Result<()> {
+    // SAFETY: `addr` holds `len` initialized bytes.
+    cvt(unsafe { ws2::bind(socket, addr.as_ptr(), addr.len() as i32) })
+}
+
+pub(crate) fn connect(socket: RawSocket, addr: &RawAddr) -> Result<()> {
+    // SAFETY: `addr` holds `len` initialized bytes.
+    cvt(unsafe { ws2::connect(socket, addr.as_ptr(), addr.len() as i32) }).map_err(|err| {
+        // Windows alone reports a connection under way as "would block".
+        if err.raw_os_error() == WSAEWOULDBLOCK {
+            Error::from_raw_os_error(WSAEINPROGRESS)
+        } else {
+            err
+        }
+    })
+}
+
+pub(crate) fn listen(socket: RawSocket, backlog: i32) -> Result<()> {
+    // SAFETY: listen takes two integers.
+    cvt(unsafe { ws2::listen(socket, backlog) })
+}
+
+pub(crate) fn accept(socket: RawSocket, addr: &mut RawAddr) -> Result<RawSocket> {
+    let mut len = RawAddr::CAPACITY as i32;
+    // SAFETY: the system writes at most `len` bytes to `addr`, and the
+    // address's real length to `len`.
+    let new = unsafe { ws2::accept(socket, addr.as_mut_ptr(), &raw mut len) };
+    if new == INVALID_SOCKET {
+        return Err(last_error());
+    }
+    addr.set_len(len.max(0) as usize);
+    // The new socket is inheritable, and nothing can ask for another one.
+    // Clearing the flag fails for the sockets of some layered providers,
+    // which are not kernel handles and cannot be inherited anyway.
+    // SAFETY: the call only changes a flag of the handle.
+    unsafe { ws2::SetHandleInformation(new as *mut _, HANDLE_FLAG_INHERIT, 0) };
+    // It also has the listener's non-blocking mode, which cannot be read.
+    if let Err(err) = set_nonblocking(new, false) {
+        // SAFETY: `new` is open and owned here.
+        unsafe { close(new) };
+        return Err(err);
+    }
+    Ok(new)
+}
+
+pub(crate) fn send(
+    socket: RawSocket,
+    buf: &[u8],
+    flags: SendFlags,
+    addr: Option<&RawAddr>,
+) -> Result<usize> {
+    let mut raw = 0;
+    if flags.contains(SendFlags::OUT_OF_BAND) {
+        raw |= MSG_OOB;
+    }
+    if flags.contains(SendFlags::DONT_ROUTE) {
+        raw |= MSG_DONTROUTE;
+    }
+    let (ptr, len) = (buf.as_ptr(), buf.len().min(MAX_IO) as i32);
+    let n = match addr {
+        // SAFETY: the system reads `len` bytes of `buf` and the address.
+        Some(addr) => unsafe {
+            ws2::sendto(socket, ptr, len, raw, addr.as_ptr(), addr.len() as i32)
+        },
+        // SAFETY: the system reads `len` bytes of `buf`.
+        None => unsafe { ws2::send(socket, ptr, len, raw) },
+    };
+    if n == SOCKET_ERROR {
+        return Err(last_error());
+    }
+    Ok(n as usize)
+}
+
+pub(crate) fn recv(
+    socket: RawSocket,
+    buf: &mut [u8],
+    flags: RecvFlags,
+    addr: Option<&mut RawAddr>,
+) -> Result<usize> {
+    let mut raw = 0;
+    if flags.contains(RecvFlags::PEEK) {
+        raw |= MSG_PEEK;
+    }
+    if flags.contains(RecvFlags::OUT_OF_BAND) {
+        raw |= MSG_OOB;
+    }
+    if flags.contains(RecvFlags::WAIT_ALL) {
+        raw |= MSG_WAITALL;
+    }
+    let (ptr, len) = (buf.as_mut_ptr(), buf.len().min(MAX_IO) as i32);
+    let n = match addr {
+        Some(addr) => {
+            let mut addr_len = RawAddr::CAPACITY as i32;
+            let from = addr.as_mut_ptr();
+            // SAFETY: the system writes at most `len` bytes to `buf`, at
+            // most `addr_len` to `addr`, and the address's length.
+            let n = unsafe { ws2::recvfrom(socket, ptr, len, raw, from, &raw mut addr_len) };
+            addr.set_len(addr_len.max(0) as usize);
+            n
+        }
+        // SAFETY: the system writes at most `len` bytes to `buf`.
+        None => unsafe { ws2::recv(socket, ptr, len, raw) },
+    };
+    if n == SOCKET_ERROR {
+        let err = last_error();
+        // A datagram longer than the buffer: the buffer was filled and the
+        // rest dropped, which the other systems do not call an error.
+        if err.raw_os_error() == WSAEMSGSIZE {
+            return Ok(len as usize);
+        }
+        return Err(err);
+    }
+    Ok(n as usize)
+}
+
+pub(crate) fn shutdown(socket: RawSocket, how: Shutdown) -> Result<()> {
+    let how = match how {
+        Shutdown::Read => 0,  // SD_RECEIVE
+        Shutdown::Write => 1, // SD_SEND
+        Shutdown::Both => 2,  // SD_BOTH
+    };
+    // SAFETY: shutdown takes two integers.
+    cvt(unsafe { ws2::shutdown(socket, how) })
+}
+
+pub(crate) fn local_addr(socket: RawSocket, addr: &mut RawAddr) -> Result<()> {
+    let mut len = RawAddr::CAPACITY as i32;
+    // SAFETY: the system writes at most `len` bytes to `addr`.
+    cvt(unsafe { ws2::getsockname(socket, addr.as_mut_ptr(), &raw mut len) })?;
+    addr.set_len(len.max(0) as usize);
+    Ok(())
+}
+
+pub(crate) fn peer_addr(socket: RawSocket, addr: &mut RawAddr) -> Result<()> {
+    let mut len = RawAddr::CAPACITY as i32;
+    // SAFETY: the system writes at most `len` bytes to `addr`.
+    cvt(unsafe { ws2::getpeername(socket, addr.as_mut_ptr(), &raw mut len) })?;
+    addr.set_len(len.max(0) as usize);
+    Ok(())
+}
+
+pub(crate) fn set_nonblocking(socket: RawSocket, nonblocking: bool) -> Result<()> {
+    let mut value = nonblocking as u32;
+    // SAFETY: FIONBIO reads a u_long.
+    cvt(unsafe { ws2::ioctlsocket(socket, FIONBIO, &raw mut value) })
+}
+
+/// Sets an option whose value is a `T`.
+///
+/// # Safety
+///
+/// `T` must be the type the option takes, with no padding.
+unsafe fn setsockopt<T>(socket: RawSocket, level: i32, name: i32, value: &T) -> Result<()> {
+    let ptr = (value as *const T).cast::<u8>();
+    // SAFETY: the system reads `size_of::<T>()` bytes at `value`.
+    cvt(unsafe { ws2::setsockopt(socket, level, name, ptr, size_of::<T>() as i32) })
+}
+
+/// Reads an option whose value is a `T`, over the initial `value` (some
+/// boolean options write one byte only).
+///
+/// # Safety
+///
+/// `T` must be the type the option yields, valid for any bit pattern.
+unsafe fn getsockopt<T>(socket: RawSocket, level: i32, name: i32, mut value: T) -> Result<T> {
+    let mut len = size_of::<T>() as i32;
+    let ptr = (&raw mut value).cast::<u8>();
+    // SAFETY: the system writes at most `len` bytes at `value`.
+    cvt(unsafe { ws2::getsockopt(socket, level, name, ptr, &raw mut len) })?;
+    Ok(value)
+}
+
+/// The level and name of an integer option.
+fn option(opt: Opt) -> (i32, i32) {
+    match opt {
+        // Inverted by its users: see `net::set_reuse_addr`.
+        Opt::ReuseAddr => (SOL_SOCKET, SO_EXCLUSIVEADDRUSE),
+        Opt::KeepAlive => (SOL_SOCKET, SO_KEEPALIVE),
+        Opt::Broadcast => (SOL_SOCKET, SO_BROADCAST),
+        Opt::SendBuffer => (SOL_SOCKET, SO_SNDBUF),
+        Opt::RecvBuffer => (SOL_SOCKET, SO_RCVBUF),
+        Opt::Error => (SOL_SOCKET, SO_ERROR),
+        Opt::NoDelay => (IPPROTO_TCP, TCP_NODELAY),
+        Opt::Ttl => (IPPROTO_IP, IP_TTL),
+        Opt::MulticastTtlV4 => (IPPROTO_IP, IP_MULTICAST_TTL),
+        Opt::MulticastLoopV4 => (IPPROTO_IP, IP_MULTICAST_LOOP),
+        Opt::HopLimit => (IPPROTO_IPV6, IPV6_UNICAST_HOPS),
+        Opt::MulticastHopsV6 => (IPPROTO_IPV6, IPV6_MULTICAST_HOPS),
+        Opt::MulticastLoopV6 => (IPPROTO_IPV6, IPV6_MULTICAST_LOOP),
+        Opt::OnlyV6 => (IPPROTO_IPV6, IPV6_V6ONLY),
+    }
+}
+
+pub(crate) fn set_opt(socket: RawSocket, opt: Opt, value: i32) -> Result<()> {
+    let (level, name) = option(opt);
+    let value = match opt {
+        Opt::ReuseAddr => (value == 0) as i32,
+        _ => value,
+    };
+    // SAFETY: these options are a BOOL or a DWORD.
+    unsafe { setsockopt(socket, level, name, &value) }
+}
+
+pub(crate) fn get_opt(socket: RawSocket, opt: Opt) -> Result<i32> {
+    let (level, name) = option(opt);
+    // SAFETY: these options are a BOOL or a DWORD.
+    let value = unsafe { getsockopt(socket, level, name, 0i32) }?;
+    Ok(match opt {
+        Opt::ReuseAddr => (value == 0) as i32,
+        _ => value,
+    })
+}
+
+pub(crate) fn socket_type(socket: RawSocket) -> Result<Type> {
+    // SAFETY: SO_TYPE is an int.
+    match unsafe { getsockopt(socket, SOL_SOCKET, SO_TYPE, 0i32) }? {
+        SOCK_STREAM => Ok(Type::Stream),
+        SOCK_DGRAM => Ok(Type::Datagram),
+        SOCK_RAW => Ok(Type::Raw),
+        _ => Err(ErrorKind::Unsupported.into()),
+    }
+}
+
+/// `LINGER`.
+#[repr(C)]
+struct Linger {
+    onoff: u16,
+    seconds: u16,
+}
+
+pub(crate) fn set_linger(socket: RawSocket, seconds: Option<u32>) -> Result<()> {
+    let value = Linger {
+        onoff: seconds.is_some() as u16,
+        seconds: seconds.unwrap_or(0).min(u16::MAX as u32) as u16,
+    };
+    // SAFETY: SO_LINGER takes a LINGER.
+    unsafe { setsockopt(socket, SOL_SOCKET, SO_LINGER, &value) }
+}
+
+pub(crate) fn linger(socket: RawSocket) -> Result<Option<u32>> {
+    let value = Linger {
+        onoff: 0,
+        seconds: 0,
+    };
+    // SAFETY: SO_LINGER yields a LINGER.
+    let value = unsafe { getsockopt(socket, SOL_SOCKET, SO_LINGER, value) }?;
+    Ok((value.onoff != 0).then_some(value.seconds as u32))
+}
+
+fn timeout_name(direction: Direction) -> i32 {
+    match direction {
+        Direction::Send => SO_SNDTIMEO,
+        Direction::Recv => SO_RCVTIMEO,
+    }
+}
+
+pub(crate) fn set_timeout(
+    socket: RawSocket,
+    direction: Direction,
+    timeout: Option<Duration>,
+) -> Result<()> {
+    // A DWORD of milliseconds, where zero means no timeout: round up.
+    let millis: u32 = match timeout {
+        None => 0,
+        Some(time) => time.as_nanos().div_ceil(1_000_000).min(u32::MAX as u128) as u32,
+    };
+    // SAFETY: the option takes a DWORD.
+    unsafe { setsockopt(socket, SOL_SOCKET, timeout_name(direction), &millis) }
+}
+
+pub(crate) fn timeout(socket: RawSocket, direction: Direction) -> Result<Option<Duration>> {
+    // SAFETY: the option yields a DWORD.
+    let millis = unsafe { getsockopt(socket, SOL_SOCKET, timeout_name(direction), 0u32) }?;
+    Ok((millis != 0).then(|| Duration::from_millis(millis as u64)))
+}
+
+pub(crate) fn membership_v4(
+    socket: RawSocket,
+    join: bool,
+    group: [u8; 4],
+    interface: [u8; 4],
+) -> Result<()> {
+    // `IP_MREQ`: the group, then the address of the interface.
+    let value = [group, interface];
+    let name = if join {
+        IP_ADD_MEMBERSHIP
+    } else {
+        IP_DROP_MEMBERSHIP
+    };
+    // SAFETY: the option takes an IP_MREQ.
+    unsafe { setsockopt(socket, IPPROTO_IP, name, &value) }
+}
+
+/// `IPV6_MREQ`.
+#[repr(C)]
+struct Ipv6Mreq {
+    group: [u8; 16],
+    interface: u32,
+}
+
+pub(crate) fn membership_v6(
+    socket: RawSocket,
+    join: bool,
+    group: [u8; 16],
+    interface: u32,
+) -> Result<()> {
+    let value = Ipv6Mreq { group, interface };
+    let name = if join {
+        IPV6_ADD_MEMBERSHIP
+    } else {
+        IPV6_DROP_MEMBERSHIP
+    };
+    // SAFETY: the option takes an IPV6_MREQ.
+    unsafe { setsockopt(socket, IPPROTO_IPV6, name, &value) }
+}

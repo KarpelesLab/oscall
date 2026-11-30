@@ -1,1 +1,1368 @@
-//! Sockets.
+//! Sockets: TCP, UDP and Unix-domain, their addresses and their options.
+//!
+//! A socket is an [`OwnedSocket`], closed when dropped. Every function takes
+//! the socket by reference (`&impl AsSocket`) and maps onto one system call:
+//! there is no buffering and no retry. Internet addresses are
+//! [`core::net::SocketAddr`]; Unix-domain addresses are [`UnixAddr`]; an
+//! [`Address`] is either.
+//!
+//! ```no_run
+//! use oscall::net::{self, Address, Family, Protocol, RecvFlags, SendFlags, Type};
+//!
+//! # fn main() -> oscall::Result<()> {
+//! let listener = net::socket(Family::Ipv4, Type::Stream, Protocol::Default)?;
+//! net::set_reuse_addr(&listener, true)?;
+//! let any: core::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+//! net::bind(&listener, &any.into())?;
+//! net::listen(&listener, 16)?;
+//!
+//! let client = net::socket(Family::Ipv4, Type::Stream, Protocol::Default)?;
+//! net::connect(&client, &net::local_addr(&listener)?)?;
+//! let (server, _peer) = net::accept(&listener)?;
+//!
+//! net::send(&client, b"ping", SendFlags::empty())?;
+//! let mut buf = [0; 4];
+//! net::recv(&server, &mut buf, RecvFlags::WAIT_ALL)?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # What is the same everywhere
+//!
+//! - **Sockets are private to the process**: close-on-exec on Linux and
+//!   macOS, non-inheritable on Windows. This is atomic with the creation on
+//!   Linux and Windows; macOS has no way to do it atomically, and neither has
+//!   Windows for [`accept`]: there the flag is set right after the call.
+//! - **No `SIGPIPE`**: sending to a peer that closed the connection fails
+//!   with [`BrokenPipe`](crate::ErrorKind::BrokenPipe) or
+//!   [`ConnectionReset`](crate::ErrorKind::ConnectionReset) and never raises
+//!   a signal (`MSG_NOSIGNAL` on Linux, `SO_NOSIGPIPE` on macOS).
+//! - **A socket returned by [`accept`] is in blocking mode**, whatever the
+//!   mode of the listener (macOS and Windows would inherit it).
+//! - **A non-blocking [`connect`] that has not completed** fails with
+//!   [`InProgress`](crate::ErrorKind::InProgress) (Windows alone would say
+//!   `WouldBlock`).
+//! - **A datagram longer than the buffer is cut**: [`recv`] returns the
+//!   length of the buffer and the rest of the datagram is lost (Windows alone
+//!   would fail with `WSAEMSGSIZE`).
+//!
+//! # What differs and could not be hidden
+//!
+//! - A blocking call that runs into a timeout set with [`set_recv_timeout`]
+//!   or [`set_send_timeout`] fails with
+//!   [`WouldBlock`](crate::ErrorKind::WouldBlock) on Linux and macOS and with
+//!   [`TimedOut`](crate::ErrorKind::TimedOut) on Windows.
+//! - The default of some options ([`only_v6`], [`reuse_addr`]) and the exact
+//!   buffer sizes the system grants differ; each option says so.
+//! - Unix-domain sockets on Windows are stream sockets only.
+//!
+//! # Not here
+//!
+//! - **Name resolution** (DNS, `/etc/hosts`): on Linux it is not a service
+//!   of the operating system but of the C library, and oscall has none.
+//!   Addresses are numeric.
+//! - Vectored I/O (`sendmsg`/`recvmsg`) and ancillary data (passing
+//!   descriptors).
+//! - Readiness polling: see [`event`](crate::event), which builds on
+//!   [`set_nonblocking`], [`take_error`] and the raw socket.
+//!
+//! # WebAssembly
+//!
+//! WASI preview 1 cannot create, bind or connect a socket: a program only
+//! gets the sockets its host opened for it. [`accept`], [`recv`], [`send`],
+//! [`shutdown`], [`set_nonblocking`] and [`socket_type`] work on those;
+//! everything else fails with
+//! [`Unsupported`](crate::ErrorKind::Unsupported). Without WASI every
+//! function fails that way.
+
+use core::fmt;
+use core::marker::PhantomData;
+use core::mem::ManuallyDrop;
+use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use core::time::Duration;
+
+use crate::macros::flags;
+use crate::path::AsPath;
+use crate::{Error, ErrorKind, Result, sys};
+
+// ---------------------------------------------------------------------------
+// Ownership
+// ---------------------------------------------------------------------------
+
+/// The operating system's own socket type: a file descriptor (`i32`) on
+/// Linux, macOS and WASI, a `SOCKET` (`usize`) on Windows.
+pub type RawSocket = sys::net::RawSocket;
+
+/// An owned socket. It is closed when dropped.
+///
+/// On Linux, macOS and WASI a socket is a handle like any other, and
+/// converts to and from [`OwnedHandle`](crate::OwnedHandle). On Windows it is
+/// a different kind of object, closed with `closesocket`.
+#[repr(transparent)]
+pub struct OwnedSocket(RawSocket);
+
+/// A socket borrowed from its owner.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub struct BorrowedSocket<'a>(RawSocket, PhantomData<&'a OwnedSocket>);
+
+impl OwnedSocket {
+    /// Takes ownership of a raw socket.
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be an open socket that nothing else will close.
+    #[inline]
+    pub const unsafe fn from_raw(raw: RawSocket) -> Self {
+        Self(raw)
+    }
+
+    /// The raw socket, still owned by `self`.
+    #[inline]
+    pub const fn as_raw(&self) -> RawSocket {
+        self.0
+    }
+
+    /// Releases ownership: the caller is now responsible for closing it.
+    #[inline]
+    pub fn into_raw(self) -> RawSocket {
+        ManuallyDrop::new(self).0
+    }
+}
+
+impl Drop for OwnedSocket {
+    fn drop(&mut self) {
+        // SAFETY: the socket is open and owned by `self`. Like `std`, a
+        // failure to close is ignored: there is nothing to do about it.
+        unsafe { sys::net::close(self.0) };
+    }
+}
+
+impl<'a> BorrowedSocket<'a> {
+    /// Borrows a raw socket.
+    ///
+    /// # Safety
+    ///
+    /// `raw` must stay open for the lifetime `'a`.
+    #[inline]
+    pub const unsafe fn borrow_raw(raw: RawSocket) -> Self {
+        Self(raw, PhantomData)
+    }
+
+    /// The raw socket.
+    #[inline]
+    pub const fn as_raw(self) -> RawSocket {
+        self.0
+    }
+}
+
+/// Types that hold a socket.
+pub trait AsSocket {
+    /// Borrows the socket.
+    fn as_socket(&self) -> BorrowedSocket<'_>;
+}
+
+impl AsSocket for OwnedSocket {
+    #[inline]
+    fn as_socket(&self) -> BorrowedSocket<'_> {
+        BorrowedSocket(self.0, PhantomData)
+    }
+}
+
+impl AsSocket for BorrowedSocket<'_> {
+    #[inline]
+    fn as_socket(&self) -> BorrowedSocket<'_> {
+        *self
+    }
+}
+
+impl<T: AsSocket + ?Sized> AsSocket for &T {
+    #[inline]
+    fn as_socket(&self) -> BorrowedSocket<'_> {
+        T::as_socket(self)
+    }
+}
+
+impl fmt::Debug for OwnedSocket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("OwnedSocket").field(&self.0).finish()
+    }
+}
+
+impl fmt::Debug for BorrowedSocket<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("BorrowedSocket").field(&self.0).finish()
+    }
+}
+
+#[inline]
+fn raw<S: AsSocket + ?Sized>(socket: &S) -> RawSocket {
+    socket.as_socket().0
+}
+
+// Where a socket is a file descriptor, it is a handle too.
+#[cfg(not(windows))]
+mod handle_impls {
+    use super::*;
+    use crate::{AsHandle, BorrowedHandle, OwnedHandle};
+
+    impl From<OwnedHandle> for OwnedSocket {
+        fn from(handle: OwnedHandle) -> Self {
+            Self(handle.into_raw())
+        }
+    }
+
+    impl From<OwnedSocket> for OwnedHandle {
+        fn from(socket: OwnedSocket) -> Self {
+            // SAFETY: the socket is an open descriptor whose ownership moves.
+            unsafe { Self::from_raw(socket.into_raw()) }
+        }
+    }
+
+    impl<'a> From<BorrowedHandle<'a>> for BorrowedSocket<'a> {
+        fn from(handle: BorrowedHandle<'a>) -> Self {
+            Self(handle.as_raw(), PhantomData)
+        }
+    }
+
+    impl<'a> From<BorrowedSocket<'a>> for BorrowedHandle<'a> {
+        fn from(socket: BorrowedSocket<'a>) -> Self {
+            // SAFETY: the descriptor stays open for 'a.
+            unsafe { Self::borrow_raw(socket.0) }
+        }
+    }
+
+    impl AsHandle for OwnedSocket {
+        fn as_handle(&self) -> BorrowedHandle<'_> {
+            self.as_socket().into()
+        }
+    }
+
+    impl AsHandle for BorrowedSocket<'_> {
+        fn as_handle(&self) -> BorrowedHandle<'_> {
+            (*self).into()
+        }
+    }
+}
+
+// Conversions with std's own types. fullrust is not `cfg(unix)` but has
+// `std::os::fd` like Linux.
+#[cfg(all(feature = "std", any(unix, target_os = "fullrust", target_os = "wasi")))]
+mod std_impls {
+    use std::net::{TcpListener, TcpStream, UdpSocket};
+    use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
+
+    use super::*;
+
+    impl From<OwnedFd> for OwnedSocket {
+        fn from(fd: OwnedFd) -> Self {
+            Self(fd.into_raw_fd())
+        }
+    }
+
+    impl From<OwnedSocket> for OwnedFd {
+        fn from(socket: OwnedSocket) -> Self {
+            // SAFETY: the socket is an open descriptor whose ownership moves.
+            unsafe { Self::from_raw_fd(socket.into_raw()) }
+        }
+    }
+
+    impl<'a> From<BorrowedFd<'a>> for BorrowedSocket<'a> {
+        fn from(fd: BorrowedFd<'a>) -> Self {
+            Self(fd.as_raw_fd(), PhantomData)
+        }
+    }
+
+    impl<'a> From<BorrowedSocket<'a>> for BorrowedFd<'a> {
+        fn from(socket: BorrowedSocket<'a>) -> Self {
+            // SAFETY: the descriptor stays open for 'a.
+            unsafe { Self::borrow_raw(socket.0) }
+        }
+    }
+
+    impl AsFd for OwnedSocket {
+        fn as_fd(&self) -> BorrowedFd<'_> {
+            self.as_socket().into()
+        }
+    }
+
+    impl AsFd for BorrowedSocket<'_> {
+        fn as_fd(&self) -> BorrowedFd<'_> {
+            (*self).into()
+        }
+    }
+
+    macro_rules! std_socket {
+        ($($ty:ty),*) => {$(
+            impl From<$ty> for OwnedSocket {
+                fn from(socket: $ty) -> Self {
+                    OwnedFd::from(socket).into()
+                }
+            }
+
+            impl From<OwnedSocket> for $ty {
+                fn from(socket: OwnedSocket) -> Self {
+                    OwnedFd::from(socket).into()
+                }
+            }
+        )*};
+    }
+    std_socket!(TcpStream, TcpListener, UdpSocket);
+}
+
+#[cfg(all(feature = "std", windows))]
+mod std_impls {
+    use std::net::{TcpListener, TcpStream, UdpSocket};
+    use std::os::windows::io as stdio;
+    use std::os::windows::io::{AsRawSocket, FromRawSocket, IntoRawSocket};
+
+    use super::*;
+
+    impl From<stdio::OwnedSocket> for OwnedSocket {
+        fn from(socket: stdio::OwnedSocket) -> Self {
+            Self(socket.into_raw_socket() as RawSocket)
+        }
+    }
+
+    impl From<OwnedSocket> for stdio::OwnedSocket {
+        fn from(socket: OwnedSocket) -> Self {
+            // SAFETY: the socket is open and its ownership moves.
+            unsafe { Self::from_raw_socket(socket.into_raw() as stdio::RawSocket) }
+        }
+    }
+
+    impl<'a> From<stdio::BorrowedSocket<'a>> for BorrowedSocket<'a> {
+        fn from(socket: stdio::BorrowedSocket<'a>) -> Self {
+            Self(socket.as_raw_socket() as RawSocket, PhantomData)
+        }
+    }
+
+    impl<'a> From<BorrowedSocket<'a>> for stdio::BorrowedSocket<'a> {
+        fn from(socket: BorrowedSocket<'a>) -> Self {
+            // SAFETY: the socket stays open for 'a.
+            unsafe { Self::borrow_raw(socket.0 as stdio::RawSocket) }
+        }
+    }
+
+    impl stdio::AsSocket for OwnedSocket {
+        fn as_socket(&self) -> stdio::BorrowedSocket<'_> {
+            AsSocket::as_socket(self).into()
+        }
+    }
+
+    impl stdio::AsSocket for BorrowedSocket<'_> {
+        fn as_socket(&self) -> stdio::BorrowedSocket<'_> {
+            (*self).into()
+        }
+    }
+
+    macro_rules! std_socket {
+        ($($ty:ty),*) => {$(
+            impl From<$ty> for OwnedSocket {
+                fn from(socket: $ty) -> Self {
+                    stdio::OwnedSocket::from(socket).into()
+                }
+            }
+
+            impl From<OwnedSocket> for $ty {
+                fn from(socket: OwnedSocket) -> Self {
+                    stdio::OwnedSocket::from(socket).into()
+                }
+            }
+        )*};
+    }
+    std_socket!(TcpStream, TcpListener, UdpSocket);
+}
+
+// ---------------------------------------------------------------------------
+// Addresses
+// ---------------------------------------------------------------------------
+
+/// The size of `sun_path` on the most generous system.
+const UNIX_BUF: usize = 108;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum UnixKind {
+    Unnamed,
+    Path,
+    #[allow(dead_code)] // only made where the system has abstract names
+    Abstract,
+}
+
+/// The address of a Unix-domain socket: a path in the filesystem, or no name
+/// at all (a socket that was never bound, or one of a pair).
+///
+/// Linux has a third kind, names that are not in the filesystem: see
+/// [`linux::abstract_addr`].
+///
+/// The system limits the length of the path: at most 107 bytes on Linux and
+/// Windows, 103 on macOS. A relative path is often the way to stay below it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct UnixAddr {
+    kind: UnixKind,
+    len: u8,
+    // Zero beyond `len`, so that the derived comparisons hold.
+    bytes: [u8; UNIX_BUF],
+}
+
+impl UnixAddr {
+    /// The address of the socket bound, or to bind, at `path`.
+    ///
+    /// Fails with `InvalidInput` if the path is empty, contains a NUL or is
+    /// longer than the system allows. On Windows the path is UTF-8, as
+    /// everywhere in oscall.
+    pub fn new<P: AsPath + ?Sized>(path: &P) -> Result<Self> {
+        let path = path.as_path_bytes();
+        // The system wants room for a terminating NUL.
+        if path.is_empty() || path.len() >= sys::net::UNIX_PATH_MAX || path.contains(&0) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        Ok(Self::from_parts(UnixKind::Path, path))
+    }
+
+    /// The address of a socket that has no name.
+    ///
+    /// It is what the system reports for an unbound socket; it cannot be
+    /// bound or connected to.
+    pub const fn unnamed() -> Self {
+        Self {
+            kind: UnixKind::Unnamed,
+            len: 0,
+            bytes: [0; UNIX_BUF],
+        }
+    }
+
+    fn from_parts(kind: UnixKind, name: &[u8]) -> Self {
+        let mut bytes = [0; UNIX_BUF];
+        bytes[..name.len()].copy_from_slice(name);
+        Self {
+            kind,
+            len: name.len() as u8,
+            bytes,
+        }
+    }
+
+    /// The path, if this is the address of a socket bound to one.
+    pub fn path_bytes(&self) -> Option<&[u8]> {
+        match self.kind {
+            UnixKind::Path => Some(&self.bytes[..self.len as usize]),
+            _ => None,
+        }
+    }
+
+    /// Whether this is the address of a socket with no name.
+    pub fn is_unnamed(&self) -> bool {
+        self.kind == UnixKind::Unnamed
+    }
+}
+
+impl fmt::Debug for UnixAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = &self.bytes[..self.len as usize];
+        match self.kind {
+            UnixKind::Unnamed => f.write_str("(unnamed)"),
+            UnixKind::Path => write!(f, "\"{}\" (path)", name.escape_ascii()),
+            UnixKind::Abstract => write!(f, "\"{}\" (abstract)", name.escape_ascii()),
+        }
+    }
+}
+
+/// The address of a socket of any family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Address {
+    /// An IPv4 or IPv6 address and a port.
+    Ip(SocketAddr),
+    /// A Unix-domain address.
+    Unix(UnixAddr),
+}
+
+impl Address {
+    /// The Internet address, if it is one.
+    pub fn as_ip(&self) -> Option<SocketAddr> {
+        match self {
+            Self::Ip(addr) => Some(*addr),
+            _ => None,
+        }
+    }
+
+    /// The Unix-domain address, if it is one.
+    pub fn as_unix(&self) -> Option<&UnixAddr> {
+        match self {
+            Self::Unix(addr) => Some(addr),
+            _ => None,
+        }
+    }
+
+    /// The family of socket this address is for.
+    pub fn family(&self) -> Family {
+        match self {
+            Self::Ip(SocketAddr::V4(_)) => Family::Ipv4,
+            Self::Ip(SocketAddr::V6(_)) => Family::Ipv6,
+            Self::Unix(_) => Family::Unix,
+        }
+    }
+}
+
+impl From<SocketAddr> for Address {
+    fn from(addr: SocketAddr) -> Self {
+        Self::Ip(addr)
+    }
+}
+
+impl From<SocketAddrV4> for Address {
+    fn from(addr: SocketAddrV4) -> Self {
+        Self::Ip(addr.into())
+    }
+}
+
+impl From<SocketAddrV6> for Address {
+    fn from(addr: SocketAddrV6) -> Self {
+        Self::Ip(addr.into())
+    }
+}
+
+impl From<UnixAddr> for Address {
+    fn from(addr: UnixAddr) -> Self {
+        Self::Unix(addr)
+    }
+}
+
+/// What a call reports when the system gave no address.
+const NO_ADDRESS: Address = Address::Unix(UnixAddr::unnamed());
+
+/// A socket address in the system's own layout (`sockaddr_storage`, cut to
+/// what the three families need), and its length.
+///
+/// The three families have the same layout on every system, apart from the
+/// first two bytes: a 16-bit family, or on macOS a length byte and an 8-bit
+/// family. The backends say which, and the value of each family.
+#[repr(C, align(8))]
+pub(crate) struct RawAddr {
+    bytes: [u8; RawAddr::CAPACITY],
+    len: u32,
+}
+
+const SIZE_V4: usize = 16;
+const SIZE_V6: usize = 28;
+
+#[allow(dead_code)] // the WebAssembly backends never look inside
+impl RawAddr {
+    pub(crate) const CAPACITY: usize = 128;
+
+    /// An empty buffer for the system to fill, then [`set_len`](Self::set_len).
+    pub(crate) const fn new() -> Self {
+        Self {
+            bytes: [0; Self::CAPACITY],
+            len: 0,
+        }
+    }
+
+    /// The address: `len()` initialized bytes, aligned for any `sockaddr`.
+    pub(crate) const fn as_ptr(&self) -> *const u8 {
+        self.bytes.as_ptr()
+    }
+
+    /// Room for `CAPACITY` bytes, aligned for any `sockaddr`.
+    pub(crate) const fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.bytes.as_mut_ptr()
+    }
+
+    pub(crate) const fn len(&self) -> u32 {
+        self.len
+    }
+
+    /// Records the length the system returned. It may be more than it wrote
+    /// (a truncated address): the excess is ignored.
+    pub(crate) fn set_len(&mut self, len: usize) {
+        self.len = len.min(Self::CAPACITY) as u32;
+    }
+
+    fn encode(addr: &Address) -> Result<Self> {
+        let mut raw = Self::new();
+        let b = &mut raw.bytes;
+        let (family, len) = match addr {
+            Address::Ip(SocketAddr::V4(a)) => {
+                b[2..4].copy_from_slice(&a.port().to_be_bytes());
+                b[4..8].copy_from_slice(&a.ip().octets());
+                (sys::net::AF_INET, SIZE_V4)
+            }
+            Address::Ip(SocketAddr::V6(a)) => {
+                b[2..4].copy_from_slice(&a.port().to_be_bytes());
+                // Like std, the flow information is passed through as the
+                // system stores it.
+                b[4..8].copy_from_slice(&a.flowinfo().to_ne_bytes());
+                b[8..24].copy_from_slice(&a.ip().octets());
+                b[24..28].copy_from_slice(&a.scope_id().to_ne_bytes());
+                (sys::net::AF_INET6, SIZE_V6)
+            }
+            Address::Unix(a) => {
+                let name = &a.bytes[..a.len as usize];
+                let len = match a.kind {
+                    UnixKind::Unnamed => return Err(ErrorKind::InvalidInput.into()),
+                    UnixKind::Path => {
+                        b[2..2 + name.len()].copy_from_slice(name);
+                        // With the terminating NUL.
+                        2 + name.len() + 1
+                    }
+                    UnixKind::Abstract => {
+                        // A leading NUL, and no terminator: the length alone
+                        // delimits the name.
+                        b[3..3 + name.len()].copy_from_slice(name);
+                        3 + name.len()
+                    }
+                };
+                (sys::net::AF_UNIX, len)
+            }
+        };
+        if sys::net::SOCKADDR_LEN_BYTE {
+            b[0] = len as u8;
+            b[1] = family as u8;
+        } else {
+            b[..2].copy_from_slice(&family.to_ne_bytes());
+        }
+        raw.len = len as u32;
+        Ok(raw)
+    }
+
+    /// `None` if the system wrote no address, or one of another family.
+    fn decode(&self) -> Option<Address> {
+        let len = self.len as usize;
+        let b = &self.bytes;
+        if len < 2 {
+            return None;
+        }
+        let family = if sys::net::SOCKADDR_LEN_BYTE {
+            b[1] as u16
+        } else {
+            u16::from_ne_bytes([b[0], b[1]])
+        };
+        let port = u16::from_be_bytes([b[2], b[3]]);
+        if family == sys::net::AF_INET && len >= SIZE_V4 {
+            let ip = Ipv4Addr::new(b[4], b[5], b[6], b[7]);
+            Some(SocketAddrV4::new(ip, port).into())
+        } else if family == sys::net::AF_INET6 && len >= SIZE_V6 {
+            let flowinfo = u32::from_ne_bytes([b[4], b[5], b[6], b[7]]);
+            let mut ip = [0; 16];
+            ip.copy_from_slice(&b[8..24]);
+            let scope_id = u32::from_ne_bytes([b[24], b[25], b[26], b[27]]);
+            Some(SocketAddrV6::new(Ipv6Addr::from(ip), port, flowinfo, scope_id).into())
+        } else if family == sys::net::AF_UNIX {
+            let name = &b[2..len.min(2 + UNIX_BUF)];
+            let addr = match name.first() {
+                None => UnixAddr::unnamed(),
+                Some(0) if sys::net::UNIX_ABSTRACT && name.len() > 1 => {
+                    UnixAddr::from_parts(UnixKind::Abstract, &name[1..])
+                }
+                // macOS and Windows report an unnamed socket as an empty
+                // path rather than as a short address.
+                Some(0) => UnixAddr::unnamed(),
+                Some(_) => {
+                    let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+                    UnixAddr::from_parts(UnixKind::Path, &name[..end])
+                }
+            };
+            Some(addr.into())
+        } else {
+            None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Creation
+// ---------------------------------------------------------------------------
+
+/// The address family of a socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Family {
+    /// IPv4 (`AF_INET`).
+    Ipv4,
+    /// IPv6 (`AF_INET6`).
+    Ipv6,
+    /// Unix-domain (`AF_UNIX`): sockets named by a path, local to the
+    /// machine. On Windows (10 version 1803 and later) only [`Type::Stream`]
+    /// exists in this family.
+    Unix,
+}
+
+/// The type of a socket: how data travels over it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Type {
+    /// A reliable stream of bytes over a connection (`SOCK_STREAM`): TCP.
+    Stream,
+    /// Separate messages, with no connection and no guarantee
+    /// (`SOCK_DGRAM`): UDP.
+    Datagram,
+    /// Direct access to the network protocol (`SOCK_RAW`). Every system
+    /// reserves it to privileged processes.
+    Raw,
+}
+
+/// The protocol of a socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Protocol {
+    /// The protocol the family has for the type: TCP for a stream, UDP for
+    /// datagrams. The only choice for Unix-domain sockets.
+    Default,
+    /// TCP.
+    Tcp,
+    /// UDP.
+    Udp,
+    /// ICMP, for [`Family::Ipv4`] and [`Type::Raw`] (Linux and macOS also
+    /// allow [`Type::Datagram`], for echo requests without privileges).
+    Icmpv4,
+    /// ICMPv6, likewise for [`Family::Ipv6`].
+    Icmpv6,
+}
+
+impl Protocol {
+    /// The protocol's number, assigned by IANA and thus the same on every
+    /// system.
+    #[allow(dead_code)] // not on WebAssembly
+    pub(crate) const fn number(self) -> i32 {
+        match self {
+            Self::Default => 0,
+            Self::Icmpv4 => 1,
+            Self::Tcp => 6,
+            Self::Udp => 17,
+            Self::Icmpv6 => 58,
+        }
+    }
+}
+
+/// Creates a socket (`socket`, `WSASocketW`).
+///
+/// The socket is in blocking mode and is not inherited by child processes.
+/// On Windows it is created for overlapped I/O, like every socket there
+/// unless asked otherwise, and the first call initializes Winsock for the
+/// process (`WSAStartup`, never undone).
+///
+/// A family, type or protocol the system does not have fails with
+/// `Unsupported`; so does every call on WebAssembly.
+pub fn socket(family: Family, ty: Type, protocol: Protocol) -> Result<OwnedSocket> {
+    sys::net::socket(family, ty, protocol).map(OwnedSocket)
+}
+
+/// Gives the socket its local address (`bind`).
+///
+/// For an Internet address, port 0 lets the system choose a port:
+/// [`local_addr`] tells which. For a Unix-domain path, the call creates the
+/// socket file, which must not exist (`AddrInUse`) and is not removed when
+/// the socket is closed.
+pub fn bind<S: AsSocket + ?Sized>(socket: &S, addr: &Address) -> Result<()> {
+    sys::net::bind(raw(socket), &RawAddr::encode(addr)?)
+}
+
+/// Starts accepting connections on a bound stream socket (`listen`).
+///
+/// `backlog` is a hint of how many connections may wait to be accepted; the
+/// system bounds it.
+pub fn listen<S: AsSocket + ?Sized>(socket: &S, backlog: u32) -> Result<()> {
+    sys::net::listen(raw(socket), backlog.min(i32::MAX as u32) as i32)
+}
+
+/// Takes the next connection waiting on a listening socket, and returns it
+/// with the address of the peer (`accept4`, `accept`).
+///
+/// The new socket is in blocking mode, whatever the mode of the listener,
+/// and is not inherited by child processes (on macOS and Windows that is set
+/// right after the call, not atomically).
+///
+/// The address is [`UnixAddr::unnamed`] when the system has none to report,
+/// which is always the case on WASI.
+pub fn accept<S: AsSocket + ?Sized>(socket: &S) -> Result<(OwnedSocket, Address)> {
+    let mut addr = RawAddr::new();
+    let new = OwnedSocket(sys::net::accept(raw(socket), &mut addr)?);
+    Ok((new, addr.decode().unwrap_or(NO_ADDRESS)))
+}
+
+/// Connects the socket to `addr` (`connect`).
+///
+/// On a datagram socket this only sets the default destination of [`send`]
+/// and filters what [`recv`] receives.
+///
+/// On a non-blocking socket a connection that cannot be made at once fails
+/// with `InProgress` and goes on in the background: wait for the socket to be
+/// writable, then read its outcome with [`take_error`].
+pub fn connect<S: AsSocket + ?Sized>(socket: &S, addr: &Address) -> Result<()> {
+    sys::net::connect(raw(socket), &RawAddr::encode(addr)?)
+}
+
+// ---------------------------------------------------------------------------
+// Data
+// ---------------------------------------------------------------------------
+
+flags! {
+    /// How [`send`] and [`send_to`] send.
+    pub struct SendFlags: u32 {
+        /// Send out-of-band data (`MSG_OOB`): TCP's urgent data.
+        const OUT_OF_BAND = 1;
+        /// Send to a host on a directly connected network only, without
+        /// looking at the routing table (`MSG_DONTROUTE`).
+        const DONT_ROUTE = 2;
+    }
+}
+
+flags! {
+    /// How [`recv`] and [`recv_from`] receive.
+    pub struct RecvFlags: u32 {
+        /// Leave the data in the socket: the next call returns it again
+        /// (`MSG_PEEK`).
+        const PEEK = 1;
+        /// Receive out-of-band data (`MSG_OOB`).
+        const OUT_OF_BAND = 2;
+        /// On a stream, wait until the buffer is full, the connection ends
+        /// or an error occurs (`MSG_WAITALL`). The call can still return
+        /// less.
+        const WAIT_ALL = 4;
+    }
+}
+
+/// `MSG_DONTWAIT`, a flag Windows does not have (see [`unix`]).
+#[allow(dead_code)]
+const DONT_WAIT: u32 = 0x100;
+
+/// Sends data on a connected socket, and returns how many bytes were taken
+/// (`sendto`, `send`, `sock_send`). A stream may take fewer than `buf`
+/// holds; a datagram is sent whole or not at all.
+///
+/// If the peer closed the connection the call fails with `BrokenPipe` or
+/// `ConnectionReset`; no signal is raised.
+///
+/// WASI has no flags to send with: any flag fails with `Unsupported` there.
+pub fn send<S: AsSocket + ?Sized>(socket: &S, buf: &[u8], flags: SendFlags) -> Result<usize> {
+    sys::net::send(raw(socket), buf, flags, None)
+}
+
+/// Sends a datagram to `addr` (`sendto`).
+///
+/// Fails with `Unsupported` on WASI.
+pub fn send_to<S: AsSocket + ?Sized>(
+    socket: &S,
+    buf: &[u8],
+    addr: &Address,
+    flags: SendFlags,
+) -> Result<usize> {
+    sys::net::send(raw(socket), buf, flags, Some(&RawAddr::encode(addr)?))
+}
+
+/// Receives data, and returns how many bytes were written to `buf`
+/// (`recvfrom`, `recv`, `sock_recv`).
+///
+/// On a stream, 0 means the peer closed its side of the connection (or `buf`
+/// is empty). A datagram is received whole: if it is longer than `buf`, the
+/// rest is lost and the call returns the length of `buf`.
+///
+/// WASI cannot receive out-of-band data: that flag fails with `Unsupported`
+/// there.
+pub fn recv<S: AsSocket + ?Sized>(socket: &S, buf: &mut [u8], flags: RecvFlags) -> Result<usize> {
+    sys::net::recv(raw(socket), buf, flags, None)
+}
+
+/// Receives data like [`recv`], and also returns the address it came from
+/// (`recvfrom`).
+///
+/// The address is [`UnixAddr::unnamed`] when the system has none to report:
+/// on a connected stream socket, or for a datagram from a Unix-domain socket
+/// that is not bound.
+///
+/// Fails with `Unsupported` on WASI.
+pub fn recv_from<S: AsSocket + ?Sized>(
+    socket: &S,
+    buf: &mut [u8],
+    flags: RecvFlags,
+) -> Result<(usize, Address)> {
+    let mut addr = RawAddr::new();
+    let n = sys::net::recv(raw(socket), buf, flags, Some(&mut addr))?;
+    Ok((n, addr.decode().unwrap_or(NO_ADDRESS)))
+}
+
+/// Which half of a connection [`shutdown`] closes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Shutdown {
+    /// No more data will be received.
+    Read,
+    /// No more data will be sent: the peer reads the end of the stream once
+    /// it has read what was sent before.
+    Write,
+    /// Both.
+    Both,
+}
+
+/// Closes one or both halves of a connection, while keeping the socket
+/// (`shutdown`).
+///
+/// Sending after the write half was shut down fails with `BrokenPipe`.
+pub fn shutdown<S: AsSocket + ?Sized>(socket: &S, how: Shutdown) -> Result<()> {
+    sys::net::shutdown(raw(socket), how)
+}
+
+/// The address the socket is bound to (`getsockname`).
+///
+/// A socket of a family oscall has no address type for fails with
+/// `Unsupported`, as does every socket on WASI.
+pub fn local_addr<S: AsSocket + ?Sized>(socket: &S) -> Result<Address> {
+    let mut addr = RawAddr::new();
+    sys::net::local_addr(raw(socket), &mut addr)?;
+    addr.decode().ok_or(ErrorKind::Unsupported.into())
+}
+
+/// The address of the peer the socket is connected to (`getpeername`).
+///
+/// Fails with `NotConnected` if there is none, and with `Unsupported` as
+/// [`local_addr`] does.
+pub fn peer_addr<S: AsSocket + ?Sized>(socket: &S) -> Result<Address> {
+    let mut addr = RawAddr::new();
+    sys::net::peer_addr(raw(socket), &mut addr)?;
+    addr.decode().ok_or(ErrorKind::Unsupported.into())
+}
+
+/// Puts the socket in non-blocking mode, or back in blocking mode
+/// (`ioctl(FIONBIO)`, `ioctlsocket`, `fd_fdstat_set_flags`).
+///
+/// In non-blocking mode a call that would have to wait fails with
+/// `WouldBlock` instead ([`connect`]: `InProgress`).
+pub fn set_nonblocking<S: AsSocket + ?Sized>(socket: &S, nonblocking: bool) -> Result<()> {
+    sys::net::set_nonblocking(raw(socket), nonblocking)
+}
+
+// ---------------------------------------------------------------------------
+// Options
+// ---------------------------------------------------------------------------
+
+/// The options that are one integer, named portably for the backends.
+#[derive(Clone, Copy)]
+#[allow(dead_code)] // WebAssembly has none of them
+pub(crate) enum Opt {
+    ReuseAddr,
+    KeepAlive,
+    Broadcast,
+    SendBuffer,
+    RecvBuffer,
+    Error,
+    NoDelay,
+    Ttl,
+    MulticastTtlV4,
+    MulticastLoopV4,
+    HopLimit,
+    MulticastHopsV6,
+    MulticastLoopV6,
+    OnlyV6,
+}
+
+/// The two directions of a socket, for its timeouts.
+#[derive(Clone, Copy)]
+#[allow(dead_code)] // WebAssembly has no timeouts
+pub(crate) enum Direction {
+    Send,
+    Recv,
+}
+
+fn set_bool<S: AsSocket + ?Sized>(socket: &S, opt: Opt, value: bool) -> Result<()> {
+    sys::net::set_opt(raw(socket), opt, value as i32)
+}
+
+fn get_bool<S: AsSocket + ?Sized>(socket: &S, opt: Opt) -> Result<bool> {
+    Ok(sys::net::get_opt(raw(socket), opt)? != 0)
+}
+
+fn set_uint<S: AsSocket + ?Sized>(socket: &S, opt: Opt, value: u32) -> Result<()> {
+    let value = i32::try_from(value).map_err(|_| ErrorKind::InvalidInput)?;
+    sys::net::set_opt(raw(socket), opt, value)
+}
+
+fn get_uint<S: AsSocket + ?Sized>(socket: &S, opt: Opt) -> Result<u32> {
+    Ok(sys::net::get_opt(raw(socket), opt)?.max(0) as u32)
+}
+
+/// Lets the socket bind to a local address that is still held by
+/// connections of a previous socket: what a server sets to restart at once
+/// (`SO_REUSEADDR`). Set it before [`bind`].
+///
+/// It does not let two sockets listen on the same address and port. Windows'
+/// own `SO_REUSEADDR` would, so oscall does not use it there: Windows allows
+/// rebinding by default, and this option is mapped to the absence of
+/// `SO_EXCLUSIVEADDRUSE`. The option therefore reads `true` on a new socket
+/// on Windows and `false` elsewhere.
+///
+/// What it means for datagram sockets bound to the same multicast address
+/// depends on the system.
+pub fn set_reuse_addr<S: AsSocket + ?Sized>(socket: &S, reuse: bool) -> Result<()> {
+    set_bool(socket, Opt::ReuseAddr, reuse)
+}
+
+/// Whether [`set_reuse_addr`] is in effect.
+pub fn reuse_addr<S: AsSocket + ?Sized>(socket: &S) -> Result<bool> {
+    get_bool(socket, Opt::ReuseAddr)
+}
+
+/// Sends small segments at once instead of gathering them (`TCP_NODELAY`:
+/// turns off Nagle's algorithm). For TCP sockets.
+pub fn set_nodelay<S: AsSocket + ?Sized>(socket: &S, nodelay: bool) -> Result<()> {
+    set_bool(socket, Opt::NoDelay, nodelay)
+}
+
+/// Whether [`set_nodelay`] is in effect.
+pub fn nodelay<S: AsSocket + ?Sized>(socket: &S) -> Result<bool> {
+    get_bool(socket, Opt::NoDelay)
+}
+
+/// Probes an idle connection to notice that the peer is gone
+/// (`SO_KEEPALIVE`). The delays are the system's defaults.
+pub fn set_keepalive<S: AsSocket + ?Sized>(socket: &S, keepalive: bool) -> Result<()> {
+    set_bool(socket, Opt::KeepAlive, keepalive)
+}
+
+/// Whether [`set_keepalive`] is in effect.
+pub fn keepalive<S: AsSocket + ?Sized>(socket: &S) -> Result<bool> {
+    get_bool(socket, Opt::KeepAlive)
+}
+
+/// Allows a datagram socket to send to a broadcast address
+/// (`SO_BROADCAST`).
+pub fn set_broadcast<S: AsSocket + ?Sized>(socket: &S, broadcast: bool) -> Result<()> {
+    set_bool(socket, Opt::Broadcast, broadcast)
+}
+
+/// Whether [`set_broadcast`] is in effect.
+pub fn broadcast<S: AsSocket + ?Sized>(socket: &S) -> Result<bool> {
+    get_bool(socket, Opt::Broadcast)
+}
+
+/// Sets what closing the socket does with data not sent yet (`SO_LINGER`).
+///
+/// `None`, the default, closes in the background. `Some(time)` makes closing
+/// wait until the data is sent, for at most `time`; with a zero `time` the
+/// connection is reset instead and the data discarded.
+///
+/// The time is in whole seconds: a fraction is rounded up, and a time beyond
+/// what the system can hold (65535 seconds on Windows) is cut to that.
+pub fn set_linger<S: AsSocket + ?Sized>(socket: &S, linger: Option<Duration>) -> Result<()> {
+    let seconds = linger.map(|time| {
+        let up = time.subsec_nanos() != 0;
+        time.as_secs()
+            .saturating_add(up as u64)
+            .min(u32::MAX as u64) as u32
+    });
+    sys::net::set_linger(raw(socket), seconds)
+}
+
+/// The value set by [`set_linger`].
+pub fn linger<S: AsSocket + ?Sized>(socket: &S) -> Result<Option<Duration>> {
+    Ok(sys::net::linger(raw(socket))?.map(|seconds| Duration::from_secs(seconds as u64)))
+}
+
+/// Asks for a send buffer of `size` bytes (`SO_SNDBUF`).
+///
+/// The system bounds the size and may grant more than asked: Linux doubles
+/// it to account for its own bookkeeping.
+pub fn set_send_buffer_size<S: AsSocket + ?Sized>(socket: &S, size: usize) -> Result<()> {
+    sys::net::set_opt(
+        raw(socket),
+        Opt::SendBuffer,
+        size.min(i32::MAX as usize) as i32,
+    )
+}
+
+/// The size of the send buffer, as the system reports it.
+pub fn send_buffer_size<S: AsSocket + ?Sized>(socket: &S) -> Result<usize> {
+    Ok(get_uint(socket, Opt::SendBuffer)? as usize)
+}
+
+/// Asks for a receive buffer of `size` bytes (`SO_RCVBUF`), with the same
+/// reservations as [`set_send_buffer_size`].
+pub fn set_recv_buffer_size<S: AsSocket + ?Sized>(socket: &S, size: usize) -> Result<()> {
+    sys::net::set_opt(
+        raw(socket),
+        Opt::RecvBuffer,
+        size.min(i32::MAX as usize) as i32,
+    )
+}
+
+/// The size of the receive buffer, as the system reports it.
+pub fn recv_buffer_size<S: AsSocket + ?Sized>(socket: &S) -> Result<usize> {
+    Ok(get_uint(socket, Opt::RecvBuffer)? as usize)
+}
+
+fn set_timeout<S: AsSocket + ?Sized>(
+    socket: &S,
+    direction: Direction,
+    timeout: Option<Duration>,
+) -> Result<()> {
+    // To the system a zero timeout means none: refuse it rather than turn
+    // "do not wait" into "wait forever".
+    if timeout == Some(Duration::ZERO) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    sys::net::set_timeout(raw(socket), direction, timeout)
+}
+
+/// Bounds the time a blocking [`send`] may wait (`SO_SNDTIMEO`). `None`, the
+/// default, is no bound; a zero duration fails with `InvalidInput`.
+///
+/// When the time runs out the call fails with `WouldBlock` on Linux and
+/// macOS and with `TimedOut` on Windows. The resolution is the microsecond,
+/// or the millisecond on Windows; the duration is rounded up to it.
+pub fn set_send_timeout<S: AsSocket + ?Sized>(socket: &S, timeout: Option<Duration>) -> Result<()> {
+    set_timeout(socket, Direction::Send, timeout)
+}
+
+/// The value set by [`set_send_timeout`].
+pub fn send_timeout<S: AsSocket + ?Sized>(socket: &S) -> Result<Option<Duration>> {
+    sys::net::timeout(raw(socket), Direction::Send)
+}
+
+/// Bounds the time a blocking [`recv`] or [`accept`] may wait
+/// (`SO_RCVTIMEO`), like [`set_send_timeout`] does for sending.
+pub fn set_recv_timeout<S: AsSocket + ?Sized>(socket: &S, timeout: Option<Duration>) -> Result<()> {
+    set_timeout(socket, Direction::Recv, timeout)
+}
+
+/// The value set by [`set_recv_timeout`].
+pub fn recv_timeout<S: AsSocket + ?Sized>(socket: &S) -> Result<Option<Duration>> {
+    sys::net::timeout(raw(socket), Direction::Recv)
+}
+
+/// Sets the time-to-live of the IPv4 packets the socket sends (`IP_TTL`):
+/// the number of routers they may cross, from 1 to 255.
+pub fn set_ttl<S: AsSocket + ?Sized>(socket: &S, ttl: u32) -> Result<()> {
+    set_uint(socket, Opt::Ttl, ttl)
+}
+
+/// The value set by [`set_ttl`], or the system's default.
+pub fn ttl<S: AsSocket + ?Sized>(socket: &S) -> Result<u32> {
+    get_uint(socket, Opt::Ttl)
+}
+
+/// Sets the hop limit of the IPv6 packets the socket sends
+/// (`IPV6_UNICAST_HOPS`): IPv6's time-to-live.
+pub fn set_hop_limit<S: AsSocket + ?Sized>(socket: &S, hops: u32) -> Result<()> {
+    set_uint(socket, Opt::HopLimit, hops)
+}
+
+/// The value set by [`set_hop_limit`], or the system's default.
+pub fn hop_limit<S: AsSocket + ?Sized>(socket: &S) -> Result<u32> {
+    get_uint(socket, Opt::HopLimit)
+}
+
+/// Restricts an IPv6 socket to IPv6 (`IPV6_V6ONLY`). When off, the socket
+/// also carries IPv4, with peers shown as IPv4-mapped addresses
+/// (`::ffff:a.b.c.d`). Set it before [`bind`].
+///
+/// The default is the system's: on for Windows, off for macOS, configurable
+/// (and usually off) on Linux. Set it to rely on it.
+pub fn set_only_v6<S: AsSocket + ?Sized>(socket: &S, only_v6: bool) -> Result<()> {
+    set_bool(socket, Opt::OnlyV6, only_v6)
+}
+
+/// Whether the IPv6 socket is restricted to IPv6: see [`set_only_v6`].
+pub fn only_v6<S: AsSocket + ?Sized>(socket: &S) -> Result<bool> {
+    get_bool(socket, Opt::OnlyV6)
+}
+
+/// Joins an IPv4 multicast group (`IP_ADD_MEMBERSHIP`): the socket receives
+/// the datagrams sent to `group` that arrive on the interface whose address
+/// is `interface`. `Ipv4Addr::UNSPECIFIED` lets the system choose the
+/// interface.
+pub fn join_multicast_v4<S: AsSocket + ?Sized>(
+    socket: &S,
+    group: Ipv4Addr,
+    interface: Ipv4Addr,
+) -> Result<()> {
+    sys::net::membership_v4(raw(socket), true, group.octets(), interface.octets())
+}
+
+/// Leaves a group joined with [`join_multicast_v4`], given the same
+/// arguments (`IP_DROP_MEMBERSHIP`).
+pub fn leave_multicast_v4<S: AsSocket + ?Sized>(
+    socket: &S,
+    group: Ipv4Addr,
+    interface: Ipv4Addr,
+) -> Result<()> {
+    sys::net::membership_v4(raw(socket), false, group.octets(), interface.octets())
+}
+
+/// Sets whether the IPv4 multicast datagrams the socket sends are also
+/// delivered to this host's own members of the group (`IP_MULTICAST_LOOP`;
+/// on by default).
+///
+/// On Windows the option applies to the receiving socket rather than to the
+/// sending one.
+pub fn set_multicast_loop_v4<S: AsSocket + ?Sized>(socket: &S, enabled: bool) -> Result<()> {
+    set_bool(socket, Opt::MulticastLoopV4, enabled)
+}
+
+/// Whether [`set_multicast_loop_v4`] is in effect.
+pub fn multicast_loop_v4<S: AsSocket + ?Sized>(socket: &S) -> Result<bool> {
+    get_bool(socket, Opt::MulticastLoopV4)
+}
+
+/// Sets the time-to-live of the IPv4 multicast datagrams the socket sends
+/// (`IP_MULTICAST_TTL`; 1 by default: the local network only).
+pub fn set_multicast_ttl_v4<S: AsSocket + ?Sized>(socket: &S, ttl: u32) -> Result<()> {
+    set_uint(socket, Opt::MulticastTtlV4, ttl)
+}
+
+/// The value set by [`set_multicast_ttl_v4`].
+pub fn multicast_ttl_v4<S: AsSocket + ?Sized>(socket: &S) -> Result<u32> {
+    get_uint(socket, Opt::MulticastTtlV4)
+}
+
+/// Joins an IPv6 multicast group (`IPV6_ADD_MEMBERSHIP`, `IPV6_JOIN_GROUP`)
+/// on the interface of index `interface`; 0 lets the system choose it.
+pub fn join_multicast_v6<S: AsSocket + ?Sized>(
+    socket: &S,
+    group: Ipv6Addr,
+    interface: u32,
+) -> Result<()> {
+    sys::net::membership_v6(raw(socket), true, group.octets(), interface)
+}
+
+/// Leaves a group joined with [`join_multicast_v6`], given the same
+/// arguments (`IPV6_DROP_MEMBERSHIP`, `IPV6_LEAVE_GROUP`).
+pub fn leave_multicast_v6<S: AsSocket + ?Sized>(
+    socket: &S,
+    group: Ipv6Addr,
+    interface: u32,
+) -> Result<()> {
+    sys::net::membership_v6(raw(socket), false, group.octets(), interface)
+}
+
+/// The IPv6 counterpart of [`set_multicast_loop_v4`]
+/// (`IPV6_MULTICAST_LOOP`).
+pub fn set_multicast_loop_v6<S: AsSocket + ?Sized>(socket: &S, enabled: bool) -> Result<()> {
+    set_bool(socket, Opt::MulticastLoopV6, enabled)
+}
+
+/// Whether [`set_multicast_loop_v6`] is in effect.
+pub fn multicast_loop_v6<S: AsSocket + ?Sized>(socket: &S) -> Result<bool> {
+    get_bool(socket, Opt::MulticastLoopV6)
+}
+
+/// Sets the hop limit of the IPv6 multicast datagrams the socket sends
+/// (`IPV6_MULTICAST_HOPS`; 1 by default).
+pub fn set_multicast_hops_v6<S: AsSocket + ?Sized>(socket: &S, hops: u32) -> Result<()> {
+    set_uint(socket, Opt::MulticastHopsV6, hops)
+}
+
+/// The value set by [`set_multicast_hops_v6`].
+pub fn multicast_hops_v6<S: AsSocket + ?Sized>(socket: &S) -> Result<u32> {
+    get_uint(socket, Opt::MulticastHopsV6)
+}
+
+/// Returns the error pending on the socket, and clears it (`SO_ERROR`).
+///
+/// This is how the outcome of a non-blocking [`connect`] is read once the
+/// socket is writable: `None` means it succeeded.
+pub fn take_error<S: AsSocket + ?Sized>(socket: &S) -> Result<Option<Error>> {
+    let code = sys::net::get_opt(raw(socket), Opt::Error)?;
+    Ok((code != 0).then(|| Error::from_raw_os_error(code)))
+}
+
+/// The type the socket was created with (`SO_TYPE`; on WASI,
+/// `fd_fdstat_get`).
+///
+/// Fails with `Unsupported` for a type [`Type`] does not have.
+pub fn socket_type<S: AsSocket + ?Sized>(socket: &S) -> Result<Type> {
+    sys::net::socket_type(raw(socket))
+}
+
+// ---------------------------------------------------------------------------
+// Extensions
+// ---------------------------------------------------------------------------
+
+/// What Linux and macOS have and Windows has not.
+#[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+pub mod unix {
+    use super::*;
+
+    /// For [`send`] and [`send_to`]: do not wait, whatever the mode of the
+    /// socket, and fail with `WouldBlock` instead (`MSG_DONTWAIT`).
+    pub const SEND_DONT_WAIT: SendFlags = SendFlags(DONT_WAIT);
+
+    /// For [`recv`] and [`recv_from`]: do not wait, whatever the mode of the
+    /// socket, and fail with `WouldBlock` instead (`MSG_DONTWAIT`).
+    pub const RECV_DONT_WAIT: RecvFlags = RecvFlags(DONT_WAIT);
+
+    /// Creates two Unix-domain sockets connected to each other
+    /// (`socketpair`). Neither has a name.
+    ///
+    /// `ty` is [`Type::Stream`] or [`Type::Datagram`]. Like every socket of
+    /// oscall, they are not inherited by child processes.
+    pub fn pair(ty: Type) -> Result<(OwnedSocket, OwnedSocket)> {
+        let (a, b) = sys::net::pair(ty)?;
+        Ok((OwnedSocket(a), OwnedSocket(b)))
+    }
+}
+
+/// What only Linux has.
+#[cfg(any(target_os = "linux", target_os = "fullrust"))]
+pub mod linux {
+    use super::*;
+
+    /// The Unix-domain address with the abstract name `name`: a name that is
+    /// not in the filesystem, and disappears with the last socket bound to
+    /// it.
+    ///
+    /// The name is any bytes, at most 107 of them (`InvalidInput` beyond).
+    pub fn abstract_addr(name: &[u8]) -> Result<UnixAddr> {
+        // The name follows a NUL in `sun_path`.
+        if name.len() >= sys::net::UNIX_PATH_MAX {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        Ok(UnixAddr::from_parts(UnixKind::Abstract, name))
+    }
+
+    /// The abstract name of `addr`, if it is an abstract address.
+    pub fn abstract_name(addr: &UnixAddr) -> Option<&[u8]> {
+        match addr.kind {
+            UnixKind::Abstract => Some(&addr.bytes[..addr.len as usize]),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses_round_trip() {
+        let v4 = Address::from(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 7), 8080));
+        let raw = RawAddr::encode(&v4).unwrap();
+        assert_eq!(raw.len(), 16);
+        assert_eq!(raw.bytes[2..8], [0x1f, 0x90, 192, 0, 2, 7]);
+        assert_eq!(raw.decode(), Some(v4));
+
+        let ip = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+        let v6 = Address::from(SocketAddrV6::new(ip, 443, 5, 9));
+        let raw = RawAddr::encode(&v6).unwrap();
+        assert_eq!(raw.len(), 28);
+        assert_eq!(raw.bytes[8..24], ip.octets());
+        assert_eq!(raw.decode(), Some(v6));
+
+        let unix = Address::from(UnixAddr::new("some/socket").unwrap());
+        let raw = RawAddr::encode(&unix).unwrap();
+        assert_eq!(raw.len(), 2 + 11 + 1);
+        assert_eq!(raw.decode(), Some(unix));
+        assert_eq!(
+            unix.as_unix().unwrap().path_bytes(),
+            Some(&b"some/socket"[..])
+        );
+
+        // No address, and an address with no name.
+        assert_eq!(RawAddr::new().decode(), None);
+        let mut raw = RawAddr::encode(&unix).unwrap();
+        raw.set_len(2);
+        assert_eq!(raw.decode(), Some(NO_ADDRESS));
+        assert!(RawAddr::encode(&NO_ADDRESS).is_err());
+
+        assert!(UnixAddr::new("").is_err());
+        assert!(UnixAddr::new("a\0b").is_err());
+        assert!(UnixAddr::new(&[b'a'; 200][..]).is_err());
+    }
+}
