@@ -606,6 +606,15 @@ impl<'a> Command<'a> {
     ///   duration of the call; a process created meanwhile by other code,
     ///   with plain handle inheritance, would get them too.
     /// - **WebAssembly**: fails with [`ErrorKind::Unsupported`].
+    ///
+    /// # A program that was just written
+    ///
+    /// On Linux and macOS, running a file that any process still has open
+    /// for writing fails with [`ErrorKind::ExecutableFileBusy`]. In a program
+    /// with several threads this can happen after the file was closed: a
+    /// child created by another thread in the meantime holds a copy of the
+    /// descriptor until it calls `execve`. A program that writes an
+    /// executable and runs it at once should try again on that error.
     pub fn spawn(&self) -> Result<Child> {
         if sys::process::HAS_PROCESSES
             && let Some(vars) = self.env

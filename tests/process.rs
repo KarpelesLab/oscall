@@ -1631,11 +1631,22 @@ mod children {
         let executable = oscall::fs::Permissions::from_mode(0o755);
         oscall::fs::set_permissions(bytes(&file), executable).unwrap();
         assert!(format!("{command:?}").contains("script"));
+        // A child another test created while the script was being written
+        // still has it open, until it lets go.
+        let spawn = |command: &Command<'_>| loop {
+            match command.spawn() {
+                Ok(child) => break child,
+                Err(error) if error.kind() == ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => panic!("{error:?}"),
+            }
+        };
         for _ in 0..2 {
-            let mut child = command.spawn().unwrap();
+            let mut child = spawn(&command);
             assert_eq!(wait(&mut child).code(), Some(5));
         }
-        let mut child = command.clone().spawn().unwrap();
+        let mut child = spawn(&command.clone());
         assert_eq!(wait(&mut child).code(), Some(5));
     }
 
