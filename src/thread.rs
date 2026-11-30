@@ -92,7 +92,7 @@ pub fn set_name(name: &str) -> Result<()> {
 /// the program on Linux, none (an empty string) on macOS and Windows.
 ///
 /// If `buf` is too small for the name the call fails with
-/// [`InvalidInput`](ErrorKind::InvalidInput); 64 bytes are enough on Linux
+/// [`BufferTooSmall`](ErrorKind::BufferTooSmall); 64 bytes are enough on Linux
 /// and macOS, and 256 for any name set through [`set_name`]. A name that
 /// is not valid UTF-8, which only another library can have set, is returned
 /// up to its first invalid byte.

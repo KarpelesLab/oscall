@@ -107,9 +107,12 @@ fn name() {
         assert_eq!(thread::name(&mut buf[..5]).unwrap(), "exact");
         assert_eq!(
             thread::name(&mut buf[..4]).unwrap_err(),
-            ErrorKind::InvalidInput
+            ErrorKind::BufferTooSmall
         );
-        assert_eq!(thread::name(&mut []).unwrap_err(), ErrorKind::InvalidInput);
+        assert_eq!(
+            thread::name(&mut []).unwrap_err(),
+            ErrorKind::BufferTooSmall
+        );
 
         // A NUL is refused, and the name stays.
         assert_eq!(

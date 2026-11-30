@@ -155,7 +155,7 @@ pub(crate) fn name(buf: &mut [u8]) -> Result<usize> {
         match buf.get_mut(len..len + c.len_utf8()) {
             Some(slot) => len += c.encode_utf8(slot).len(),
             None => {
-                result = Err(ErrorKind::InvalidInput.into());
+                result = Err(ErrorKind::BufferTooSmall.into());
                 break;
             }
         }

@@ -81,7 +81,7 @@ pub(crate) fn name(buf: &mut [u8]) -> Result<usize> {
     }
     let len = name.iter().position(|&b| b == 0).unwrap_or(NAME_SIZE);
     buf.get_mut(..len)
-        .ok_or(ErrorKind::InvalidInput)?
+        .ok_or(ErrorKind::BufferTooSmall)?
         .copy_from_slice(&name[..len]);
     Ok(len)
 }

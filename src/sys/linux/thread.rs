@@ -67,7 +67,7 @@ pub(crate) fn name(buf: &mut [u8]) -> Result<usize> {
     unsafe { syscall!(PRCTL, PR_GET_NAME, comm.as_mut_ptr(), 0, 0, 0) }?;
     let len = comm.iter().position(|&b| b == 0).unwrap_or(COMM_LEN);
     buf.get_mut(..len)
-        .ok_or(ErrorKind::InvalidInput)?
+        .ok_or(ErrorKind::BufferTooSmall)?
         .copy_from_slice(&comm[..len]);
     Ok(len)
 }
