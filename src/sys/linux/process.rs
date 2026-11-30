@@ -6,7 +6,11 @@
 
 pub(crate) mod signal;
 
+use core::time::Duration;
+
 use crate::path::with_cstr;
+use crate::process::ResourceUsage;
+use crate::process::unix::{Limit, Resource};
 use crate::sys::{errno, syscall};
 use crate::{Error, Result};
 
@@ -144,6 +148,74 @@ pub(crate) fn kill(pid: u32) -> Result<()> {
     send_signal(pid as i32, SIGKILL as i32)
 }
 
+/// `struct rusage`: two `__kernel_old_timeval` (seconds and microseconds,
+/// each a `long`) and fourteen `long`s, the first of which is the peak
+/// resident set size in kibibytes.
+pub(crate) type RUsage = [isize; 18];
+
+pub(crate) fn usage_from(usage: &RUsage) -> ResourceUsage {
+    let time = |seconds: isize, micros: isize| {
+        Duration::new(seconds.max(0) as u64, 0)
+            + Duration::from_micros(micros.clamp(0, 999_999) as u64)
+    };
+    ResourceUsage {
+        user_time: time(usage[0], usage[1]),
+        system_time: time(usage[2], usage[3]),
+        max_resident_memory: (usage[4].max(0) as u64).saturating_mul(1024),
+    }
+}
+
+pub(crate) fn resource_usage() -> Result<ResourceUsage> {
+    const RUSAGE_SELF: usize = 0;
+    let mut usage: RUsage = [0; 18];
+    // SAFETY: the kernel writes one `struct rusage`.
+    unsafe { syscall!(GETRUSAGE, RUSAGE_SELF, &raw mut usage) }?;
+    Ok(usage_from(&usage))
+}
+
+/// `RLIM64_INFINITY`.
+const UNLIMITED: u64 = u64::MAX;
+
+/// The `RLIMIT_*` number: `include/uapi/asm-generic/resource.h`, which the
+/// six architectures supported share.
+fn resource_number(resource: Resource) -> usize {
+    match resource {
+        Resource::CpuTime => 0,
+        Resource::FileSize => 1,
+        Resource::Data => 2,
+        Resource::Stack => 3,
+        Resource::CoreSize => 4,
+        Resource::Processes => 6,
+        Resource::OpenFiles => 7,
+        Resource::LockedMemory => 8,
+        Resource::AddressSpace => 9,
+    }
+}
+
+pub(crate) fn limit(resource: Resource) -> Result<Limit> {
+    // `struct rlimit64`: the soft limit, then the hard one.
+    let mut old = [0u64; 2];
+    // SAFETY: the kernel writes one `struct rlimit64`; process 0 is the
+    // caller.
+    unsafe { syscall!(PRLIMIT64, 0, resource_number(resource), 0, &raw mut old) }?;
+    let value = |raw: u64| (raw != UNLIMITED).then_some(raw);
+    Ok(Limit {
+        soft: value(old[0]),
+        hard: value(old[1]),
+    })
+}
+
+pub(crate) fn set_limit(resource: Resource, limit: Limit) -> Result<()> {
+    let raw = |value: Option<u64>| match value {
+        None => Ok(UNLIMITED),
+        Some(UNLIMITED) => Err(Error::from(crate::ErrorKind::InvalidInput)),
+        Some(value) => Ok(value),
+    };
+    let new = [raw(limit.soft)?, raw(limit.hard)?];
+    // SAFETY: the kernel reads one `struct rlimit64`.
+    unsafe { syscall!(PRLIMIT64, 0, resource_number(resource), &raw const new, 0) }.map(drop)
+}
+
 pub(crate) fn process_group(pid: u32) -> Result<u32> {
     // SAFETY: no memory is involved.
     unsafe { syscall!(GETPGID, pid) }.map(|pgid| pgid as u32)
@@ -161,9 +233,12 @@ pub(crate) use spawn::{Child, spawn};
 mod spawn {
     use core::ffi::{c_char, c_void};
 
-    use super::{AT_FDCWD, DefaultAction, SIG_SETMASK, SIGCHLD, SIGKILL, SIGSET_SIZE, SIGSTOP};
+    use super::{
+        AT_FDCWD, DefaultAction, RUsage, SIG_SETMASK, SIGCHLD, SIGKILL, SIGSET_SIZE, SIGSTOP,
+        usage_from,
+    };
     use crate::mem::Protection;
-    use crate::process::{CStrings, Command, ExitStatus, Stdio};
+    use crate::process::{CStrings, Command, ExitStatus, ResourceUsage, Stdio};
     use crate::sys::io::fcntl;
     use crate::sys::{check, errno, mem, nr, syscall};
     use crate::{AsHandle, BorrowedHandle, Error, ErrorKind, OwnedHandle, Result};
@@ -838,11 +913,15 @@ mod spawn {
             self.pidfd.as_handle()
         }
 
-        pub(crate) fn wait(&self, block: bool) -> Result<Option<ExitStatus>> {
+        pub(crate) fn wait(
+            &self,
+            block: bool,
+        ) -> Result<Option<(ExitStatus, Option<ResourceUsage>)>> {
             let mut info = SigInfo([0; 32]);
+            let mut usage: RUsage = [0; 18];
             let options = if block { WEXITED } else { WEXITED | WNOHANG };
-            // SAFETY: `info` is a writable `siginfo_t`; no `rusage` is
-            // asked for.
+            // SAFETY: `info` is a writable `siginfo_t`, `usage` a writable
+            // `struct rusage`.
             unsafe {
                 syscall!(
                     WAITID,
@@ -850,7 +929,7 @@ mod spawn {
                     self.pidfd.as_raw(),
                     &raw mut info,
                     options,
-                    0
+                    &raw mut usage
                 )
             }?;
             let info = info.0;
@@ -859,12 +938,13 @@ mod spawn {
                 return Ok(None);
             }
             let status = info[SI_STATUS];
-            match info[SI_CODE] {
-                CLD_EXITED => Ok(Some(ExitStatus::exited(status))),
-                CLD_KILLED => Ok(Some(ExitStatus::signaled(status, false))),
-                CLD_DUMPED => Ok(Some(ExitStatus::signaled(status, true))),
-                _ => Err(ErrorKind::Other.into()),
-            }
+            let status = match info[SI_CODE] {
+                CLD_EXITED => ExitStatus::exited(status),
+                CLD_KILLED => ExitStatus::signaled(status, false),
+                CLD_DUMPED => ExitStatus::signaled(status, true),
+                _ => return Err(ErrorKind::Other.into()),
+            };
+            Ok(Some((status, Some(usage_from(&usage)))))
         }
 
         pub(crate) fn kill(&self) -> Result<()> {

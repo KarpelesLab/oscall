@@ -32,6 +32,10 @@
 //!
 //! # Other processes
 //!
+//! [`resource_usage`] says what the process has consumed, and
+//! [`Child::resource_usage`] what a child did; `unix::limit` reads and
+//! sets the limits of the process.
+//!
 //! [`exists`] and [`kill`] take the identifier of any process. Signals,
 //! process groups and sessions are in `unix`, console process groups in
 //! `windows`.
@@ -65,6 +69,8 @@ pub use signal::{Signal, Signals};
 
 #[cfg(feature = "alloc")]
 use crate::BorrowedHandle;
+use core::time::Duration;
+
 use crate::sys;
 use crate::{AsPath, ErrorKind, Result};
 
@@ -273,6 +279,53 @@ pub fn exists(pid: u32) -> Result<bool> {
 /// process is someone else's. On WebAssembly, [`ErrorKind::Unsupported`].
 pub fn kill(pid: u32) -> Result<()> {
     sys::process::kill(checked_pid(pid)?)
+}
+
+/// What a process has consumed: see [`resource_usage`] and
+/// `Child::resource_usage`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ResourceUsage {
+    pub(crate) user_time: Duration,
+    pub(crate) system_time: Duration,
+    pub(crate) max_resident_memory: u64,
+}
+
+impl ResourceUsage {
+    /// The processor time spent running the program's own code, summed
+    /// over its threads.
+    #[inline]
+    pub const fn user_time(&self) -> Duration {
+        self.user_time
+    }
+
+    /// The processor time the system spent working for the process, summed
+    /// over its threads.
+    #[inline]
+    pub const fn system_time(&self) -> Duration {
+        self.system_time
+    }
+
+    /// The most physical memory the process had in use at one time, in
+    /// bytes: the peak resident set size on Linux (counted in kibibytes)
+    /// and macOS, the peak working set size on Windows.
+    #[inline]
+    pub const fn max_resident_memory(&self) -> u64 {
+        self.max_resident_memory
+    }
+}
+
+/// What the current process has consumed so far, all threads together.
+/// The children it has waited for are not counted.
+///
+/// `getrusage(RUSAGE_SELF)` on Linux and macOS; `NtQueryInformationProcess`
+/// on Windows (what `GetProcessTimes` and `GetProcessMemoryInfo` report).
+/// How finely the times are counted is up to the system: Linux and Windows
+/// may account by clock ticks. [`Clock::ProcessCpu`](crate::time::Clock)
+/// is the precise clock of the two times together.
+///
+/// On WebAssembly: fails with [`ErrorKind::Unsupported`].
+pub fn resource_usage() -> Result<ResourceUsage> {
+    sys::process::resource_usage()
 }
 
 /// A process identifier that names one process: not 0 or a negative
@@ -567,6 +620,7 @@ impl<'a> Command<'a> {
         Ok(Child {
             inner,
             status: None,
+            usage: None,
         })
     }
 }
@@ -631,6 +685,9 @@ pub struct Child {
     /// Set once the child has been waited for: the system has then
     /// forgotten the process, and its identifier may name another one.
     status: Option<ExitStatus>,
+    /// What the child consumed, when the wait that found it had exited
+    /// could tell.
+    usage: Option<ResourceUsage>,
 }
 
 #[cfg(feature = "alloc")]
@@ -663,8 +720,9 @@ impl Child {
             return Ok(status);
         }
         match self.inner.wait(true)? {
-            Some(status) => {
+            Some((status, usage)) => {
                 self.status = Some(status);
+                self.usage = usage;
                 Ok(status)
             }
             // The system returned from a blocking wait with no child.
@@ -675,10 +733,26 @@ impl Child {
     /// The exit status of the child if it has exited, `None` if it is still
     /// running. Never blocks.
     pub fn try_wait(&mut self) -> Result<Option<ExitStatus>> {
-        if self.status.is_none() {
-            self.status = self.inner.wait(false)?;
+        if self.status.is_none()
+            && let Some((status, usage)) = self.inner.wait(false)?
+        {
+            self.status = Some(status);
+            self.usage = usage;
         }
         Ok(self.status)
+    }
+
+    /// What the child consumed in its whole life, once it has been waited
+    /// for: `None` until [`wait`](Self::wait) or
+    /// [`try_wait`](Self::try_wait) has returned its status.
+    ///
+    /// On Linux and macOS the system hands this over with the status
+    /// (`waitid`, `wait4`), and it includes the descendants of the child
+    /// that the child itself waited for. On Windows it is asked of the
+    /// process object once the process has exited, and covers that process
+    /// alone; `None` if the system refused to tell.
+    pub fn resource_usage(&self) -> Option<ResourceUsage> {
+        self.usage
     }
 
     /// Terminates the child at once, without giving it a chance to clean
@@ -852,6 +926,73 @@ pub mod unix {
     #[cfg(feature = "alloc")]
     use super::{Child, Command, ExitStatus, Status};
     use crate::{ErrorKind, Result, sys};
+
+    /// What a process may be limited in: the usual `RLIMIT_*` resources.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    #[non_exhaustive]
+    pub enum Resource {
+        /// The number of open descriptors, or rather one more than the
+        /// highest descriptor the process can have (`RLIMIT_NOFILE`).
+        OpenFiles,
+        /// The size of the initial thread's stack, in bytes
+        /// (`RLIMIT_STACK`).
+        Stack,
+        /// The size of a core dump, in bytes; 0 for none (`RLIMIT_CORE`).
+        CoreSize,
+        /// The size of a file the process writes, in bytes
+        /// (`RLIMIT_FSIZE`).
+        FileSize,
+        /// The processor time of the process, in seconds (`RLIMIT_CPU`):
+        /// `SIGXCPU` at the soft limit, `SIGKILL` at the hard one.
+        CpuTime,
+        /// The size of the address space, in bytes (`RLIMIT_AS`).
+        AddressSpace,
+        /// The size of the data segment, in bytes (`RLIMIT_DATA`).
+        Data,
+        /// The memory the process may lock, in bytes (`RLIMIT_MEMLOCK`).
+        LockedMemory,
+        /// The number of processes (on Linux, of threads) of the user
+        /// (`RLIMIT_NPROC`).
+        Processes,
+    }
+
+    /// The two limits of a resource; `None` is no limit (`RLIM_INFINITY`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct Limit {
+        /// The limit that is enforced. A process may set it to anything up
+        /// to the hard limit.
+        pub soft: Option<u64>,
+        /// The ceiling of the soft limit. A process may lower it, and not
+        /// raise it again without privilege.
+        pub hard: Option<u64>,
+    }
+
+    /// The limits of the current process for `resource`: `prlimit64` on
+    /// Linux, `getrlimit` on macOS.
+    pub fn limit(resource: Resource) -> Result<Limit> {
+        sys::process::limit(resource)
+    }
+
+    /// Sets the limits of the current process for `resource`: `prlimit64`
+    /// on Linux, `setrlimit` on macOS. They apply to every thread, and the
+    /// processes created afterwards start with them.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidInput`] if the soft limit is above the hard
+    /// one, or a value is too large for the system to tell from "no
+    /// limit"; [`ErrorKind::PermissionDenied`] to raise the hard limit
+    /// without the privilege. macOS also refuses, with
+    /// [`ErrorKind::InvalidInput`], a soft limit of
+    /// [`OpenFiles`](Resource::OpenFiles) that is `None` or above
+    /// `kern.maxfilesperproc`.
+    ///
+    /// The system may adjust what it is given: macOS lowers the limits of
+    /// [`Processes`](Resource::Processes) to `kern.maxprocperuid`. Read
+    /// the limits back with [`limit`] to know what they are.
+    pub fn set_limit(resource: Resource, limit: Limit) -> Result<()> {
+        sys::process::set_limit(resource, limit)
+    }
 
     /// Hang up: the controlling terminal was closed.
     pub const SIGHUP: i32 = 1;

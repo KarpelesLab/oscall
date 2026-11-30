@@ -60,6 +60,10 @@ fn processes_unsupported() {
     );
     assert_eq!(process::kill(1).unwrap_err().kind(), ErrorKind::Unsupported);
     assert_eq!(
+        process::resource_usage().unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
+    assert_eq!(
         process::exists(0).unwrap_err().kind(),
         ErrorKind::InvalidInput
     );
@@ -236,6 +240,130 @@ fn pid_errors() {
         let error = process::kill(pid).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
     }
+}
+
+/// What the process has consumed grows with what it does.
+#[test]
+#[cfg(not(target_family = "wasm"))]
+fn resource_usage() {
+    use oscall::time::Clock;
+    use std::time::Duration;
+
+    const BLOCK: usize = 48 << 20;
+    let total = |usage: process::ResourceUsage| usage.user_time() + usage.system_time();
+
+    let before = process::resource_usage().unwrap();
+    assert!(before.max_resident_memory() > 0);
+    // Memory that is really used, and a tenth of a second of processor.
+    let mut block = vec![0u8; BLOCK];
+    for at in (0..BLOCK).step_by(512) {
+        block[at] = at as u8;
+    }
+    let start = Clock::ProcessCpu.now().unwrap();
+    let mut sum = 0u64;
+    while Clock::ProcessCpu.now().unwrap() - start < Duration::from_millis(100) {
+        for byte in block.iter().step_by(4096) {
+            sum = sum.wrapping_mul(31).wrapping_add(u64::from(*byte));
+        }
+    }
+    std::hint::black_box(sum);
+    let after = process::resource_usage().unwrap();
+    let clock = Clock::ProcessCpu.now().unwrap();
+    drop(block);
+
+    let peak = after.max_resident_memory();
+    // Linux counts resident pages approximately (per processor, in
+    // batches): most of the block is there.
+    assert!(peak >= BLOCK as u64 / 2, "{peak}");
+    assert!(peak >= before.max_resident_memory(), "{before:?} {after:?}");
+    assert!(peak < 1 << 44, "{peak}");
+    // The times are those of the clock, as coarsely as the system counts
+    // them (in clock ticks on Windows, of up to 1/64 second).
+    let spent = total(after).saturating_sub(total(before));
+    assert!(spent >= Duration::from_millis(50), "{before:?} {after:?}");
+    assert!(
+        total(after) <= clock + Duration::from_millis(100),
+        "{after:?} {clock:?}"
+    );
+}
+
+/// The limits of the process, and that they can be changed: the size of a
+/// core dump is the one limit nothing else in the tests depends on.
+#[test]
+#[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+fn limits() {
+    use oscall::ErrorKind;
+    use oscall::process::unix::{self, Limit, Resource};
+
+    for resource in [
+        Resource::OpenFiles,
+        Resource::Stack,
+        Resource::CoreSize,
+        Resource::FileSize,
+        Resource::CpuTime,
+        Resource::AddressSpace,
+        Resource::Data,
+        Resource::LockedMemory,
+        Resource::Processes,
+    ] {
+        let limit = unix::limit(resource).unwrap();
+        if let (Some(soft), Some(hard)) = (limit.soft, limit.hard) {
+            assert!(soft <= hard, "{resource:?}: {limit:?}");
+        }
+        // Setting what is there changes nothing, and is allowed. Not for
+        // the number of processes on macOS, whose hard limit the system
+        // lowers to `kern.maxprocperuid` when it is set (seen: 3132, set
+        // again, reads 2088).
+        let adjusted = cfg!(target_os = "macos") && resource == Resource::Processes;
+        if !adjusted && (resource != Resource::OpenFiles || limit.soft.is_some()) {
+            unix::set_limit(resource, limit).unwrap();
+            assert_eq!(unix::limit(resource), Ok(limit), "{resource:?}");
+        }
+    }
+    // This process has files open, and may open more.
+    let files = unix::limit(Resource::OpenFiles).unwrap();
+    assert!(files.soft.is_none_or(|soft| soft > 3), "{files:?}");
+
+    let core = unix::limit(Resource::CoreSize).unwrap();
+    let none = Limit {
+        soft: Some(0),
+        hard: core.hard,
+    };
+    unix::set_limit(Resource::CoreSize, none).unwrap();
+    let seen = unix::limit(Resource::CoreSize);
+    // A process created now starts with it.
+    let child = std::process::Command::new("/bin/sh")
+        .args(["-c", "ulimit -c"])
+        .output();
+    // A soft limit above the hard one, and a value the system takes for
+    // "no limit".
+    let above = core.hard.map(|hard| {
+        unix::set_limit(
+            Resource::CoreSize,
+            Limit {
+                soft: Some(hard + 1),
+                hard: Some(hard),
+            },
+        )
+    });
+    let huge = unix::set_limit(
+        Resource::CoreSize,
+        Limit {
+            soft: Some(u64::MAX),
+            hard: core.hard,
+        },
+    );
+    unix::set_limit(Resource::CoreSize, core).unwrap();
+    assert_eq!(unix::limit(Resource::CoreSize), Ok(core));
+
+    assert_eq!(seen, Ok(none));
+    assert_eq!(String::from_utf8_lossy(&child.unwrap().stdout).trim(), "0");
+    if let Some(above) = above {
+        let error = above.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+    }
+    let error = huge.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
 }
 
 /// The child half of the tests that run this binary again: does what the
@@ -1033,6 +1161,49 @@ mod children {
             "{}",
             output.stdout
         );
+    }
+
+    /// What a child consumed is known once it has been waited for.
+    #[test]
+    fn child_resource_usage() {
+        let script = if cfg!(windows) {
+            "for /L %i in (1,1,30000) do @rem"
+        } else {
+            "i=0; while [ $i -lt 100000 ]; do i=$((i+1)); done"
+        };
+        let shell = shell();
+        let mut child = Command::new(&shell)
+            .args(&[RUN, script])
+            .stdin(Stdio::Null)
+            .stdout(Stdio::Null)
+            .spawn()
+            .unwrap();
+        assert_eq!(child.resource_usage(), None);
+        let started = Instant::now();
+        assert!(wait(&mut child).success());
+        let elapsed = started.elapsed();
+        let usage = child
+            .resource_usage()
+            .expect("no usage for a child waited for");
+        assert_eq!(child.resource_usage(), Some(usage));
+        let peak = usage.max_resident_memory();
+        assert!(peak > 0 && peak < 1 << 40, "{usage:?}");
+        let total = usage.user_time() + usage.system_time();
+        // One thread, more or less: no more processor time than time.
+        assert!(
+            total <= 2 * elapsed + Duration::from_secs(1),
+            "{usage:?} {elapsed:?}"
+        );
+        // Windows counts in clock ticks, of which a short run may get none.
+        if !cfg!(windows) {
+            assert!(total > Duration::ZERO, "{usage:?}");
+        }
+
+        // A child that was killed has its usage too.
+        let (mut child, _input) = blocked_child();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(child.resource_usage().is_some());
     }
 
     /// A process named by its identifier alone.

@@ -4,9 +4,13 @@ use core::ffi::{c_char, c_int};
 
 pub(crate) mod signal;
 
+use core::time::Duration;
+
 use crate::path::with_cstr;
+use crate::process::ResourceUsage;
+use crate::process::unix::{Limit, Resource};
 use crate::sys::{cvt, errno};
-use crate::{Error, Result};
+use crate::{Error, ErrorKind, Result};
 
 const SIGKILL: c_int = 9;
 pub(crate) const SIGSTOP: i32 = 17;
@@ -23,6 +27,9 @@ unsafe extern "C" {
     #[link_name = "kill"]
     fn c_kill(pid: c_int, signal: c_int) -> c_int;
     fn faccessat(dir: c_int, path: *const c_char, mode: c_int, flags: c_int) -> c_int;
+    fn getrusage(who: c_int, usage: *mut RUsage) -> c_int;
+    fn getrlimit(resource: c_int, limit: *mut [u64; 2]) -> c_int;
+    fn setrlimit(resource: c_int, limit: *const [u64; 2]) -> c_int;
     fn _exit(code: c_int) -> !;
     #[link_name = "abort"]
     fn c_abort() -> !;
@@ -109,6 +116,88 @@ pub(crate) fn kill(pid: u32) -> Result<()> {
     send_signal(pid as i32, SIGKILL)
 }
 
+/// `struct timeval`: the microseconds are an `int`, padded.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct TimeVal {
+    seconds: i64,
+    micros: i32,
+}
+
+/// `struct rusage`: two `timeval`s and fourteen `long`s, the first of
+/// which is the peak resident set size in bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RUsage {
+    user: TimeVal,
+    system: TimeVal,
+    max_rss: i64,
+    others: [i64; 13],
+}
+
+const _: () = assert!(size_of::<RUsage>() == 144);
+
+pub(crate) fn usage_from(usage: &RUsage) -> ResourceUsage {
+    let time = |time: TimeVal| {
+        Duration::new(time.seconds.max(0) as u64, 0)
+            + Duration::from_micros(time.micros.clamp(0, 999_999) as u64)
+    };
+    ResourceUsage {
+        user_time: time(usage.user),
+        system_time: time(usage.system),
+        max_resident_memory: usage.max_rss.max(0) as u64,
+    }
+}
+
+pub(crate) fn resource_usage() -> Result<ResourceUsage> {
+    const RUSAGE_SELF: c_int = 0;
+    let mut usage = RUsage::default();
+    // SAFETY: the system writes one `struct rusage`.
+    cvt(unsafe { getrusage(RUSAGE_SELF, &raw mut usage) })?;
+    Ok(usage_from(&usage))
+}
+
+/// `RLIM_INFINITY`.
+const UNLIMITED: u64 = 0x7fff_ffff_ffff_ffff;
+
+/// The `RLIMIT_*` number, from `<sys/resource.h>`.
+fn resource_number(resource: Resource) -> c_int {
+    match resource {
+        Resource::CpuTime => 0,
+        Resource::FileSize => 1,
+        Resource::Data => 2,
+        Resource::Stack => 3,
+        Resource::CoreSize => 4,
+        Resource::AddressSpace => 5,
+        Resource::LockedMemory => 6,
+        Resource::Processes => 7,
+        Resource::OpenFiles => 8,
+    }
+}
+
+pub(crate) fn limit(resource: Resource) -> Result<Limit> {
+    // `struct rlimit`: the soft limit, then the hard one, as `rlim_t`.
+    let mut old = [0u64; 2];
+    // SAFETY: the system writes one `struct rlimit`.
+    cvt(unsafe { getrlimit(resource_number(resource), &raw mut old) })?;
+    let value = |raw: u64| (raw < UNLIMITED).then_some(raw);
+    Ok(Limit {
+        soft: value(old[0]),
+        hard: value(old[1]),
+    })
+}
+
+pub(crate) fn set_limit(resource: Resource, limit: Limit) -> Result<()> {
+    let raw = |value: Option<u64>| match value {
+        None => Ok(UNLIMITED),
+        Some(value) if value >= UNLIMITED => Err(Error::from(ErrorKind::InvalidInput)),
+        Some(value) => Ok(value),
+    };
+    let new = [raw(limit.soft)?, raw(limit.hard)?];
+    // SAFETY: the system reads one `struct rlimit`.
+    cvt(unsafe { setrlimit(resource_number(resource), &raw const new) }).map(drop)
+}
+
 pub(crate) fn process_group(pid: u32) -> Result<u32> {
     // SAFETY: no memory is involved.
     cvt(unsafe { getpgid(pid as c_int) }).map(|pgid| pgid as u32)
@@ -128,8 +217,8 @@ mod spawn {
     use core::ptr;
     use core::sync::atomic::{AtomicBool, Ordering};
 
-    use super::{SIGKILL, SIGSTOP, c_kill};
-    use crate::process::{CStrings, Command, ExitStatus, Stdio};
+    use super::{RUsage, SIGKILL, SIGSTOP, c_kill, usage_from};
+    use crate::process::{CStrings, Command, ExitStatus, ResourceUsage, Stdio};
     use crate::sys::io::fcntl;
     use crate::sys::{cvt, errno};
     use crate::{Error, ErrorKind, OwnedHandle, Result};
@@ -171,7 +260,7 @@ mod spawn {
         -> c_int;
         /// The address of `environ`, which a dynamic library cannot name.
         fn _NSGetEnviron() -> *mut *const *const c_char;
-        fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+        fn wait4(pid: c_int, status: *mut c_int, options: c_int, usage: *mut RUsage) -> c_int;
     }
 
     const POSIX_SPAWN_SETPGROUP: c_short = 0x0002;
@@ -365,17 +454,23 @@ mod spawn {
             self.pid as u32
         }
 
-        pub(crate) fn wait(&self, block: bool) -> Result<Option<ExitStatus>> {
+        pub(crate) fn wait(
+            &self,
+            block: bool,
+        ) -> Result<Option<(ExitStatus, Option<ResourceUsage>)>> {
             // Not asked again: the identifier may by now be the one of
             // another child of this process, which this call would collect.
             if self.gone.load(Ordering::Acquire) {
                 return Err(Error::from_raw_os_error(errno::ECHILD));
             }
             let mut status: c_int = 0;
+            let mut usage = RUsage::default();
             let options = if block { 0 } else { WNOHANG };
-            // SAFETY: `status` is written by the call. The process is a
-            // child that has not been waited for: the identifier is its own.
-            let pid = match cvt(unsafe { waitpid(self.pid, &raw mut status, options) }) {
+            // SAFETY: `status` and `usage` are written by the call. The
+            // process is a child that has not been waited for: the
+            // identifier is its own.
+            let waited = unsafe { wait4(self.pid, &raw mut status, options, &raw mut usage) };
+            let pid = match cvt(waited) {
                 Ok(pid) => pid,
                 Err(error) => {
                     // Collected by other code, or by the system because
@@ -392,11 +487,12 @@ mod spawn {
             // The low seven bits are the terminating signal, 0 for an exit
             // (and 0x7f for a stop, which is not asked for).
             let signal = status & 0x7f;
-            Ok(Some(if signal == 0 {
+            let status = if signal == 0 {
                 ExitStatus::exited(status >> 8 & 0xff)
             } else {
                 ExitStatus::signaled(signal, status & 0x80 != 0)
-            }))
+            };
+            Ok(Some((status, Some(usage_from(&usage)))))
         }
 
         pub(crate) fn kill(&self) -> Result<()> {

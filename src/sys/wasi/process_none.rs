@@ -27,6 +27,10 @@ pub(crate) fn kill(_pid: u32) -> Result<()> {
     Err(ErrorKind::Unsupported.into())
 }
 
+pub(crate) fn resource_usage() -> Result<crate::process::ResourceUsage> {
+    Err(ErrorKind::Unsupported.into())
+}
+
 /// Signals: there are none either.
 pub(crate) mod signal {
     use core::time::Duration;

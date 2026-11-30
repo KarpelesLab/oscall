@@ -1,6 +1,6 @@
 //! Child processes on WebAssembly: there are none.
 
-use crate::process::{Command, ExitStatus};
+use crate::process::{Command, ExitStatus, ResourceUsage};
 use crate::{ErrorKind, Result};
 
 /// Never exists: nothing can be spawned.
@@ -16,7 +16,7 @@ impl Child {
         match *self {}
     }
 
-    pub(crate) fn wait(&self, _block: bool) -> Result<Option<ExitStatus>> {
+    pub(crate) fn wait(&self, _block: bool) -> Result<Option<(ExitStatus, Option<ResourceUsage>)>> {
         match *self {}
     }
 

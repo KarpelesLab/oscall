@@ -4,6 +4,9 @@ use core::ffi::c_void;
 
 pub(crate) mod signal;
 
+use core::time::Duration;
+
+use crate::process::ResourceUsage;
 use crate::sys::{cvt, dll, last_error};
 use crate::{Error, OwnedHandle, Result};
 
@@ -33,6 +36,7 @@ dll!("ntdll.dll" {
         len: u32,
         returned: *mut u32,
     ) -> i32;
+    fn RtlNtStatusToDosError(status: i32) -> u32;
 });
 
 /// `ProcessBasicInformation`, which fills a `PROCESS_BASIC_INFORMATION`:
@@ -68,6 +72,61 @@ pub(crate) fn parent_id() -> u32 {
         return 0;
     }
     info[INHERITED_FROM_UNIQUE_PROCESS_ID] as u32
+}
+
+/// `ProcessVmCounters`, which fills a `VM_COUNTERS`: eleven fields, each
+/// pointer-sized or padded to it; the fourth is `PeakWorkingSetSize`.
+const PROCESS_VM_COUNTERS: u32 = 3;
+const PEAK_WORKING_SET_SIZE: usize = 3;
+/// `ProcessTimes`, which fills a `KERNEL_USER_TIMES`: four 64-bit counts
+/// of 100 nanoseconds (creation, exit, kernel time, user time).
+const PROCESS_TIMES: u32 = 4;
+
+/// What `process` has consumed: the handle must allow
+/// `PROCESS_QUERY_LIMITED_INFORMATION`.
+fn usage_of(process: *mut c_void) -> Result<ResourceUsage> {
+    let mut times = [0i64; 4];
+    let mut memory = [0usize; 11];
+    // SAFETY: each buffer is writable for the length given with it.
+    let statuses = unsafe {
+        [
+            NtQueryInformationProcess(
+                process,
+                PROCESS_TIMES,
+                times.as_mut_ptr().cast(),
+                size_of_val(&times) as u32,
+                core::ptr::null_mut(),
+            ),
+            NtQueryInformationProcess(
+                process,
+                PROCESS_VM_COUNTERS,
+                memory.as_mut_ptr().cast(),
+                size_of_val(&memory) as u32,
+                core::ptr::null_mut(),
+            ),
+        ]
+    };
+    for status in statuses {
+        if status < 0 {
+            // SAFETY: no memory is involved.
+            let code = unsafe { RtlNtStatusToDosError(status) };
+            return Err(Error::from_raw_os_error(code as i32));
+        }
+    }
+    let time = |units: i64| {
+        let units = units.max(0) as u64;
+        Duration::new(units / 10_000_000, (units % 10_000_000) as u32 * 100)
+    };
+    Ok(ResourceUsage {
+        user_time: time(times[3]),
+        system_time: time(times[2]),
+        max_resident_memory: memory[PEAK_WORKING_SET_SIZE] as u64,
+    })
+}
+
+pub(crate) fn resource_usage() -> Result<ResourceUsage> {
+    // SAFETY: the pseudo-handle of the current process is always valid.
+    usage_of(unsafe { GetCurrentProcess() })
 }
 
 pub(crate) fn exit(code: i32) -> ! {
@@ -186,9 +245,10 @@ mod spawn {
 
     use super::{
         GetCurrentProcess, TerminateProcess, WAIT_OBJECT_0, WAIT_TIMEOUT, WaitForSingleObject,
+        usage_of,
     };
     use crate::path::with_wide;
-    use crate::process::{Command, ExitStatus, Stdio};
+    use crate::process::{Command, ExitStatus, ResourceUsage, Stdio};
     use crate::sys::{cvt, dll, last_error};
     use crate::{AsHandle, BorrowedHandle, ErrorKind, OwnedHandle, Result};
 
@@ -726,7 +786,10 @@ mod spawn {
             self.process.as_handle()
         }
 
-        pub(crate) fn wait(&self, block: bool) -> Result<Option<ExitStatus>> {
+        pub(crate) fn wait(
+            &self,
+            block: bool,
+        ) -> Result<Option<(ExitStatus, Option<ResourceUsage>)>> {
             let timeout = if block { INFINITE } else { 0 };
             // SAFETY: no memory is involved.
             match unsafe { WaitForSingleObject(self.process.as_raw(), timeout) } {
@@ -737,7 +800,10 @@ mod spawn {
             let mut code = 0;
             // SAFETY: `code` is written by the call.
             cvt(unsafe { GetExitCodeProcess(self.process.as_raw(), &raw mut code) })?;
-            Ok(Some(ExitStatus::exited(code as i32)))
+            // The object of a process that has exited still has its
+            // counters.
+            let usage = usage_of(self.process.as_raw()).ok();
+            Ok(Some((ExitStatus::exited(code as i32), usage)))
         }
 
         pub(crate) fn kill(&self) -> Result<()> {
