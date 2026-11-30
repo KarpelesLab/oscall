@@ -12,7 +12,7 @@ oscall talks to the operating system directly and has **no dependencies**:
 
 | OS | Backend | Architectures |
 |---|---|---|
-| Linux | raw system calls, no libc | x86_64, x86, aarch64, arm, riscv64 |
+| Linux | raw system calls, no libc | x86_64, x86, aarch64, arm, riscv64, riscv32 |
 | [fullrust](https://github.com/KarpelesLab/fullrust) | the same raw system calls | x86_64, x86, aarch64, armv7 |
 | macOS | `libSystem` | x86_64, aarch64 |
 | Windows | `kernel32`, `ntdll`, `ws2_32` | x86_64, x86, aarch64 |

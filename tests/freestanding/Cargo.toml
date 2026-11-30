@@ -1,0 +1,22 @@
+# A program with no libc and no `std`, only `core` and oscall: see
+# `src/main.rs`. It is a package of its own so that the crate's own builds
+# and tests never see it; `scripts/check.sh` builds and runs it.
+[package]
+name = "oscall-freestanding"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+oscall = { path = "../..", default-features = false }
+
+[profile.dev]
+panic = "abort"
+# Unoptimised code calls `core`'s precondition checks, which is the point.
+opt-level = 0
+
+[profile.release]
+panic = "abort"
+
+# Not part of any workspace.
+[workspace]

@@ -249,6 +249,64 @@ jobs:
       - name: Clippy (all features, warnings denied)
         run: cargo clippy --all-targets --all-features --target ${{ matrix.target }} -- -D warnings
 
+  riscv32:
+    if: ${{ !startsWith(github.head_ref, 'release-plz-') }}
+    # 32-bit RISC-V Linux is tier 3: Rust ships no standard library for it,
+    # so everything here builds one with a nightly toolchain (-Zbuild-std).
+    # Nightly lints and nightly `std` change under it: the job reports, and
+    # does not block.
+    name: riscv32 Linux (nightly, qemu)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    env:
+      FREESTANDING_FLAGS: -C linker=rust-lld -C linker-flavor=ld.lld -C relocation-model=static
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust nightly
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: clippy, rust-src
+
+      # Not the runner's own qemu-user (8.2), which does not emulate the
+      # socket timeouts of 64-bit time on a 32-bit target, and
+      # docker/setup-qemu-action has no riscv32: Debian's static build of
+      # qemu 10.
+      - name: Install qemu-riscv32
+        run: |
+          docker run --rm -v "$RUNNER_TEMP":/out debian:trixie-slim sh -ec '
+            apt-get update -qq
+            apt-get install -y -qq --no-install-recommends qemu-user-static
+            cp /usr/bin/qemu-riscv32-static /out/qemu-riscv32'
+          sudo install "$RUNNER_TEMP/qemu-riscv32" /usr/local/bin/qemu-riscv32
+          qemu-riscv32 --version
+
+      - name: Clippy (all features, warnings denied)
+        run: cargo clippy -Zbuild-std --all-targets --all-features --target riscv32gc-unknown-linux-gnu -- -D warnings
+
+      - name: Clippy (no_std, warnings denied)
+        run: cargo clippy -Zbuild-std --all-targets --no-default-features --target riscv32gc-unknown-linux-gnu -- -D warnings
+
+      # No libc and no `std`: the Linux backend alone, natively first.
+      - name: Freestanding program (x86_64)
+        working-directory: tests/freestanding
+        env:
+          RUSTFLAGS: ${{ env.FREESTANDING_FLAGS }}
+        run: cargo run --target x86_64-unknown-linux-gnu -- "$RUNNER_TEMP"
+
+      - name: Freestanding program (riscv32)
+        working-directory: tests/freestanding
+        env:
+          RUSTFLAGS: ${{ env.FREESTANDING_FLAGS }}
+          CARGO_TARGET_RISCV32GC_UNKNOWN_LINUX_GNU_RUNNER: qemu-riscv32
+        run: cargo run -Zbuild-std=core --target riscv32gc-unknown-linux-gnu -- "$RUNNER_TEMP"
+
+      # The whole test-suite, as static musl binaries; the script builds musl.
+      - name: Test (both feature sets)
+        env:
+          OSCALL_NIGHTLY: nightly
+        run: scripts/riscv32.sh
+
   msrv:
     # Not on wip/** branches: scripts/check.sh covers this locally.
     if: ${{ !startsWith(github.ref_name, 'wip/') && !startsWith(github.head_ref, 'release-plz-') }}

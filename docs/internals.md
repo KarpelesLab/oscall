@@ -18,6 +18,7 @@ src/sys/<backend>/mod.rs        the backend's core
 src/sys/<backend>/<module>.rs   the module's implementation on that backend
 tests/<module>.rs     integration tests of the module, run on every platform
 tests/common/mod.rs   test helpers (tmp_dir)
+tests/freestanding/   a package of its own: oscall with no libc and no std
 ```
 
 Backends: `linux` (Linux and fullrust), `apple` (macOS), `windows`, `wasi`
@@ -185,6 +186,15 @@ macro expanded in another crate cannot reach `sys`.
 runs the tests natively, as 32-bit x86, on WASI (under Node), and under
 fullrust for its four targets (docker). `scripts/check.sh lint` and
 `scripts/check.sh test [cargo test args]` run one half.
+
+riscv32 Linux has no prebuilt `std`. With a nightly toolchain that has
+`rust-src`, `scripts/check.sh` also lints it and builds
+`tests/freestanding` for it (and runs it if there is a `qemu-riscv32`);
+`scripts/riscv32.sh` runs the whole test-suite for it, building musl first
+(docker). CI does both in a job that does not block, on every branch.
+`tests/freestanding` is not a test target of the crate but a separate
+package (`#![no_std]`, `#![no_main]`, its own `_start`): add to it when a
+module gains something whose system calls differ on 32-bit targets.
 
 macOS and Windows only run in CI. CI runs on `master`, on pull requests and
 on branches named `wip/**`: push work in progress to `wip/<topic>` to have

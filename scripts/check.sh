@@ -10,6 +10,14 @@
 # available, as fullrust binaries for its four targets (aarch64 and armv7
 # under the image's qemu-user). Extra arguments after `test` go to the test
 # binaries' cargo invocation, e.g. `scripts/check.sh test --test fs`.
+#
+# riscv32 Linux has no prebuilt standard library: it is linted, and the
+# libc-free program of tests/freestanding is built for it, when a nightly
+# toolchain with the `rust-src` component is installed (OSCALL_NIGHTLY names
+# one, otherwise the first one found is used), and that program is run when
+# there is a qemu-riscv32 (OSCALL_QEMU_RISCV32, or on the PATH). Without them
+# the steps are skipped, and say so. scripts/riscv32.sh runs the whole
+# test-suite for it.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -30,9 +38,40 @@ FULLRUST_TARGETS=(
     aarch64-unknown-linux-fullrust armv7-unknown-linux-fullrusteabihf
 )
 FULLRUST_IMAGE="${FULLRUST_IMAGE:-ghcr.io/karpeleslab/fullrust:latest}"
+RISCV32_TARGET=riscv32gc-unknown-linux-gnu
+# A program with no C runtime is linked by rust-lld alone, as a static,
+# position-dependent executable.
+FREESTANDING_FLAGS="-C linker=rust-lld -C linker-flavor=ld.lld -C relocation-model=static"
+
+# The nightly toolchain to build the standard library with (-Zbuild-std):
+# $OSCALL_NIGHTLY, or the first installed nightly that has `rust-src`.
+# Prints nothing when there is none.
+nightly() {
+    if [ -n "${OSCALL_NIGHTLY:-}" ]; then
+        echo "$OSCALL_NIGHTLY"
+        return
+    fi
+    command -v rustup >/dev/null || return 0
+    local toolchain
+    for toolchain in $(rustup toolchain list | sed -n 's/^\(nightly[^ ]*\).*/\1/p'); do
+        if [ -f "$(rustc "+$toolchain" --print sysroot)/lib/rustlib/src/rust/library/Cargo.lock" ]; then
+            echo "$toolchain"
+            return
+        fi
+    done
+}
+
+qemu_riscv32() {
+    if [ -n "${OSCALL_QEMU_RISCV32:-}" ]; then
+        echo "$OSCALL_QEMU_RISCV32"
+    else
+        command -v qemu-riscv32 || command -v qemu-riscv32-static || true
+    fi
+}
 
 lint() {
     cargo fmt --all --check
+    cargo fmt --check --manifest-path tests/freestanding/Cargo.toml
     for target in "${LINT_TARGETS[@]}"; do
         for features in --all-features --no-default-features; do
             echo "== clippy $target $features"
@@ -45,6 +84,47 @@ lint() {
     done
     echo "== doc"
     RUSTDOCFLAGS="-D warnings" cargo doc -q --no-deps --all-features
+    echo "== clippy tests/freestanding"
+    RUSTFLAGS="$FREESTANDING_FLAGS" cargo clippy -q \
+        --manifest-path tests/freestanding/Cargo.toml \
+        --target-dir "$CARGO_TARGET_DIR/freestanding" \
+        --target "$(rustc -vV | sed -n 's/^host: //p')" -- -D warnings
+
+    local toolchain
+    toolchain="$(nightly)"
+    if [ -z "$toolchain" ]; then
+        echo "== no nightly toolchain with rust-src: $RISCV32_TARGET not linted"
+        return
+    fi
+    # Clippy where that toolchain has it, the compiler's own lints otherwise.
+    local lint=(check)
+    if cargo "+$toolchain" clippy --version >/dev/null 2>&1; then
+        lint=(clippy)
+    fi
+    for features in --all-features --no-default-features; do
+        echo "== ${lint[0]} $RISCV32_TARGET $features ($toolchain)"
+        RUSTFLAGS="-D warnings" cargo "+$toolchain" "${lint[@]}" -q -Zbuild-std \
+            --all-targets "$features" --target "$RISCV32_TARGET"
+    done
+}
+
+# Builds tests/freestanding for the target $1 with the toolchain $2 (empty:
+# the default one, and the prebuilt `core`), and runs it with the rest of the
+# arguments as a prefix (an emulator) if there are any, or natively.
+freestanding() {
+    local target="$1" toolchain="$2"
+    shift 2
+    local cargo=(cargo)
+    local build_std=()
+    if [ -n "$toolchain" ]; then
+        cargo=(cargo "+$toolchain")
+        build_std=(-Zbuild-std=core)
+    fi
+    RUSTFLAGS="$FREESTANDING_FLAGS" "${cargo[@]}" build -q "${build_std[@]}" \
+        --manifest-path tests/freestanding/Cargo.toml \
+        --target-dir "$CARGO_TARGET_DIR/freestanding" --target "$target"
+    mkdir -p "$CARGO_TARGET_DIR/oscall-tests"
+    "$@" "$CARGO_TARGET_DIR/freestanding/$target/debug/oscall-freestanding" "$CARGO_TARGET_DIR/oscall-tests"
 }
 
 tests() {
@@ -60,6 +140,22 @@ tests() {
     done
     echo "== test native --release"
     cargo test -q --release --all-features "$@"
+    local host
+    host="$(rustc -vV | sed -n 's/^host: //p')"
+    echo "== test freestanding $host"
+    freestanding "$host" ""
+    local toolchain qemu
+    toolchain="$(nightly)"
+    qemu="$(qemu_riscv32)"
+    if [ -z "$toolchain" ]; then
+        echo "== no nightly toolchain with rust-src: freestanding $RISCV32_TARGET skipped"
+    elif [ -z "$qemu" ]; then
+        echo "== build freestanding $RISCV32_TARGET (no qemu-riscv32: not run)"
+        freestanding "$RISCV32_TARGET" "$toolchain" true
+    else
+        echo "== test freestanding $RISCV32_TARGET ($toolchain, $qemu)"
+        freestanding "$RISCV32_TARGET" "$toolchain" "$qemu"
+    fi
     if command -v docker >/dev/null; then
         for target in "${FULLRUST_TARGETS[@]}"; do
             echo "== test $target"

@@ -116,13 +116,18 @@ and everything that needs a system fails with `Unsupported`.
 
 | | x86_64 | x86 | aarch64 | arm | riscv64 | riscv32 |
 |---|---|---|---|---|---|---|
-| Linux | tested | tested | tested | tested (qemu) | tested (qemu) | builds¹ |
+| Linux | tested | tested | tested | tested (qemu) | tested (qemu) | tested (qemu)¹ |
 | fullrust | tested | tested | tested (qemu) | tested (qemu) | —² | — |
 | macOS | tested | — | tested | — | — | — |
 | Windows | tested | tested | tested | best effort³ | — | — |
 
-1. Rust has no `std` build for riscv32 Linux (tier 3). The architecture module
-   is written and type-checked, but CI cannot run it.
+1. Rust has no `std` build for riscv32 Linux (tier 3), so it is tested with
+   a nightly toolchain that builds one (`-Zbuild-std`), outside the stable
+   path: a CI job that reports without blocking lints the target, runs a
+   program with no libc at all (`tests/freestanding`) and runs the whole
+   test-suite as static musl binaries, all under qemu-user
+   (`scripts/riscv32.sh`; musl 1.2.6 or later, qemu 10). Its
+   vDSO has no clock: reading one is a system call there.
 2. fullrust has no RISC-V target yet. Since the Linux backend is the same,
    supporting it will only need the CI entry.
 3. 32-bit ARM Windows is tier 3 in Rust and no longer shipped by Microsoft.
@@ -170,7 +175,6 @@ What only one family of systems has is in extension modules named after it:
   hints**: Windows has neither. `MapOptions::at` fails when the address is
   taken, and `MapOptions::in_placeholder` replaces part of a placeholder,
   which is what every system can do.
-- **riscv32** is written and type-checked, and has never run.
 
 0.1.0 is cut once the API has been used from a fullrust program.
 
@@ -179,7 +183,12 @@ What only one family of systems has is in extension modules named after it:
 - Every portable function has tests that run on all tested targets: natively
   on the Linux, macOS and Windows runners (x86_64 and aarch64 each), as static
   musl binaries under qemu-user for arm and riscv64, and with the fullrust
-  action for its four targets.
+  action for its four targets. riscv32 runs the same tests with a nightly
+  toolchain, in a job that does not block.
+- `tests/freestanding` is a program with no libc and no `std` (its own entry
+  point, `core` and oscall only) that calls a little of every module: the
+  proof that the Linux backend needs nothing else, on the host and on
+  riscv32.
 - Where `std` offers the same operation, tests compare oscall's result with
   `std`'s (same file contents, same metadata, same error kind).
 - The MSRV (1.95) is checked on every push.
