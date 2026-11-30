@@ -124,9 +124,27 @@ mod unix {
         Signal::from_raw(unix::SIGUSR2)
     }
 
-    /// Whether the test runs under qemu-user: the process is then the
-    /// emulator, and has its name.
+    /// Whether the test runs under qemu-user, which shows by the kernel
+    /// being of another architecture than the program. (The emulator
+    /// answers `uname` for the program's sake, but leaves this file
+    /// alone; a kernel older than 6.1 does not have it, and the name of
+    /// the process is then the only clue, when the emulator was started by
+    /// hand.) `OSCALL_TEST_EMULATED=0` runs everything all the same.
     fn emulated() -> bool {
+        if let Some(forced) = std::env::var_os("OSCALL_TEST_EMULATED") {
+            return forced != "0";
+        }
+        let program = std::env::consts::ARCH;
+        if let Ok(kernel) = std::fs::read_to_string("/proc/sys/kernel/arch") {
+            let kernel = kernel.trim();
+            // A 64-bit kernel runs the 32-bit programs of its family.
+            let native = match program {
+                "x86" => kernel == "x86_64" || (kernel.starts_with('i') && kernel.ends_with("86")),
+                "arm" => kernel.starts_with("arm") || kernel == "aarch64",
+                program => kernel == program,
+            };
+            return !native;
+        }
         std::fs::read_to_string("/proc/self/comm").is_ok_and(|name| name.starts_with("qemu"))
     }
 
@@ -544,8 +562,11 @@ mod unix {
     ///
     /// Not under qemu-user, which reads the handler of a signal twice
     /// when it delivers one, without a lock: if the disposition changes
-    /// to "ignore" in between, it calls address 1 (seen with qemu-aarch64
-    /// and qemu-arm: `SIGSEGV`, `si_addr=0x1`). The kernel reads it once.
+    /// to "ignore" in between, it calls address 1 (seen with
+    /// qemu-aarch64, qemu-arm and qemu-riscv64, in qemu's own trace of
+    /// the program: `SIGSEGV`, `si_addr=0x1`, right after the
+    /// `rt_sigaction` of another thread). The kernel reads it once. Every
+    /// other test here runs under the emulator.
     #[test]
     fn stress_subscribe() {
         if emulated() {
