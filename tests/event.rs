@@ -3100,37 +3100,69 @@ mod poller_console {
 
     use super::*;
 
-    /// One event of the poller, which must be that of token 3; or the
-    /// exit of the process with `code`.
-    fn expect_event(poller: &Poller, code: i32) {
-        let mut events = [Event::EMPTY; 4];
-        let count = poller.wait(&mut events, Some(LONG)).unwrap();
-        let event = events[0];
-        if count != 1 || event.token() != 3 || !event.readiness().is_readable() || event.is_timer()
-        {
-            println!("step {code}: {:?}", &events[..count]);
-            process::exit(code);
-        }
-    }
-
-    /// No event of the poller for a moment; or the exit of the process
-    /// with `code`.
-    fn expect_quiet(poller: &Poller, code: i32) {
-        let mut events = [Event::EMPTY; 4];
-        let count = poller
-            .wait(&mut events, Some(Duration::from_millis(300)))
-            .unwrap();
-        if count != 0 {
-            println!("step {code}: {:?}", &events[..count]);
-            process::exit(code);
-        }
+    /// Says what went wrong and ends the process with `code`: the parent
+    /// reports both.
+    fn fail(code: i32, what: &dyn std::fmt::Debug) -> ! {
+        println!("step {code}: {what:?}");
+        process::exit(code)
     }
 
     fn check(condition: bool, code: i32) {
         if !condition {
-            println!("step {code}");
-            process::exit(code);
+            fail(code, &"not so");
         }
+    }
+
+    /// One wait of the poller, whose events must all be those of the
+    /// subscription, registered with token 3; and how many there were.
+    fn events(poller: &Poller, timeout: Duration, code: i32) -> usize {
+        let mut events = [Event::EMPTY; 4];
+        let count = poller.wait(&mut events, Some(timeout)).unwrap();
+        for event in &events[..count] {
+            if event.token() != 3 || !event.readiness().is_readable() || event.is_timer() {
+                fail(code, &&events[..count]);
+            }
+        }
+        count
+    }
+
+    /// Ctrl-Break for the group of this process, which is alone in it.
+    fn send() {
+        windows::send_ctrl_event(windows::CTRL_BREAK, process::id()).unwrap();
+    }
+
+    /// Waits until the poller has told of an event that is there to take,
+    /// and takes it. An event of the poller with nothing to take is a hint
+    /// that was not needed: when the handler finds the poller just
+    /// registered, both may tell of one event.
+    ///
+    /// Every event this process sends itself is taken so before the
+    /// subscription is dropped: the system delivers it on a thread of its
+    /// own, when it gets to it, and an event that finds nobody listening
+    /// terminates the process.
+    fn take(poller: &Poller, signals: &Signals, code: i32) {
+        loop {
+            if events(poller, LONG, code) == 0 {
+                fail(code, &"no event");
+            }
+            match signals.try_next() {
+                Some(windows::CTRL_BREAK) => return,
+                Some(other) => fail(code, &other),
+                None => {}
+            }
+        }
+    }
+
+    /// Lets the poller say what it still has to, hints of events that were
+    /// taken already, until it is quiet: nothing is there to take.
+    fn settle(poller: &Poller, signals: &Signals, code: i32) {
+        while events(poller, Duration::from_millis(300), code) > 0 {}
+        check(signals.try_next().is_none(), code);
+    }
+
+    /// Nothing from the poller for a moment, not even a hint.
+    fn quiet(poller: &Poller, code: i32) {
+        check(events(poller, Duration::from_millis(300), code) == 0, code);
     }
 
     /// The child: does what `OSCALL_TEST_HELPER` says, and nothing in an
@@ -3141,8 +3173,6 @@ mod poller_console {
             return;
         };
         assert_eq!(mode, "console");
-        // Ctrl-Break for the group of this process, which is alone in it.
-        let send = || windows::send_ctrl_event(windows::CTRL_BREAK, process::id()).unwrap();
         let signals = Signals::new(&[windows::CTRL_BREAK]).unwrap();
         let poller = Poller::new().unwrap();
         // Something else in the poller.
@@ -3152,42 +3182,42 @@ mod poller_console {
         poller.register_signals(&signals, 3).unwrap();
         let twice = poller.register_signals(&signals, 4).unwrap_err().kind();
         check(twice == ErrorKind::AlreadyExists, 11);
-        expect_quiet(&poller, 12);
+        quiet(&poller, 12);
 
-        // An event: reported, and there to take.
-        send();
-        expect_event(&poller, 13);
-        check(signals.try_next() == Some(windows::CTRL_BREAK), 14);
-        check(signals.try_next().is_none(), 15);
-        expect_quiet(&poller, 16);
+        // An event: reported, and there to take. Then another.
+        for _ in 0..3 {
+            send();
+            take(&poller, &signals, 13);
+        }
+        settle(&poller, &signals, 14);
 
         // Deregistered: nothing is reported, and the event is there.
         poller.deregister_signals(&signals).unwrap();
         let unknown = poller.deregister_signals(&signals).unwrap_err().kind();
-        check(unknown == ErrorKind::NotFound, 17);
+        check(unknown == ErrorKind::NotFound, 15);
         send();
-        expect_quiet(&poller, 18);
-        // Registered with the event pending: reported at once; and with
-        // another poller, told as well.
+        quiet(&poller, 16);
+        // Registered with the event pending (or about to be): reported;
+        // and another poller is told as well.
         std::thread::sleep(Duration::from_millis(500));
         let other = Poller::new().unwrap();
         poller.register_signals(&signals, 3).unwrap();
         other.register_signals(&signals, 3).unwrap();
-        expect_event(&poller, 19);
-        expect_event(&other, 20);
-        check(signals.try_next() == Some(windows::CTRL_BREAK), 21);
-        check(signals.try_next().is_none(), 22);
+        take(&poller, &signals, 17);
+        check(events(&other, LONG, 18) > 0, 18);
+        settle(&poller, &signals, 19);
+        settle(&other, &signals, 20);
         send();
-        expect_event(&poller, 23);
-        expect_event(&other, 24);
-        check(signals.try_next() == Some(windows::CTRL_BREAK), 25);
+        take(&poller, &signals, 21);
+        check(events(&other, LONG, 22) > 0, 22);
+        settle(&other, &signals, 23);
 
         // A poller dropped with the subscription registered: the handler
         // has nothing left of it.
         drop(other);
         send();
-        expect_event(&poller, 26);
-        check(signals.try_next() == Some(windows::CTRL_BREAK), 27);
+        take(&poller, &signals, 24);
+        settle(&poller, &signals, 25);
         // The subscription dropped while registered, and another of the
         // same events: the registration that was left is in the way until
         // it is removed, and reports nothing.
@@ -3196,21 +3226,21 @@ mod poller_console {
         send();
         check(
             signals.wait(Some(LONG)) == Ok(Some(windows::CTRL_BREAK)),
-            28,
+            26,
         );
-        expect_quiet(&poller, 29);
+        quiet(&poller, 27);
         let stale = poller.register_signals(&signals, 3).unwrap_err().kind();
-        check(stale == ErrorKind::AlreadyExists, 30);
+        check(stale == ErrorKind::AlreadyExists, 28);
         poller.deregister_signals(&signals).unwrap();
         poller.register_signals(&signals, 3).unwrap();
         send();
-        expect_event(&poller, 31);
+        take(&poller, &signals, 29);
         // The poller dropped first, then an event, then the subscription.
         drop(poller);
         send();
         check(
             signals.wait(Some(LONG)) == Ok(Some(windows::CTRL_BREAK)),
-            32,
+            30,
         );
         drop(signals);
         process::exit(42);
