@@ -126,7 +126,13 @@ pub(crate) enum Wake {
 ///
 /// - **Linux, macOS**: the previous action of each signal is restored
 ///   (`sigaction`), unless other code has installed a handler of its own
-///   in the meantime, which is left alone. A handler that was there before
+///   in the meantime, which is left alone. One exception, on macOS: a
+///   signal that was ignored before the subscription is not set to
+///   "ignore" again. oscall's handler stays in place and discards it,
+///   which is the same to this process (a program it starts otherwise
+///   than with `Command` finds the default action instead of "ignore").
+///   macOS cannot make a signal ignored while one is being delivered
+///   without risking the process, which jumps to the "handler" `SIG_IGN`. A handler that was there before
 ///   does not run while the subscription exists: oscall does not chain. A
 ///   signal that was ignored (as `nohup` does for `SIGHUP`) is listened to
 ///   all the same. Signals are not blocked: a system call that one of them

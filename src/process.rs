@@ -906,6 +906,11 @@ pub mod unix {
     /// Makes the process ignore `signal` from now on: `sigaction` with
     /// `SIG_IGN`. A program that is given the signal does not know.
     ///
+    /// On macOS, call this while the signal cannot arrive, or has no
+    /// handler: the system may deliver a signal to the "handler" `SIG_IGN`
+    /// when the change happens during a delivery to a real one, which
+    /// ends the process.
+    ///
     /// This replaces whatever handler the signal had, for the whole
     /// process, and nothing remembers it. Ignoring [`SIGCHLD`] has a
     /// meaning of its own: the system then collects the children itself,

@@ -130,6 +130,15 @@ mod unix {
         std::fs::read_to_string("/proc/self/comm").is_ok_and(|name| name.starts_with("qemu"))
     }
 
+    /// Says which test starts, on the standard error output itself: the
+    /// harness shows what a test printed only once it has returned, and a
+    /// signal that goes wrong takes the whole process away.
+    fn mark(test: &str) {
+        if let Some(stderr) = io::stderr() {
+            let _ = io::write(stderr, format!("[signal test: {test}]\n").as_bytes());
+        }
+    }
+
     /// Sends the signal to this process: one of its threads runs the
     /// handler, perhaps this one before the call returns, perhaps another
     /// a little later.
@@ -155,6 +164,7 @@ mod unix {
     #[test]
     fn receive() {
         let _guard = lock();
+        mark("receive");
         let signals = Signals::new(&[usr1()]).unwrap();
         assert_eq!(signals.try_next(), None);
         raise(usr1());
@@ -174,6 +184,7 @@ mod unix {
     #[test]
     fn portable_signals() {
         let _guard = lock();
+        mark("portable_signals");
         let all = [Signal::INTERRUPT, Signal::TERMINATE, Signal::HANGUP];
         let signals = Signals::new(&all).unwrap();
         for signal in all {
@@ -201,6 +212,7 @@ mod unix {
     #[test]
     fn coalescing() {
         let _guard = lock();
+        mark("coalescing");
         let signals = Signals::new(&[usr1(), usr2()]).unwrap();
         for _ in 0..5 {
             raise(usr1());
@@ -225,6 +237,7 @@ mod unix {
     #[test]
     fn refused() {
         let _guard = lock();
+        mark("refused");
         const SIGSEGV: i32 = 11;
         let numbers = [
             0,
@@ -263,6 +276,7 @@ mod unix {
     #[test]
     fn previous_disposition() {
         let _guard = lock();
+        mark("previous_disposition");
         unix::ignore_signal(unix::SIGUSR2).unwrap();
         raise(usr2());
 
@@ -292,6 +306,8 @@ mod unix {
         assert_eq!(signals.wait(Some(Duration::from_millis(20))), Ok(None));
         drop(signals);
         raise(usr2());
+        // Not while it is on its way.
+        std::thread::sleep(Duration::from_millis(50));
         unix::default_signal(unix::SIGUSR2).unwrap();
     }
 
@@ -301,6 +317,7 @@ mod unix {
     #[test]
     fn handle() {
         let _guard = lock();
+        mark("handle");
         let signals = Signals::new(&[usr1()]).unwrap();
         assert!(!io::is_inheritable(signals.as_handle()).unwrap());
         let mut buf = [0u8; 8];
@@ -336,19 +353,31 @@ mod unix {
     fn polled() {
         use oscall::event::{self, Interest};
 
+        // The handler of a signal may run in this very thread while it
+        // waits: the wait is then interrupted, and made again.
+        fn retry<T>(mut call: impl FnMut() -> oscall::Result<T>) -> oscall::Result<T> {
+            loop {
+                match call() {
+                    Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                    result => return result,
+                }
+            }
+        }
+
         let _guard = lock();
+        mark("polled");
         let signals = Signals::new(&[usr1(), usr2()]).unwrap();
         let mut entries = [event::unix::poll_entry(&signals, Interest::READABLE)];
         let short = Some(Duration::from_millis(10));
-        assert_eq!(event::poll(&mut entries, short), Ok(0));
+        assert_eq!(retry(|| event::poll(&mut entries, short)), Ok(0));
         raise(usr1());
         raise(usr2());
-        assert_eq!(event::poll(&mut entries, Some(LONG)), Ok(1));
+        assert_eq!(retry(|| event::poll(&mut entries, Some(LONG))), Ok(1));
         assert!(entries[0].readiness().is_readable());
         // Until `try_next` finds nothing, the handle stays readable.
         let mut seen = Vec::new();
         while seen.len() < 2 {
-            assert_eq!(event::poll(&mut entries, Some(LONG)), Ok(1));
+            assert_eq!(retry(|| event::poll(&mut entries, Some(LONG))), Ok(1));
             while let Some(signal) = signals.try_next() {
                 assert!(!seen.contains(&signal));
                 seen.push(signal);
@@ -356,10 +385,10 @@ mod unix {
         }
         // A handler that had set its flag and not yet woken the handle
         // when the flag was taken wakes it for nothing: once.
-        if event::poll(&mut entries, short) == Ok(1) {
+        if retry(|| event::poll(&mut entries, short)) == Ok(1) {
             assert_eq!(signals.try_next(), None);
         }
-        assert_eq!(event::poll(&mut entries, short), Ok(0));
+        assert_eq!(retry(|| event::poll(&mut entries, short)), Ok(0));
 
         #[cfg(feature = "alloc")]
         {
@@ -368,15 +397,15 @@ mod unix {
             let poller = Poller::new().unwrap();
             event::unix::register(&poller, &signals, 7, Interest::READABLE, Mode::LEVEL).unwrap();
             let mut events = [Event::EMPTY; 4];
-            assert_eq!(poller.wait(&mut events, short), Ok(0));
+            assert_eq!(retry(|| poller.wait(&mut events, short)), Ok(0));
             for _ in 0..20 {
                 raise(usr2());
-                assert_eq!(poller.wait(&mut events, Some(LONG)), Ok(1));
+                assert_eq!(retry(|| poller.wait(&mut events, Some(LONG))), Ok(1));
                 assert_eq!(events[0].token(), 7);
                 assert!(events[0].readiness().is_readable());
                 assert_eq!(signals.try_next(), Some(usr2()));
                 assert_eq!(signals.try_next(), None);
-                assert_eq!(poller.wait(&mut events, short), Ok(0));
+                assert_eq!(retry(|| poller.wait(&mut events, short)), Ok(0));
             }
             event::unix::deregister(&poller, &signals).unwrap();
         }
@@ -387,6 +416,7 @@ mod unix {
     #[test]
     fn wait_in_another_thread() {
         let _guard = lock();
+        mark("wait_in_another_thread");
         let signals = Arc::new(Signals::new(&[usr1()]).unwrap());
         for _ in 0..20 {
             let waiter = {
@@ -420,6 +450,7 @@ mod unix {
     #[test]
     fn stress_in_turn() {
         let _guard = lock();
+        mark("stress_in_turn");
         let signals = Signals::new(&[usr1(), usr2()]).unwrap();
         for round in 0..2000 {
             let signal = if round % 3 == 0 { usr2() } else { usr1() };
@@ -434,6 +465,7 @@ mod unix {
     #[test]
     fn stress_two_subscriptions() {
         let _guard = lock();
+        mark("stress_two_subscriptions");
         let threads: Vec<_> = [usr1(), usr2()]
             .into_iter()
             .map(|signal| {
@@ -462,6 +494,7 @@ mod unix {
         const SENT: usize = 500;
 
         let _guard = lock();
+        mark("stress_from_several_threads");
         let signals = Arc::new(Signals::new(&[usr1(), usr2()]).unwrap());
         let receiver = {
             let signals = signals.clone();
@@ -505,6 +538,10 @@ mod unix {
     /// delivery never finds the default action, which would terminate
     /// the process, because the signal is ignored when nobody listens.
     ///
+    /// (This is the test that showed what macOS does when a signal
+    /// becomes ignored during a delivery, and why oscall leaves its
+    /// handler in place there instead: see `Signals`.)
+    ///
     /// Not under qemu-user, which reads the handler of a signal twice
     /// when it delivers one, without a lock: if the disposition changes
     /// to "ignore" in between, it calls address 1 (seen with qemu-aarch64
@@ -516,6 +553,7 @@ mod unix {
             return;
         }
         let _guard = lock();
+        mark("stress_subscribe");
         unix::ignore_signal(unix::SIGUSR1).unwrap();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let sender = {
@@ -526,7 +564,7 @@ mod unix {
                 }
             })
         };
-        for _ in 0..500 {
+        for _ in 0..2000 {
             let signals = Signals::new(&[usr1()]).unwrap();
             assert_eq!(signals.wait(Some(LONG)), Ok(Some(usr1())));
         }
@@ -546,6 +584,7 @@ mod unix {
         const ECHILD: i32 = 10;
 
         let _guard = lock();
+        mark("collected_child");
         unix::ignore_signal(unix::SIGCHLD).unwrap();
         let spawned = Command::new("/bin/sh")
             .args(&["-c", "exit 3"])
@@ -590,6 +629,7 @@ mod unix {
         use oscall::process::{Command, Stdio};
 
         let _guard = lock();
+        mark("from_a_child");
         let signals = Signals::new(&[usr1(), Signal::from_raw(unix::SIGCHLD)]).unwrap();
         let mut child = Command::new("/bin/sh")
             .args(&["-c", "kill -s USR1 $PPID"])

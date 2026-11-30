@@ -319,11 +319,20 @@ impl Drop for Signals {
             // The action that was there, unless other code has installed
             // its own since: that one is not ours to remove.
             let mut current = Action::new(SIG_DFL, 0);
-            if sigaction(signal, None, Some(&mut current)).is_ok() && current.handler == ours {
-                // SAFETY: the slot is ours; nothing else accesses
-                // `previous`, which was written when the handler was
-                // installed.
-                let _ = sigaction(signal, Some(unsafe { &*slot.previous.get() }), None);
+            // SAFETY: the slot is ours; nothing else accesses `previous`,
+            // which was written when the handler was installed.
+            let previous = unsafe { &*slot.previous.get() };
+            // A signal that was ignored is not set to "ignore" again: the
+            // handler stays, which drops it now that nobody listens. The
+            // system does not make the change safely: a signal it is
+            // delivering at that moment is delivered to the "handler"
+            // `SIG_IGN`, the address 1, and the process dies of the jump
+            // (seen under load on x86_64 and arm64).
+            if previous.handler != SIG_IGN
+                && sigaction(signal, None, Some(&mut current)).is_ok()
+                && current.handler == ours
+            {
+                let _ = sigaction(signal, Some(previous), None);
             }
             slot.wake.store(-1, SeqCst);
         }
