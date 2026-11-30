@@ -59,12 +59,16 @@ pub(crate) fn available_parallelism() -> Result<usize> {
 }
 
 pub(crate) fn set_name(name: &str) -> Result<()> {
-    // The caller cut the name to `NAME_MAX` bytes: there is a NUL after it.
+    // A name of `NAME_MAX` bytes at most, which the caller cut it to: the
+    // last byte of the buffer is never written, and is the NUL the function
+    // reads up to if nothing else is.
     let mut buf = [0u8; NAME_SIZE];
-    buf.get_mut(..name.len())
+    buf[..NAME_MAX]
+        .get_mut(..name.len())
         .ok_or(ErrorKind::InvalidInput)?
         .copy_from_slice(name.as_bytes());
-    // SAFETY: the function reads a NUL-terminated string.
+    // SAFETY: the function reads a NUL-terminated string, and `buf` ends
+    // with a NUL whatever the name is.
     match unsafe { pthread_setname_np(buf.as_ptr().cast()) } {
         0 => Ok(()),
         code => Err(Error::from_raw_os_error(code)),
