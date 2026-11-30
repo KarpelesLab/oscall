@@ -948,7 +948,9 @@ impl Poller {
                 None => INFINITE,
                 Some(deadline) => {
                     let left = deadline.saturating_sub(unbiased()).div_ceil(UNITS_PER_MS);
-                    // Shortened if it is more than the port counts.
+                    // In pieces if it is more than the port counts (49
+                    // days; `INFINITE`, the largest value, means no
+                    // timeout): the loop goes on until the deadline.
                     u32::try_from(left).unwrap_or(INFINITE).min(INFINITE - 1)
                 }
             };

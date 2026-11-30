@@ -83,9 +83,11 @@ impl PollFd {
 
 pub(crate) fn poll(fds: &mut [PollFd], timeout: Option<Duration>) -> Result<usize> {
     // Milliseconds, rounded up so that the wait never ends early; -1 for no
-    // timeout. A timeout beyond what an `int` counts is shortened.
+    // timeout, which is also what a timeout beyond what an `int` counts (24
+    // days) becomes: shortened, it would be reported as passed when it has
+    // not.
     let timeout = timeout.map_or(-1, |timeout| {
-        c_int::try_from(timeout.as_nanos().div_ceil(1_000_000)).unwrap_or(c_int::MAX)
+        c_int::try_from(timeout.as_nanos().div_ceil(1_000_000)).unwrap_or(-1)
     });
     // More entries than descriptors can exist is an error the system reports.
     let count = c_uint::try_from(fds.len()).unwrap_or(c_uint::MAX);
@@ -131,6 +133,10 @@ mod poller {
 
     const F_SETFD: c_int = 2;
     const FD_CLOEXEC: c_int = 1;
+
+    /// The longest timeout given to the kernel, as for a sleep: 136 years.
+    /// A longer one is no timeout.
+    const MAX_WAIT_SECS: u64 = u32::MAX as u64;
 
     /// The `udata` of the user event `wake` triggers.
     const WAKE: usize = usize::MAX;
@@ -449,10 +455,15 @@ mod poller {
             };
             let mut left = timeout;
             loop {
-                let timespec = left.map(|left| Timespec {
-                    sec: i64::try_from(left.as_secs()).unwrap_or(i64::MAX),
-                    nsec: left.subsec_nanos().into(),
-                });
+                // The kernel adds the timeout to its clock, and refuses
+                // one that overflows it (`EINVAL`): beyond `MAX_WAIT_SECS`
+                // there is no timeout at all.
+                let timespec = left
+                    .filter(|left| left.as_secs() <= MAX_WAIT_SECS)
+                    .map(|left| Timespec {
+                        sec: left.as_secs() as i64,
+                        nsec: left.subsec_nanos().into(),
+                    });
                 let timespec = timespec
                     .as_ref()
                     .map_or(core::ptr::null(), |t| t as *const _);

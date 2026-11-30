@@ -2115,11 +2115,18 @@ mod poller_wasi {
 mod huge_timeouts {
     use super::*;
 
-    const HUGE: [Duration; 4] = [
+    const HUGE: [Duration; 8] = [
         Duration::MAX,
         Duration::from_secs(i64::MAX as u64),
         Duration::from_nanos(u64::MAX),
         Duration::from_secs(u32::MAX as u64 + 1),
+        // Around what the systems count in: an `int` and an unsigned of
+        // milliseconds (24 and 49 days), where a timeout that is cut short
+        // or wraps would end at once or be over after a moment.
+        Duration::from_millis(i32::MAX as u64),
+        Duration::from_millis(i32::MAX as u64 + 1),
+        Duration::from_millis(u32::MAX as u64),
+        Duration::from_millis(u32::MAX as u64 + 1),
     ];
 
     #[test]
@@ -2138,10 +2145,41 @@ mod huge_timeouts {
         }
     }
 
-    // Not on macOS for now: `kevent` refuses a timeout whose seconds are
-    // near `i64::MAX` (EINVAL), which is what the backend gives it for
-    // these, so that `Poller::wait` fails there instead of waiting.
-    #[cfg(all(feature = "alloc", not(target_os = "macos")))]
+    /// Nothing is ready and nobody wakes: the wait lasts, where one cut
+    /// short to nothing, or to a negative count, would be over at once.
+    #[test]
+    fn poll_lasts() {
+        use oscall::event::PollEntry;
+        use oscall::net::{self, SendFlags};
+
+        /// Long enough for a thread to be in its wait.
+        const SETTLE: Duration = Duration::from_millis(200);
+
+        for timeout in HUGE {
+            let socket = sockets::udp();
+            let addr = net::local_addr(&socket).unwrap();
+            std::thread::scope(|scope| {
+                let waiter = scope.spawn(|| {
+                    let mut entries = [PollEntry::new(&socket, Interest::READABLE)];
+                    let start = Instant::now();
+                    let ready = event::poll(&mut entries, Some(timeout));
+                    let elapsed = start.elapsed();
+                    let ready = ready.map_err(|e| e.raw_os_error());
+                    assert_eq!(ready, Ok(1), "{timeout:?} after {elapsed:?}");
+                    assert_eq!(entries[0].readiness(), Readiness::READABLE);
+                    elapsed
+                });
+                std::thread::sleep(SETTLE);
+                assert!(!waiter.is_finished(), "{timeout:?}");
+                let sent = net::send_to(&sockets::udp(), b"end", &addr, SendFlags::empty());
+                assert_eq!(sent.unwrap(), 3);
+                let elapsed = waiter.join().unwrap();
+                assert!(elapsed < LONG, "{timeout:?}: {elapsed:?}");
+            });
+        }
+    }
+
+    #[cfg(feature = "alloc")]
     #[test]
     fn poller_woken() {
         use oscall::event::{Event, Poller};

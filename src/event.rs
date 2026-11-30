@@ -361,7 +361,11 @@ impl fmt::Debug for PollEntry<'_> {
 /// `timeout` is measured on the clock
 /// [`Clock::Monotonic`](crate::time::Clock::Monotonic) reads, and never
 /// ends early. `None` waits for as long as it takes, a zero timeout only
-/// looks. With no entries the call sleeps for the timeout; with no entries
+/// looks. A timeout longer than the system can count is never cut short and
+/// reported as passed: it is waited for in pieces (Windows, WASI) or
+/// becomes no timeout at all (Linux beyond 292 years, macOS beyond 24
+/// days), which no caller can tell apart. With no entries the call sleeps
+/// for the timeout; with no entries
 /// and no timeout it would never return, and fails with
 /// [`InvalidInput`](ErrorKind::InvalidInput).
 ///
@@ -369,8 +373,7 @@ impl fmt::Debug for PollEntry<'_> {
 /// wait with [`Interrupted`](ErrorKind::Interrupted).
 ///
 /// Linux: `ppoll`. macOS: `poll`, which counts in milliseconds (rounded up
-/// here) and no further than 24 days, to which a longer timeout is
-/// shortened. Windows: `WSAPoll`, called again for what is left when it
+/// here). Windows: `WSAPoll`, called again for what is left when it
 /// gives up before the timeout (it counts in timer ticks). WASI:
 /// `poll_oneoff`, likewise; without the `alloc` feature it takes at most 64
 /// subscriptions there (one for each direction of each entry, one for the
@@ -646,8 +649,11 @@ impl Poller {
     /// [`Clock::Monotonic`](crate::time::Clock::Monotonic) reads, and never
     /// ends early. `None` waits for as long as it takes; a zero timeout only
     /// collects what is ready. Linux counts in milliseconds (rounded up
-    /// here), and it and Windows no further than 24 and 49 days, to which a
-    /// longer timeout is shortened.
+    /// here). A timeout longer than the system can count is never cut short
+    /// and reported as passed: it is waited for in pieces (Windows, beyond
+    /// 49 days; WASI) or becomes no timeout at all (Linux beyond 24 days,
+    /// macOS beyond 136 years). Only [`wake`](Self::wake) or an event ends
+    /// such a wait.
     ///
     /// Several threads may wait on the same poller. Each event goes to one
     /// of them, but a [level-triggered](Mode::LEVEL) socket that stays

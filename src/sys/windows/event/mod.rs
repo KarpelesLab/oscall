@@ -97,6 +97,11 @@ impl PollFd {
 /// it counts in milliseconds and in timer ticks, and reports its timeout up
 /// to one tick early. The deadline is on the unbiased interrupt time, the
 /// clock `Clock::Monotonic` reads.
+///
+/// A timeout beyond what the function counts (an `int` of milliseconds, 24
+/// days; a negative value would mean no timeout) is waited for in pieces:
+/// the loop goes on until the deadline, which saturates far beyond any
+/// uptime.
 pub(crate) fn poll(fds: &mut [PollFd], timeout: Option<Duration>) -> Result<usize> {
     if fds.is_empty() {
         // The function refuses an empty set. The portable layer has checked

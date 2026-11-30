@@ -20,6 +20,8 @@ const EVENT_HANGUP: u16 = 1;
 /// The `userdata` of the subscription on the clock; the others have the
 /// index of their entry.
 const TIMEOUT: u64 = u64::MAX;
+/// The longest timeout of one `poll_oneoff`, in nanoseconds: 136 years.
+const MAX_WAIT: u64 = (u32::MAX as u64) * 1_000_000_000;
 /// How many subscriptions fit on the stack.
 const INLINE: usize = 64;
 
@@ -200,7 +202,10 @@ fn poll_with(
                 userdata: TIMEOUT,
                 tag: EVENTTYPE_CLOCK,
                 id: CLOCK_MONOTONIC,
-                timeout: deadline.saturating_sub(monotonic()?),
+                // In pieces if it is very long: the loop goes on until the
+                // deadline, and no host is asked to add centuries to its
+                // clock.
+                timeout: deadline.saturating_sub(monotonic()?).min(MAX_WAIT),
                 ..Subscription::EMPTY
             };
             count += 1;

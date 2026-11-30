@@ -254,10 +254,12 @@ mod poller {
             timeout: Option<Duration>,
         ) -> Result<usize> {
             // Milliseconds, rounded up so that the wait never ends early; -1
-            // for no timeout. (`epoll_pwait2` counts in nanoseconds, but
-            // needs Linux 5.11.)
+            // for no timeout, which is also what a timeout beyond what an
+            // `int` counts (24 days) becomes: shortened, it would be
+            // reported as passed when it has not. (`epoll_pwait2` counts
+            // in nanoseconds, but needs Linux 5.11.)
             let timeout = timeout.map_or(-1, |timeout| {
-                i32::try_from(timeout.as_nanos().div_ceil(1_000_000)).unwrap_or(i32::MAX)
+                i32::try_from(timeout.as_nanos().div_ceil(1_000_000)).unwrap_or(-1)
             });
             let max = i32::try_from(events.len()).unwrap_or(i32::MAX);
             // SAFETY: the kernel writes at most `max` events to the slice;
