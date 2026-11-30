@@ -8,6 +8,12 @@ use std::path::Path;
 use oscall::mem::{self, Advice, MapOptions, Mapping, Protection, Sharing};
 use oscall::{BorrowedHandle, ErrorKind};
 
+/// Held for reading by the tests that fail on memory another test locked
+/// behind their back, and for writing by the test that locks all the memory
+/// of the process.
+#[allow(dead_code)]
+static ALL_LOCKED: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 /// WebAssembly cannot map memory: there, every test checks that the
 /// functions it is about say so, and stops.
 const SUPPORTED: bool = !cfg!(target_family = "wasm");
@@ -488,6 +494,8 @@ fn advice() {
         return;
     }
 
+    // Locked memory cannot be discarded.
+    let _unlocked = ALL_LOCKED.read().unwrap();
     let ptr = mem::map_anonymous(len, RW).unwrap();
     let content = pattern(len);
     // SAFETY: the mapping is only this test's; after `Discard` its contents
@@ -1187,6 +1195,520 @@ fn macos_jit() {
         // SAFETY: a whole mapping made above, not used afterwards.
         unsafe { mem::unmap(plain.unwrap(), len) }.unwrap();
     }
+}
+
+#[test]
+fn shared() {
+    let err = mem::create_shared(0).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+
+    let granularity = mem::allocation_granularity();
+    let len = 2 * granularity;
+    if !SUPPORTED {
+        let err = mem::create_shared(len).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
+        return;
+    }
+
+    let memory = mem::create_shared(len).unwrap();
+    // Two mappings of it are the same memory, at two addresses.
+    let one = mem::map_file(&memory, 0, len, RW, Sharing::Shared).unwrap();
+    let two = mem::map_file(&memory, 0, len, RW, Sharing::Shared).unwrap();
+    assert_ne!(one, two);
+    assert!(bytes(one, len).iter().all(|&b| b == 0));
+    assert!(bytes(two, len).iter().all(|&b| b == 0));
+    let mut content = pattern(len);
+    // SAFETY: both mappings are `len` writable bytes that only this test
+    // knows.
+    unsafe {
+        one.copy_from_nonoverlapping(content.as_ptr(), len);
+        assert_eq!(bytes(two, len), content);
+        two.add(len - 1).write(0);
+        content[len - 1] = 0;
+        assert_eq!(one.add(len - 1).read(), 0);
+    }
+
+    // A part of it, from an offset, read-only.
+    let part = mem::map_file(
+        &memory,
+        granularity as u64,
+        granularity,
+        Protection::READ,
+        Sharing::Shared,
+    )
+    .unwrap();
+    assert_eq!(bytes(part, granularity), content[granularity..]);
+    // The offset follows the rule of every mapping.
+    let err = mem::map_file(&memory, 1, granularity, RW, Sharing::Shared).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+
+    // A copy-on-write view of it starts with its contents and keeps its
+    // changes to itself; macOS has no such view of shared memory.
+    let private = mem::map_file(&memory, 0, len, RW, Sharing::Private);
+    #[cfg(target_os = "macos")]
+    assert_eq!(private.unwrap_err().kind(), ErrorKind::InvalidInput);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let private = private.unwrap();
+        assert_eq!(bytes(private, len), content);
+        // SAFETY: inside the writable mapping, which is then unmapped.
+        unsafe {
+            private.write(0xEE);
+            assert_eq!(one.read(), content[0]);
+            mem::unmap(private, len).unwrap();
+        }
+    }
+
+    // Another handle to it is the same memory, and it outlives the first.
+    let other = oscall::io::duplicate(&memory).unwrap();
+    drop(memory);
+    let three = Mapping::file(&other, 0, len, Protection::READ, Sharing::Shared).unwrap();
+    // SAFETY: nothing writes the memory while the slice is alive.
+    assert_eq!(unsafe { three.as_slice() }, content);
+    drop(three);
+    // The mappings outlive every handle.
+    drop(other);
+    // SAFETY: inside the writable mappings.
+    unsafe {
+        two.write(0x77);
+        assert_eq!(one.read(), 0x77);
+        assert_eq!(bytes(part, granularity), content[granularity..]);
+    }
+    // SAFETY: whole mappings made above, not used afterwards.
+    unsafe {
+        mem::unmap(part, granularity).unwrap();
+        mem::unmap(two, len).unwrap();
+        mem::unmap(one, len).unwrap();
+    }
+
+    // Memory made apart is apart.
+    let first = mem::create_shared(len).unwrap();
+    let second = mem::create_shared(len).unwrap();
+    let first = Mapping::file(&first, 0, len, RW, Sharing::Shared).unwrap();
+    let second = Mapping::file(&second, 0, len, RW, Sharing::Shared).unwrap();
+    // SAFETY: inside the writable mappings.
+    unsafe {
+        first.as_ptr().write(1);
+        assert_eq!(second.as_ptr().read(), 0);
+    }
+
+    // A ring buffer: the same memory twice in a row, so that what runs over
+    // its end continues at its start, with no file behind it.
+    let unit = granularity;
+    let ring = mem::create_shared(unit).unwrap();
+    let base = mem::reserve_placeholder(2 * unit).unwrap();
+    // SAFETY: the placeholder is only this test's, and each half of it is
+    // replaced once; the mappings are used as their protection allows, then
+    // released each by itself.
+    unsafe {
+        for index in 0..2 {
+            let view = MapOptions::new()
+                .in_placeholder(base.add(index * unit))
+                .map_file(&ring, 0, unit, Sharing::Shared)
+                .unwrap();
+            assert_eq!(view, base.add(index * unit));
+        }
+        drop(ring);
+        let message = b"around the end";
+        let start = unit - 6;
+        base.add(start)
+            .copy_from_nonoverlapping(message.as_ptr(), message.len());
+        assert_eq!(bytes(base.add(start), message.len()), message);
+        assert_eq!(bytes(base.add(unit + start), 6), message[..6]);
+        assert_eq!(bytes(base, message.len() - 6), message[6..]);
+        mem::unmap(base, unit).unwrap();
+        mem::unmap(base.add(unit), unit).unwrap();
+    }
+}
+
+#[test]
+fn file_executable() {
+    if !SUPPORTED {
+        // No code to map, and `file_shared` covers the refusal.
+        return;
+    }
+    let dir = common::tmp_dir("mem-file-executable");
+    let path = dir.join("code");
+    let code = code_returning(42);
+    std::fs::write(&path, &code).unwrap();
+    // Windows wants the right to execute asked for when the file is opened.
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const GENERIC_EXECUTE: u32 = 0x2000_0000;
+        OpenOptions::new()
+            .access_mode(GENERIC_READ | GENERIC_EXECUTE)
+            .open(&path)
+            .unwrap()
+    };
+    #[cfg(not(windows))]
+    let file = File::open(&path).unwrap();
+    let handle = common::handle_of(&file);
+
+    for sharing in [Sharing::Private, Sharing::Shared] {
+        let ptr = mem::map_file(&handle, 0, code.len(), Protection::READ_EXECUTE, sharing).unwrap();
+        assert_eq!(bytes(ptr, code.len()), code);
+        // SAFETY: the mapping is readable memory that holds the code of a
+        // function, and is not used after it is unmapped.
+        unsafe {
+            mem::flush_instruction_cache(ptr, code.len()).unwrap();
+            // On Apple silicon too, where the file carries no signature:
+            // the tests are not built with the hardened runtime.
+            assert_eq!(call(ptr), 42);
+            mem::unmap(ptr, code.len()).unwrap();
+        }
+    }
+
+    // A file opened for reading alone cannot be mapped as code on Windows;
+    // elsewhere reading is all it takes, which is what was just done.
+    #[cfg(windows)]
+    {
+        let file = File::open(&path).unwrap();
+        let handle = common::handle_of(&file);
+        for sharing in [Sharing::Private, Sharing::Shared] {
+            let err = mem::map_file(&handle, 0, code.len(), Protection::READ_EXECUTE, sharing)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_query() {
+    use oscall::mem::windows::{self, RegionState};
+
+    let page = mem::page_size();
+    let granularity = mem::allocation_granularity();
+    let len = 4 * granularity;
+
+    // A reservation is one region until pages of it differ.
+    let base = mem::reserve(len).unwrap();
+    let region = windows::query(base).unwrap();
+    assert_eq!(region.base, base);
+    assert_eq!(region.len, len);
+    assert_eq!(region.state, RegionState::Reserved);
+    assert_eq!(region.protection, Protection::NONE);
+    assert_eq!(region.allocation_base, base);
+    assert_eq!(windows::query(base).unwrap(), region);
+
+    // SAFETY: the reservation is only this test's.
+    unsafe {
+        let second = base.add(page);
+        mem::commit(second, page, RW).unwrap();
+        let region = windows::query(base).unwrap();
+        assert_eq!((region.len, region.state), (page, RegionState::Reserved));
+        // An address inside a page is asked about as the page.
+        let region = windows::query(second.add(1)).unwrap();
+        assert_eq!(region.base, second);
+        assert_eq!(region.len, page);
+        assert_eq!(region.state, RegionState::Committed);
+        assert_eq!(region.protection, RW);
+        assert_eq!(region.allocation_base, base);
+        let region = windows::query(second.add(page)).unwrap();
+        assert_eq!(region.len, len - 2 * page);
+        assert_eq!(region.state, RegionState::Reserved);
+
+        for protection in [
+            Protection::READ,
+            Protection::READ_EXECUTE,
+            Protection::NONE,
+            RW,
+        ] {
+            mem::protect(second, page, protection).unwrap();
+            let region = windows::query(second).unwrap();
+            assert_eq!(region.protection, protection);
+            assert_eq!(region.state, RegionState::Committed);
+        }
+        mem::unmap(base, len).unwrap();
+    }
+
+    // Memory is committed from the start, to the end of its last page.
+    let map = Mapping::anonymous(page + 1, Protection::READ).unwrap();
+    let region = windows::query(map.as_ptr()).unwrap();
+    assert_eq!(region.len, 2 * page);
+    assert_eq!(region.state, RegionState::Committed);
+    assert_eq!(region.protection, Protection::READ);
+
+    // A placeholder is reserved; a copy-on-write view is writable.
+    let placeholder = Mapping::placeholder_with(len, &MapOptions::new()).unwrap();
+    let region = windows::query(placeholder.as_ptr()).unwrap();
+    assert_eq!((region.len, region.state), (len, RegionState::Reserved));
+    let dir = common::tmp_dir("mem-windows-query");
+    let file = file_with(&dir.join("file"), &pattern(page));
+    let handle = common::handle_of(&file);
+    let view = Mapping::file(&handle, 0, page, RW, Sharing::Private).unwrap();
+    let region = windows::query(view.as_ptr()).unwrap();
+    assert_eq!(region.state, RegionState::Committed);
+    assert_eq!(region.protection, RW);
+    assert_eq!(region.allocation_base, view.as_ptr());
+
+    // The first pages of the address space are never anyone's.
+    let region = windows::query(std::ptr::null()).unwrap();
+    assert_eq!(region.state, RegionState::Free);
+    assert!(region.allocation_base.is_null());
+    assert_eq!(region.protection, Protection::NONE);
+    // The system's own addresses are no one's to ask about.
+    let top = std::ptr::without_provenance::<u8>(usize::MAX - page + 1);
+    let err = windows::query(top).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_query() {
+    use oscall::mem::macos;
+
+    let page = mem::page_size();
+    let len = 4 * page;
+    let ptr = mem::map_anonymous(len, RW).unwrap();
+    // The region that holds the mapping may hold its neighbours too, when
+    // they are alike.
+    let region = macos::query(ptr.wrapping_add(page + 1)).unwrap().unwrap();
+    assert!(region.base <= ptr);
+    assert!(region.base.addr() + region.len >= ptr.addr() + len);
+    assert_eq!(region.protection, RW);
+    assert!(region.max_protection.contains(RW));
+
+    // SAFETY: the mapping is only this test's.
+    unsafe {
+        // A page that differs is a region of its own.
+        let second = ptr.add(page);
+        for protection in [Protection::READ, Protection::NONE] {
+            mem::protect(second, page, protection).unwrap();
+            let region = macos::query(second).unwrap().unwrap();
+            assert_eq!(region.base, second);
+            assert_eq!(region.len, page);
+            assert_eq!(region.protection, protection);
+            assert!(region.max_protection.contains(RW));
+        }
+        mem::unmap(ptr, len).unwrap();
+    }
+
+    // A reservation is a region with no access.
+    let reserved = Mapping::reserve(len).unwrap();
+    let region = macos::query(reserved.as_ptr()).unwrap().unwrap();
+    assert_eq!(region.protection, Protection::NONE);
+
+    // Nothing is mapped at the top of the address space.
+    let top = std::ptr::without_provenance::<u8>(usize::MAX - page + 1);
+    assert_eq!(macos::query(top).unwrap(), None);
+}
+
+#[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+#[test]
+fn unix_access_pattern() {
+    use oscall::mem::unix::{self, AccessPattern};
+
+    let page = mem::page_size();
+    let len = 4 * page;
+    let dir = common::tmp_dir("mem-unix-access");
+    let content = pattern(len);
+    let file = file_with(&dir.join("file"), &content);
+    let handle = common::handle_of(&file);
+    let view = Mapping::file(&handle, 0, len, Protection::READ, Sharing::Shared).unwrap();
+    let memory = Mapping::anonymous(len, RW).unwrap();
+
+    for pattern in [
+        AccessPattern::Sequential,
+        AccessPattern::Random,
+        AccessPattern::Normal,
+    ] {
+        unix::advise_access(view.as_ptr(), len, pattern).unwrap();
+        // A hint changes nothing that can be seen.
+        assert_eq!(bytes(view.as_ptr(), len), content);
+        unix::advise_access(memory.as_ptr(), len, pattern).unwrap();
+        unix::advise_access(memory.as_ptr().wrapping_add(page), 1, pattern).unwrap();
+
+        let err = unix::advise_access(view.as_ptr(), 0, pattern).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let err = unix::advise_access(view.as_ptr().wrapping_add(1), page, pattern).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "fullrust"))]
+#[test]
+fn linux_map_options() {
+    use oscall::mem::linux::MapOptionsExt;
+
+    let page = mem::page_size();
+    let len = 4 * page;
+    let options = MapOptions::new();
+    for set in [
+        options.populate(true),
+        options.huge_tlb(true),
+        options.no_reserve(true),
+    ] {
+        assert_ne!(set, options);
+        let cleared = set.populate(false).huge_tlb(false).no_reserve(false);
+        assert_eq!(cleared, options);
+    }
+
+    // Memory that is there before it is touched, and memory that is not
+    // accounted for: both are memory like any other.
+    for options in [
+        options.populate(true),
+        options.no_reserve(true),
+        options.populate(true).no_reserve(true),
+    ] {
+        let map = Mapping::anonymous_with(len, &options).unwrap();
+        assert!(bytes(map.as_ptr(), len).iter().all(|&b| b == 0));
+        // SAFETY: inside the writable mapping.
+        unsafe { map.as_ptr().add(len - 1).write(1) };
+        let reserved = Mapping::reserve_with(len, &options).unwrap();
+        // SAFETY: a page of the reservation, that only this test knows.
+        unsafe {
+            mem::commit(reserved.as_ptr(), page, RW).unwrap();
+            reserved.as_ptr().write(1);
+        }
+    }
+    // A file, read in advance; and placed, like any mapping.
+    let dir = common::tmp_dir("mem-linux-map-options");
+    let content = pattern(len);
+    let file = file_with(&dir.join("file"), &content);
+    let handle = common::handle_of(&file);
+    let populated = options.populate(true).protection(Protection::READ);
+    let map = Mapping::file_with(&handle, 0, len, Sharing::Shared, &populated).unwrap();
+    assert_eq!(bytes(map.as_ptr(), len), content);
+    let err = populated.at(map.as_ptr()).map_anonymous(len).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+
+    // Huge pages are there when the administrator set some aside, of a
+    // size that depends on the machine: 2 MiB on most. A system without
+    // any free has no memory for the mapping, one whose huge pages are of
+    // another size refuses the length, and a kernel built without them
+    // does not know the request.
+    let huge = 2 << 20;
+    match options.huge_tlb(true).map_anonymous(huge) {
+        Ok(ptr) => {
+            assert!(ptr.addr().is_multiple_of(huge));
+            // SAFETY: the mapping is `huge` writable bytes, unmapped whole.
+            unsafe {
+                ptr.add(huge - 1).write(1);
+                assert_eq!(ptr.add(huge - 1).read(), 1);
+                mem::unmap(ptr, huge).unwrap();
+            }
+        }
+        Err(err) => assert!(
+            matches!(
+                err.kind(),
+                ErrorKind::OutOfMemory | ErrorKind::InvalidInput | ErrorKind::Unsupported
+            ),
+            "{err:?}"
+        ),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "fullrust"))]
+#[test]
+fn linux_advice() {
+    use oscall::mem::linux::{self, Advice};
+
+    let page = mem::page_size();
+    let len = 4 * page;
+    let map = Mapping::anonymous(len, RW).unwrap();
+    let ptr = map.as_ptr();
+    let content = pattern(len);
+    // SAFETY: the mapping is `len` writable bytes that only this test knows.
+    unsafe { ptr.copy_from_nonoverlapping(content.as_ptr(), len) };
+
+    for advice in [
+        Advice::DontDump,
+        Advice::DoDump,
+        Advice::DontFork,
+        Advice::DoFork,
+    ] {
+        linux::advise(ptr, len, advice).unwrap();
+        linux::advise(ptr.wrapping_add(page), 1, advice).unwrap();
+        assert_eq!(bytes(ptr, len), content);
+    }
+    // Populating came with Linux 5.14: before, the kernel does not know the
+    // advice. The contents are the same either way.
+    for advice in [Advice::PopulateRead, Advice::PopulateWrite] {
+        match linux::advise(ptr, len, advice) {
+            Ok(()) => {}
+            Err(err) => assert_eq!(err.kind(), ErrorKind::InvalidInput),
+        }
+        assert_eq!(bytes(ptr, len), content);
+    }
+    // Fresh memory, populated for writing, is zeroes that can be written.
+    let fresh = Mapping::anonymous(len, RW).unwrap();
+    let _ = linux::advise(fresh.as_ptr(), len, Advice::PopulateWrite);
+    assert!(bytes(fresh.as_ptr(), len).iter().all(|&b| b == 0));
+
+    for advice in [Advice::DontDump, Advice::PopulateRead] {
+        let err = linux::advise(ptr, 0, advice).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let err = linux::advise(ptr.wrapping_add(1), page, advice).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "fullrust"))]
+#[test]
+fn linux_locking() {
+    use oscall::mem::linux::{self, LockAll};
+
+    let page = mem::page_size();
+    // One page: within the little every process is allowed to lock.
+    let map = Mapping::anonymous(2 * page, RW).unwrap();
+    let ptr = map.as_ptr();
+    match linux::lock_on_fault(ptr, page) {
+        Ok(()) => {
+            // SAFETY: inside the writable mapping.
+            unsafe {
+                ptr.write(42);
+                assert_eq!(ptr.read(), 42);
+            }
+            mem::unlock(ptr, page).unwrap();
+        }
+        // Every kernel supported has the call, but not every emulator
+        // passes it on: the qemu-user that runs the tests of the fullrust
+        // image for other architectures answers that there is no `mlock2`.
+        Err(err) => assert_eq!(err.kind(), ErrorKind::Unsupported),
+    }
+    let err = linux::lock_on_fault(ptr, 0).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    let err = linux::lock_on_fault(ptr.wrapping_add(1), page).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+
+    assert_eq!(
+        LockAll::CURRENT | LockAll::FUTURE | LockAll::ON_FAULT,
+        LockAll::CURRENT | LockAll::FUTURE | LockAll::ON_FAULT | LockAll::CURRENT
+    );
+    // Neither mappings that are nor mappings to come: nothing to lock.
+    for what in [LockAll::empty(), LockAll::ON_FAULT] {
+        let err = linux::lock_all(what).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    // All that is mapped now, page by page as it is used. The tests that
+    // cannot do with locked memory wait; mappings to come are left alone,
+    // so that those of the other tests cannot fail for it.
+    let _locked = ALL_LOCKED.write().unwrap();
+    match linux::lock_all(LockAll::CURRENT | LockAll::ON_FAULT) {
+        Ok(()) => {
+            // SAFETY: inside the writable mapping.
+            unsafe {
+                ptr.add(page).write(1);
+                assert_eq!(ptr.add(page).read(), 1);
+            }
+        }
+        // More than the process may lock (`RLIMIT_MEMLOCK`), or nothing at
+        // all if the limit is zero.
+        Err(err) => assert!(
+            matches!(
+                err.kind(),
+                ErrorKind::OutOfMemory | ErrorKind::PermissionDenied
+            ),
+            "{err:?}"
+        ),
+    }
+    // Unlocking is always possible, locked or not.
+    linux::unlock_all().unwrap();
+    linux::unlock_all().unwrap();
 }
 
 #[cfg(any(target_os = "linux", target_os = "fullrust"))]

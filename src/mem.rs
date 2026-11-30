@@ -10,6 +10,8 @@
 //!   built from.
 //! - [`protect`], [`advise`], [`lock`], [`unlock`] and [`flush`] act on any
 //!   range of pages inside one mapping.
+//! - [`create_shared`] makes memory with a handle, that can be mapped more
+//!   than once, and by more than one process.
 //! - [`unmap`] releases a mapping.
 //! - [`MapOptions`] makes the same mappings with a say in where they go:
 //!   [at an address](MapOptions::at) that must be free, or
@@ -114,7 +116,7 @@ use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
 
 use crate::macros::flags;
-use crate::{AsHandle, ErrorKind, Result, sys};
+use crate::{AsHandle, ErrorKind, OwnedHandle, Result, sys};
 
 /// The size in bytes of a page of memory, the unit of protection and of
 /// every range in this module. It is a power of two.
@@ -333,7 +335,7 @@ impl MapOptions {
     /// This is how several mappings are laid side by side at addresses
     /// chosen in advance, with no moment at which something else could
     /// take the address: a file loaded in segments, or a ring buffer whose
-    /// memory is mapped twice in a row.
+    /// memory ([`create_shared`]) is mapped twice in a row.
     ///
     /// `ptr` must be a multiple of [`page_size`], or the call fails with
     /// [`ErrorKind::InvalidInput`]; the length is rounded up to the next
@@ -365,6 +367,18 @@ impl MapOptions {
     #[inline]
     pub unsafe fn in_placeholder(mut self, ptr: *mut u8) -> Self {
         self.place = Place::In(ptr.addr());
+        self
+    }
+
+    /// Sets or clears a flag of the backend's.
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn with_extra(mut self, flag: u32, set: bool) -> Self {
+        if set {
+            self.extra |= flag;
+        } else {
+            self.extra &= !flag;
+        }
         self
     }
 
@@ -467,6 +481,9 @@ pub fn map_anonymous(len: usize, protection: Protection) -> Result<*mut u8> {
 /// opened with: asking for [`Protection::WRITE`] on a file opened for
 /// reading only fails with [`ErrorKind::PermissionDenied`].
 ///
+/// `file` can also be memory made by [`create_shared`], which is mapped the
+/// same way.
+///
 /// This is `mmap` on Linux and macOS, `CreateFileMappingW` and
 /// `MapViewOfFile` on Windows.
 ///
@@ -517,6 +534,47 @@ pub fn map_file<H: AsHandle + ?Sized>(
 /// Fails with [`ErrorKind::Unsupported`] on WebAssembly.
 pub fn reserve(len: usize) -> Result<*mut u8> {
     MapOptions::new().reserve(len)
+}
+
+/// Creates `len` bytes of zero-filled memory that belongs to no mapping yet,
+/// and returns a handle to it: memory to be shared.
+///
+/// The memory is mapped with [`map_file`] and [`Sharing::Shared`], as a
+/// file would be, any number of times: every mapping is the same memory,
+/// whatever is written through one is read through the others. It lives as
+/// long as a handle to it or a mapping of it does, and has no name: another
+/// process gets at it by being given the handle (inherited by a child, or
+/// sent over a socket), and maps it likewise.
+///
+/// `len` is rounded up to the next page and cannot be changed afterwards; a
+/// null `len` fails with [`ErrorKind::InvalidInput`].
+///
+/// # The handle
+///
+/// The handle is for [`map_file`] and [`MapOptions::map_file`], for
+/// [`io::duplicate`](crate::io::duplicate) and for passing to another
+/// process, and nothing else: it is a file descriptor on Linux
+/// (`memfd_create`) and on macOS (`shm_open`, of a name that is removed at
+/// once), but a section object on Windows (`CreateFileMappingW` of the
+/// paging file), which is not a file and cannot be read, written or
+/// resized. [`flush`] has no meaning for it.
+///
+/// # What is not the same everywhere
+///
+/// - **[`Sharing::Private`]** mappings of it (a copy-on-write view of the
+///   memory) are refused by macOS with [`ErrorKind::InvalidInput`].
+/// - **[`Protection::EXECUTE`]** is refused by Windows with
+///   [`ErrorKind::PermissionDenied`], and elsewhere depends on the
+///   configuration of the system.
+/// - **The range mapped must lie within the memory**, as within a file: see
+///   [`map_file`].
+///
+/// Fails with [`ErrorKind::Unsupported`] on WebAssembly.
+pub fn create_shared(len: usize) -> Result<OwnedHandle> {
+    if len == 0 {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    sys::mem::create_shared(len)
 }
 
 /// Reserves `len` bytes of address space to be filled with mappings, and
@@ -912,8 +970,143 @@ impl fmt::Debug for Mapping {
 /// What only Linux offers.
 #[cfg(any(target_os = "linux", target_os = "fullrust"))]
 pub mod linux {
-    use super::check_range;
+    use super::{MapOptions, check_range};
+    use crate::macros::flags;
     use crate::{ErrorKind, Result, sys};
+
+    /// The options of a mapping that only Linux has.
+    pub trait MapOptionsExt: Sized {
+        /// Has the kernel bring every page of the mapping in before the
+        /// call returns (`MAP_POPULATE`): memory is allocated, and a file
+        /// read, at once and not at the first access to each page. Pages
+        /// the kernel could not bring in are no error; they are when they
+        /// are accessed, as without the option.
+        fn populate(self, populate: bool) -> Self;
+
+        /// Maps memory in the huge pages the administrator set aside
+        /// (`MAP_HUGETLB`, of the default size: `Hugepagesize` in
+        /// `/proc/meminfo`), which is not the transparent kind of
+        /// [`huge_pages`].
+        ///
+        /// For anonymous mappings and reservations. The length must be a
+        /// multiple of the size of a huge page, when mapping and when
+        /// [`unmap`](super::unmap)ping, or the call fails with
+        /// [`ErrorKind::InvalidInput`]; the address is a multiple of it.
+        /// The call fails with [`ErrorKind::OutOfMemory`] when no huge
+        /// page is free, which is the case of a system that was not
+        /// configured to have any.
+        fn huge_tlb(self, huge_tlb: bool) -> Self;
+
+        /// Keeps the mapping out of the kernel's accounting of memory
+        /// (`MAP_NORESERVE`): no swap space is set aside for it, and the
+        /// call cannot fail for lack of it, whatever the overcommit policy.
+        /// The price is paid when a page is first written and there is no
+        /// memory for it: the process is killed. Reservations are always
+        /// made this way.
+        fn no_reserve(self, no_reserve: bool) -> Self;
+    }
+
+    impl MapOptionsExt for MapOptions {
+        #[inline]
+        fn populate(self, populate: bool) -> Self {
+            self.with_extra(sys::mem::EXTRA_POPULATE, populate)
+        }
+
+        #[inline]
+        fn huge_tlb(self, huge_tlb: bool) -> Self {
+            self.with_extra(sys::mem::EXTRA_HUGE_TLB, huge_tlb)
+        }
+
+        #[inline]
+        fn no_reserve(self, no_reserve: bool) -> Self {
+            self.with_extra(sys::mem::EXTRA_NO_RESERVE, no_reserve)
+        }
+    }
+
+    /// What only Linux can be told of a range of memory: see [`advise`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    #[non_exhaustive]
+    pub enum Advice {
+        /// Leave the range out of core dumps (`MADV_DONTDUMP`): for secrets,
+        /// and for what is large and of no use to a debugger.
+        DontDump,
+        /// Include the range in core dumps again (`MADV_DODUMP`).
+        DoDump,
+        /// Do not give the range to the children made by `fork`
+        /// (`MADV_DONTFORK`): the range does not exist for them.
+        DontFork,
+        /// Give the range to children again (`MADV_DOFORK`).
+        DoFork,
+        /// Bring every page of the range in, for reading
+        /// (`MADV_POPULATE_READ`), and fail if one cannot be. Linux 5.14;
+        /// before, [`ErrorKind::InvalidInput`].
+        PopulateRead,
+        /// Bring every page of the range in, for writing
+        /// (`MADV_POPULATE_WRITE`): memory is allocated and private copies
+        /// are made now, so that no access fails or waits later. The
+        /// contents do not change. Linux 5.14; before,
+        /// [`ErrorKind::InvalidInput`].
+        PopulateWrite,
+    }
+
+    /// Tells the kernel what Linux alone can be told of a range of memory
+    /// (`madvise`). None of it changes the contents of the range.
+    ///
+    /// The range follows the rules of the [module](super#ranges).
+    pub fn advise(ptr: *const u8, len: usize, advice: Advice) -> Result<()> {
+        check_range(ptr, len)?;
+        sys::mem::advise_linux(ptr, len, advice)
+    }
+
+    /// Locks the pages of a range in physical memory as [`lock`](super::lock)
+    /// does, but only as each is first accessed (`mlock2` with
+    /// `MLOCK_ONFAULT`): nothing is brought in by the call itself, so a
+    /// large range that is sparsely used costs what is used.
+    /// [`unlock`](super::unlock) undoes it.
+    ///
+    /// The range follows the rules of the [module](super#ranges).
+    pub fn lock_on_fault(ptr: *const u8, len: usize) -> Result<()> {
+        check_range(ptr, len)?;
+        sys::mem::lock_on_fault(ptr, len)
+    }
+
+    flags! {
+        /// What [`lock_all`] locks.
+        pub struct LockAll: u32 {
+            /// Everything that is mapped now (`MCL_CURRENT`).
+            const CURRENT = 1;
+            /// Everything that is mapped from now on (`MCL_FUTURE`): a
+            /// mapping that would exceed the limit then fails.
+            const FUTURE = 2;
+            /// Lock each page when it is first accessed, instead of
+            /// bringing them all in (`MCL_ONFAULT`); with one of the other
+            /// two, which says of which mappings.
+            const ON_FAULT = 4;
+        }
+    }
+
+    /// Locks all the memory of the process in physical memory (`mlockall`):
+    /// what [`lock`](super::lock) does to a range, for every mapping there
+    /// is, there will be, or both.
+    ///
+    /// `what` must hold [`LockAll::CURRENT`] or [`LockAll::FUTURE`], or the
+    /// call fails with [`ErrorKind::InvalidInput`]. The limit on locked
+    /// memory (`RLIMIT_MEMLOCK`) applies as it does to `lock`, and few
+    /// processes are within it. While a mapping is locked,
+    /// [`Advice::Discard`](super::Advice::Discard) is refused for it.
+    pub fn lock_all(what: LockAll) -> Result<()> {
+        if !what.intersects(LockAll::CURRENT | LockAll::FUTURE) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        sys::mem::lock_all(what)
+    }
+
+    /// Unlocks all the memory of the process, and no longer locks what is
+    /// mapped from now on (`munlockall`): it undoes [`lock_all`], and every
+    /// [`lock`](super::lock) and [`lock_on_fault`] as well.
+    pub fn unlock_all() -> Result<()> {
+        sys::mem::unlock_all()
+    }
 
     /// Changes the length of a mapping, in place or by moving it, and
     /// returns its address (`mremap`).
@@ -969,8 +1162,35 @@ pub mod linux {
 /// What only macOS offers.
 #[cfg(target_os = "macos")]
 pub mod macos {
-    use super::MapOptions;
-    use crate::sys;
+    use super::{MapOptions, Protection};
+    use crate::{Result, sys};
+
+    /// What the system knows of a mapping: see [`query`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub struct Region {
+        /// The address of the first page of the region.
+        pub base: *mut u8,
+        /// Its length in bytes.
+        pub len: usize,
+        /// How its pages may be accessed now.
+        pub protection: Protection,
+        /// The most [`protect`](super::protect) can give them.
+        pub max_protection: Protection,
+    }
+
+    /// Returns the region of the address space that holds `ptr`, or `None`
+    /// when nothing is mapped there (`mach_vm_region`).
+    ///
+    /// A region is a run of pages with the same properties: it may be part
+    /// of a mapping of this module (after [`protect`](super::protect)ing
+    /// some of its pages), or several of them that the kernel merged.
+    /// A reservation is a region with no access. What is true when the
+    /// function returns may no longer be when the answer is used, if other
+    /// threads map memory.
+    pub fn query(ptr: *const u8) -> Result<Option<Region>> {
+        sys::mem::query(ptr)
+    }
 
     /// The options of a mapping that only macOS has.
     pub trait MapOptionsExt: Sized {
@@ -1005,13 +1225,8 @@ pub mod macos {
 
     impl MapOptionsExt for MapOptions {
         #[inline]
-        fn jit(mut self, jit: bool) -> Self {
-            if jit {
-                self.extra |= sys::mem::EXTRA_JIT;
-            } else {
-                self.extra &= !sys::mem::EXTRA_JIT;
-            }
-            self
+        fn jit(self, jit: bool) -> Self {
+            self.with_extra(sys::mem::EXTRA_JIT, jit)
         }
     }
 
@@ -1043,5 +1258,93 @@ pub mod macos {
     pub unsafe fn jit_write_protect(protect: bool) {
         // SAFETY: the caller's contract.
         unsafe { sys::mem::jit_write_protect(protect) }
+    }
+}
+
+/// What only Windows offers.
+#[cfg(windows)]
+pub mod windows {
+    use super::Protection;
+    use crate::{Result, sys};
+
+    /// What the pages of a [`Region`] are.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    #[non_exhaustive]
+    pub enum RegionState {
+        /// Nothing: address space that is free (`MEM_FREE`).
+        Free,
+        /// Address space that is reserved, with no memory behind it
+        /// (`MEM_RESERVE`): a reservation, a placeholder.
+        Reserved,
+        /// Memory, or a view of a file (`MEM_COMMIT`).
+        Committed,
+    }
+
+    /// What the system knows of a range of pages: see [`query`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub struct Region {
+        /// The address of the page asked about.
+        pub base: *mut u8,
+        /// The number of bytes from `base` that are in the same mapping,
+        /// the same state and under the same protection.
+        pub len: usize,
+        /// What the pages are.
+        pub state: RegionState,
+        /// How they may be accessed: no access unless committed. A
+        /// copy-on-write page is reported writable, a guard page as the
+        /// protection it gets once touched.
+        pub protection: Protection,
+        /// The address of the mapping the pages belong to, which is what
+        /// [`unmap`](super::unmap) takes; null for free pages.
+        pub allocation_base: *mut u8,
+    }
+
+    /// Returns what the pages at `ptr` are, and how far they are the same
+    /// (`VirtualQuery`).
+    ///
+    /// Fails with [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput)
+    /// for an address that is not one a program can have. What is true when
+    /// the function returns may no longer be when the answer is used, if
+    /// other threads map memory.
+    pub fn query(ptr: *const u8) -> Result<Region> {
+        sys::mem::query_region(ptr)
+    }
+}
+
+/// What Linux and macOS have in common and Windows lacks.
+#[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+pub mod unix {
+    use super::check_range;
+    use crate::{Result, sys};
+
+    /// The order in which a range of memory is going to be accessed: see
+    /// [`advise_access`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    #[non_exhaustive]
+    pub enum AccessPattern {
+        /// No particular order: the default, and what undoes the other two
+        /// (`MADV_NORMAL`).
+        Normal,
+        /// From the lowest address to the highest (`MADV_SEQUENTIAL`): the
+        /// system reads further ahead, and may let go sooner of the pages
+        /// that were read.
+        Sequential,
+        /// In no order that the system could predict (`MADV_RANDOM`):
+        /// reading ahead is useless.
+        Random,
+    }
+
+    /// Tells the system in what order a range of memory is going to be
+    /// accessed, which decides how it reads a mapped file ahead (`madvise`).
+    /// It is a hint: nothing changes but the speed.
+    ///
+    /// Windows has no such hint for a range of memory, only for a file as
+    /// it is opened.
+    ///
+    /// The range follows the rules of the [module](super#ranges).
+    pub fn advise_access(ptr: *const u8, len: usize, pattern: AccessPattern) -> Result<()> {
+        check_range(ptr, len)?;
+        sys::mem::advise_access(ptr, len, pattern)
     }
 }

@@ -6,9 +6,11 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::mem::linux::{Advice as LinuxAdvice, LockAll};
+use crate::mem::unix::AccessPattern;
 use crate::mem::{Advice, MapOptions, Place, Protection, Sharing};
 use crate::sys::syscall;
-use crate::{BorrowedHandle, ErrorKind, Result};
+use crate::{AsHandle, BorrowedHandle, ErrorKind, OwnedHandle, Result};
 
 const PROT_NONE: usize = 0;
 const PROT_READ: usize = 1;
@@ -24,10 +26,51 @@ const MAP_FIXED_NOREPLACE: usize = 0x10_0000;
 
 const MS_SYNC: usize = 4;
 
+const MAP_POPULATE: usize = 0x8000;
+const MAP_HUGETLB: usize = 0x4_0000;
+
+const MADV_NORMAL: usize = 0;
+const MADV_RANDOM: usize = 1;
+const MADV_SEQUENTIAL: usize = 2;
 const MADV_WILLNEED: usize = 3;
 const MADV_FREE: usize = 8;
+const MADV_DONTFORK: usize = 10;
+const MADV_DOFORK: usize = 11;
 const MADV_HUGEPAGE: usize = 14;
 const MADV_NOHUGEPAGE: usize = 15;
+const MADV_DONTDUMP: usize = 16;
+const MADV_DODUMP: usize = 17;
+const MADV_POPULATE_READ: usize = 22;
+const MADV_POPULATE_WRITE: usize = 23;
+
+const MLOCK_ONFAULT: usize = 1;
+const MCL_CURRENT: usize = 1;
+const MCL_FUTURE: usize = 2;
+const MCL_ONFAULT: usize = 4;
+
+/// `include/uapi/linux/memfd.h`
+const MFD_CLOEXEC: usize = 1;
+
+/// The options of `mem::linux::MapOptionsExt`, in the `extra` of
+/// `MapOptions`.
+pub(crate) const EXTRA_POPULATE: u32 = 1;
+pub(crate) const EXTRA_HUGE_TLB: u32 = 2;
+pub(crate) const EXTRA_NO_RESERVE: u32 = 4;
+
+/// The `mmap` flags of the options that only Linux has.
+fn extra(options: &MapOptions) -> usize {
+    let mut flags = 0;
+    if options.extra & EXTRA_POPULATE != 0 {
+        flags |= MAP_POPULATE;
+    }
+    if options.extra & EXTRA_HUGE_TLB != 0 {
+        flags |= MAP_HUGETLB;
+    }
+    if options.extra & EXTRA_NO_RESERVE != 0 {
+        flags |= MAP_NORESERVE;
+    }
+    flags
+}
 
 const MREMAP_MAYMOVE: usize = 1;
 
@@ -201,7 +244,7 @@ pub(crate) fn map_anonymous(len: usize, options: &MapOptions) -> Result<*mut u8>
         options.place,
         len,
         prot(options.protection),
-        MAP_PRIVATE | MAP_ANONYMOUS,
+        MAP_PRIVATE | MAP_ANONYMOUS | extra(options),
         -1,
         0,
     )
@@ -222,7 +265,7 @@ pub(crate) fn map_file(
         options.place,
         len,
         prot(options.protection),
-        flags,
+        flags | extra(options),
         file.as_raw(),
         offset,
     )
@@ -236,10 +279,22 @@ pub(crate) fn reserve(len: usize, options: &MapOptions, _placeholder: bool) -> R
         options.place,
         len,
         PROT_NONE,
-        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | extra(options),
         -1,
         0,
     )
+}
+
+pub(crate) fn create_shared(len: usize) -> Result<OwnedHandle> {
+    // The name only shows in `/proc`, and need not be unique.
+    // SAFETY: the name is NUL-terminated; the call makes a descriptor and
+    // nothing else.
+    let fd = unsafe { syscall!(MEMFD_CREATE, c"oscall".as_ptr(), MFD_CLOEXEC) }?;
+    // SAFETY: the descriptor was just made and belongs to nothing else.
+    let handle = unsafe { OwnedHandle::from_raw(fd as i32) };
+    // A new memory file is empty.
+    crate::sys::fs::set_len(handle.as_handle(), len as u64)?;
+    Ok(handle)
 }
 
 /// # Safety
@@ -344,6 +399,56 @@ pub(crate) fn huge_pages(ptr: *const u8, len: usize, enable: bool) -> Result<()>
     // SAFETY: the hint changes how the kernel backs the range, not its
     // contents; a range that is not mapped makes it fail.
     unsafe { syscall!(MADVISE, ptr, len, advice) }.map(drop)
+}
+
+pub(crate) fn advise_linux(ptr: *const u8, len: usize, advice: LinuxAdvice) -> Result<()> {
+    let advice = match advice {
+        LinuxAdvice::DontDump => MADV_DONTDUMP,
+        LinuxAdvice::DoDump => MADV_DODUMP,
+        LinuxAdvice::DontFork => MADV_DONTFORK,
+        LinuxAdvice::DoFork => MADV_DOFORK,
+        LinuxAdvice::PopulateRead => MADV_POPULATE_READ,
+        LinuxAdvice::PopulateWrite => MADV_POPULATE_WRITE,
+    };
+    // SAFETY: none of these changes the contents of the range; a range that
+    // is not mapped makes the call fail.
+    unsafe { syscall!(MADVISE, ptr, len, advice) }.map(drop)
+}
+
+pub(crate) fn advise_access(ptr: *const u8, len: usize, pattern: AccessPattern) -> Result<()> {
+    let advice = match pattern {
+        AccessPattern::Normal => MADV_NORMAL,
+        AccessPattern::Sequential => MADV_SEQUENTIAL,
+        AccessPattern::Random => MADV_RANDOM,
+    };
+    // SAFETY: the hint changes how the kernel reads ahead, not the contents
+    // of the range; a range that is not mapped makes the call fail.
+    unsafe { syscall!(MADVISE, ptr, len, advice) }.map(drop)
+}
+
+pub(crate) fn lock_on_fault(ptr: *const u8, len: usize) -> Result<()> {
+    // SAFETY: as `lock`.
+    unsafe { syscall!(MLOCK2, ptr, len, MLOCK_ONFAULT) }.map(drop)
+}
+
+pub(crate) fn lock_all(what: LockAll) -> Result<()> {
+    let mut flags = 0;
+    if what.contains(LockAll::CURRENT) {
+        flags |= MCL_CURRENT;
+    }
+    if what.contains(LockAll::FUTURE) {
+        flags |= MCL_FUTURE;
+    }
+    if what.contains(LockAll::ON_FAULT) {
+        flags |= MCL_ONFAULT;
+    }
+    // SAFETY: locking changes nothing a program can observe in its memory.
+    unsafe { syscall!(MLOCKALL, flags) }.map(drop)
+}
+
+pub(crate) fn unlock_all() -> Result<()> {
+    // SAFETY: as `lock_all`.
+    unsafe { syscall!(MUNLOCKALL) }.map(drop)
 }
 
 /// # Safety

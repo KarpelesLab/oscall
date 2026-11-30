@@ -4,7 +4,7 @@
 //! This file is also the `mem` of the `unsupported` backend.
 
 use crate::mem::{Advice, MapOptions, Protection, Sharing};
-use crate::{BorrowedHandle, ErrorKind, Result};
+use crate::{BorrowedHandle, ErrorKind, OwnedHandle, Result};
 
 /// The page of WebAssembly's linear memory, fixed by the specification.
 const PAGE_SIZE: usize = 1 << 16;
@@ -90,5 +90,9 @@ pub(crate) fn unlock(_ptr: *const u8, _len: usize) -> Result<()> {
 ///
 /// None: nothing is done.
 pub(crate) unsafe fn flush_instruction_cache(_ptr: *const u8, _len: usize) -> Result<()> {
+    unsupported()
+}
+
+pub(crate) fn create_shared(_len: usize) -> Result<OwnedHandle> {
     unsupported()
 }

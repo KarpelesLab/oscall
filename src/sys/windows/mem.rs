@@ -14,9 +14,10 @@ use core::mem::MaybeUninit;
 use core::ptr::{null, null_mut};
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
+use crate::mem::windows::{Region, RegionState};
 use crate::mem::{Advice, MapOptions, Place, Protection, Sharing};
 use crate::sys::{RawHandle, cvt, dll, last_error};
-use crate::{BorrowedHandle, ErrorKind, Result};
+use crate::{BorrowedHandle, ErrorKind, OwnedHandle, Result};
 
 /// `SYSTEM_INFO`.
 #[repr(C)]
@@ -44,9 +45,30 @@ struct MemoryBasicInformation {
     _allocation_protect: usize,
     region_size: usize,
     state: u32,
-    _protect: u32,
+    protect: u32,
     kind: u32,
 }
+
+/// `UNICODE_STRING`, with which `PUBLIC_OBJECT_TYPE_INFORMATION` starts.
+#[repr(C)]
+struct UnicodeString {
+    length: u16,
+    _maximum_length: u16,
+    buffer: *const u16,
+}
+
+dll!("ntdll.dll" {
+    fn NtQueryObject(
+        handle: RawHandle,
+        class: u32,
+        info: *mut c_void,
+        len: u32,
+        returned: *mut u32,
+    ) -> i32;
+});
+
+/// `ObjectTypeInformation`, for `NtQueryObject`.
+const OBJECT_TYPE_INFORMATION: u32 = 2;
 
 /// `WIN32_MEMORY_RANGE_ENTRY`.
 #[repr(C)]
@@ -451,10 +473,17 @@ pub(crate) fn map_file(
     // would grow the file.
     // SAFETY: the name and the security attributes are optional; a handle
     // that is not a file makes the call fail.
-    let mapping = unsafe { CreateFileMappingW(file, null_mut(), section, 0, 0, null()) };
-    if mapping.is_null() {
-        return Err(last_error());
-    }
+    let created = unsafe { CreateFileMappingW(file, null_mut(), section, 0, 0, null()) };
+    let mapping = if created.is_null() {
+        let error = last_error();
+        // What `create_shared` made is a section already.
+        if !is_section(file) {
+            return Err(error);
+        }
+        file
+    } else {
+        created
+    };
     let view = match (options.place, map3) {
         (Place::In(addr), Some(map3)) => {
             // SAFETY: `mapping` is the section created above, and the
@@ -494,10 +523,97 @@ pub(crate) fn map_file(
         }))
         .and_then(|view| protect(view, 0)),
     };
-    // The view keeps the section alive.
-    // SAFETY: `mapping` is open and used by nothing else.
-    unsafe { CloseHandle(mapping) };
+    if !created.is_null() {
+        // The view keeps the section alive.
+        // SAFETY: `created` is open and used by nothing else.
+        unsafe { CloseHandle(created) };
+    }
     view
+}
+
+/// Whether `handle` is a section object, which is mapped as it is, and not
+/// a file, of which a section is made first.
+fn is_section(handle: RawHandle) -> bool {
+    // `PUBLIC_OBJECT_TYPE_INFORMATION`: a `UNICODE_STRING`, reserved words,
+    // then the characters of the name, which is a short one.
+    let mut info = [0u64; 64];
+    let mut returned = 0;
+    // SAFETY: the call fills the buffer it is given, whose size it is told,
+    // or fails; a handle that is not one makes it fail.
+    let status = unsafe {
+        NtQueryObject(
+            handle,
+            OBJECT_TYPE_INFORMATION,
+            info.as_mut_ptr().cast(),
+            size_of_val(&info) as u32,
+            &mut returned,
+        )
+    };
+    if status < 0 {
+        return false;
+    }
+    // SAFETY: on success the buffer starts with the string, whose
+    // characters follow in the same buffer: the length is theirs, in bytes.
+    let name = unsafe {
+        let name = &*info.as_ptr().cast::<UnicodeString>();
+        if name.buffer.is_null() {
+            return false;
+        }
+        core::slice::from_raw_parts(name.buffer, name.length as usize / 2)
+    };
+    name.iter().copied().eq("Section".encode_utf16())
+}
+
+pub(crate) fn create_shared(len: usize) -> Result<OwnedHandle> {
+    let len = len as u64;
+    // The invalid handle stands for the paging file: memory that belongs to
+    // no file. The handle returned is not inheritable.
+    // SAFETY: the name and the security attributes are optional.
+    let section = unsafe {
+        CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            null_mut(),
+            PAGE_READWRITE,
+            (len >> 32) as u32,
+            len as u32,
+            null(),
+        )
+    };
+    if section.is_null() {
+        return Err(last_error());
+    }
+    // SAFETY: the handle was just made and belongs to nothing else.
+    Ok(unsafe { OwnedHandle::from_raw(section) })
+}
+
+pub(crate) fn query_region(ptr: *const u8) -> Result<Region> {
+    let info = query(ptr)?;
+    let state = match info.state {
+        MEM_FREE => RegionState::Free,
+        MEM_RESERVE => RegionState::Reserved,
+        MEM_COMMIT => RegionState::Committed,
+        // Never panic on the system's word.
+        _ => return Err(ErrorKind::Other.into()),
+    };
+    // The low byte is the access; guard and caching modifiers are above.
+    let protection = match info.protect & 0xff {
+        PAGE_READONLY => Protection::READ,
+        PAGE_READWRITE | PAGE_WRITECOPY => Protection::READ_WRITE,
+        PAGE_EXECUTE => Protection::EXECUTE,
+        PAGE_EXECUTE_READ => Protection::READ_EXECUTE,
+        PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY => {
+            Protection::READ_WRITE | Protection::EXECUTE
+        }
+        // PAGE_NOACCESS, and the zero of pages that are not committed.
+        _ => Protection::NONE,
+    };
+    Ok(Region {
+        base: info.base_address.cast(),
+        len: info.region_size,
+        state,
+        protection,
+        allocation_base: info.allocation_base.cast(),
+    })
 }
 
 pub(crate) fn reserve(len: usize, options: &MapOptions, placeholder: bool) -> Result<*mut u8> {

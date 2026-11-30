@@ -146,7 +146,7 @@ that run on every tested target.
 | Module | Contents |
 |---|---|
 | `oscall` | `Error`, `ErrorKind`, `Result`; `OwnedHandle`, `BorrowedHandle`, `AsHandle`; `AsPath` |
-| `oscall::mem` | page size; anonymous and file mappings, anywhere, at a free address or inside a placeholder (`MapOptions`); protect, reserve/commit/decommit, advise, flush, lock; executable memory and the instruction cache; an owning `Mapping` |
+| `oscall::mem` | page size; anonymous and file mappings, anywhere, at a free address or inside a placeholder (`MapOptions`); shared memory with a handle; protect, reserve/commit/decommit, advise, flush, lock; executable memory and the instruction cache; an owning `Mapping` |
 | `oscall::io` | read/write, positional and vectored I/O, seek, pipes (blocking or not), duplicate, standard handles, inheritance |
 | `oscall::fs` | open, metadata, permissions, times, locks, links, rename, copy, space, preallocation, directory listing, and the same operations relative to a directory handle |
 | `oscall::time` | wall clock, monotonic, boot-time and CPU clocks (through the vDSO on Linux), sleep |
@@ -159,8 +159,9 @@ that run on every tested target.
 | `oscall::raw` | the escape hatch, per system: `raw::linux` (`syscall0`..`syscall6`, `syscall!`, `check`, the system call numbers `nr`, `errno`), `raw::apple` (`errno`, `last_error`, `cvt`), `raw::windows` (`last_error`, `cvt`, `nt_error`, `with_wide`, `wide_to_wtf8`, `dll!`), `raw::wasi` (`errno`, `cvt`), and `raw::with_cstr` |
 
 What only one family of systems has is in extension modules named after it:
-`mem::linux` (remap, huge pages), `mem::macos` (`MAP_JIT`), `fs::unix`
-(owners, FIFOs), `net::unix`
+`mem::linux` (remap, huge pages, populating, more advice, locking
+everything), `mem::macos` (`MAP_JIT`, regions), `mem::windows` (regions),
+`mem::unix` (access patterns), `fs::unix` (owners, FIFOs), `net::unix`
 (socket pairs, handle passing, peer credentials), `net::linux`,
 `net::windows`, `event::unix` (polling any handle), `event::windows` (waiting
 for any waitable handle), `thread::linux` and
@@ -177,6 +178,14 @@ for any waitable handle), `thread::linux` and
   hints**: Windows has neither. `MapOptions::at` fails when the address is
   taken, and `MapOptions::in_placeholder` replaces part of a placeholder,
   which is what every system can do.
+- **Asking what is mapped at an address on Linux**, which has no system
+  call for it short of reading `/proc/self/maps`: `mem::windows::query` and
+  `mem::macos::query` are extensions for that reason.
+- **Large pages on Windows**: they need a privilege
+  (`SeLockMemoryPrivilege`) no test can be given.
+- **Opening a file for execution on Windows.** Mapping a file as code needs
+  a handle opened with `FILE_EXECUTE`, which `fs::OpenOptions` cannot ask
+  for: such a handle has to come from elsewhere for now.
 
 0.1.0 is cut once the API has been used from a fullrust program.
 
