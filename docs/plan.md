@@ -1,4 +1,4 @@
-# oscall: design and roadmap
+# oscall: design
 
 oscall is the layer between a program and the operating system: one API for
 files, memory, networking, time, threads and processes that behaves the same
@@ -59,13 +59,15 @@ One backend serves both, selected with
 - Known hazards to design around:
   - `arm` in Thumb mode and `x86` with PIC reserve `r7`/`ebx`, which the
     system call convention needs: the assembly must save and restore them.
-  - `clock_gettime` is only fast through the vDSO. The first version makes the
-    system call; finding the vDSO (from the auxiliary vector) comes later.
+  - `clock_gettime` is only fast through the vDSO, which oscall does not use
+    yet: reading a clock is a system call.
   - When a libc is present in the process (plain Linux targets), oscall
-    bypasses it. That is fine for the calls listed here, but not for anything
-    libc keeps state about: `fork`, thread creation, signal handlers,
-    `brk`. Those calls need a deliberate design each, and are late in the
-    roadmap for that reason.
+    bypasses it. That is fine for most calls, but not for what libc keeps
+    state about: thread creation and the program break are left alone;
+    children are created with `clone(CLONE_VM | CLONE_VFORK)` and run nothing
+    but system calls until `execve`; signal handlers are installed with
+    oscall's own restorer, only record the signal, and the previous
+    disposition is put back when the subscription ends.
 
 ### macOS: libSystem
 
@@ -123,49 +125,45 @@ and everything that needs a system fails with `Unsupported`.
 WebAssembly: `wasm32-wasip1` is tested (wasmtime); `wasm32-wasip2` and
 `wasm32-unknown-unknown` are type-checked.
 
-## API outline
+## What exists
 
-Names are indicative; each milestone settles its own.
+Every module below is implemented on every backend, with integration tests
+that run on every tested target.
 
 | Module | Contents |
 |---|---|
-| `oscall` | `Error`, `ErrorKind`, `Result`, `Handle` (owned) and `BorrowedHandle` |
-| `oscall::sys` | the raw layer of the current platform |
-| `oscall::mem` | page size, map/unmap/protect/advise, anonymous and file mappings, locking |
-| `oscall::fs` | open/create, read/write at offset, seek, metadata, sync, truncate, directories, links, rename, remove |
-| `oscall::io` | read/write on any handle, vectored I/O, pipes, duplicate, standard handles |
-| `oscall::time` | monotonic and wall clocks, sleep |
-| `oscall::rand` | the OS random generator |
-| `oscall::net` | sockets (TCP, UDP, Unix), addresses, options, shutdown |
-| `oscall::event` | readiness/completion polling (epoll, kqueue, IOCP), non-blocking I/O |
+| `oscall` | `Error`, `ErrorKind`, `Result`; `OwnedHandle`, `BorrowedHandle`, `AsHandle`; `AsPath` |
+| `oscall::mem` | page size; anonymous and file mappings; protect, reserve/commit/decommit, advise, flush, lock; an owning `Mapping` |
+| `oscall::io` | read/write, positional and vectored I/O, seek, pipes (blocking or not), duplicate, standard handles, inheritance |
+| `oscall::fs` | open, metadata, permissions, times, locks, links, rename, copy, space, preallocation, directory listing, and the same operations relative to a directory handle |
+| `oscall::time` | wall clock, monotonic, boot-time and CPU clocks, sleep |
+| `oscall::rand` | the system random generator |
 | `oscall::sync` | wait/wake on an address (futex, `os_sync_wait_on_address`, `WaitOnAddress`) |
-| `oscall::thread` | the current thread: id, yield, CPU affinity |
-| `oscall::process` | ids, exit, spawn/wait/kill, signals/console events |
+| `oscall::thread` | the current thread: id, yield, parallelism, name |
+| `oscall::net` | sockets (IPv4, IPv6, Unix-domain), addresses, options, vectored I/O, interfaces |
+| `oscall::event` | stateless `poll`, and a `Poller` (epoll, kqueue, I/O completion port with AFD) |
+| `oscall::process` | ids, exit, spawning children, wait, kill, resource usage, termination requests (signals, console events) |
 
-## Roadmap
+What only one family of systems has is in extension modules named after it:
+`mem::linux` (remap, huge pages), `fs::unix` (owners, FIFOs), `net::unix`
+(socket pairs, handle passing, peer credentials), `net::linux`,
+`net::windows`, `event::unix` (polling any handle), `thread::linux` and
+`thread::windows` (affinity), `process::unix` (signals, groups, limits),
+`process::windows`.
 
-Each milestone lands on every backend and every tested target at once: a
-portable API that exists on one OS only is not done. M2 to M5 and `sync`
-do not depend on each other and are built in parallel; M6 and M8 build on
-them.
+## Not there yet
 
-- **M0. Scaffold.** *(done)* Crate, backend selection, CI on every target,
-  release-plz.
-- **M1. Core.** *(done)* `Error`/`ErrorKind`, handles, paths, the Linux system
-  call layer for six architectures with generated number tables, the
-  libSystem, Windows and WASI import plumbing.
-- **M2. Memory.** `mem`: anonymous and file mappings, protect, advise, lock.
-- **M3. Files.** `fs` and `io`: files, metadata, directories, pipes.
-- **M4. Time and randomness.** `time`, `rand`.
-- **M5. Network.** `net`: blocking sockets, addresses, options.
-- **M6. Events.** `event`: polling and non-blocking I/O. The hardest portable
-  design in the crate (readiness on Unix against completion on Windows), so it
-  comes after the calls it has to drive.
-- **M7. Threads.** `sync`, then `thread`.
-- **M8. Processes.** `process`: spawn, wait, signals.
+- **A public raw layer.** `sys` is private (design rule 3).
+- **A fast path for clocks on Linux.** Reading a clock is a system call; the
+  vDSO is not used.
+- **Timers and signals as `event` sources**, and completion-based I/O
+  (io_uring, overlapped I/O) as an interface of its own.
+- **Name resolution.** Not an operating system service on Linux; out of scope.
+- **Placing a mapping at a chosen address** other than through `reserve` and
+  `commit`, and `MAP_JIT` on macOS.
+- **riscv32** is written and type-checked, and has never run.
 
-After M3 the crate is useful on its own (files and memory maps); 0.1.0 is cut
-once M1 to M5 are in and the API has been used from a fullrust program.
+0.1.0 is cut once the API has been used from a fullrust program.
 
 ## Testing
 

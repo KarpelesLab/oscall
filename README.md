@@ -21,8 +21,34 @@ oscall talks to the operating system directly and has **no dependencies**:
 It is `no_std`; the default `std` feature only adds conversions to and from
 `std` types.
 
-**Status: under construction.** The design and the
-roadmap are in [docs/plan.md](docs/plan.md).
+## What it covers
+
+| Module | |
+|---|---|
+| `mem` | page size, anonymous and file mappings, protection, reservations |
+| `io` | read/write on any handle, positional and vectored, pipes, standard handles |
+| `fs` | files, metadata, directories, links, locks, copy, directory-relative operations |
+| `time`, `rand` | clocks, sleep, the system random generator |
+| `sync`, `thread` | wait/wake on an address; the current thread |
+| `net` | sockets: IPv4, IPv6, Unix-domain; options; interfaces |
+| `event` | `poll`, and a `Poller` over epoll, kqueue or an I/O completion port |
+| `process` | spawning children, wait, kill, termination requests |
+
+Every function behaves the same on every system; what one system alone has is
+in an extension module named after it (`fs::unix`, `net::linux`, ...). On
+WebAssembly, what WASI lacks fails with `ErrorKind::Unsupported`.
+
+```rust
+use oscall::{fs, io};
+
+let options = fs::OpenOptions::new().write(true).create(true);
+let file = fs::open("hello.txt", &options)?;
+io::write(&file, b"hello\n")?;
+```
+
+The API is not stable yet (0.0.x). The design is in
+[docs/plan.md](docs/plan.md), the internals in
+[docs/internals.md](docs/internals.md).
 
 ## License
 
