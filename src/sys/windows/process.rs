@@ -1,1 +1,585 @@
-//! `process` on this backend.
+//! `process` on Windows.
+
+use core::ffi::c_void;
+
+use crate::sys::dll;
+
+dll!("kernel32.dll" {
+    fn GetCurrentProcessId() -> u32;
+    fn GetCurrentProcess() -> *mut c_void;
+    fn ExitProcess(code: u32) -> !;
+    #[allow(dead_code)]
+    fn TerminateProcess(process: *mut c_void, code: u32) -> i32;
+});
+
+dll!("ntdll.dll" {
+    fn NtQueryInformationProcess(
+        process: *mut c_void,
+        class: u32,
+        info: *mut c_void,
+        len: u32,
+        returned: *mut u32,
+    ) -> i32;
+});
+
+/// `ProcessBasicInformation`, which fills a `PROCESS_BASIC_INFORMATION`:
+/// six fields, each pointer-sized or padded to it (`ExitStatus`,
+/// `PebBaseAddress`, `AffinityMask`, `BasePriority`, `UniqueProcessId`,
+/// `InheritedFromUniqueProcessId`).
+const PROCESS_BASIC_INFORMATION: u32 = 0;
+const INHERITED_FROM_UNIQUE_PROCESS_ID: usize = 5;
+
+/// `STATUS_STACK_BUFFER_OVERRUN`, the exit code of a fail-fast.
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+const FAIL_FAST_EXIT_CODE: u32 = 0xc000_0409;
+
+pub(crate) fn id() -> u32 {
+    // SAFETY: no argument, and the call cannot fail.
+    unsafe { GetCurrentProcessId() }
+}
+
+pub(crate) fn parent_id() -> u32 {
+    let mut info = [0usize; 6];
+    // SAFETY: `info` is writable for the length given; the pseudo-handle of
+    // the current process is always valid.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            GetCurrentProcess(),
+            PROCESS_BASIC_INFORMATION,
+            info.as_mut_ptr().cast(),
+            size_of_val(&info) as u32,
+            core::ptr::null_mut(),
+        )
+    };
+    if status < 0 {
+        return 0;
+    }
+    info[INHERITED_FROM_UNIQUE_PROCESS_ID] as u32
+}
+
+pub(crate) fn exit(code: i32) -> ! {
+    // SAFETY: ends the process.
+    unsafe { ExitProcess(code as u32) }
+}
+
+pub(crate) fn abort() -> ! {
+    // `__fastfail(FAST_FAIL_FATAL_APP_EXIT)`: the kernel terminates the
+    // process at this instruction, with no exception handler run.
+    const FAST_FAIL_FATAL_APP_EXIT: u32 = 7;
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    // SAFETY: the instruction does not return.
+    unsafe {
+        core::arch::asm!(
+            "int 0x29",
+            in("ecx") FAST_FAIL_FATAL_APP_EXIT,
+            options(noreturn, nostack),
+        )
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: the instruction does not return.
+    unsafe {
+        core::arch::asm!(
+            "brk 0xf003",
+            in("x0") FAST_FAIL_FATAL_APP_EXIT as u64,
+            options(noreturn, nostack),
+        )
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+    loop {
+        let _ = FAST_FAIL_FATAL_APP_EXIT;
+        // SAFETY: the pseudo-handle of the current process is always valid.
+        unsafe { TerminateProcess(GetCurrentProcess(), FAIL_FAST_EXIT_CODE) };
+    }
+}
+
+#[cfg(feature = "alloc")]
+pub(crate) use spawn::{Child, spawn};
+
+#[cfg(feature = "alloc")]
+mod spawn {
+    use alloc::vec::Vec;
+    use core::ffi::c_void;
+    use core::ptr;
+
+    use super::{GetCurrentProcess, TerminateProcess};
+    use crate::path::with_wide;
+    use crate::process::{Command, ExitStatus, Stdio};
+    use crate::sys::{cvt, dll, last_error};
+    use crate::{AsHandle, BorrowedHandle, ErrorKind, OwnedHandle, Result};
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        len: u32,
+        descriptor: *mut c_void,
+        inherit: i32,
+    }
+
+    /// `STARTUPINFOEXW`: a `STARTUPINFOW` and an attribute list.
+    #[repr(C)]
+    struct StartupInfoEx {
+        cb: u32,
+        reserved: *mut u16,
+        desktop: *mut u16,
+        title: *mut u16,
+        x: u32,
+        y: u32,
+        x_size: u32,
+        y_size: u32,
+        x_count_chars: u32,
+        y_count_chars: u32,
+        fill_attribute: u32,
+        flags: u32,
+        show_window: u16,
+        reserved2_len: u16,
+        reserved2: *mut u8,
+        stdin: *mut c_void,
+        stdout: *mut c_void,
+        stderr: *mut c_void,
+        attribute_list: *mut c_void,
+    }
+
+    /// `PROCESS_INFORMATION`.
+    #[repr(C)]
+    struct ProcessInformation {
+        process: *mut c_void,
+        thread: *mut c_void,
+        process_id: u32,
+        thread_id: u32,
+    }
+
+    dll!("kernel32.dll" {
+        fn CreateProcessW(
+            application: *const u16,
+            command_line: *mut u16,
+            process_attributes: *const c_void,
+            thread_attributes: *const c_void,
+            inherit_handles: i32,
+            flags: u32,
+            environment: *const c_void,
+            directory: *const u16,
+            startup: *const StartupInfoEx,
+            info: *mut ProcessInformation,
+        ) -> i32;
+        fn InitializeProcThreadAttributeList(
+            list: *mut c_void,
+            count: u32,
+            flags: u32,
+            size: *mut usize,
+        ) -> i32;
+        fn UpdateProcThreadAttribute(
+            list: *mut c_void,
+            flags: u32,
+            attribute: usize,
+            value: *const c_void,
+            size: usize,
+            previous: *mut c_void,
+            returned: *const usize,
+        ) -> i32;
+        fn DeleteProcThreadAttributeList(list: *mut c_void);
+        fn DuplicateHandle(
+            source_process: *mut c_void,
+            source: *mut c_void,
+            target_process: *mut c_void,
+            target: *mut *mut c_void,
+            access: u32,
+            inherit: i32,
+            options: u32,
+        ) -> i32;
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            security: *const c_void,
+            creation: u32,
+            flags: u32,
+            template: *mut c_void,
+        ) -> *mut c_void;
+        fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+        fn GetExitCodeProcess(process: *mut c_void, code: *mut u32) -> i32;
+    });
+
+    const DUPLICATE_SAME_ACCESS: u32 = 2;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_SHARE_READ_WRITE: u32 = 0x1 | 0x2;
+    const OPEN_EXISTING: u32 = 3;
+
+    const CREATE_UNICODE_ENVIRONMENT: u32 = 0x400;
+    const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x8_0000;
+    const STARTF_USESTDHANDLES: u32 = 0x100;
+    const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x2_0002;
+
+    const INFINITE: u32 = u32::MAX;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_TIMEOUT: u32 = 258;
+
+    const ERROR_INVALID_HANDLE: i32 = 6;
+
+    const QUOTE: u16 = b'"' as u16;
+    const BACKSLASH: u16 = b'\\' as u16;
+
+    fn reserve<T>(vec: &mut Vec<T>, additional: usize) -> Result<()> {
+        vec.try_reserve(additional)
+            .map_err(|_| ErrorKind::OutOfMemory.into())
+    }
+
+    /// Appends `bytes` (WTF-8) to `out` as UTF-16, with no terminator.
+    /// Fails with `InvalidInput` if it is malformed or contains a NUL.
+    fn push_wide(out: &mut Vec<u16>, bytes: &[u8]) -> Result<()> {
+        with_wide(bytes, |wide| {
+            let wide = &wide[..wide.len() - 1];
+            reserve(out, wide.len())?;
+            out.extend_from_slice(wide);
+            Ok(())
+        })
+    }
+
+    /// `bytes` as a NUL-terminated wide string.
+    fn wide_string(bytes: &[u8]) -> Result<Vec<u16>> {
+        let mut out = Vec::new();
+        push_wide(&mut out, bytes)?;
+        reserve(&mut out, 1)?;
+        out.push(0);
+        Ok(out)
+    }
+
+    /// Appends one argument to a command line, quoted so that
+    /// `CommandLineToArgvW` and the C runtime give it back exactly: the
+    /// algorithm of `std`.
+    fn push_argument(line: &mut Vec<u16>, arg: &[u8]) -> Result<()> {
+        let mut units = Vec::new();
+        push_wide(&mut units, arg)?;
+        // An empty argument would vanish, and spaces would split it.
+        let quote = units.is_empty()
+            || units
+                .iter()
+                .any(|&unit| unit == b' ' as u16 || unit == b'\t' as u16);
+        // Every unit is at most doubled, plus a backslash and two quotes.
+        reserve(line, 2 * units.len() + 3)?;
+        if quote {
+            line.push(QUOTE);
+        }
+        let mut backslashes = 0;
+        for &unit in &units {
+            if unit == BACKSLASH {
+                backslashes += 1;
+            } else {
+                if unit == QUOTE {
+                    // The n backslashes before a quote become 2n + 1: n
+                    // literal ones and one that escapes the quote.
+                    line.extend(core::iter::repeat_n(BACKSLASH, backslashes + 1));
+                }
+                backslashes = 0;
+            }
+            line.push(unit);
+        }
+        if quote {
+            // The n backslashes before the closing quote become 2n, so
+            // that it still closes.
+            line.extend(core::iter::repeat_n(BACKSLASH, backslashes));
+            line.push(QUOTE);
+        }
+        Ok(())
+    }
+
+    /// The command line: the program's name, always quoted (it is not
+    /// escaped by the parsers, and cannot contain a quote), then the
+    /// arguments.
+    fn command_line(command: &Command<'_>) -> Result<Vec<u16>> {
+        let mut line = Vec::new();
+        if let Some(raw) = command.raw_command_line {
+            push_wide(&mut line, raw)?;
+        } else {
+            let arg0 = command.arg0.unwrap_or(command.program);
+            if arg0.contains(&b'"') {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            reserve(&mut line, 1)?;
+            line.push(QUOTE);
+            push_wide(&mut line, arg0)?;
+            reserve(&mut line, 1)?;
+            line.push(QUOTE);
+            for arg in command.args.iter() {
+                reserve(&mut line, 1)?;
+                line.push(b' ' as u16);
+                push_argument(&mut line, arg)?;
+            }
+        }
+        reserve(&mut line, 1)?;
+        line.push(0);
+        Ok(line)
+    }
+
+    /// The environment block: NUL-terminated strings, then one more NUL.
+    fn environment_block(command: &Command<'_>) -> Result<Option<Vec<u16>>> {
+        let Some(vars) = command.env else {
+            return Ok(None);
+        };
+        let mut block = Vec::new();
+        for var in vars.iter() {
+            push_wide(&mut block, var)?;
+            reserve(&mut block, 1)?;
+            block.push(0);
+        }
+        reserve(&mut block, 2)?;
+        if block.is_empty() {
+            // An empty block is still two NULs.
+            block.push(0);
+        }
+        block.push(0);
+        Ok(Some(block))
+    }
+
+    /// A duplicate of `handle` that child processes inherit.
+    fn inheritable(handle: BorrowedHandle<'_>) -> Result<OwnedHandle> {
+        let mut new = ptr::null_mut();
+        // SAFETY: `new` is written by the call; the pseudo-handle of the
+        // current process needs no closing.
+        cvt(unsafe {
+            let process = GetCurrentProcess();
+            DuplicateHandle(
+                process,
+                handle.as_raw(),
+                process,
+                &raw mut new,
+                0,
+                1,
+                DUPLICATE_SAME_ACCESS,
+            )
+        })?;
+        // SAFETY: the handle was just created.
+        Ok(unsafe { OwnedHandle::from_raw(new) })
+    }
+
+    /// The null device, as an inheritable handle.
+    fn null_device() -> Result<OwnedHandle> {
+        let name: [u16; 4] = [b'N' as u16, b'U' as u16, b'L' as u16, 0];
+        let security = SecurityAttributes {
+            len: size_of::<SecurityAttributes>() as u32,
+            descriptor: ptr::null_mut(),
+            inherit: 1,
+        };
+        // SAFETY: the name is a NUL-terminated wide string and the
+        // attributes are valid for the call.
+        let handle = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ_WRITE,
+                (&raw const security).cast(),
+                OPEN_EXISTING,
+                0,
+                ptr::null_mut(),
+            )
+        };
+        if handle as isize == -1 {
+            return Err(last_error());
+        }
+        // SAFETY: the handle was just created.
+        Ok(unsafe { OwnedHandle::from_raw(handle) })
+    }
+
+    /// The inheritable handle to give the child as one of its standard
+    /// handles; `None` for no handle at all.
+    fn standard_handle(index: usize, stdio: &Stdio<'_>) -> Result<Option<OwnedHandle>> {
+        match stdio {
+            Stdio::Null => null_device().map(Some),
+            Stdio::Handle(handle) => inheritable(*handle).map(Some),
+            Stdio::Inherit => {
+                let own = match index {
+                    0 => crate::sys::io::stdin(),
+                    1 => crate::sys::io::stdout(),
+                    _ => crate::sys::io::stderr(),
+                };
+                match own.map(inheritable) {
+                    None => Ok(None),
+                    Some(Ok(handle)) => Ok(Some(handle)),
+                    // A standard handle that was closed is no handle.
+                    Some(Err(error)) if error.raw_os_error() == ERROR_INVALID_HANDLE => Ok(None),
+                    Some(Err(error)) => Err(error),
+                }
+            }
+        }
+    }
+
+    /// An initialised attribute list, in memory aligned for it.
+    struct AttributeList(Vec<usize>);
+
+    impl AttributeList {
+        fn as_ptr(&mut self) -> *mut c_void {
+            self.0.as_mut_ptr().cast()
+        }
+    }
+
+    impl Drop for AttributeList {
+        fn drop(&mut self) {
+            // SAFETY: the list was initialised, and is not used afterwards.
+            unsafe { DeleteProcThreadAttributeList(self.as_ptr()) };
+        }
+    }
+
+    /// An attribute list that names `handles` as the only handles a
+    /// process inherits. `handles` must outlive it.
+    fn handle_list(handles: &[*mut c_void]) -> Result<AttributeList> {
+        let mut size = 0;
+        // SAFETY: with no buffer, the call only writes the size it needs
+        // (and fails).
+        unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &raw mut size) };
+        let mut buffer = Vec::new();
+        let words = size.div_ceil(size_of::<usize>()).max(1);
+        reserve(&mut buffer, words)?;
+        buffer.resize(words, 0usize);
+        // SAFETY: the buffer has the size the system asked for.
+        cvt(unsafe {
+            InitializeProcThreadAttributeList(buffer.as_mut_ptr().cast(), 1, 0, &raw mut size)
+        })?;
+        let mut list = AttributeList(buffer);
+        // SAFETY: the list is initialised; the value is an array of
+        // handles of the size given, which the caller keeps alive.
+        cvt(unsafe {
+            UpdateProcThreadAttribute(
+                list.as_ptr(),
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                handles.as_ptr().cast(),
+                size_of_val(handles),
+                ptr::null_mut(),
+                ptr::null(),
+            )
+        })?;
+        Ok(list)
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct Child {
+        process: OwnedHandle,
+        pid: u32,
+    }
+
+    pub(crate) fn spawn(command: &Command<'_>) -> Result<Child> {
+        let application = wide_string(command.program)?;
+        let mut line = command_line(command)?;
+        let environment = environment_block(command)?;
+        let directory = command.current_dir.map(wide_string).transpose()?;
+
+        // Inheritable handles, closed when this function returns: the
+        // child has its own by then.
+        let standard = [
+            standard_handle(0, &command.stdio[0])?,
+            standard_handle(1, &command.stdio[1])?,
+            standard_handle(2, &command.stdio[2])?,
+        ];
+        let raw = |index: usize| {
+            standard[index]
+                .as_ref()
+                .map_or(ptr::null_mut(), OwnedHandle::as_raw)
+        };
+        // Exactly these are inherited, whatever else in the process is
+        // inheritable, and whatever other threads are spawning.
+        let mut handles = [ptr::null_mut(); 3];
+        let mut count = 0;
+        for handle in standard.iter().flatten() {
+            handles[count] = handle.as_raw();
+            count += 1;
+        }
+        // A list cannot be empty: with no handle to pass, nothing is
+        // inherited at all.
+        let mut list = if count > 0 {
+            Some(handle_list(&handles[..count])?)
+        } else {
+            None
+        };
+
+        let startup = StartupInfoEx {
+            cb: size_of::<StartupInfoEx>() as u32,
+            reserved: ptr::null_mut(),
+            desktop: ptr::null_mut(),
+            title: ptr::null_mut(),
+            x: 0,
+            y: 0,
+            x_size: 0,
+            y_size: 0,
+            x_count_chars: 0,
+            y_count_chars: 0,
+            fill_attribute: 0,
+            flags: STARTF_USESTDHANDLES,
+            show_window: 0,
+            reserved2_len: 0,
+            reserved2: ptr::null_mut(),
+            stdin: raw(0),
+            stdout: raw(1),
+            stderr: raw(2),
+            attribute_list: list.as_mut().map_or(ptr::null_mut(), AttributeList::as_ptr),
+        };
+        let mut info = ProcessInformation {
+            process: ptr::null_mut(),
+            thread: ptr::null_mut(),
+            process_id: 0,
+            thread_id: 0,
+        };
+        // SAFETY: every string is NUL-terminated, the command line is
+        // writable, the environment block ends with two NULs, and the
+        // structures are valid for the call. Naming the application means
+        // no search path is used.
+        cvt(unsafe {
+            CreateProcessW(
+                application.as_ptr(),
+                line.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                (count > 0) as i32,
+                CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+                environment
+                    .as_ref()
+                    .map_or(ptr::null(), |block| block.as_ptr().cast()),
+                directory.as_ref().map_or(ptr::null(), |dir| dir.as_ptr()),
+                &raw const startup,
+                &raw mut info,
+            )
+        })?;
+        // SAFETY: both handles were just created for us; the one of the
+        // initial thread is of no use.
+        let process = unsafe {
+            drop(OwnedHandle::from_raw(info.thread));
+            OwnedHandle::from_raw(info.process)
+        };
+        Ok(Child {
+            process,
+            pid: info.process_id,
+        })
+    }
+
+    impl Child {
+        pub(crate) fn id(&self) -> u32 {
+            self.pid
+        }
+
+        pub(crate) fn handle(&self) -> BorrowedHandle<'_> {
+            self.process.as_handle()
+        }
+
+        pub(crate) fn wait(&self, block: bool) -> Result<Option<ExitStatus>> {
+            let timeout = if block { INFINITE } else { 0 };
+            // SAFETY: no memory is involved.
+            match unsafe { WaitForSingleObject(self.process.as_raw(), timeout) } {
+                WAIT_OBJECT_0 => {}
+                WAIT_TIMEOUT => return Ok(None),
+                _ => return Err(last_error()),
+            }
+            let mut code = 0;
+            // SAFETY: `code` is written by the call.
+            cvt(unsafe { GetExitCodeProcess(self.process.as_raw(), &raw mut code) })?;
+            Ok(Some(ExitStatus::exited(code as i32)))
+        }
+
+        pub(crate) fn kill(&self) -> Result<()> {
+            // SAFETY: no memory is involved.
+            let result = cvt(unsafe { TerminateProcess(self.process.as_raw(), 1) });
+            // Terminating a process that has exited is refused.
+            if result.is_err() && matches!(self.wait(false), Ok(Some(_))) {
+                return Ok(());
+            }
+            result
+        }
+    }
+}

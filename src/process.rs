@@ -1,1 +1,715 @@
-//! Processes.
+//! Processes: the current one, and child processes.
+//!
+//! [`id`], [`parent_id`], [`exit`] and [`abort`] concern the current
+//! process. A [`Command`] describes a program to run and [`Command::spawn`]
+//! starts it as a [`Child`], which is waited for with [`Child::wait`] and
+//! gives an [`ExitStatus`].
+//!
+//! # What a child process receives
+//!
+//! The same on every platform, whatever the rest of the program does:
+//!
+//! - **The program** is a path, used as given. No search path is consulted,
+//!   on any platform, and no extension is added (`cmd.exe`, not `cmd`).
+//! - **The arguments** as byte strings, exactly (see [`Command::args`]).
+//! - **The environment**: the caller's, or the list given to
+//!   [`Command::env`].
+//! - **A working directory**: the caller's, or [`Command::current_dir`].
+//! - **Three standard handles**, each one the caller's own, the null device
+//!   or a handle given by the caller ([`Stdio`]). **Nothing else**: no other
+//!   handle of the calling process reaches the child, not even one made
+//!   inheritable with [`set_inheritable`](crate::io::set_inheritable) or
+//!   opened by other code without close-on-exec.
+//! - On Linux and macOS, default dispositions for every signal (nothing
+//!   ignored, which undoes Rust's own ignoring of `SIGPIPE`) and an empty
+//!   signal mask.
+//!
+//! Spawning builds the argument and environment blocks the system wants, and
+//! needs the `alloc` feature for it.
+//!
+//! # Not covered yet
+//!
+//! Receiving signals and console control events, process groups, sessions
+//! and changing credentials are future work. oscall installs no signal
+//! handler.
+//!
+//! # WebAssembly
+//!
+//! There are no processes: [`id`] and [`parent_id`] are `0`,
+//! [`Command::spawn`] fails with [`ErrorKind::Unsupported`](crate::ErrorKind).
+//! [`exit`] works on WASI; without WASI, [`exit`] and [`abort`] trap.
+
+#[cfg(feature = "alloc")]
+use core::fmt;
+#[cfg(feature = "alloc")]
+use core::marker::PhantomData;
+
+use crate::sys;
+#[cfg(feature = "alloc")]
+use crate::{AsPath, BorrowedHandle, ErrorKind, Result};
+
+/// The identifier of the current process.
+///
+/// `0` on WebAssembly, which has no processes.
+#[inline]
+pub fn id() -> u32 {
+    sys::process::id()
+}
+
+/// The identifier of the process that created the current one.
+///
+/// `0` when there is none to report: on Linux when the parent lives in
+/// another process namespace, on WebAssembly always.
+///
+/// On Linux and macOS, a process whose parent has exited is adopted, usually
+/// by process 1, and this changes accordingly. Windows keeps no such link:
+/// the identifier is the creator's even after it has exited, and may by then
+/// name an unrelated process.
+#[inline]
+pub fn parent_id() -> u32 {
+    sys::process::parent_id()
+}
+
+/// Terminates the current process at once, with `code` as its exit code.
+///
+/// Nothing of the program runs any more: no destructor, no `atexit`
+/// function, no panic hook. Buffers held in memory are not written out,
+/// which includes those of `std::io::stdout()` and of C's `stdio`. The
+/// other threads are stopped wherever they are.
+///
+/// `exit_group` on Linux, `_exit` on macOS, `proc_exit` on WASI.
+/// `ExitProcess` on Windows, which still notifies the loaded DLLs
+/// (`DLL_PROCESS_DETACH`) once the other threads are gone.
+///
+/// Only the low 8 bits of `code` reach the parent on Linux and macOS. WASI
+/// accepts codes from 0 to 125 only.
+///
+/// On WebAssembly without WASI there is no process to exit: this traps.
+#[inline]
+pub fn exit(code: i32) -> ! {
+    sys::process::exit(code)
+}
+
+/// Terminates the current process abnormally, at once.
+///
+/// As for [`exit`], nothing of the program runs any more and nothing is
+/// flushed.
+///
+/// On Linux and macOS the process raises `SIGABRT` and dies of it, which a
+/// parent sees as a termination by signal, and which may write a core dump.
+/// A handler the program installed for `SIGABRT` runs first; if it returns,
+/// the process is killed all the same. On Windows this is a fail-fast
+/// (`__fastfail(FAST_FAIL_FATAL_APP_EXIT)`), reported to the parent as exit
+/// code `0xC0000409`. On WebAssembly it is a trap.
+#[inline]
+pub fn abort() -> ! {
+    sys::process::abort()
+}
+
+/// A list of byte strings borrowed from the caller: a slice of anything
+/// that is [`AsPath`], behind one type.
+#[cfg(feature = "alloc")]
+#[derive(Clone, Copy)]
+pub(crate) struct List<'a> {
+    data: *const (),
+    len: usize,
+    /// Returns element `i` of the slice at `data`.
+    get: unsafe fn(*const (), usize) -> *const [u8],
+    marker: PhantomData<&'a [u8]>,
+}
+
+#[cfg(feature = "alloc")]
+impl<'a> List<'a> {
+    fn new<S: AsPath>(items: &'a [S]) -> Self {
+        /// # Safety
+        ///
+        /// `data` must point to a live slice of `S` longer than `i`.
+        unsafe fn get<S: AsPath>(data: *const (), i: usize) -> *const [u8] {
+            // SAFETY: the caller's contract.
+            unsafe { &*data.cast::<S>().add(i) }.as_path_bytes()
+        }
+        Self {
+            data: items.as_ptr().cast(),
+            len: items.len(),
+            get: get::<S>,
+            marker: PhantomData,
+        }
+    }
+
+    fn empty() -> Self {
+        Self::new::<&[u8]>(&[])
+    }
+
+    /// The strings, in order.
+    #[allow(dead_code)]
+    pub(crate) fn iter(self) -> impl Iterator<Item = &'a [u8]> {
+        // SAFETY: `data` and `len` come from a slice borrowed for 'a, of
+        // the type `get` was instantiated for, and the bytes an element
+        // returns are borrowed from it.
+        (0..self.len).map(move |i| unsafe { &*(self.get)(self.data, i) })
+    }
+}
+
+/// Where one of the standard handles of a child process comes from.
+#[cfg(feature = "alloc")]
+#[derive(Clone, Copy, Debug, Default)]
+pub enum Stdio<'a> {
+    /// The corresponding standard handle of the calling process (the
+    /// default). If the caller has none, neither has the child.
+    #[default]
+    Inherit,
+    /// The null device (`/dev/null`, `NUL`): reads find the end of the file
+    /// at once, writes are discarded.
+    Null,
+    /// A duplicate of this handle: a file, an end of a
+    /// [`pipe`](crate::io::pipe)... The caller keeps its own handle, which
+    /// need not be inheritable, and usually closes it after spawning: the
+    /// read end of a pipe only sees the end of the stream once every
+    /// handle to the write end is closed.
+    Handle(BorrowedHandle<'a>),
+}
+
+/// The description of a process to create.
+///
+/// A `Command` borrows everything it is given and allocates nothing until
+/// [`spawn`](Self::spawn). It can spawn any number of children.
+///
+/// ```no_run
+/// use oscall::process::{Command, Stdio};
+///
+/// let mut child = Command::new("/bin/sh")
+///     .args(&["-c", "echo hello"])
+///     .stdin(Stdio::Null)
+///     .spawn()?;
+/// assert!(child.wait()?.success());
+/// # Ok::<(), oscall::Error>(())
+/// ```
+#[cfg(feature = "alloc")]
+#[derive(Clone)]
+pub struct Command<'a> {
+    pub(crate) program: &'a [u8],
+    pub(crate) arg0: Option<&'a [u8]>,
+    pub(crate) args: List<'a>,
+    pub(crate) env: Option<List<'a>>,
+    pub(crate) current_dir: Option<&'a [u8]>,
+    pub(crate) stdio: [Stdio<'a>; 3],
+    /// Windows only: the whole command line, replacing `arg0` and `args`.
+    #[allow(dead_code)]
+    pub(crate) raw_command_line: Option<&'a [u8]>,
+}
+
+#[cfg(feature = "alloc")]
+impl<'a> Command<'a> {
+    /// A command that runs the program at `program`, with no arguments, the
+    /// caller's environment, working directory and standard handles.
+    ///
+    /// `program` is a path, absolute or relative to the working directory:
+    /// it is never looked up in `PATH`, and on Windows no `.exe` is added.
+    /// When it is relative and [`current_dir`](Self::current_dir) is set,
+    /// the directory it is relative to depends on the platform (the
+    /// child's on Linux and macOS, the caller's on Windows): use an
+    /// absolute path.
+    ///
+    /// What the file must be is the system's business: an executable or a
+    /// script with a `#!` line on Linux and macOS, an executable image on
+    /// Windows (not a `.bat` file, which needs `cmd.exe /C`).
+    pub fn new<P: AsPath + ?Sized>(program: &'a P) -> Self {
+        Self {
+            program: program.as_path_bytes(),
+            arg0: None,
+            args: List::empty(),
+            env: None,
+            current_dir: None,
+            stdio: [Stdio::Inherit; 3],
+            raw_command_line: None,
+        }
+    }
+
+    /// Sets the arguments of the program, not counting the first one of
+    /// its `argv`, which is the program's name (see [`arg0`](Self::arg0)).
+    ///
+    /// The arguments are byte strings: anything but NUL on Linux and
+    /// macOS, WTF-8 on Windows, like paths ([`AsPath`]), and they reach the
+    /// child exactly as given. Windows has no argument list, only a command
+    /// line that each program splits itself: oscall builds it with the
+    /// quoting rules of `CommandLineToArgvW` and of the C runtime, which
+    /// nearly every program uses, exactly like `std`. For the programs that
+    /// parse it differently (`cmd.exe`), see
+    /// `windows::CommandExt::raw_command_line`.
+    ///
+    /// An argument that contains a NUL makes [`spawn`](Self::spawn) fail
+    /// with [`ErrorKind::InvalidInput`].
+    pub fn args<S: AsPath>(mut self, args: &'a [S]) -> Self {
+        self.args = List::new(args);
+        self
+    }
+
+    /// Sets the first element of the program's `argv`, the name it sees
+    /// itself called by. By default it is the path given to
+    /// [`new`](Self::new).
+    ///
+    /// On Windows it is the first token of the command line, and cannot
+    /// contain a `"`.
+    pub fn arg0<S: AsPath + ?Sized>(mut self, arg0: &'a S) -> Self {
+        self.arg0 = Some(arg0.as_path_bytes());
+        self
+    }
+
+    /// Sets the whole environment of the child: a list of `NAME=value`
+    /// strings, with the encoding of arguments. An empty list gives an
+    /// empty environment.
+    ///
+    /// The list is passed as it is: oscall neither sorts it nor checks it
+    /// for duplicates or for strings without a `=`. (Windows documents that
+    /// the block should be sorted by name, case-insensitively, and programs
+    /// that look variables up with a binary search may rely on it.)
+    ///
+    /// Without this call the child inherits the environment of the calling
+    /// process, which means:
+    ///
+    /// - on Windows and macOS, the environment as it is when `spawn` is
+    ///   called;
+    /// - on Linux, where the environment is kept by the language runtime
+    ///   and not by the system: with the `std` feature, what
+    ///   `std::env::vars_os` returns at the time of the call (changes made
+    ///   by C code with `setenv` are seen when the program links a libc);
+    ///   without `std`, the environment the process was *started* with,
+    ///   read from `/proc/self/environ` (`spawn` fails if `/proc` is not
+    ///   mounted).
+    pub fn env<S: AsPath>(mut self, vars: &'a [S]) -> Self {
+        self.env = Some(List::new(vars));
+        self
+    }
+
+    /// Sets the working directory of the child. By default it is the
+    /// caller's.
+    ///
+    /// A directory that cannot be entered makes [`spawn`](Self::spawn) fail.
+    pub fn current_dir<P: AsPath + ?Sized>(mut self, dir: &'a P) -> Self {
+        self.current_dir = Some(dir.as_path_bytes());
+        self
+    }
+
+    /// Sets the standard input of the child.
+    pub fn stdin(mut self, stdio: Stdio<'a>) -> Self {
+        self.stdio[0] = stdio;
+        self
+    }
+
+    /// Sets the standard output of the child.
+    pub fn stdout(mut self, stdio: Stdio<'a>) -> Self {
+        self.stdio[1] = stdio;
+        self
+    }
+
+    /// Sets the standard error output of the child.
+    pub fn stderr(mut self, stdio: Stdio<'a>) -> Self {
+        self.stdio[2] = stdio;
+        self
+    }
+
+    /// Starts the program as a child process.
+    ///
+    /// A program that cannot be started is reported here, with the
+    /// system's reason, and no child is left behind:
+    /// [`ErrorKind::NotFound`] if the file does not exist,
+    /// [`ErrorKind::PermissionDenied`] if it may not be executed or is a
+    /// directory.
+    ///
+    /// This may be called from several threads at once: each child gets
+    /// its own standard handles and no one else's.
+    ///
+    /// - **Linux**: there is no libc to do it. All signals are blocked,
+    ///   the child is created with `clone(CLONE_VM | CLONE_VFORK)` on a
+    ///   stack of its own, sets itself up with raw system calls and calls
+    ///   `execve`; the caller is suspended until then. Every descriptor
+    ///   other than the three standard ones is closed in the child
+    ///   (`close_range`). The child is tracked by a pidfd.
+    /// - **macOS**: `posix_spawn`, with `POSIX_SPAWN_CLOEXEC_DEFAULT`.
+    /// - **Windows**: `CreateProcessW` with an explicit list of the handles
+    ///   to inherit (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`). The handles the
+    ///   child receives are inheritable duplicates that exist for the
+    ///   duration of the call; a process created meanwhile by other code,
+    ///   with plain handle inheritance, would get them too.
+    /// - **WebAssembly**: fails with [`ErrorKind::Unsupported`].
+    pub fn spawn(&self) -> Result<Child> {
+        let inner = sys::process::spawn(self)?;
+        Ok(Child {
+            inner,
+            status: None,
+        })
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl fmt::Debug for Command<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        /// Bytes as a string, lossily.
+        struct Bytes<'a>(&'a [u8]);
+        impl fmt::Debug for Bytes<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                fmt::Debug::fmt(&alloc::string::String::from_utf8_lossy(self.0), f)
+            }
+        }
+        /// A list of them.
+        struct Strings<'a>(List<'a>);
+        impl fmt::Debug for Strings<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_list().entries(self.0.iter().map(Bytes)).finish()
+            }
+        }
+        f.debug_struct("Command")
+            .field("program", &Bytes(self.program))
+            .field("arg0", &self.arg0.map(Bytes))
+            .field("args", &Strings(self.args))
+            .field("env", &self.env.map(Strings))
+            .field("current_dir", &self.current_dir.map(Bytes))
+            .field("stdin", &self.stdio[0])
+            .field("stdout", &self.stdio[1])
+            .field("stderr", &self.stdio[2])
+            .finish_non_exhaustive()
+    }
+}
+
+/// A child process.
+///
+/// Dropping a `Child` neither waits for the process nor kills it: it keeps
+/// running. On Linux and macOS a child that has exited stays in the process
+/// table as a zombie until its parent waits for it (or exits itself):
+/// call [`wait`](Self::wait), or [`try_wait`](Self::try_wait) until it
+/// returns a status, before dropping the `Child` of a process that is not
+/// meant to outlive the caller. Once dropped, the child can no longer be
+/// waited for through oscall.
+///
+/// (A program that ignores `SIGCHLD` has its children reaped by the system:
+/// waiting for one then fails once it has exited, and no status is
+/// available.)
+///
+/// On Linux and on Windows a `Child` holds a handle that becomes readable
+/// (Linux, a pidfd) or signaled (Windows, the process handle) when the
+/// process exits, and implements [`AsHandle`](crate::AsHandle) to lend it.
+/// macOS has only the process identifier.
+#[cfg(feature = "alloc")]
+#[derive(Debug)]
+pub struct Child {
+    inner: sys::process::Child,
+    /// Set once the child has been waited for: the system has then
+    /// forgotten the process, and its identifier may name another one.
+    status: Option<ExitStatus>,
+}
+
+#[cfg(feature = "alloc")]
+impl Child {
+    /// The process identifier of the child.
+    ///
+    /// Once the child has been waited for, the system may give the same
+    /// identifier to another process.
+    #[inline]
+    pub fn id(&self) -> u32 {
+        self.inner.id()
+    }
+
+    /// Waits for the child to exit and returns how it did.
+    ///
+    /// Once the child has exited, every call returns the same status
+    /// without asking the system again.
+    ///
+    /// Nothing is done to the child's standard input: a child that reads
+    /// it until the end only exits once every handle to the other end is
+    /// closed.
+    ///
+    /// On Linux and macOS, fails with [`ErrorKind::Interrupted`] when a
+    /// signal handler runs during the wait; it can be called again.
+    ///
+    /// `waitid(P_PIDFD)` on Linux, `waitpid` on macOS,
+    /// `WaitForSingleObject` and `GetExitCodeProcess` on Windows.
+    pub fn wait(&mut self) -> Result<ExitStatus> {
+        if let Some(status) = self.status {
+            return Ok(status);
+        }
+        match self.inner.wait(true)? {
+            Some(status) => {
+                self.status = Some(status);
+                Ok(status)
+            }
+            // The system returned from a blocking wait with no child.
+            None => Err(ErrorKind::Other.into()),
+        }
+    }
+
+    /// The exit status of the child if it has exited, `None` if it is still
+    /// running. Never blocks.
+    pub fn try_wait(&mut self) -> Result<Option<ExitStatus>> {
+        if self.status.is_none() {
+            self.status = self.inner.wait(false)?;
+        }
+        Ok(self.status)
+    }
+
+    /// Terminates the child at once, without giving it a chance to clean
+    /// up: `SIGKILL` on Linux and macOS, `TerminateProcess` (with exit code
+    /// 1) on Windows.
+    ///
+    /// This only asks: [`wait`](Self::wait) afterwards to know that the
+    /// process is gone, and to collect it. The processes the child started
+    /// itself are not affected.
+    ///
+    /// Succeeds and does nothing if the child has already exited.
+    pub fn kill(&self) -> Result<()> {
+        if self.status.is_some() {
+            return Ok(());
+        }
+        self.inner.kill()
+    }
+}
+
+/// On Linux and Windows, the handle that tracks the child: a pidfd, a
+/// process handle.
+#[cfg(all(
+    feature = "alloc",
+    any(target_os = "linux", target_os = "fullrust", windows)
+))]
+impl crate::AsHandle for Child {
+    #[inline]
+    fn as_handle(&self) -> BorrowedHandle<'_> {
+        self.inner.handle()
+    }
+}
+
+/// How a process ended.
+#[cfg(feature = "alloc")]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ExitStatus(Status);
+
+#[cfg(feature = "alloc")]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Status {
+    /// The process exited with this code.
+    Exited(i32),
+    /// The process was terminated by this signal (Linux, macOS), and
+    /// perhaps dumped core.
+    #[allow(dead_code)]
+    Signaled(i32, bool),
+}
+
+#[cfg(feature = "alloc")]
+impl ExitStatus {
+    #[allow(dead_code)]
+    pub(crate) fn exited(code: i32) -> Self {
+        Self(Status::Exited(code))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn signaled(signal: i32, core_dumped: bool) -> Self {
+        Self(Status::Signaled(signal, core_dumped))
+    }
+
+    /// Whether the process exited with code 0.
+    #[inline]
+    pub fn success(&self) -> bool {
+        self.0 == Status::Exited(0)
+    }
+
+    /// The exit code of the process: what it returned from `main` or passed
+    /// to `exit`.
+    ///
+    /// On Linux and macOS it is between 0 and 255, and `None` when the
+    /// process was terminated by a signal instead (see
+    /// `unix::ExitStatusExt::signal`). On Windows it is always `Some`,
+    /// and any 32-bit value: a process that was terminated has the code
+    /// given by whoever terminated it, one that crashed has the exception
+    /// code (`0xC0000005` for an access violation, a negative `i32`).
+    #[inline]
+    pub fn code(&self) -> Option<i32> {
+        match self.0 {
+            Status::Exited(code) => Some(code),
+            Status::Signaled(..) => None,
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl fmt::Debug for ExitStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Status::Exited(code) => write!(f, "ExitStatus(code {code})"),
+            Status::Signaled(signal, _) => write!(f, "ExitStatus(signal {signal})"),
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl fmt::Display for ExitStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Status::Exited(code) => write!(f, "exit code: {code}"),
+            Status::Signaled(signal, false) => write!(f, "signal: {signal}"),
+            Status::Signaled(signal, true) => write!(f, "signal: {signal} (core dumped)"),
+        }
+    }
+}
+
+/// NUL-terminated strings and the NULL-terminated array of pointers to
+/// them: an `argv` or an `envp`.
+#[cfg(feature = "alloc")]
+#[allow(dead_code)]
+pub(crate) struct CStrings {
+    bytes: alloc::vec::Vec<u8>,
+    /// Where each string starts in `bytes`.
+    starts: alloc::vec::Vec<usize>,
+    pointers: alloc::vec::Vec<*const core::ffi::c_char>,
+}
+
+#[cfg(feature = "alloc")]
+#[allow(dead_code)]
+impl CStrings {
+    pub(crate) fn new() -> Self {
+        Self {
+            bytes: alloc::vec::Vec::new(),
+            starts: alloc::vec::Vec::new(),
+            pointers: alloc::vec::Vec::new(),
+        }
+    }
+
+    /// Adds the string made of `parts` put end to end. Fails with
+    /// `InvalidInput` if it contains a NUL.
+    pub(crate) fn push(&mut self, parts: &[&[u8]]) -> Result<()> {
+        let len: usize = parts.iter().map(|part| part.len()).sum();
+        self.bytes
+            .try_reserve(len + 1)
+            .map_err(|_| ErrorKind::OutOfMemory)?;
+        self.starts
+            .try_reserve(1)
+            .map_err(|_| ErrorKind::OutOfMemory)?;
+        if parts.iter().any(|part| part.contains(&0)) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        self.starts.push(self.bytes.len());
+        for part in parts {
+            self.bytes.extend_from_slice(part);
+        }
+        self.bytes.push(0);
+        Ok(())
+    }
+
+    /// The array of pointers to the strings pushed so far, followed by a
+    /// null pointer. It is valid until `self` is changed or dropped.
+    pub(crate) fn pointers(&mut self) -> Result<&[*const core::ffi::c_char]> {
+        self.pointers.clear();
+        self.pointers
+            .try_reserve_exact(self.starts.len() + 1)
+            .map_err(|_| ErrorKind::OutOfMemory)?;
+        let base = self.bytes.as_ptr();
+        for &start in &self.starts {
+            // SAFETY: `start` is an offset into `bytes`.
+            self.pointers.push(unsafe { base.add(start) }.cast());
+        }
+        self.pointers.push(core::ptr::null());
+        Ok(&self.pointers)
+    }
+}
+
+/// What Linux and macOS add: signals.
+#[cfg(all(
+    feature = "alloc",
+    any(target_os = "linux", target_os = "fullrust", target_os = "macos")
+))]
+pub mod unix {
+    use super::{Child, ExitStatus, Status};
+    use crate::{ErrorKind, Result, sys};
+
+    /// Hang up: the controlling terminal was closed.
+    pub const SIGHUP: i32 = 1;
+    /// Interrupt, as Ctrl-C sends.
+    pub const SIGINT: i32 = 2;
+    /// Quit, as Ctrl-\ sends: terminates with a core dump.
+    pub const SIGQUIT: i32 = 3;
+    /// Kill: cannot be caught, blocked or ignored.
+    pub const SIGKILL: i32 = 9;
+    /// The polite request to terminate.
+    pub const SIGTERM: i32 = 15;
+    /// Stop: cannot be caught, blocked or ignored.
+    pub const SIGSTOP: i32 = sys::process::SIGSTOP;
+    /// Continue a stopped process.
+    pub const SIGCONT: i32 = sys::process::SIGCONT;
+    /// The first signal left to applications.
+    pub const SIGUSR1: i32 = sys::process::SIGUSR1;
+    /// The second signal left to applications.
+    pub const SIGUSR2: i32 = sys::process::SIGUSR2;
+
+    /// More about an [`ExitStatus`] on Linux and macOS.
+    pub trait ExitStatusExt {
+        /// The number of the signal that terminated the process, `None` if
+        /// it exited by itself.
+        fn signal(&self) -> Option<i32>;
+
+        /// Whether the system says the process dumped core when a signal
+        /// terminated it.
+        fn core_dumped(&self) -> bool;
+    }
+
+    impl ExitStatusExt for ExitStatus {
+        fn signal(&self) -> Option<i32> {
+            match self.0 {
+                Status::Signaled(signal, _) => Some(signal),
+                Status::Exited(_) => None,
+            }
+        }
+
+        fn core_dumped(&self) -> bool {
+            matches!(self.0, Status::Signaled(_, true))
+        }
+    }
+
+    /// More to do with a [`Child`] on Linux and macOS.
+    pub trait ChildExt {
+        /// Sends a signal to the child. `signal` is the system's number
+        /// for it: this module has constants for the usual ones, and the
+        /// others differ between Linux and macOS.
+        ///
+        /// Signal 0 sends nothing and only checks that the process is
+        /// there. Fails with [`ErrorKind::NoSuchProcess`] once the child
+        /// has been waited for: no signal is ever sent to a process
+        /// identifier that the system may have given to another process.
+        ///
+        /// `pidfd_send_signal` on Linux, `kill` on macOS.
+        fn send_signal(&self, signal: i32) -> Result<()>;
+    }
+
+    impl ChildExt for Child {
+        fn send_signal(&self, signal: i32) -> Result<()> {
+            if self.status.is_some() {
+                return Err(ErrorKind::NoSuchProcess.into());
+            }
+            self.inner.send_signal(signal)
+        }
+    }
+}
+
+/// What Windows adds.
+#[cfg(all(feature = "alloc", windows))]
+pub mod windows {
+    use super::Command;
+    use crate::AsPath;
+
+    /// More to set on a [`Command`] on Windows.
+    pub trait CommandExt<'a> {
+        /// Sets the whole command line of the child, passed to
+        /// `CreateProcessW` as it is (converted from WTF-8), in place of
+        /// the one oscall builds from [`arg0`](Command::arg0) and
+        /// [`args`](Command::args), which are then ignored.
+        ///
+        /// By convention the command line starts with the name of the
+        /// program. This is for the programs that do not parse their
+        /// command line the usual way: `cmd.exe`, and through it batch
+        /// files.
+        fn raw_command_line<S: AsPath + ?Sized>(self, line: &'a S) -> Self;
+    }
+
+    impl<'a> CommandExt<'a> for Command<'a> {
+        fn raw_command_line<S: AsPath + ?Sized>(mut self, line: &'a S) -> Self {
+            self.raw_command_line = Some(line.as_path_bytes());
+            self
+        }
+    }
+}

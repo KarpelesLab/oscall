@@ -1,0 +1,902 @@
+//! `oscall::process`: the current process, and child processes.
+//!
+//! The children are system programs: `/bin/sh` on Linux and macOS,
+//! `cmd.exe` and `findstr.exe` on Windows. The few tests that need a child
+//! that calls oscall run this test binary again, and skip themselves where
+//! the system cannot execute it (a foreign binary run by an emulator).
+
+mod common;
+
+use oscall::process;
+
+#[test]
+fn ids() {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        assert_eq!(process::id(), std::process::id());
+        assert_ne!(process::parent_id(), 0);
+        assert_ne!(process::parent_id(), process::id());
+    }
+    #[cfg(unix)]
+    assert_eq!(process::parent_id(), std::os::unix::process::parent_id());
+    #[cfg(target_family = "wasm")]
+    {
+        assert_eq!(process::id(), 0);
+        assert_eq!(process::parent_id(), 0);
+    }
+}
+
+/// There are no processes on WebAssembly.
+#[test]
+#[cfg(all(feature = "alloc", target_family = "wasm"))]
+fn spawn_unsupported() {
+    use oscall::process::{Command, Stdio};
+
+    let error = Command::new("/bin/sh")
+        .args(&["-c", "exit 0"])
+        .stdin(Stdio::Null)
+        .spawn()
+        .unwrap_err();
+    assert_eq!(error.kind(), oscall::ErrorKind::Unsupported);
+}
+
+/// The child half of the tests that run this binary again: does what the
+/// `OSCALL_TEST_HELPER` variable says, and nothing in an ordinary run.
+#[test]
+#[cfg(not(target_family = "wasm"))]
+fn helper_child_process() {
+    let Some(mode) = std::env::var_os("OSCALL_TEST_HELPER") else {
+        return;
+    };
+    let mode = mode.into_string().unwrap();
+    if let Some(code) = mode.strip_prefix("exit:") {
+        process::exit(code.parse().unwrap());
+    } else if mode == "abort" {
+        process::abort();
+    } else if let Some(file) = mode.strip_prefix("ids:") {
+        let ids = format!("{} {}", process::id(), process::parent_id());
+        std::fs::write(file, ids).unwrap();
+        process::exit(0);
+    } else if let Some(file) = mode.strip_prefix("args:") {
+        // What follows `--` on the command line, each followed by a NUL.
+        let mut out = Vec::new();
+        for arg in std::env::args_os().skip_while(|arg| arg != "--").skip(1) {
+            out.extend_from_slice(arg.as_encoded_bytes());
+            out.push(0);
+        }
+        std::fs::write(file, out).unwrap();
+        process::exit(0);
+    }
+    panic!("unknown helper mode {mode}");
+}
+
+#[cfg(all(feature = "alloc", not(target_family = "wasm")))]
+mod children {
+    use std::fs::File;
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use oscall::process::{Child, Command, ExitStatus, Stdio};
+    use oscall::{AsHandle, Error, ErrorKind, OwnedHandle, io};
+
+    use super::common::{handle_of, tmp_dir};
+
+    /// A path as oscall takes one, whatever its features.
+    fn bytes(path: &Path) -> &[u8] {
+        path.as_os_str().as_encoded_bytes()
+    }
+
+    /// The system's command interpreter.
+    #[cfg(not(windows))]
+    fn shell() -> String {
+        "/bin/sh".to_owned()
+    }
+    #[cfg(windows)]
+    fn shell() -> String {
+        system32("cmd.exe")
+    }
+    #[cfg(windows)]
+    fn system32(name: &str) -> String {
+        format!("{}\\System32\\{name}", std::env::var("SystemRoot").unwrap())
+    }
+
+    /// The option of [`shell`] that takes a command.
+    const RUN: &str = if cfg!(windows) { "/C" } else { "-c" };
+
+    /// A program and its arguments that copy the lines of standard input
+    /// that have an `x` to standard output, until the end of the input.
+    fn filter() -> (String, Vec<&'static str>) {
+        #[cfg(windows)]
+        return (system32("findstr.exe"), vec!["x"]);
+        #[cfg(not(windows))]
+        return (
+            shell(),
+            vec![
+                "-c",
+                r#"while read -r line; do case "$line" in *x*) echo "$line";; esac; done"#,
+            ],
+        );
+    }
+
+    fn write_all(handle: impl AsHandle, mut buf: &[u8]) {
+        while !buf.is_empty() {
+            let n = io::write(handle.as_handle(), buf).unwrap();
+            assert!(n > 0);
+            buf = &buf[n..];
+        }
+    }
+
+    fn read_bytes(handle: impl AsHandle) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match io::read(handle.as_handle(), &mut buf) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                // Windows reports the closed pipe as an error.
+                Err(error) if error.kind() == ErrorKind::BrokenPipe => break,
+                Err(error) => panic!("read failed: {error}"),
+            }
+        }
+        out
+    }
+
+    /// Reads to the end, and returns the text without the carriage returns
+    /// Windows programs write.
+    fn read_text(handle: impl AsHandle) -> String {
+        String::from_utf8_lossy(&read_bytes(handle)).replace('\r', "")
+    }
+
+    /// Waits for the child, for a limited time.
+    fn wait(child: &mut Child) -> ExitStatus {
+        let start = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                // The answer does not change.
+                assert_eq!(child.wait().unwrap(), status);
+                assert_eq!(child.try_wait().unwrap(), Some(status));
+                return status;
+            }
+            if start.elapsed() > Duration::from_secs(60) {
+                child.kill().unwrap();
+                panic!("the child did not exit");
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    struct Output {
+        status: ExitStatus,
+        stdout: String,
+        stderr: String,
+    }
+
+    #[derive(Default)]
+    struct Options<'a> {
+        env: Option<&'a [String]>,
+        dir: Option<&'a Path>,
+        arg0: Option<&'a str>,
+    }
+
+    /// Runs a shell command with no input and collects what it writes
+    /// (which must fit in the pipes).
+    fn run_with(script: &str, options: &Options<'_>) -> Output {
+        let (out_read, out_write) = io::pipe().unwrap();
+        let (err_read, err_write) = io::pipe().unwrap();
+        let shell = shell();
+        let args = [RUN, script];
+        let mut command = Command::new(&shell)
+            .args(&args)
+            .stdin(Stdio::Null)
+            .stdout(Stdio::Handle(out_write.as_handle()))
+            .stderr(Stdio::Handle(err_write.as_handle()));
+        if let Some(env) = options.env {
+            command = command.env(env);
+        }
+        if let Some(dir) = options.dir {
+            command = command.current_dir(bytes(dir));
+        }
+        if let Some(arg0) = options.arg0 {
+            command = command.arg0(arg0);
+        }
+        let mut child = command.spawn().unwrap();
+        assert_ne!(child.id(), 0);
+        assert_ne!(child.id(), oscall::process::id());
+        drop((out_write, err_write));
+        let stdout = read_text(&out_read);
+        let stderr = read_text(&err_read);
+        Output {
+            status: wait(&mut child),
+            stdout,
+            stderr,
+        }
+    }
+
+    fn run(script: &str) -> Output {
+        run_with(script, &Options::default())
+    }
+
+    #[test]
+    fn exit_codes() {
+        for code in [0, 1, 7, 42, 255] {
+            let output = run(&format!("exit {code}"));
+            assert_eq!(output.status.code(), Some(code));
+            assert_eq!(output.status.success(), code == 0);
+            assert_eq!(output.stdout, "");
+            assert_eq!(output.stderr, "");
+            assert!(format!("{:?} {}", output.status, output.status).contains(&code.to_string()));
+            #[cfg(not(windows))]
+            {
+                use oscall::process::unix::ExitStatusExt;
+                assert_eq!(output.status.signal(), None);
+                assert!(!output.status.core_dumped());
+            }
+        }
+    }
+
+    #[test]
+    fn output_and_error() {
+        let script = if cfg!(windows) {
+            "echo out& echo err>&2"
+        } else {
+            "echo out; echo err >&2"
+        };
+        let output = run(script);
+        assert!(output.status.success());
+        assert_eq!(output.stdout, "out\n");
+        assert_eq!(output.stderr, "err\n");
+    }
+
+    /// One handle for both outputs, as a shell's `2>&1`.
+    #[test]
+    fn shared_output() {
+        let script = if cfg!(windows) {
+            "echo out& echo err>&2"
+        } else {
+            "echo out; echo err >&2"
+        };
+        let (read, write) = io::pipe().unwrap();
+        let shell = shell();
+        let mut child = Command::new(&shell)
+            .args(&[RUN, script])
+            .stdin(Stdio::Null)
+            .stdout(Stdio::Handle(write.as_handle()))
+            .stderr(Stdio::Handle(write.as_handle()))
+            .spawn()
+            .unwrap();
+        drop(write);
+        assert_eq!(read_text(&read), "out\nerr\n");
+        assert!(wait(&mut child).success());
+    }
+
+    /// Arguments reach the program byte for byte. On Linux and macOS the
+    /// shell prints its own arguments.
+    #[test]
+    #[cfg(not(windows))]
+    fn arguments() {
+        let script = r#"for arg in "$@"; do printf '[%s]\n' "$arg"; done"#;
+        let args: Vec<Vec<u8>> = [
+            &b"-c"[..],
+            script.as_bytes(),
+            b"name",
+            b"plain",
+            b"two words",
+            b"",
+            b"  spaces  ",
+            b"tab\there",
+            br#"quote"inside"#,
+            br#""quoted""#,
+            br"back\slash",
+            br"trailing\",
+            br#"both\"of them\\"#,
+            b"'single'",
+            b"$HOME `id` $(id) ; & | > < * ? ~ # !",
+            b"%PATH% ^ %%",
+            "h\u{e9}llo \u{4e16}\u{754c} \u{1f600}".as_bytes(),
+            b"not utf-8: \xff\xfe\x80",
+            b"-n",
+            b"--",
+        ]
+        .iter()
+        .map(|arg| arg.to_vec())
+        .collect();
+        let mut expected = Vec::new();
+        for arg in &args[3..] {
+            expected.push(b'[');
+            expected.extend_from_slice(arg);
+            expected.extend_from_slice(b"]\n");
+        }
+
+        let (read, write) = io::pipe().unwrap();
+        let mut child = Command::new("/bin/sh")
+            .args(&args)
+            .stdin(Stdio::Null)
+            .stdout(Stdio::Handle(write.as_handle()))
+            .spawn()
+            .unwrap();
+        drop(write);
+        let out = read_bytes(&read);
+        assert!(wait(&mut child).success());
+        assert_eq!(out, expected);
+    }
+
+    /// `$0` is the program by default, and what `arg0` says otherwise.
+    #[test]
+    #[cfg(not(windows))]
+    fn arg0() {
+        let output = run(r#"printf %s "$0""#);
+        assert_eq!(output.stdout, "/bin/sh");
+        let options = Options {
+            arg0: Some("another name"),
+            ..Options::default()
+        };
+        let output = run_with(r#"printf %s "$0""#, &options);
+        assert_eq!(output.stdout, "another name");
+    }
+
+    /// An argument cannot hold a NUL, nor can anything else.
+    #[test]
+    fn nul_is_refused() {
+        let shell = shell();
+        let invalid = |command: Command<'_>| {
+            assert_eq!(command.spawn().unwrap_err().kind(), ErrorKind::InvalidInput);
+        };
+        invalid(Command::new(&shell).args(&[RUN, "exit\0 0"]));
+        invalid(Command::new(&shell).args(&[RUN, "exit 0"]).env(&["A=\0"]));
+        invalid(
+            Command::new(&shell)
+                .args(&[RUN, "exit 0"])
+                .current_dir("a\0"),
+        );
+        invalid(Command::new(&shell).args(&[RUN, "exit 0"]).arg0("a\0"));
+        invalid(Command::new("a\0b"));
+    }
+
+    /// Runs this test binary as the helper `mode`, with `args` after `--`.
+    /// `None` where the system cannot run it.
+    fn helper(mode: &str, args: &[Vec<u8>]) -> Option<ExitStatus> {
+        let exe = std::env::current_exe().ok()?;
+        let mut env: Vec<Vec<u8>> = std::env::vars_os()
+            .filter(|(name, _)| name != "OSCALL_TEST_HELPER")
+            .map(|(name, value)| [name.as_encoded_bytes(), b"=", value.as_encoded_bytes()].concat())
+            .collect();
+        env.push(format!("OSCALL_TEST_HELPER={mode}").into_bytes());
+        let mut all: Vec<Vec<u8>> = ["--exact", "--nocapture", "helper_child_process", "--"]
+            .iter()
+            .map(|arg| arg.as_bytes().to_vec())
+            .collect();
+        all.extend_from_slice(args);
+        let spawned = Command::new(bytes(&exe))
+            .args(&all)
+            .env(&env)
+            .stdin(Stdio::Null)
+            .stdout(Stdio::Null)
+            .stderr(Stdio::Null)
+            .spawn();
+        match spawned {
+            Ok(mut child) => Some(wait(&mut child)),
+            // The binary is for another architecture, and runs here under
+            // an emulator the kernel knows nothing about.
+            Err(error) if is_exec_format(error) => {
+                eprintln!("skipped: the system cannot execute {}", exe.display());
+                None
+            }
+            Err(error) => panic!("cannot run {}: {error}", exe.display()),
+        }
+    }
+
+    fn is_exec_format(error: Error) -> bool {
+        const ENOEXEC: i32 = 8;
+        cfg!(not(any(windows, target_os = "macos"))) && error.raw_os_error() == ENOEXEC
+    }
+
+    /// A program started by `std` splits its command line the way nearly
+    /// every Windows program does, which is what oscall quotes for. (The
+    /// test harness refuses arguments that are not Unicode: those are for
+    /// the test above.)
+    #[test]
+    fn arguments_through_std() {
+        let dir = tmp_dir("process_arguments_through_std");
+        let file = std::path::absolute(dir.join("args")).unwrap();
+        let args: Vec<Vec<u8>> = [
+            "plain",
+            "two words",
+            "",
+            "  spaces  ",
+            "tab\there",
+            r#"quote"inside"#,
+            r#""quoted""#,
+            r"back\slash",
+            r"trailing\",
+            r"trailing space\ ",
+            r"two trailing\\",
+            r#"both\"of them\\"#,
+            r#"\\"\\\"#,
+            "'single'",
+            "$HOME ; & | > < * ? ~ # ! ^ %PATH% %%",
+            "h\u{e9}llo \u{4e16}\u{754c} \u{1f600}",
+            "-n",
+            "--",
+        ]
+        .iter()
+        .map(|arg| arg.as_bytes().to_vec())
+        .collect();
+        let mode = format!("args:{}", file.display());
+        let Some(status) = helper(&mode, &args) else {
+            return;
+        };
+        assert!(status.success(), "{status}");
+        let mut expected = Vec::new();
+        for arg in &args {
+            expected.extend_from_slice(arg);
+            expected.push(0);
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), expected);
+    }
+
+    /// The whole command line, for the programs with their own rules.
+    #[test]
+    #[cfg(windows)]
+    fn raw_command_line() {
+        use oscall::process::windows::CommandExt;
+
+        let (read, write) = io::pipe().unwrap();
+        let shell = shell();
+        let mut child = Command::new(&shell)
+            .args(&["ignored"])
+            .raw_command_line(r#"cmd /C echo "a  b"   c& exit 3"#)
+            .stdin(Stdio::Null)
+            .stdout(Stdio::Handle(write.as_handle()))
+            .spawn()
+            .unwrap();
+        drop(write);
+        assert_eq!(read_text(&read), "\"a  b\"   c\n");
+        assert_eq!(wait(&mut child).code(), Some(3));
+    }
+
+    #[test]
+    fn exit_and_abort() {
+        let Some(status) = helper("exit:0", &[]) else {
+            return;
+        };
+        assert!(status.success());
+        let status = helper("exit:37", &[]).unwrap();
+        assert_eq!(status.code(), Some(37));
+        assert!(!status.success());
+
+        let status = helper("abort", &[]).unwrap();
+        assert!(!status.success());
+        #[cfg(windows)]
+        assert_eq!(status.code(), Some(0xc000_0409_u32 as i32));
+        #[cfg(not(windows))]
+        {
+            use oscall::process::unix::ExitStatusExt;
+            const SIGABRT: i32 = 6;
+            assert_eq!(status.code(), None);
+            assert_eq!(status.signal(), Some(SIGABRT));
+        }
+    }
+
+    /// The child's idea of who it is and who started it.
+    #[test]
+    fn child_ids() {
+        let dir = tmp_dir("process_child_ids");
+        let file = std::path::absolute(dir.join("ids")).unwrap();
+        let mode = format!("ids:{}", file.display());
+        if helper(&mode, &[]).is_none() {
+            return;
+        }
+        let ids = std::fs::read_to_string(&file).unwrap();
+        let (id, parent) = ids.split_once(' ').unwrap();
+        assert_ne!(id.parse::<u32>().unwrap(), oscall::process::id());
+        assert_eq!(parent.parse::<u32>().unwrap(), oscall::process::id());
+    }
+
+    #[test]
+    fn explicit_environment() {
+        let script = if cfg!(windows) {
+            "echo %OSCALL_A%-%OSCALL_B%-%OSCALL_C%"
+        } else {
+            r#"echo "$OSCALL_A-$OSCALL_B-${OSCALL_C-unset}-${HOME-unset}""#
+        };
+        let vars = vec![
+            "OSCALL_A=two words".to_owned(),
+            "OSCALL_B=h\u{e9}=\u{4e16}".to_owned(),
+        ];
+        let options = Options {
+            env: Some(&vars),
+            ..Options::default()
+        };
+        let output = run_with(script, &options);
+        assert!(output.status.success());
+        if cfg!(windows) {
+            // `cmd.exe` writes in the console's code page: compare what is
+            // ASCII. An undefined variable is left as it is.
+            let out = &output.stdout;
+            assert!(out.starts_with("two words-h"), "{out:?}");
+            assert!(out.ends_with("-%OSCALL_C%\n"), "{out:?}");
+        } else {
+            assert_eq!(output.stdout, "two words-h\u{e9}=\u{4e16}-unset-unset\n");
+        }
+
+        // Nothing at all.
+        let script = if cfg!(windows) {
+            "echo %OSCALL_A%-%SystemRoot%"
+        } else {
+            r#"echo "${OSCALL_A-unset}-${HOME-unset}""#
+        };
+        let options = Options {
+            env: Some(&[]),
+            ..Options::default()
+        };
+        let output = run_with(script, &options);
+        assert!(output.status.success());
+        let expected = if cfg!(windows) {
+            "%OSCALL_A%-%SystemRoot%\n"
+        } else {
+            "unset-unset\n"
+        };
+        assert_eq!(output.stdout, expected);
+    }
+
+    /// By default the child has the caller's environment.
+    #[test]
+    fn inherited_environment() {
+        let name = if cfg!(windows) { "SystemRoot" } else { "PATH" };
+        let value = std::env::var(name).unwrap();
+        let script = if cfg!(windows) {
+            "echo %SystemRoot%"
+        } else {
+            r#"echo "$PATH""#
+        };
+        let output = run(script);
+        assert!(output.status.success());
+        assert_eq!(output.stdout, format!("{value}\n"));
+    }
+
+    #[test]
+    fn working_directory() {
+        let dir = tmp_dir("process_working_directory");
+        let script = if cfg!(windows) {
+            "echo x> marker"
+        } else {
+            "echo x > marker"
+        };
+        let options = Options {
+            dir: Some(&dir),
+            ..Options::default()
+        };
+        let output = run_with(script, &options);
+        assert!(output.status.success(), "{}", output.stderr);
+        assert!(dir.join("marker").is_file());
+        assert!(!PathBuf::from("marker").exists());
+
+        // A directory that does not exist: no child.
+        let shell = shell();
+        let missing = dir.join("missing");
+        let result = Command::new(&shell)
+            .args(&[RUN, "exit 0"])
+            .current_dir(bytes(&missing))
+            .spawn();
+        let kind = result.unwrap_err().kind();
+        if cfg!(windows) {
+            assert_eq!(kind, ErrorKind::NotADirectory);
+        } else {
+            assert_eq!(kind, ErrorKind::NotFound);
+        }
+    }
+
+    #[test]
+    fn pipes() {
+        let (in_read, in_write) = io::pipe().unwrap();
+        let (out_read, out_write) = io::pipe().unwrap();
+        let (program, args) = filter();
+        let mut child = Command::new(&program)
+            .args(&args)
+            .stdin(Stdio::Handle(in_read.as_handle()))
+            .stdout(Stdio::Handle(out_write.as_handle()))
+            .spawn()
+            .unwrap();
+        drop((in_read, out_write));
+        assert_eq!(child.try_wait().unwrap(), None);
+        write_all(&in_write, b"x one\nno\nx two\n");
+        // The child reads until every write end is closed: this one is the
+        // last, the child has none.
+        drop(in_write);
+        assert_eq!(read_text(&out_read), "x one\nx two\n");
+        assert!(wait(&mut child).success());
+    }
+
+    #[test]
+    fn files() {
+        let dir = tmp_dir("process_files");
+        std::fs::write(dir.join("in"), "x one\nno\nx two\n").unwrap();
+        let input = File::open(dir.join("in")).unwrap();
+        let output = File::create(dir.join("out")).unwrap();
+        let (program, args) = filter();
+        let mut child = Command::new(&program)
+            .args(&args)
+            .stdin(Stdio::Handle(handle_of(&input)))
+            .stdout(Stdio::Handle(handle_of(&output)))
+            .stderr(Stdio::Null)
+            .spawn()
+            .unwrap();
+        assert!(wait(&mut child).success());
+        let text = std::fs::read_to_string(dir.join("out")).unwrap();
+        assert_eq!(text.replace('\r', ""), "x one\nx two\n");
+        // The caller's handles are still its own.
+        assert!(!io::is_inheritable(handle_of(&output)).unwrap());
+    }
+
+    #[test]
+    fn null() {
+        // Reading finds the end at once.
+        let (program, args) = filter();
+        let mut child = Command::new(&program)
+            .args(&args)
+            .stdin(Stdio::Null)
+            .stdout(Stdio::Null)
+            .stderr(Stdio::Null)
+            .spawn()
+            .unwrap();
+        assert!(wait(&mut child).code().is_some());
+
+        // Writing goes nowhere.
+        let script = if cfg!(windows) {
+            "echo out& echo err>&2& exit 3"
+        } else {
+            "echo out; echo err >&2; exit 3"
+        };
+        let shell = shell();
+        let mut child = Command::new(&shell)
+            .args(&[RUN, script])
+            .stdin(Stdio::Null)
+            .stdout(Stdio::Null)
+            .stderr(Stdio::Null)
+            .spawn()
+            .unwrap();
+        assert_eq!(wait(&mut child).code(), Some(3));
+    }
+
+    /// A child that waits for its input, and the write end of that input.
+    fn blocked_child() -> (Child, OwnedHandle) {
+        let (read, write) = io::pipe().unwrap();
+        let (program, args) = filter();
+        let child = Command::new(&program)
+            .args(&args)
+            .stdin(Stdio::Handle(read.as_handle()))
+            .stdout(Stdio::Null)
+            .stderr(Stdio::Null)
+            .spawn()
+            .unwrap();
+        (child, write)
+    }
+
+    #[test]
+    fn try_wait() {
+        let (mut child, input) = blocked_child();
+        for _ in 0..3 {
+            assert_eq!(child.try_wait().unwrap(), None);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(child.try_wait().unwrap(), None);
+        drop(input);
+        let status = wait(&mut child);
+        assert!(status.code().is_some());
+        assert_eq!(child.try_wait().unwrap(), Some(status));
+        assert_eq!(child.wait().unwrap(), status);
+    }
+
+    #[test]
+    fn kill() {
+        let (mut child, _input) = blocked_child();
+        assert_eq!(child.try_wait().unwrap(), None);
+        child.kill().unwrap();
+        let status = child.wait().unwrap();
+        assert!(!status.success());
+        #[cfg(windows)]
+        assert_eq!(status.code(), Some(1));
+        #[cfg(not(windows))]
+        {
+            use oscall::process::unix::{ExitStatusExt, SIGKILL};
+            assert_eq!(status.code(), None);
+            assert_eq!(status.signal(), Some(SIGKILL));
+            assert!(!status.core_dumped());
+        }
+        // Killing what is dead is not an error, and the status stays.
+        child.kill().unwrap();
+        assert_eq!(child.try_wait().unwrap(), Some(status));
+        assert_eq!(child.wait().unwrap(), status);
+    }
+
+    /// A child that has exited by itself and has not been waited for.
+    #[test]
+    fn kill_after_exit() {
+        let (mut child, input) = blocked_child();
+        drop(input);
+        // Leave it the time to exit; whether it has or not, `kill` works.
+        std::thread::sleep(Duration::from_millis(200));
+        child.kill().unwrap();
+        let _ = child.wait().unwrap();
+        child.kill().unwrap();
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn signals() {
+        use oscall::process::unix::{self, ChildExt, ExitStatusExt};
+
+        let (mut child, _input) = blocked_child();
+        // Nothing is sent, the process is there.
+        child.send_signal(0).unwrap();
+        assert_eq!(child.try_wait().unwrap(), None);
+        child.send_signal(unix::SIGTERM).unwrap();
+        let status = child.wait().unwrap();
+        assert_eq!(status.signal(), Some(unix::SIGTERM));
+        assert_eq!(status.code(), None);
+        assert!(!status.success());
+        assert!(format!("{status}").contains("signal"));
+        assert_eq!(
+            child.send_signal(unix::SIGTERM).unwrap_err().kind(),
+            ErrorKind::NoSuchProcess
+        );
+
+        // Stopped and continued, a child is still running.
+        let (mut child, input) = blocked_child();
+        child.send_signal(unix::SIGSTOP).unwrap();
+        assert_eq!(child.try_wait().unwrap(), None);
+        child.send_signal(unix::SIGCONT).unwrap();
+        assert_eq!(child.try_wait().unwrap(), None);
+        child.send_signal(unix::SIGKILL).unwrap();
+        assert_eq!(child.wait().unwrap().signal(), Some(unix::SIGKILL));
+        drop(input);
+
+        // The others, for their values: the default action of each is to
+        // terminate the process. (Not SIGQUIT: a shell ignores it.)
+        assert_eq!(unix::SIGQUIT, 3);
+        for signal in [unix::SIGHUP, unix::SIGINT, unix::SIGUSR1, unix::SIGUSR2] {
+            let (mut child, _input) = blocked_child();
+            child.send_signal(signal).unwrap();
+            assert_eq!(child.wait().unwrap().signal(), Some(signal));
+        }
+    }
+
+    /// The child starts with default dispositions, whatever the caller's
+    /// are: Rust ignores SIGPIPE in this process, and the child dies of it.
+    #[test]
+    #[cfg(not(windows))]
+    fn signal_dispositions() {
+        use oscall::process::unix::ExitStatusExt;
+
+        const SIGPIPE: i32 = 13;
+        let (read, write) = io::pipe().unwrap();
+        // Nobody reads.
+        drop(read);
+        let mut child = Command::new("/bin/sh")
+            .args(&["-c", "echo one; echo two; exit 0"])
+            .stdin(Stdio::Null)
+            .stdout(Stdio::Handle(write.as_handle()))
+            .stderr(Stdio::Null)
+            .spawn()
+            .unwrap();
+        let status = wait(&mut child);
+        assert_eq!(status.signal(), Some(SIGPIPE), "{status}");
+    }
+
+    #[test]
+    fn missing_program() {
+        let dir = tmp_dir("process_missing_program");
+        for path in [dir.join("missing"), dir.join("missing").join("program")] {
+            let error = Command::new(bytes(&path)).spawn().unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::NotFound, "{error:?}");
+        }
+        // The program is a path: a bare name is not looked up anywhere.
+        let name = if cfg!(windows) { "cmd.exe" } else { "sh" };
+        let error = Command::new(name).spawn().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound, "{error:?}");
+        let error = Command::new("").spawn().unwrap_err();
+        assert!(
+            matches!(error.kind(), ErrorKind::NotFound | ErrorKind::InvalidInput),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn not_executable() {
+        let dir = tmp_dir("process_not_executable");
+        // A directory is never a program.
+        let error = Command::new(bytes(&dir)).spawn().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error:?}");
+
+        // Nor is a file without the permission to execute it. Windows has
+        // no such permission; a file that is not a program image is its
+        // own error there.
+        let file = dir.join("script");
+        std::fs::write(&file, "#!/bin/sh\nexit 5\n").unwrap();
+        let command = Command::new(bytes(&file)).stdin(Stdio::Null);
+        let error = command.spawn().unwrap_err();
+        if cfg!(windows) {
+            const ERROR_BAD_EXE_FORMAT: i32 = 193;
+            assert_eq!(error.raw_os_error(), ERROR_BAD_EXE_FORMAT);
+            return;
+        }
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error:?}");
+
+        // With it, the script runs; a relative path is a path too, and a
+        // `Command` can be used any number of times.
+        let executable = oscall::fs::Permissions::from_mode(0o755);
+        oscall::fs::set_permissions(bytes(&file), executable).unwrap();
+        assert!(format!("{command:?}").contains("script"));
+        for _ in 0..2 {
+            let mut child = command.spawn().unwrap();
+            assert_eq!(wait(&mut child).code(), Some(5));
+        }
+        let mut child = command.clone().spawn().unwrap();
+        assert_eq!(wait(&mut child).code(), Some(5));
+    }
+
+    /// A handle the child was not given is not in the child, even when it
+    /// is inheritable.
+    #[test]
+    fn nothing_else_is_inherited() {
+        let (read, write) = io::pipe().unwrap();
+        io::set_inheritable(&write, true).unwrap();
+        let (mut child, input) = blocked_child();
+        // Had the child the write end too, this read would last as long as
+        // the child, which waits for us.
+        drop(write);
+        let (sender, receiver) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut buf = [0u8; 1];
+            let _ = sender.send(io::read(&read, &mut buf));
+        });
+        let result = receiver.recv_timeout(Duration::from_secs(20));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        drop(input);
+        reader.join().unwrap();
+        match result {
+            Ok(Ok(0)) => {}
+            Ok(Err(error)) if error.kind() == ErrorKind::BrokenPipe => {}
+            other => panic!("the child inherited the pipe: {other:?}"),
+        }
+    }
+
+    /// The handle of a child is a real one, private to the process.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "fullrust", windows))]
+    fn child_handle() {
+        let (mut child, input) = blocked_child();
+        assert!(!io::is_inheritable(child.as_handle()).unwrap());
+        let copy = io::duplicate(&child).unwrap();
+        drop(input);
+        wait(&mut child);
+        drop(copy);
+    }
+
+    #[test]
+    fn concurrent_spawns() {
+        let threads: Vec<_> = (0..8)
+            .map(|thread| {
+                std::thread::spawn(move || {
+                    for round in 0..8 {
+                        let token = thread * 10 + round;
+                        let script = if cfg!(windows) {
+                            format!("echo {token}& exit {token}")
+                        } else {
+                            format!("echo {token}; exit {token}")
+                        };
+                        let output = run(&script);
+                        assert_eq!(output.stdout, format!("{token}\n"));
+                        assert_eq!(output.stderr, "");
+                        assert_eq!(output.status.code(), Some(token));
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+    }
+}
