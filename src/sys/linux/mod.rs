@@ -10,6 +10,11 @@
 )))]
 compile_error!("oscall does not support this architecture on Linux");
 
+// 64-bit values are split into register pairs low half first, and structures
+// are laid out, for little-endian targets only.
+#[cfg(target_endian = "big")]
+compile_error!("oscall does not support big-endian Linux targets");
+
 #[cfg_attr(target_arch = "x86", path = "arch/x86.rs")]
 #[cfg_attr(target_arch = "x86_64", path = "arch/x86_64.rs")]
 #[cfg_attr(target_arch = "arm", path = "arch/arm.rs")]
