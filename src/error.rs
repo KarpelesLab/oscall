@@ -121,6 +121,8 @@ pub enum ErrorKind {
     DirectoryNotEmpty,
     /// A path or one of its components is too long, or not a valid name.
     InvalidFilename,
+    /// The buffer given for the result is too small to hold it.
+    BufferTooSmall,
     /// Too many symbolic links were followed.
     FilesystemLoop,
     /// The storage is full.
@@ -192,6 +194,7 @@ impl ErrorKind {
             Self::IsADirectory => "is a directory",
             Self::DirectoryNotEmpty => "directory not empty",
             Self::InvalidFilename => "invalid filename",
+            Self::BufferTooSmall => "buffer too small",
             Self::FilesystemLoop => "filesystem loop",
             Self::StorageFull => "no storage space",
             Self::QuotaExceeded => "quota exceeded",

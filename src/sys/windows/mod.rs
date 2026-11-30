@@ -144,6 +144,7 @@ pub(crate) const ERRORS: &[(i32, ErrorKind)] = {
         (123, InvalidFilename),      // ERROR_INVALID_NAME
         (206, InvalidFilename),      // ERROR_FILENAME_EXCED_RANGE
         (161, InvalidFilename),      // ERROR_BAD_PATHNAME
+        (122, BufferTooSmall),       // ERROR_INSUFFICIENT_BUFFER
         (1921, FilesystemLoop),      // ERROR_CANT_RESOLVE_FILENAME
         (112, StorageFull),          // ERROR_DISK_FULL
         (39, StorageFull),           // ERROR_HANDLE_DISK_FULL

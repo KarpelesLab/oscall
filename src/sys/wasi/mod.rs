@@ -86,6 +86,7 @@ pub(crate) const ERRORS: &[(i32, ErrorKind)] = {
         (EISDIR, IsADirectory),
         (ENOTEMPTY, DirectoryNotEmpty),
         (ENAMETOOLONG, InvalidFilename),
+        (ERANGE, BufferTooSmall),
         (ELOOP, FilesystemLoop),
         (ENOSPC, StorageFull),
         (EDQUOT, QuotaExceeded),
