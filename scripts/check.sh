@@ -77,7 +77,11 @@ tests() {
 case "$mode" in
     lint) lint ;;
     test) tests "$@" ;;
-    all) lint && tests "$@" ;;
+    # Not `lint && tests`: that would switch `set -e` off inside `lint`.
+    all)
+        lint
+        tests "$@"
+        ;;
     *) echo "usage: $0 [lint|test|all]" >&2; exit 1 ;;
 esac
 echo "== ok"
