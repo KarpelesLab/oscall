@@ -22,6 +22,12 @@ const NANOS_PER_SEC: u32 = 1_000_000_000;
 
 /// A point in calendar time: seconds and nanoseconds since the Unix epoch
 /// (1970-01-01 00:00:00 UTC), which `secs` may precede.
+///
+/// The fields are public, so a value can be made whose `nanos` is not below
+/// one second. Such a value is no point in time: the methods here return
+/// `None` for it, and the functions that take a timestamp fail with
+/// [`InvalidInput`](ErrorKind::InvalidInput). The comparisons compare the
+/// fields as they are.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Timestamp {
     /// Whole seconds since the epoch; negative before it.
@@ -34,10 +40,15 @@ impl Timestamp {
     /// The Unix epoch, 1970-01-01 00:00:00 UTC.
     pub const UNIX_EPOCH: Self = Self { secs: 0, nanos: 0 };
 
+    /// Whether `nanos` is below one second, as it must be.
+    const fn is_valid(self) -> bool {
+        self.nanos < NANOS_PER_SEC
+    }
+
     /// The time `duration` after `self`, or `None` if it cannot be
     /// represented.
     pub const fn checked_add(self, duration: Duration) -> Option<Self> {
-        if duration.as_secs() > i64::MAX as u64 {
+        if !self.is_valid() || duration.as_secs() > i64::MAX as u64 {
             return None;
         }
         let Some(mut secs) = self.secs.checked_add(duration.as_secs() as i64) else {
@@ -57,7 +68,7 @@ impl Timestamp {
     /// The time `duration` before `self`, or `None` if it cannot be
     /// represented.
     pub const fn checked_sub(self, duration: Duration) -> Option<Self> {
-        if duration.as_secs() > i64::MAX as u64 {
+        if !self.is_valid() || duration.as_secs() > i64::MAX as u64 {
             return None;
         }
         let Some(mut secs) = self.secs.checked_sub(duration.as_secs() as i64) else {
@@ -81,6 +92,9 @@ impl Timestamp {
     /// The wall clock can be set, and can go backwards: use a monotonic
     /// [`Clock`] to measure intervals.
     pub const fn duration_since(self, earlier: Self) -> Option<Duration> {
+        if !self.is_valid() || !earlier.is_valid() {
+            return None;
+        }
         // Seconds as i128: the difference of two i64 does not fit in one.
         let mut secs = self.secs as i128 - earlier.secs as i128;
         let mut nanos = self.nanos as i64 - earlier.nanos as i64;
@@ -88,7 +102,7 @@ impl Timestamp {
             nanos += NANOS_PER_SEC as i64;
             secs -= 1;
         }
-        if secs < 0 || secs > u64::MAX as i128 || nanos >= NANOS_PER_SEC as i64 {
+        if secs < 0 || secs > u64::MAX as i128 {
             return None;
         }
         Some(Duration::new(secs as u64, nanos as u32))
@@ -133,14 +147,15 @@ impl From<std::time::SystemTime> for Timestamp {
 
 /// The same point in time, which fails with
 /// [`InvalidInput`](ErrorKind::InvalidInput) if the platform's `SystemTime`
-/// cannot represent it (Windows' starts in 1601 and counts 100 ns units).
+/// cannot represent it (Windows' starts in 1601 and counts 100 ns units),
+/// or if the nanoseconds of the timestamp are not below one second.
 #[cfg(feature = "std")]
 impl TryFrom<Timestamp> for std::time::SystemTime {
     type Error = crate::Error;
 
     fn try_from(time: Timestamp) -> Result<Self> {
         let epoch = Self::UNIX_EPOCH;
-        let converted = if time.nanos >= NANOS_PER_SEC {
+        let converted = if !time.is_valid() {
             None
         } else if time.secs >= 0 {
             epoch.checked_add(Duration::new(time.secs as u64, time.nanos))

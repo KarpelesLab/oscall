@@ -90,6 +90,38 @@ fn timestamp_arithmetic() {
     assert_eq!(min.duration_since(max), None);
 }
 
+/// The fields are public: `nanos` may be anything. Such a value is not a
+/// time, and no method computes with it (which would overflow).
+#[test]
+fn timestamp_out_of_range() {
+    let t = Timestamp {
+        secs: 10,
+        nanos: 900_000_000,
+    };
+    for nanos in [1_000_000_000, 1_500_000_000, u32::MAX - 1, u32::MAX] {
+        let invalid = Timestamp { secs: 10, nanos };
+        for duration in [
+            Duration::ZERO,
+            Duration::from_nanos(1),
+            Duration::new(1, 999_999_999),
+            Duration::MAX,
+        ] {
+            assert_eq!(invalid.checked_add(duration), None);
+            assert_eq!(invalid.checked_sub(duration), None);
+        }
+        assert_eq!(invalid.duration_since(t), None);
+        assert_eq!(t.duration_since(invalid), None);
+        assert_eq!(invalid.duration_since(invalid), None);
+        assert_eq!(invalid.duration_since(Timestamp::UNIX_EPOCH), None);
+        assert_eq!(invalid.to_unix(), None);
+        #[cfg(feature = "std")]
+        assert_eq!(
+            SystemTime::try_from(invalid).unwrap_err(),
+            ErrorKind::InvalidInput
+        );
+    }
+}
+
 #[cfg(feature = "std")]
 #[test]
 fn timestamp_system_time() {
