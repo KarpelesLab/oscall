@@ -149,6 +149,7 @@ jobs:
         with:
           command: test
           target: ${{ matrix.target }}
+          no-ecosystem: true
           args: --lib --tests --all-features
 
       - name: Test (no_std)
@@ -156,6 +157,7 @@ jobs:
         with:
           command: test
           target: ${{ matrix.target }}
+          no-ecosystem: true
           args: --lib --tests --no-default-features
 
   windows-x86:

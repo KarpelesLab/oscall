@@ -64,9 +64,12 @@ tests() {
         for target in "${FULLRUST_TARGETS[@]}"; do
             echo "== test $target"
             # Doc-tests are skipped: the fullrust toolchain ships no rustdoc.
+            # No ecosystem patches: there are no dependencies to patch, and
+            # they would add [[patch.unused]] entries to Cargo.lock.
             docker run --rm --user "$(id -u):$(id -g)" -v "$PWD":/src -w /src \
                 -e CARGO_TARGET_DIR=/src/target/fullrust \
                 -e "CARGO_BUILD_TARGET=$target" \
+                -e FULLRUST_NO_ECOSYSTEM=1 \
                 "$FULLRUST_IMAGE" test -q --lib --tests --all-features "$@"
         done
     else
