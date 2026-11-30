@@ -308,6 +308,11 @@ impl ResourceUsage {
     /// The most physical memory the process had in use at one time, in
     /// bytes: the peak resident set size on Linux (counted in kibibytes)
     /// and macOS, the peak working set size on Windows.
+    ///
+    /// Linux keeps the count per processor and adds it up lazily: the
+    /// value is approximate, short by megabytes on a machine with many
+    /// processors, and can be 0 for a small process that did not live
+    /// long.
     #[inline]
     pub const fn max_resident_memory(&self) -> u64 {
         self.max_resident_memory

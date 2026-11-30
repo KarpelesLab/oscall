@@ -122,7 +122,13 @@ pub(crate) enum Wake {
 /// and one can be shared between threads.
 ///
 /// Dropping a `Signals` puts back what it replaced, and what happened in
-/// between and was not asked for is forgotten.
+/// between and was not asked for is forgotten. From then on a signal of
+/// the set does what it did before, which for most is to terminate the
+/// process: that includes one that was sent while the subscription
+/// existed and is delivered a moment after its end. A program that drops
+/// its `Signals` while the signal can still come is terminated by it
+/// exactly as if it had never listened; keep the subscription for as long
+/// as that is not wanted.
 ///
 /// - **Linux, macOS**: the previous action of each signal is restored
 ///   (`sigaction`). A handler that was there before does not run while

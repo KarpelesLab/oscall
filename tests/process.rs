@@ -1196,7 +1196,14 @@ mod children {
             .expect("no usage for a child waited for");
         assert_eq!(child.resource_usage(), Some(usage));
         let peak = usage.max_resident_memory();
-        assert!(peak > 0 && peak < 1 << 40, "{usage:?}");
+        assert!(peak < 1 << 40, "{usage:?}");
+        // Linux counts resident pages per processor, in batches it only
+        // adds up now and then: a small process that did not live long
+        // can read as having had none (seen on a machine with 192
+        // processors: a shell that used 67 ms of processor, 0 bytes).
+        if !cfg!(any(target_os = "linux", target_os = "fullrust")) {
+            assert!(peak > 0, "{usage:?}");
+        }
         let total = usage.user_time() + usage.system_time();
         // One thread, more or less: no more processor time than time.
         assert!(
