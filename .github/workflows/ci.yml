@@ -12,7 +12,8 @@ on:
 # older one instead of queueing every intermediate commit.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Not on master: with frequent pushes no full run would ever finish.
+  cancel-in-progress: ${{ github.ref_name != 'master' }}
 
 permissions:
   contents: read
