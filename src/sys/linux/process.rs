@@ -868,7 +868,14 @@ mod spawn {
         }
 
         pub(crate) fn kill(&self) -> Result<()> {
-            self.send_signal(SIGKILL as i32)
+            match self.send_signal(SIGKILL as i32) {
+                // Collected by other code, or by the system because
+                // SIGCHLD is ignored: there is nothing left to kill. (A
+                // child that has exited and waits to be collected takes
+                // the signal without an error.)
+                Err(error) if error.raw_os_error() == errno::ESRCH => Ok(()),
+                result => result,
+            }
         }
 
         pub(crate) fn send_signal(&self, signal: i32) -> Result<()> {

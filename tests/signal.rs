@@ -535,6 +535,53 @@ mod unix {
         unix::default_signal(unix::SIGUSR1).unwrap();
     }
 
+    /// A child the system collected itself, because SIGCHLD is ignored:
+    /// its status is lost, and it is never signalled again.
+    #[test]
+    #[cfg(feature = "alloc")]
+    fn collected_child() {
+        use oscall::process::unix::ChildExt;
+        use oscall::process::{Command, Stdio};
+
+        const ECHILD: i32 = 10;
+
+        let _guard = lock();
+        unix::ignore_signal(unix::SIGCHLD).unwrap();
+        let spawned = Command::new("/bin/sh")
+            .args(&["-c", "exit 3"])
+            .stdin(Stdio::Null)
+            .spawn();
+        let mut child = match spawned {
+            Ok(child) => child,
+            Err(error) => {
+                unix::default_signal(unix::SIGCHLD).unwrap();
+                panic!("{error:?}");
+            }
+        };
+        let start = std::time::Instant::now();
+        while process::exists(child.id()) != Ok(false) && start.elapsed() < LONG {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let results = [
+            child.try_wait().map(drop),
+            child.wait().map(drop),
+            child.wait().map(drop),
+            child.try_wait().map(drop),
+        ];
+        let kill = child.kill();
+        let signal = child.send_signal(0);
+        let term = child.send_signal(unix::SIGTERM);
+        unix::default_signal(unix::SIGCHLD).unwrap();
+        for result in results {
+            assert_eq!(result.unwrap_err().raw_os_error(), ECHILD);
+        }
+        assert_eq!(kill, Ok(()));
+        for result in [signal, term] {
+            let error = result.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::NoSuchProcess, "{error:?}");
+        }
+    }
+
     /// A signal from another process, and the one the system sends when a
     /// child exits.
     #[test]

@@ -126,11 +126,12 @@ pub(crate) use spawn::{Child, spawn};
 mod spawn {
     use core::ffi::{c_char, c_int, c_short, c_void};
     use core::ptr;
+    use core::sync::atomic::{AtomicBool, Ordering};
 
     use super::{SIGKILL, SIGSTOP, c_kill};
     use crate::process::{CStrings, Command, ExitStatus, Stdio};
-    use crate::sys::cvt;
     use crate::sys::io::fcntl;
+    use crate::sys::{cvt, errno};
     use crate::{Error, ErrorKind, OwnedHandle, Result};
 
     /// `posix_spawnattr_t` and `posix_spawn_file_actions_t` are both a
@@ -219,6 +220,10 @@ mod spawn {
     #[derive(Debug)]
     pub(crate) struct Child {
         pid: c_int,
+        /// Set when a wait found that the child is no longer ours to wait
+        /// for: someone else collected it, and its identifier is free for
+        /// the system to give to another process.
+        gone: AtomicBool,
     }
 
     pub(crate) fn spawn(command: &Command<'_>) -> Result<Child> {
@@ -349,7 +354,10 @@ mod spawn {
             )
         })?;
         drop(held);
-        Ok(Child { pid })
+        Ok(Child {
+            pid,
+            gone: AtomicBool::new(false),
+        })
     }
 
     impl Child {
@@ -358,11 +366,26 @@ mod spawn {
         }
 
         pub(crate) fn wait(&self, block: bool) -> Result<Option<ExitStatus>> {
+            // Not asked again: the identifier may by now be the one of
+            // another child of this process, which this call would collect.
+            if self.gone.load(Ordering::Acquire) {
+                return Err(Error::from_raw_os_error(errno::ECHILD));
+            }
             let mut status: c_int = 0;
             let options = if block { 0 } else { WNOHANG };
             // SAFETY: `status` is written by the call. The process is a
             // child that has not been waited for: the identifier is its own.
-            let pid = cvt(unsafe { waitpid(self.pid, &raw mut status, options) })?;
+            let pid = match cvt(unsafe { waitpid(self.pid, &raw mut status, options) }) {
+                Ok(pid) => pid,
+                Err(error) => {
+                    // Collected by other code, or by the system because
+                    // SIGCHLD is ignored.
+                    if error.raw_os_error() == errno::ECHILD {
+                        self.gone.store(true, Ordering::Release);
+                    }
+                    return Err(error);
+                }
+            };
             if pid == 0 {
                 return Ok(None);
             }
@@ -377,13 +400,16 @@ mod spawn {
         }
 
         pub(crate) fn kill(&self) -> Result<()> {
+            if self.gone.load(Ordering::Acquire) {
+                return Ok(());
+            }
             self.send_signal(SIGKILL)
         }
 
         pub(crate) fn send_signal(&self, signal: i32) -> Result<()> {
             // The caller only gets here while the child has not been waited
             // for: the identifier is still its own.
-            if self.pid <= 0 {
+            if self.pid <= 0 || self.gone.load(Ordering::Acquire) {
                 return Err(ErrorKind::NoSuchProcess.into());
             }
             // SAFETY: no memory is involved.

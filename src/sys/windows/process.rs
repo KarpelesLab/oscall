@@ -592,7 +592,25 @@ mod spawn {
         pid: u32,
     }
 
+    /// Whether the system would run `program` as a batch file, with
+    /// `cmd.exe`: by its extension, once the dots and spaces that end the
+    /// name, which the system drops, are gone.
+    fn is_batch_file(program: &[u8]) -> bool {
+        let mut name = program;
+        while let [rest @ .., b'.' | b' '] = name {
+            name = rest;
+        }
+        name.last_chunk::<4>().is_some_and(|extension| {
+            extension.eq_ignore_ascii_case(b".bat") || extension.eq_ignore_ascii_case(b".cmd")
+        })
+    }
+
     pub(crate) fn spawn(command: &Command<'_>) -> Result<Child> {
+        // `cmd.exe` does not split its command line the way the quoting
+        // done here expects: an argument could run another command.
+        if command.raw_command_line.is_none() && is_batch_file(command.program) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
         let application = wide_string(command.program)?;
         let mut line = command_line(command)?;
         let environment = environment_block(command)?;

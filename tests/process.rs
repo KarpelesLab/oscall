@@ -660,6 +660,111 @@ mod children {
         assert_eq!(wait(&mut child).code(), Some(3));
     }
 
+    /// A batch file is not run with arguments quoted for something else.
+    #[test]
+    #[cfg(windows)]
+    fn batch_files() {
+        use oscall::process::windows::CommandExt;
+
+        let dir = tmp_dir("process_batch_files");
+        let dir = std::path::absolute(&dir).unwrap();
+        let marker = dir.join("marker");
+        let inject = format!("\"&echo x>{}", marker.display());
+        for name in [
+            "x.bat",
+            "x.cmd",
+            "X.BAT",
+            "x.Cmd",
+            "x.bat.",
+            "x.bat ",
+            "x.cmd. . ",
+        ] {
+            let file = dir.join(name.trim_end_matches(['.', ' ']));
+            std::fs::write(&file, "@exit /b 7\r\n").unwrap();
+            let program = dir.join(name);
+            let error = Command::new(bytes(&program))
+                .args(&[inject.as_str()])
+                .stdin(Stdio::Null)
+                .spawn()
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput, "{name}: {error:?}");
+            // Nor without arguments, nor when it does not exist.
+            let error = Command::new(bytes(&program)).spawn().unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput, "{name}: {error:?}");
+            let error = Command::new(name).spawn().unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput, "{name}: {error:?}");
+        }
+        assert!(!marker.exists());
+        // Other names are not concerned.
+        for name in ["x.bat.exe", "bat", "x.batx", ".bat\\x"] {
+            let error = Command::new(name).spawn().unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::NotFound, "{name}: {error:?}");
+        }
+
+        // The way to run one: the interpreter, and the command line it is
+        // to see.
+        let line = format!("cmd /C \"{}\"", dir.join("x.bat").display());
+        let shell = shell();
+        let mut child = Command::new(&shell)
+            .raw_command_line(&line)
+            .stdin(Stdio::Null)
+            .spawn()
+            .unwrap();
+        assert_eq!(wait(&mut child).code(), Some(7));
+    }
+
+    /// Every entry of an environment has a name.
+    #[test]
+    fn invalid_environment() {
+        let shell = shell();
+        for vars in [
+            &[""][..],
+            &["A=1", "", "B=2"],
+            &["A=1", "B"],
+            &["="],
+            &["=B"],
+            &["A=1", "B=2\0"],
+        ] {
+            let error = Command::new(&shell)
+                .args(&[RUN, "exit 0"])
+                .env(vars)
+                .stdin(Stdio::Null)
+                .spawn()
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput, "{vars:?}: {error:?}");
+        }
+        // An empty value is a value, and a name may start with a `=`.
+        let script = if cfg!(windows) {
+            "echo [%OSCALL_A%][%OSCALL_B%]"
+        } else {
+            r#"echo "[${OSCALL_A-unset}][$OSCALL_B]""#
+        };
+        let mut vars = vec![
+            "OSCALL_A=".to_owned(),
+            "OSCALL_B=b".to_owned(),
+            "=Q:=x".to_owned(),
+        ];
+        if cfg!(windows) {
+            vars.push(format!(
+                "SystemRoot={}",
+                std::env::var("SystemRoot").unwrap()
+            ));
+        }
+        let options = Options {
+            env: Some(&vars),
+            ..Options::default()
+        };
+        let output = run_with(script, &options);
+        assert!(output.status.success(), "{}", output.stderr);
+        // `cmd.exe` has no empty variables: one without a value is unset.
+        let expected = if cfg!(windows) {
+            "[%OSCALL_A%][b]\n"
+        } else {
+            "[][b]\n"
+        };
+        assert_eq!(output.stdout, expected);
+    }
+
     #[test]
     fn exit_and_abort() {
         let Some(status) = helper("exit:0", &[]) else {

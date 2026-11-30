@@ -401,7 +401,18 @@ impl<'a> Command<'a> {
     ///
     /// What the file must be is the system's business: an executable or a
     /// script with a `#!` line on Linux and macOS, an executable image on
-    /// Windows (not a `.bat` file, which needs `cmd.exe /C`).
+    /// Windows.
+    ///
+    /// Not a batch file: on Windows, [`spawn`](Self::spawn) fails with
+    /// [`ErrorKind::InvalidInput`] when the name of the program ends in
+    /// `.bat` or `.cmd` (whatever the case, and whatever dots and spaces
+    /// follow, which the system drops). The system would run it with
+    /// `cmd.exe`, which splits the command line by rules of its own:
+    /// arguments quoted for an ordinary program can then run other
+    /// commands. To run a batch file, name `cmd.exe` as the program and
+    /// write the command line `cmd.exe` is to see with
+    /// `windows::CommandExt::raw_command_line` (`cmd /C ...`), quoted for
+    /// it; the check does not apply to a command that has one.
     pub fn new<P: AsPath + ?Sized>(program: &'a P) -> Self {
         Self {
             program: program.as_path_bytes(),
@@ -452,11 +463,19 @@ impl<'a> Command<'a> {
     /// strings, with the encoding of arguments. An empty list gives an
     /// empty environment.
     ///
-    /// oscall does not check the list for duplicates or for strings
-    /// without a `=`. On Linux and macOS it is passed as it is. On Windows
-    /// the system wants the variables sorted by name, without regard to
-    /// case, and oscall sorts them so (`CompareStringOrdinal`); variables
-    /// of the same name stay in the order given.
+    /// Each string must have a name: a `=` somewhere after its first
+    /// byte (the first may itself be a `=`: Windows keeps variables named
+    /// `=C:`). An empty string, one without a `=`, one that starts with
+    /// its only `=`, or one that contains a NUL makes
+    /// [`spawn`](Self::spawn) fail with [`ErrorKind::InvalidInput`], on
+    /// every platform: such an entry is ignored by some programs, taken
+    /// for the end of the environment by others. Duplicates are not
+    /// looked for.
+    ///
+    /// On Linux and macOS the list is passed in the order given. On
+    /// Windows the system wants the variables sorted by name, without
+    /// regard to case, and oscall sorts them so (`CompareStringOrdinal`);
+    /// variables of the same name stay in the order given.
     ///
     /// Without this call the child inherits the environment of the calling
     /// process, which means:
@@ -534,6 +553,16 @@ impl<'a> Command<'a> {
     ///   with plain handle inheritance, would get them too.
     /// - **WebAssembly**: fails with [`ErrorKind::Unsupported`].
     pub fn spawn(&self) -> Result<Child> {
+        if sys::process::HAS_PROCESSES
+            && let Some(vars) = self.env
+        {
+            for var in vars.iter() {
+                let named = var.iter().skip(1).any(|&byte| byte == b'=');
+                if !named || var.contains(&0) {
+                    return Err(ErrorKind::InvalidInput.into());
+                }
+            }
+        }
         let inner = sys::process::spawn(self)?;
         Ok(Child {
             inner,
@@ -582,9 +611,14 @@ impl fmt::Debug for Command<'_> {
 /// meant to outlive the caller. Once dropped, the child can no longer be
 /// waited for through oscall.
 ///
-/// (A program that ignores `SIGCHLD` has its children reaped by the system:
-/// waiting for one then fails once it has exited, and no status is
-/// available.)
+/// On Linux and macOS a child can be collected behind oscall's back: by
+/// the system, when the program ignores `SIGCHLD`, or by other code that
+/// waits for any child (`wait`, `waitpid(-1)`). Its status is then lost:
+/// once it has exited, [`wait`](Self::wait) and
+/// [`try_wait`](Self::try_wait) fail with the system's `ECHILD`, on every
+/// call, and the `Child` is finished as far as oscall is concerned:
+/// [`kill`](Self::kill) does nothing, and no signal is sent to its
+/// identifier, which may be another process's by then.
 ///
 /// On Linux and on Windows a `Child` holds a handle that becomes readable
 /// (Linux, a pidfd) or signaled (Windows, the process handle) when the
@@ -655,7 +689,8 @@ impl Child {
     /// process is gone, and to collect it. The processes the child started
     /// itself are not affected.
     ///
-    /// Succeeds and does nothing if the child has already exited.
+    /// Succeeds and does nothing if the child has already exited, or was
+    /// collected by other code (see [`Child`]).
     pub fn kill(&self) -> Result<()> {
         if self.status.is_some() {
             return Ok(());
@@ -1026,8 +1061,9 @@ pub mod unix {
         ///
         /// Signal 0 sends nothing and only checks that the process is
         /// there. Fails with [`ErrorKind::NoSuchProcess`] once the child
-        /// has been waited for: no signal is ever sent to a process
-        /// identifier that the system may have given to another process.
+        /// has been waited for, or once a wait has found that other code
+        /// collected it: no signal is ever sent to a process identifier
+        /// that the system may have given to another process.
         ///
         /// `pidfd_send_signal` on Linux, `kill` on macOS.
         fn send_signal(&self, signal: i32) -> Result<()>;
