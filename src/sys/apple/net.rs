@@ -11,6 +11,7 @@ use core::ffi::{c_int, c_void};
 use core::mem::size_of;
 use core::time::Duration;
 
+use crate::io::{IoSlice, IoSliceMut};
 use crate::net::{Direction, Family, Opt, Protocol, RawAddr, RecvFlags, SendFlags, Shutdown, Type};
 use crate::sys::{cvt, cvt_long};
 use crate::{ErrorKind, Result};
@@ -33,6 +34,7 @@ const SOCK_RAW: c_int = 3;
 const MSG_OOB: c_int = 0x1;
 const MSG_PEEK: c_int = 0x2;
 const MSG_DONTROUTE: c_int = 0x4;
+const MSG_TRUNC: c_int = 0x10;
 const MSG_WAITALL: c_int = 0x40;
 const MSG_DONTWAIT: c_int = 0x80;
 
@@ -111,6 +113,8 @@ mod c {
             addr: *mut u8,
             addr_len: *mut u32,
         ) -> isize;
+        pub(super) fn sendmsg(socket: c_int, msg: *const super::MsgHdr, flags: c_int) -> isize;
+        pub(super) fn recvmsg(socket: c_int, msg: *mut super::MsgHdr, flags: c_int) -> isize;
         pub(super) fn shutdown(socket: c_int, how: c_int) -> c_int;
         pub(super) fn getsockname(socket: c_int, addr: *mut u8, len: *mut u32) -> c_int;
         pub(super) fn getpeername(socket: c_int, addr: *mut u8, len: *mut u32) -> c_int;
@@ -248,12 +252,7 @@ pub(crate) fn accept(socket: RawSocket, addr: &mut RawAddr) -> Result<RawSocket>
     Ok(guard.release())
 }
 
-pub(crate) fn send(
-    socket: RawSocket,
-    buf: &[u8],
-    flags: SendFlags,
-    addr: Option<&RawAddr>,
-) -> Result<usize> {
+fn send_flags(flags: SendFlags) -> c_int {
     let mut raw = 0;
     if flags.contains(SendFlags::OUT_OF_BAND) {
         raw |= MSG_OOB;
@@ -264,6 +263,33 @@ pub(crate) fn send(
     if flags.contains(crate::net::unix::SEND_DONT_WAIT) {
         raw |= MSG_DONTWAIT;
     }
+    raw
+}
+
+fn recv_flags(flags: RecvFlags) -> c_int {
+    let mut raw = 0;
+    if flags.contains(RecvFlags::PEEK) {
+        raw |= MSG_PEEK;
+    }
+    if flags.contains(RecvFlags::OUT_OF_BAND) {
+        raw |= MSG_OOB;
+    }
+    if flags.contains(RecvFlags::WAIT_ALL) {
+        raw |= MSG_WAITALL;
+    }
+    if flags.contains(crate::net::unix::RECV_DONT_WAIT) {
+        raw |= MSG_DONTWAIT;
+    }
+    raw
+}
+
+pub(crate) fn send(
+    socket: RawSocket,
+    buf: &[u8],
+    flags: SendFlags,
+    addr: Option<&RawAddr>,
+) -> Result<usize> {
+    let raw = send_flags(flags);
     let (to, to_len) = match addr {
         Some(addr) => (addr.as_ptr(), addr.len()),
         None => (core::ptr::null(), 0),
@@ -281,19 +307,7 @@ pub(crate) fn recv(
     flags: RecvFlags,
     addr: Option<&mut RawAddr>,
 ) -> Result<usize> {
-    let mut raw = 0;
-    if flags.contains(RecvFlags::PEEK) {
-        raw |= MSG_PEEK;
-    }
-    if flags.contains(RecvFlags::OUT_OF_BAND) {
-        raw |= MSG_OOB;
-    }
-    if flags.contains(RecvFlags::WAIT_ALL) {
-        raw |= MSG_WAITALL;
-    }
-    if flags.contains(crate::net::unix::RECV_DONT_WAIT) {
-        raw |= MSG_DONTWAIT;
-    }
+    let raw = recv_flags(flags);
     let (ptr, len) = (buf.as_mut_ptr(), buf.len().min(MAX_IO));
     let n = match addr {
         Some(addr) => {
@@ -318,6 +332,126 @@ pub(crate) fn recv(
         },
     };
     Ok(cvt_long(n as i64)? as usize)
+}
+
+/// `struct msghdr` (`<sys/socket.h>`): unlike Linux's, the number of
+/// buffers is an `int` and the length of the control data a `socklen_t`.
+#[repr(C)]
+struct MsgHdr {
+    name: *mut u8,
+    name_len: u32,
+    iov: *mut u8,
+    iov_len: c_int,
+    control: *mut u8,
+    control_len: u32,
+    flags: c_int,
+}
+
+/// `sendmsg`: the buffers of `iov`, to `addr` if there is one, with the
+/// control messages `control` holds.
+fn sendmsg(
+    socket: RawSocket,
+    bufs: &[IoSlice<'_>],
+    flags: c_int,
+    addr: Option<&RawAddr>,
+    control: &[u8],
+) -> Result<usize> {
+    let (name, name_len) = match addr {
+        Some(addr) => (addr.as_ptr().cast_mut(), addr.len()),
+        None => (core::ptr::null_mut(), 0),
+    };
+    // macOS refuses a message with no buffer at all (EMSGSIZE), which is an
+    // empty message elsewhere: give it one empty buffer.
+    let empty = [IoSlice::new(&[])];
+    let bufs = if bufs.is_empty() { &empty[..] } else { bufs };
+    let msg = MsgHdr {
+        name,
+        name_len,
+        // `IoSlice` is a transparent `iovec`.
+        iov: bufs.as_ptr().cast_mut().cast(),
+        iov_len: bufs.len().min(MAX_IO) as c_int,
+        control: if control.is_empty() {
+            core::ptr::null_mut()
+        } else {
+            control.as_ptr().cast_mut()
+        },
+        control_len: control.len() as u32,
+        flags: 0,
+    };
+    // SAFETY: the system only reads what `msg` points to: the address, the
+    // `iovec`s and the readable buffers they describe, the control data.
+    let n = unsafe { c::sendmsg(socket, &raw const msg, flags) };
+    Ok(cvt_long(n as i64)? as usize)
+}
+
+/// `recvmsg`. Returns the number of bytes received, the flags of the
+/// message (`MSG_TRUNC`, `MSG_CTRUNC`) and the length of the control data
+/// written to `control`.
+///
+/// # Safety
+///
+/// `control` must be valid for writes of `control_len` bytes, and aligned
+/// for a `cmsghdr` unless the length is zero.
+unsafe fn recvmsg(
+    socket: RawSocket,
+    bufs: &mut [IoSliceMut<'_>],
+    flags: c_int,
+    addr: Option<&mut RawAddr>,
+    control: *mut u8,
+    control_len: usize,
+) -> Result<(usize, c_int, usize)> {
+    let mut addr = addr;
+    let (name, name_len) = match addr.as_deref_mut() {
+        Some(addr) => (addr.as_mut_ptr(), RawAddr::CAPACITY as u32),
+        None => (core::ptr::null_mut(), 0),
+    };
+    // As in `sendmsg`: no buffer at all is one empty buffer.
+    let mut empty = [IoSliceMut::new(&mut [])];
+    let (iov, iov_len) = if bufs.is_empty() {
+        (empty.as_mut_ptr().cast(), 1)
+    } else {
+        (bufs.as_mut_ptr().cast(), bufs.len().min(MAX_IO) as c_int)
+    };
+    let mut msg = MsgHdr {
+        name,
+        name_len,
+        // `IoSliceMut` is a transparent `iovec`.
+        iov,
+        iov_len,
+        control,
+        control_len: control_len as u32,
+        flags: 0,
+    };
+    // SAFETY: the system writes to the writable buffers the `iovec`s
+    // describe, at most `name_len` bytes to the address (which `addr`
+    // borrows mutably) and `control_len` to `control`, and updates `msg`.
+    let n = unsafe { c::recvmsg(socket, &raw mut msg, flags) };
+    let n = cvt_long(n as i64)? as usize;
+    if let Some(addr) = addr {
+        addr.set_len(msg.name_len as usize);
+    }
+    Ok((n, msg.flags, (msg.control_len as usize).min(control_len)))
+}
+
+pub(crate) fn send_vectored(
+    socket: RawSocket,
+    bufs: &[IoSlice<'_>],
+    flags: SendFlags,
+    addr: Option<&RawAddr>,
+) -> Result<usize> {
+    sendmsg(socket, bufs, send_flags(flags), addr, &[])
+}
+
+pub(crate) fn recv_vectored(
+    socket: RawSocket,
+    bufs: &mut [IoSliceMut<'_>],
+    flags: RecvFlags,
+    addr: Option<&mut RawAddr>,
+) -> Result<(usize, bool)> {
+    let flags = recv_flags(flags);
+    // SAFETY: no control data is asked for.
+    let (n, flags, _) = unsafe { recvmsg(socket, bufs, flags, addr, core::ptr::null_mut(), 0) }?;
+    Ok((n, flags & MSG_TRUNC != 0))
 }
 
 pub(crate) fn shutdown(socket: RawSocket, how: Shutdown) -> Result<()> {

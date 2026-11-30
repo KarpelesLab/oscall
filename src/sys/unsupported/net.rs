@@ -3,6 +3,7 @@
 
 use core::time::Duration;
 
+use crate::io::{IoSlice, IoSliceMut};
 use crate::net::{Direction, Family, Opt, Protocol, RawAddr, RecvFlags, SendFlags, Shutdown, Type};
 use crate::{ErrorKind, Result};
 
@@ -55,6 +56,24 @@ pub(crate) fn recv(
     _: RecvFlags,
     _: Option<&mut RawAddr>,
 ) -> Result<usize> {
+    unsupported()
+}
+
+pub(crate) fn send_vectored(
+    _: RawSocket,
+    _: &[IoSlice<'_>],
+    _: SendFlags,
+    _: Option<&RawAddr>,
+) -> Result<usize> {
+    unsupported()
+}
+
+pub(crate) fn recv_vectored(
+    _: RawSocket,
+    _: &mut [IoSliceMut<'_>],
+    _: RecvFlags,
+    _: Option<&mut RawAddr>,
+) -> Result<(usize, bool)> {
     unsupported()
 }
 

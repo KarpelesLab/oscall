@@ -10,6 +10,7 @@ mod sockets {
     use std::time::{Duration, Instant};
 
     use oscall::ErrorKind;
+    use oscall::io::{IoSlice, IoSliceMut};
     use oscall::net::{
         self, Address, AsSocket, BorrowedSocket, Family, OwnedSocket, Protocol, RecvFlags,
         SendFlags, Shutdown, Type, UnixAddr,
@@ -157,6 +158,8 @@ mod sockets {
         assert_eq!(net::recv(server, &mut buf, RecvFlags::WAIT_ALL).unwrap(), 4);
         assert_eq!(&buf, b"abcd");
 
+        vectored_stream_checks(client, server);
+
         // Shutting down the write half gives the peer the end of the
         // stream, after the data; the other direction still works.
         assert_eq!(net::send(client, b"bye", NONE).unwrap(), 3);
@@ -174,6 +177,149 @@ mod sockets {
         net::shutdown(server, Shutdown::Read).unwrap();
         net::shutdown(server, Shutdown::Both).unwrap();
         assert_eq!(net::recv(client, &mut buf, PLAIN).unwrap(), 0);
+    }
+
+    /// Several buffers travel as their concatenation would.
+    fn vectored_stream_checks(client: &OwnedSocket, server: &OwnedSocket) {
+        let bufs = [
+            IoSlice::new(b"hel"),
+            IoSlice::new(b""),
+            IoSlice::new(b"lo "),
+            IoSlice::new(b"world"),
+        ];
+        assert_eq!(net::send_vectored(client, &bufs, NONE).unwrap(), 11);
+        let (mut a, mut b, mut c) = ([0u8; 4], [0u8; 0], [0u8; 7]);
+        // Peeking fills what has arrived, from the first buffer on.
+        let mut bufs = [
+            IoSliceMut::new(&mut a),
+            IoSliceMut::new(&mut b),
+            IoSliceMut::new(&mut c),
+        ];
+        let peeked = net::recv_vectored(server, &mut bufs, RecvFlags::PEEK).unwrap();
+        assert!(peeked.len > 0 && peeked.len <= 11 && !peeked.truncated);
+        assert_eq!(a[..peeked.len.min(4)], b"hell"[..peeked.len.min(4)]);
+        let (mut a, mut c) = ([0u8; 4], [0u8; 7]);
+        let mut bufs = [
+            IoSliceMut::new(&mut a),
+            IoSliceMut::new(&mut b),
+            IoSliceMut::new(&mut c),
+        ];
+        let got = net::recv_vectored(server, &mut bufs, RecvFlags::WAIT_ALL).unwrap();
+        assert_eq!((got.len, got.truncated), (11, false));
+        assert_eq!((&a, &c), (b"hell", b"o world"));
+
+        // A stream is never truncated: what does not fit stays.
+        let bufs = [IoSlice::new(b"abcdef")];
+        assert_eq!(net::send_vectored(client, &bufs, NONE).unwrap(), 6);
+        let mut a = [0u8; 6];
+        let (head, tail) = a.split_at_mut(2);
+        let (mid, tail) = tail.split_at_mut(2);
+        let mut bufs = [IoSliceMut::new(head), IoSliceMut::new(mid)];
+        let (got, from) = net::recv_from_vectored(server, &mut bufs, RecvFlags::WAIT_ALL).unwrap();
+        assert_eq!((got.len, got.truncated), (4, false));
+        // A connected stream reports no address, or its peer's.
+        assert!(
+            from == Address::Unix(UnixAddr::unnamed()) || from == net::peer_addr(server).unwrap(),
+            "{from:?}"
+        );
+        let mut bufs = [IoSliceMut::new(tail)];
+        let got = net::recv_vectored(server, &mut bufs, RecvFlags::WAIT_ALL).unwrap();
+        assert_eq!((got.len, got.truncated), (2, false));
+        assert_eq!(&a, b"abcdef");
+
+        // No buffer at all sends nothing, and more than 1024 are refused
+        // before the system sees them.
+        assert_eq!(net::send_vectored(client, &[], NONE).unwrap(), 0);
+        let many = [IoSlice::new(b"x"); 1025];
+        assert_eq!(
+            net::send_vectored(client, &many, NONE).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            net::send_vectored(client, &many[..1024], NONE).unwrap(),
+            1024
+        );
+        let mut all = [0u8; 1025];
+        let mut bufs: Vec<IoSliceMut<'_>> = all.chunks_mut(1).map(IoSliceMut::new).collect();
+        assert_eq!(
+            net::recv_vectored(server, &mut bufs, PLAIN)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        bufs.pop();
+        let got = net::recv_vectored(server, &mut bufs, RecvFlags::WAIT_ALL).unwrap();
+        assert_eq!((got.len, got.truncated), (1024, false));
+        drop(bufs);
+        assert!(all[..1024].iter().all(|&byte| byte == b'x'));
+    }
+
+    /// Datagrams made of several buffers, and the truncation `recv` hides.
+    fn vectored_datagram_checks(
+        a: &OwnedSocket,
+        b: &OwnedSocket,
+        addr_a: Address,
+        addr_b: Address,
+    ) {
+        let bufs = [
+            IoSlice::new(b"ping"),
+            IoSlice::new(b"-"),
+            IoSlice::new(b"pong"),
+        ];
+        assert_eq!(net::send_to_vectored(a, &bufs, &addr_b, NONE).unwrap(), 9);
+        let (mut head, mut tail) = ([0u8; 4], [0u8; 16]);
+        let mut into = [IoSliceMut::new(&mut head), IoSliceMut::new(&mut tail)];
+        let (got, from) = net::recv_from_vectored(b, &mut into, PLAIN).unwrap();
+        assert_eq!((got.len, got.truncated, from), (9, false, addr_a));
+        assert_eq!((&head, &tail[..5]), (b"ping", &b"-pong"[..]));
+
+        // A datagram longer than the buffers is cut, and said to be: when
+        // peeked at, and when taken.
+        let bufs = [IoSlice::new(b"01234"), IoSlice::new(b"56789")];
+        assert_eq!(net::send_to_vectored(a, &bufs, &addr_b, NONE).unwrap(), 10);
+        assert_eq!(
+            net::send_to_vectored(a, &bufs[..1], &addr_b, NONE).unwrap(),
+            5
+        );
+        let (mut head, mut tail) = ([0u8; 2], [0u8; 2]);
+        let mut into = [IoSliceMut::new(&mut head), IoSliceMut::new(&mut tail)];
+        let got = net::recv_vectored(b, &mut into, RecvFlags::PEEK).unwrap();
+        assert_eq!((got.len, got.truncated), (4, true));
+        let (got, from) = net::recv_from_vectored(b, &mut into, PLAIN).unwrap();
+        assert_eq!((got.len, got.truncated, from), (4, true, addr_a));
+        assert_eq!((&head, &tail), (b"01", b"23"));
+        // One that fits exactly is whole.
+        let mut exact = [0u8; 5];
+        let got = net::recv_vectored(b, &mut [IoSliceMut::new(&mut exact)], PLAIN).unwrap();
+        assert_eq!((got.len, got.truncated, &exact), (5, false, b"01234"));
+
+        // No buffer at all is an empty datagram to send, and no room to
+        // receive.
+        assert_eq!(net::send_to_vectored(a, &[], &addr_b, NONE).unwrap(), 0);
+        let mut buf = [0u8; 8];
+        let got = net::recv_vectored(b, &mut [IoSliceMut::new(&mut buf)], PLAIN).unwrap();
+        assert_eq!((got.len, got.truncated), (0, false));
+        assert_eq!(net::send_to_vectored(a, &bufs, &addr_b, NONE).unwrap(), 10);
+        // With no room at all macOS does not wait for a datagram: until one
+        // has arrived, it answers at once that it received nothing.
+        let start = Instant::now();
+        let got = loop {
+            let got = net::recv_vectored(b, &mut [], PLAIN).unwrap();
+            let waited = !cfg!(target_os = "macos") || start.elapsed().as_secs() >= 20;
+            if got.truncated || waited {
+                break got;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!((got.len, got.truncated), (0, true));
+
+        let many = [IoSlice::new(b"x"); 1025];
+        assert_eq!(
+            net::send_to_vectored(a, &many, &addr_b, NONE)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
     }
 
     #[test]
@@ -258,9 +404,15 @@ mod sockets {
         let (n, from) = net::recv_from(a, &mut buf, PLAIN).unwrap();
         assert_eq!((&buf[..n], from), (&b"pong!"[..], addr_b));
 
+        vectored_datagram_checks(a, b, addr_a, addr_b);
+
         // A connected datagram socket has a default destination.
         net::connect(a, &addr_b).unwrap();
         assert_eq!(net::peer_addr(a).unwrap(), addr_b);
+        let bufs = [IoSlice::new(b"conn"), IoSlice::new(b"ected")];
+        assert_eq!(net::send_vectored(a, &bufs, NONE).unwrap(), 9);
+        assert_eq!(net::recv(b, &mut buf, PLAIN).unwrap(), 9);
+        assert_eq!(&buf[..9], b"connected");
         assert_eq!(net::send(a, b"connected", NONE).unwrap(), 9);
         assert_eq!(net::recv(b, &mut buf, PLAIN).unwrap(), 9);
         assert_eq!(&buf[..9], b"connected");
@@ -425,6 +577,8 @@ mod sockets {
         let mut buf = [0; 16];
         let (n, from) = net::recv_from(&b, &mut buf, PLAIN).unwrap();
         assert_eq!((&buf[..n], from), (&b"ping"[..], addr_a));
+
+        vectored_datagram_checks(&a, &b, addr_a, addr_b);
 
         // A sender that is not bound has no address to report.
         let c = udp(Family::Unix);
@@ -1011,6 +1165,23 @@ mod sockets {
             8
         );
         assert_eq!(&buf, b"from std");
+        // Vectored I/O is the same thing on the wire.
+        let bufs = [IoSlice::new(b"to "), IoSlice::new(b"std")];
+        assert_eq!(net::send_vectored(&client, &bufs, NONE).unwrap(), 6);
+        stream.read_exact(&mut buf[..6]).unwrap();
+        assert_eq!(&buf[..6], b"to std");
+        let bufs = [
+            std::io::IoSlice::new(b"from"),
+            std::io::IoSlice::new(b" std"),
+        ];
+        // One system call for both, or a short write.
+        let sent = stream.write_vectored(&bufs).unwrap();
+        stream.write_all(&b"from std"[sent..]).unwrap();
+        let (mut head, mut tail) = ([0u8; 5], [0u8; 3]);
+        let mut into = [IoSliceMut::new(&mut head), IoSliceMut::new(&mut tail)];
+        let got = net::recv_vectored(&client, &mut into, RecvFlags::WAIT_ALL).unwrap();
+        assert_eq!((got.len, got.truncated), (8, false));
+        assert_eq!((&head, &tail), (b"from ", b"std"));
         // Options read the same from both sides.
         stream.set_nodelay(true).unwrap();
         assert!(net::nodelay(&socket_of(&stream)).unwrap());
@@ -1060,8 +1231,19 @@ mod sockets {
         let ours = udp(Family::Ipv4);
         net::bind(&ours, &v4(0)).unwrap();
         let our_addr = net::local_addr(&ours).unwrap().as_ip().unwrap();
-        std_udp.send_to(b"datagram", our_addr).unwrap();
+        std_udp.send_to(b"vectored", our_addr).unwrap();
+        let (mut head, mut tail) = ([0u8; 3], [0u8; 3]);
+        let mut into = [IoSliceMut::new(&mut head), IoSliceMut::new(&mut tail)];
+        let (got, from) = net::recv_from_vectored(&ours, &mut into, PLAIN).unwrap();
+        assert_eq!((got.len, got.truncated), (6, true));
+        assert_eq!((&head, &tail), (b"vec", b"tor"));
+        assert_eq!(from.as_ip().unwrap(), std_udp.local_addr().unwrap());
+        let bufs = [IoSlice::new(b"re"), IoSlice::new(b"ply")];
+        net::send_to_vectored(&ours, &bufs, &from, NONE).unwrap();
         let mut buf = [0; 16];
+        let (n, from) = std_udp.recv_from(&mut buf).unwrap();
+        assert_eq!((&buf[..n], from), (&b"reply"[..], our_addr));
+        std_udp.send_to(b"datagram", our_addr).unwrap();
         let (n, from) = net::recv_from(&ours, &mut buf, PLAIN).unwrap();
         assert_eq!(&buf[..n], b"datagram");
         assert_eq!(from.as_ip().unwrap(), std_udp.local_addr().unwrap());
@@ -1215,6 +1397,7 @@ mod wasi {
     use std::time::Duration;
 
     use oscall::ErrorKind;
+    use oscall::io::{IoSlice, IoSliceMut};
     use oscall::net::{
         self, Address, AsSocket, BorrowedSocket, Family, OwnedSocket, Protocol, RecvFlags,
         SendFlags, Shutdown, Type, UnixAddr,
@@ -1255,6 +1438,11 @@ mod wasi {
         bad(net::accept(&socket).map(drop));
         bad(net::send(&socket, b"x", SendFlags::empty()).map(drop));
         bad(net::recv(&socket, &mut buf, RecvFlags::PEEK | RecvFlags::WAIT_ALL).map(drop));
+        let out = [IoSlice::new(b"x"), IoSlice::new(b"y")];
+        bad(net::send_vectored(&socket, &out, SendFlags::empty()).map(drop));
+        let (mut head, mut tail) = ([0u8; 2], [0u8; 2]);
+        let mut into = [IoSliceMut::new(&mut head), IoSliceMut::new(&mut tail)];
+        bad(net::recv_vectored(&socket, &mut into, RecvFlags::empty()).map(drop));
         bad(net::shutdown(&socket, Shutdown::Both));
         bad(net::shutdown(&socket, Shutdown::Read));
         bad(net::shutdown(&socket, Shutdown::Write));
@@ -1282,6 +1470,31 @@ mod wasi {
         unsupported(net::recv(&socket, &mut buf, RecvFlags::OUT_OF_BAND));
         unsupported(net::recv_from(&socket, &mut buf, RecvFlags::empty()));
         unsupported(net::take_error(&socket));
+        unsupported(net::send_vectored(&socket, &out, SendFlags::OUT_OF_BAND));
+        unsupported(net::send_to_vectored(
+            &socket,
+            &out,
+            &v4,
+            SendFlags::empty(),
+        ));
+        unsupported(net::recv_vectored(
+            &socket,
+            &mut into,
+            RecvFlags::OUT_OF_BAND,
+        ));
+        unsupported(net::recv_from_vectored(
+            &socket,
+            &mut into,
+            RecvFlags::empty(),
+        ));
+        // More buffers than any system takes are refused before that.
+        let many = [IoSlice::new(b"x"); 1025];
+        assert_eq!(
+            net::send_vectored(&socket, &many, SendFlags::empty())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
 
         unsupported(net::set_reuse_addr(&socket, true));
         unsupported(net::reuse_addr(&socket));

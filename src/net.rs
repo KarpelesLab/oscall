@@ -61,16 +61,16 @@
 //! - **Name resolution** (DNS, `/etc/hosts`): on Linux it is not a service
 //!   of the operating system but of the C library, and oscall has none.
 //!   Addresses are numeric.
-//! - Vectored I/O (`sendmsg`/`recvmsg`) and ancillary data (passing
-//!   descriptors).
+//! - Ancillary data (passing descriptors).
 //! - Readiness polling: see [`event`](crate::event), which builds on
 //!   [`set_nonblocking`], [`take_error`] and the raw socket.
 //!
 //! # WebAssembly
 //!
 //! WASI preview 1 cannot create, bind or connect a socket: a program only
-//! gets the sockets its host opened for it. [`accept`], [`recv`], [`send`],
-//! [`shutdown`], [`set_nonblocking`] and [`socket_type`] work on those;
+//! gets the sockets its host opened for it. [`accept`], [`recv`], [`send`]
+//! (and their vectored forms), [`shutdown`], [`set_nonblocking`] and
+//! [`socket_type`] work on those;
 //! everything else fails with
 //! [`Unsupported`](crate::ErrorKind::Unsupported). Without WASI every
 //! function fails that way.
@@ -81,6 +81,7 @@ use core::mem::ManuallyDrop;
 use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use core::time::Duration;
 
+use crate::io::{IoSlice, IoSliceMut};
 use crate::macros::flags;
 use crate::path::AsPath;
 use crate::{Error, ErrorKind, Result, sys};
@@ -900,6 +901,102 @@ pub fn recv_from<S: AsSocket + ?Sized>(
     let mut addr = RawAddr::new();
     let n = sys::net::recv(raw(socket), buf, flags, Some(&mut addr))?;
     Ok((n, addr.decode().unwrap_or(NO_ADDRESS)))
+}
+
+/// The most buffers one vectored call takes (`IOV_MAX`, `UIO_MAXIOV`).
+const MAX_BUFFERS: usize = 1024;
+
+fn check_buffers(count: usize) -> Result<()> {
+    if count > MAX_BUFFERS {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    Ok(())
+}
+
+/// What [`recv_vectored`] and [`recv_from_vectored`] received.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct Received {
+    /// How many bytes were written to the buffers.
+    pub len: usize,
+    /// Whether the datagram was longer than the buffers, and its end lost.
+    /// Always `false` on a stream, where what did not fit stays to be read.
+    ///
+    /// Linux and macOS say so in the flags of the message (`MSG_TRUNC`),
+    /// Windows by failing with `WSAEMSGSIZE` after it filled the buffers,
+    /// WASI in `roflags`.
+    pub truncated: bool,
+}
+
+/// Sends the content of several buffers, in order, as [`send`] would send
+/// their concatenation: one datagram, or the next bytes of a stream
+/// (`sendmsg`, `WSASend`, `sock_send`). Returns how many bytes were taken.
+///
+/// At most 1024 buffers: more fail with `InvalidInput`, on every system. No
+/// buffer at all is an empty message. See [`send`] for the rest, including
+/// what WASI lacks.
+pub fn send_vectored<S: AsSocket + ?Sized>(
+    socket: &S,
+    bufs: &[IoSlice<'_>],
+    flags: SendFlags,
+) -> Result<usize> {
+    check_buffers(bufs.len())?;
+    sys::net::send_vectored(raw(socket), bufs, flags, None)
+}
+
+/// Sends the content of several buffers as one datagram to `addr`
+/// (`sendmsg`, `WSASendTo`): the vectored form of [`send_to`].
+///
+/// At most 1024 buffers, as for [`send_vectored`]. Fails with `Unsupported`
+/// on WASI.
+pub fn send_to_vectored<S: AsSocket + ?Sized>(
+    socket: &S,
+    bufs: &[IoSlice<'_>],
+    addr: &Address,
+    flags: SendFlags,
+) -> Result<usize> {
+    check_buffers(bufs.len())?;
+    sys::net::send_vectored(raw(socket), bufs, flags, Some(&RawAddr::encode(addr)?))
+}
+
+/// Receives data into several buffers, filling each one before using the
+/// next (`recvmsg`, `WSARecv`, `sock_recv`): the vectored form of [`recv`].
+///
+/// Unlike [`recv`], it tells whether a datagram was cut for being longer
+/// than the buffers: see [`Received`].
+///
+/// At most 1024 buffers: more fail with `InvalidInput`, on every system.
+/// With no room at all (no buffer, or empty ones) a datagram is taken and
+/// lost whole, and reported as truncated unless it was empty; but macOS
+/// does not wait for one then, and returns at once with nothing if none
+/// has arrived yet.
+///
+/// See [`recv`] for the rest, including what WASI lacks.
+pub fn recv_vectored<S: AsSocket + ?Sized>(
+    socket: &S,
+    bufs: &mut [IoSliceMut<'_>],
+    flags: RecvFlags,
+) -> Result<Received> {
+    check_buffers(bufs.len())?;
+    let (len, truncated) = sys::net::recv_vectored(raw(socket), bufs, flags, None)?;
+    Ok(Received { len, truncated })
+}
+
+/// Receives data into several buffers like [`recv_vectored`], and also
+/// returns the address it came from (`recvmsg`, `WSARecvFrom`): the vectored
+/// form of [`recv_from`], with the same meaning of the address.
+///
+/// Fails with `Unsupported` on WASI.
+pub fn recv_from_vectored<S: AsSocket + ?Sized>(
+    socket: &S,
+    bufs: &mut [IoSliceMut<'_>],
+    flags: RecvFlags,
+) -> Result<(Received, Address)> {
+    check_buffers(bufs.len())?;
+    let mut addr = RawAddr::new();
+    let (len, truncated) = sys::net::recv_vectored(raw(socket), bufs, flags, Some(&mut addr))?;
+    let received = Received { len, truncated };
+    Ok((received, addr.decode().unwrap_or(NO_ADDRESS)))
 }
 
 /// Which half of a connection [`shutdown`] closes.

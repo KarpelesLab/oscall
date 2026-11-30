@@ -4,6 +4,7 @@
 
 use core::time::Duration;
 
+use crate::io::{IoSlice, IoSliceMut};
 use crate::net::{Direction, Family, Opt, Protocol, RawAddr, RecvFlags, SendFlags, Shutdown, Type};
 use crate::sys::cvt;
 use crate::{ErrorKind, Result};
@@ -21,6 +22,8 @@ pub(crate) const UNIX_ABSTRACT: bool = false;
 /// `riflags`.
 const RECV_PEEK: i32 = 1;
 const RECV_WAITALL: i32 = 2;
+/// `roflags`.
+const RECV_DATA_TRUNCATED: u16 = 1;
 /// `sdflags`.
 const SHUT_RD: i32 = 1;
 const SHUT_WR: i32 = 2;
@@ -147,6 +150,56 @@ pub(crate) fn recv(
     // count and flags to the two variables.
     cvt(unsafe { sock_recv(socket, &data, 1, raw, &raw mut received, &raw mut out_flags) })?;
     Ok(received)
+}
+
+pub(crate) fn send_vectored(
+    socket: RawSocket,
+    bufs: &[IoSlice<'_>],
+    flags: SendFlags,
+    addr: Option<&RawAddr>,
+) -> Result<usize> {
+    if !flags.is_empty() || addr.is_some() {
+        return unsupported();
+    }
+    let mut sent = 0;
+    // SAFETY: `IoSlice` is a transparent `ciovec` over a readable buffer;
+    // the host writes the count to `sent`.
+    cvt(unsafe { sock_send(socket, bufs.as_ptr().cast(), bufs.len(), 0, &raw mut sent) })?;
+    Ok(sent)
+}
+
+pub(crate) fn recv_vectored(
+    socket: RawSocket,
+    bufs: &mut [IoSliceMut<'_>],
+    flags: RecvFlags,
+    addr: Option<&mut RawAddr>,
+) -> Result<(usize, bool)> {
+    if flags.contains(RecvFlags::OUT_OF_BAND) || addr.is_some() {
+        return unsupported();
+    }
+    let mut raw = 0;
+    if flags.contains(RecvFlags::PEEK) {
+        raw |= RECV_PEEK;
+    }
+    if flags.contains(RecvFlags::WAIT_ALL) {
+        raw |= RECV_WAITALL;
+    }
+    let mut received = 0;
+    let mut out_flags = 0;
+    let (ptr, count) = (bufs.as_mut_ptr().cast_const().cast(), bufs.len());
+    // SAFETY: `IoSliceMut` is a transparent `iovec` over a writable buffer;
+    // the host writes the count and flags to the two variables.
+    cvt(unsafe {
+        sock_recv(
+            socket,
+            ptr,
+            count,
+            raw,
+            &raw mut received,
+            &raw mut out_flags,
+        )
+    })?;
+    Ok((received, out_flags & RECV_DATA_TRUNCATED != 0))
 }
 
 pub(crate) fn shutdown(socket: RawSocket, how: Shutdown) -> Result<()> {

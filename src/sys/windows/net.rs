@@ -10,6 +10,7 @@ use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 
+use crate::io::{IoSlice, IoSliceMut};
 use crate::net::{Direction, Family, Opt, Protocol, RawAddr, RecvFlags, SendFlags, Shutdown, Type};
 use crate::{Error, ErrorKind, Result};
 
@@ -141,6 +142,47 @@ mod ws2 {
             flags: i32,
             addr: *mut u8,
             addr_len: *mut i32,
+        ) -> i32;
+        // The buffers are `WSABUF`s, which `IoSlice` and `IoSliceMut` are.
+        pub(super) fn WSASend(
+            socket: usize,
+            bufs: *const c_void,
+            count: u32,
+            sent: *mut u32,
+            flags: u32,
+            overlapped: *mut c_void,
+            completion: *const c_void,
+        ) -> i32;
+        pub(super) fn WSASendTo(
+            socket: usize,
+            bufs: *const c_void,
+            count: u32,
+            sent: *mut u32,
+            flags: u32,
+            addr: *const u8,
+            addr_len: i32,
+            overlapped: *mut c_void,
+            completion: *const c_void,
+        ) -> i32;
+        pub(super) fn WSARecv(
+            socket: usize,
+            bufs: *mut c_void,
+            count: u32,
+            received: *mut u32,
+            flags: *mut u32,
+            overlapped: *mut c_void,
+            completion: *const c_void,
+        ) -> i32;
+        pub(super) fn WSARecvFrom(
+            socket: usize,
+            bufs: *mut c_void,
+            count: u32,
+            received: *mut u32,
+            flags: *mut u32,
+            addr: *mut u8,
+            addr_len: *mut i32,
+            overlapped: *mut c_void,
+            completion: *const c_void,
         ) -> i32;
         pub(super) fn shutdown(socket: usize, how: i32) -> i32;
         pub(super) fn getsockname(socket: usize, addr: *mut u8, len: *mut i32) -> i32;
@@ -285,12 +327,7 @@ pub(crate) fn accept(socket: RawSocket, addr: &mut RawAddr) -> Result<RawSocket>
     Ok(new)
 }
 
-pub(crate) fn send(
-    socket: RawSocket,
-    buf: &[u8],
-    flags: SendFlags,
-    addr: Option<&RawAddr>,
-) -> Result<usize> {
+fn send_flags(flags: SendFlags) -> i32 {
     let mut raw = 0;
     if flags.contains(SendFlags::OUT_OF_BAND) {
         raw |= MSG_OOB;
@@ -298,6 +335,30 @@ pub(crate) fn send(
     if flags.contains(SendFlags::DONT_ROUTE) {
         raw |= MSG_DONTROUTE;
     }
+    raw
+}
+
+fn recv_flags(flags: RecvFlags) -> i32 {
+    let mut raw = 0;
+    if flags.contains(RecvFlags::PEEK) {
+        raw |= MSG_PEEK;
+    }
+    if flags.contains(RecvFlags::OUT_OF_BAND) {
+        raw |= MSG_OOB;
+    }
+    if flags.contains(RecvFlags::WAIT_ALL) {
+        raw |= MSG_WAITALL;
+    }
+    raw
+}
+
+pub(crate) fn send(
+    socket: RawSocket,
+    buf: &[u8],
+    flags: SendFlags,
+    addr: Option<&RawAddr>,
+) -> Result<usize> {
+    let raw = send_flags(flags);
     let (ptr, len) = (buf.as_ptr(), buf.len().min(MAX_IO) as i32);
     let n = match addr {
         // SAFETY: the system reads `len` bytes of `buf` and the address.
@@ -319,16 +380,7 @@ pub(crate) fn recv(
     flags: RecvFlags,
     addr: Option<&mut RawAddr>,
 ) -> Result<usize> {
-    let mut raw = 0;
-    if flags.contains(RecvFlags::PEEK) {
-        raw |= MSG_PEEK;
-    }
-    if flags.contains(RecvFlags::OUT_OF_BAND) {
-        raw |= MSG_OOB;
-    }
-    if flags.contains(RecvFlags::WAIT_ALL) {
-        raw |= MSG_WAITALL;
-    }
+    let raw = recv_flags(flags);
     let (ptr, len) = (buf.as_mut_ptr(), buf.len().min(MAX_IO) as i32);
     let n = match addr {
         Some(addr) => {
@@ -353,6 +405,106 @@ pub(crate) fn recv(
         return Err(err);
     }
     Ok(n as usize)
+}
+
+pub(crate) fn send_vectored(
+    socket: RawSocket,
+    bufs: &[IoSlice<'_>],
+    flags: SendFlags,
+    addr: Option<&RawAddr>,
+) -> Result<usize> {
+    let raw = send_flags(flags) as u32;
+    // No buffer at all is an empty message elsewhere; make sure of it here.
+    let empty = [IoSlice::new(&[])];
+    let bufs = if bufs.is_empty() { &empty[..] } else { bufs };
+    let (ptr, count) = (bufs.as_ptr().cast(), bufs.len() as u32);
+    let mut sent = 0u32;
+    let (none, no_routine) = (core::ptr::null_mut(), core::ptr::null());
+    let ret = match addr {
+        // SAFETY: the system reads the `WSABUF`s, the buffers they describe
+        // and the address, and writes the count to `sent`. With no
+        // OVERLAPPED the call is synchronous.
+        Some(addr) => unsafe {
+            ws2::WSASendTo(
+                socket,
+                ptr,
+                count,
+                &raw mut sent,
+                raw,
+                addr.as_ptr(),
+                addr.len() as i32,
+                none,
+                no_routine,
+            )
+        },
+        // SAFETY: as above, without an address.
+        None => unsafe { ws2::WSASend(socket, ptr, count, &raw mut sent, raw, none, no_routine) },
+    };
+    cvt(ret)?;
+    Ok(sent as usize)
+}
+
+pub(crate) fn recv_vectored(
+    socket: RawSocket,
+    bufs: &mut [IoSliceMut<'_>],
+    flags: RecvFlags,
+    addr: Option<&mut RawAddr>,
+) -> Result<(usize, bool)> {
+    let mut raw = recv_flags(flags) as u32;
+    // No buffer at all receives into an empty one, as elsewhere.
+    let mut empty = [IoSliceMut::new(&mut [])];
+    let capacity: usize = bufs.iter().map(|buf| buf.len()).sum();
+    let (ptr, count) = if bufs.is_empty() {
+        (empty.as_mut_ptr().cast(), 1)
+    } else {
+        (bufs.as_mut_ptr().cast(), bufs.len() as u32)
+    };
+    let mut received = 0u32;
+    let (none, no_routine) = (core::ptr::null_mut(), core::ptr::null());
+    let ret = match addr {
+        Some(addr) => {
+            let mut addr_len = RawAddr::CAPACITY as i32;
+            // SAFETY: the system writes to the buffers the `WSABUF`s
+            // describe, at most `addr_len` bytes to `addr`, and the three
+            // integers. With no OVERLAPPED the call is synchronous.
+            let ret = unsafe {
+                ws2::WSARecvFrom(
+                    socket,
+                    ptr,
+                    count,
+                    &raw mut received,
+                    &raw mut raw,
+                    addr.as_mut_ptr(),
+                    &raw mut addr_len,
+                    none,
+                    no_routine,
+                )
+            };
+            addr.set_len(addr_len.max(0) as usize);
+            ret
+        }
+        // SAFETY: as above, without an address.
+        None => unsafe {
+            ws2::WSARecv(
+                socket,
+                ptr,
+                count,
+                &raw mut received,
+                &raw mut raw,
+                none,
+                no_routine,
+            )
+        },
+    };
+    if let Err(err) = cvt(ret) {
+        // A datagram longer than the buffers: they were filled and the rest
+        // dropped. This is how Windows tells.
+        if err.raw_os_error() == WSAEMSGSIZE {
+            return Ok((capacity, true));
+        }
+        return Err(err);
+    }
+    Ok((received as usize, false))
 }
 
 pub(crate) fn shutdown(socket: RawSocket, how: Shutdown) -> Result<()> {
