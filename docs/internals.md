@@ -218,6 +218,16 @@ a `Result`.
   oscall is, fails with `EBADF` (measured on the CI runners of both
   architectures), where the same action works when a process is spawned.
   Everything else keeps the plain `posix_spawn`.
+- **The first place of a process's list of groups is its own group's.**
+  `setgid` writes the group there, over what `setgroups` put (measured: a
+  child given the group 4242 and the groups 7 and 8 had 4242 and 8). The
+  list given to `setgroups` is therefore the group the child is to have,
+  then the others: 16 places in all. And `id` does not show the list of a
+  process whose user it knows, root included: it asks the directory, which
+  has more groups (23 for root on the CI runners). A test reads the list
+  from a child whose user no one knows, or with `getgroups`. None of this
+  runs in CI, where the tests are not root: `sudo` the test binary on a
+  `wip/` branch to check a change.
 
 ## Windows
 

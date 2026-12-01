@@ -642,11 +642,12 @@ impl<'a> Command<'a> {
     ///   other than the three standard ones is closed in the child
     ///   (`close_range`). The child is tracked by a pidfd. A child that
     ///   is given another user or group (`unix::CommandExt`) is created
-    ///   with a copy of the caller's memory instead, as `fork` does, and
-    ///   the caller waits for it without being suspended: the kernel
-    ///   marks the memory of a process that changes identity as not to be
-    ///   dumped or debugged, and that must not be the caller's. It costs
-    ///   the copy of the page tables.
+    ///   with a copy of the caller's memory instead, as `fork` does
+    ///   (`clone(CLONE_VFORK)` without `CLONE_VM`: the caller is
+    ///   suspended all the same): the kernel marks the memory of a
+    ///   process that changes identity as not to be dumped or debugged,
+    ///   and that must not be the caller's. It costs the copy of the page
+    ///   tables.
     /// - **macOS**: `posix_spawn`, with `POSIX_SPAWN_CLOEXEC_DEFAULT`. A
     ///   command with limits, a user, groups or a file creation mask
     ///   (`unix::CommandExt`), which `posix_spawn` cannot set, calls
@@ -1335,8 +1336,14 @@ pub mod unix {
         /// has (root, or on Linux `CAP_SETGID` in a user namespace that
         /// allows `setgroups`): without it [`spawn`](Command::spawn) fails
         /// with [`ErrorKind::PermissionDenied`]. The system limits the
-        /// length of the list (65536 groups on Linux, 16 on macOS) and
+        /// length of the list (65536 groups on Linux, 15 on macOS) and
         /// refuses a longer one with [`ErrorKind::InvalidInput`].
+        ///
+        /// On macOS the list a process holds has 16 places, of which the
+        /// first is the place of its own group: the child's list is its
+        /// group ([`gid`](Self::gid), or the caller's) followed by these
+        /// groups, the group itself left out if it is among them, and
+        /// does not count there.
         fn groups(self, groups: &'a [u32]) -> Self;
 
         /// Sets the file creation mask of the child: the permission bits

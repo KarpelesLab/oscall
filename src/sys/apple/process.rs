@@ -274,6 +274,7 @@ mod spawn {
         /// `mode_t` is 16 bits.
         fn umask(mask: u16) -> u16;
         fn setgroups(count: c_int, groups: *const u32) -> c_int;
+        fn getegid() -> u32;
         fn setgid(gid: u32) -> c_int;
         fn setuid(uid: u32) -> c_int;
         /// Returns the error number.
@@ -540,16 +541,16 @@ mod spawn {
     }
 
     /// What a child of our own does before it becomes the program.
-    struct Own<'a> {
+    struct Own {
         session: bool,
         group: Option<c_int>,
         sources: [Source; 3],
-        setup: Setup<'a>,
+        setup: Setup,
         /// Null to stay in the caller's directory.
         dir: *const c_char,
     }
 
-    impl Own<'_> {
+    impl Own {
         /// Sets the calling process up. Returns the error number of what
         /// failed, 0 if nothing did.
         ///
@@ -623,18 +624,20 @@ mod spawn {
 
     /// What `posix_spawn` has no attribute for: the file creation mask,
     /// the limits and the identity.
-    struct Setup<'a> {
+    struct Setup {
         umask: Option<u16>,
         limits: Vec<(c_int, [u64; 2])>,
-        groups: Option<&'a [u32]>,
+        /// The list for `setgroups`: the group of the child, then its
+        /// supplementary groups (see [`Setup::new`]).
+        groups: Option<Vec<u32>>,
         gid: Option<u32>,
         uid: Option<u32>,
     }
 
-    impl<'a> Setup<'a> {
+    impl Setup {
         /// Checks and converts what `command` asks for; `None` when it
         /// asks for nothing of the kind.
-        fn new(command: &Command<'a>) -> Result<Option<Self>> {
+        fn new(command: &Command<'_>) -> Result<Option<Self>> {
             let setup = &command.setup;
             if setup.is_none() {
                 return Ok(None);
@@ -644,12 +647,29 @@ mod spawn {
                 Some(mask) if mask & !0o777 == 0 => Some(mask as u16),
                 Some(_) => return Err(ErrorKind::InvalidInput.into()),
             };
-            if setup
-                .groups
-                .is_some_and(|groups| c_int::try_from(groups.len()).is_err())
-            {
-                return Err(ErrorKind::InvalidInput.into());
-            }
+            // The first entry of the list of a process is not a
+            // supplementary group but the place of its own group:
+            // `setgid` writes the group there, over what `setgroups` put
+            // (measured: a child given the group 4242 and the groups 7
+            // and 8 had 4242 and 8). So the list starts with the group
+            // the child is to have, which is not repeated after it. The
+            // system takes 16 entries, that one included.
+            let groups = match setup.groups {
+                None => None,
+                Some(groups) => {
+                    // SAFETY: no argument, and the call cannot fail.
+                    let own = setup.gid.unwrap_or_else(|| unsafe { getegid() });
+                    let mut list = Vec::new();
+                    list.try_reserve_exact(groups.len().saturating_add(1))
+                        .map_err(|_| ErrorKind::OutOfMemory)?;
+                    list.push(own);
+                    list.extend(groups.iter().copied().filter(|group| *group != own));
+                    if c_int::try_from(list.len()).is_err() {
+                        return Err(ErrorKind::InvalidInput.into());
+                    }
+                    Some(list)
+                }
+            };
             let mut limits = Vec::new();
             limits
                 .try_reserve_exact(setup.limits.len())
@@ -660,7 +680,7 @@ mod spawn {
             Ok(Some(Self {
                 umask,
                 limits,
-                groups: setup.groups,
+                groups,
                 gid: setup.gid,
                 uid: setup.uid,
             }))
@@ -691,7 +711,7 @@ mod spawn {
                 }
                 // The groups first, then the group, then the user: each
                 // needs the privilege that changing the user gives up.
-                if let Some(groups) = self.groups
+                if let Some(groups) = &self.groups
                     && failed(setgroups(groups.len() as c_int, groups.as_ptr()))
                 {
                     return error();
@@ -715,7 +735,7 @@ mod spawn {
     /// then calls `exec`, which replaces it with the program or returns an
     /// error number. Returns the child's identifier once the program runs
     /// in it; if it could not, the reason, and the child is gone.
-    fn fork_and_run(own: &Own<'_>, exec: impl Fn() -> c_int) -> Result<c_int> {
+    fn fork_and_run(own: &Own, exec: impl Fn() -> c_int) -> Result<c_int> {
         // The pipe the child reports a failure through: close-on-exec, so
         // that it ends without a word when the program starts.
         let (error_read, mut error_write) = crate::sys::io::pipe()?;

@@ -400,6 +400,10 @@ fn helper_child_process() {
     if let Some(kind) = mode.strip_prefix("orphan:") {
         children::orphan_helper(kind == "tied");
     }
+    #[cfg(all(feature = "alloc", windows))]
+    if mode == "bare-job" {
+        children::bare_job_helper();
+    }
     #[cfg(all(feature = "alloc", not(windows)))]
     if mode == "fork" {
         children::fork_helper();
@@ -1500,6 +1504,37 @@ mod children {
         own_ids().0 == 0
     }
 
+    /// The groups of this process, as `id -G` writes those of a process:
+    /// its own group, then the others.
+    #[cfg(not(any(windows, target_os = "macos")))]
+    fn own_groups() -> String {
+        run("id -G").stdout
+    }
+
+    /// The same on macOS, where `id` does not say: for a user it knows,
+    /// root included, it asks the directory, which has more groups than
+    /// the 16 a process holds (seen: 23 for root, and 16 for a child of
+    /// its that is a user no one knows).
+    #[cfg(target_os = "macos")]
+    fn own_groups() -> String {
+        unsafe extern "C" {
+            fn getgroups(count: i32, list: *mut u32) -> i32;
+            fn getegid() -> u32;
+        }
+        let mut list = [0u32; 64];
+        // SAFETY: the list is writable for the count given.
+        let count = unsafe { getgroups(list.len() as i32, list.as_mut_ptr()) };
+        assert!(count >= 0);
+        // SAFETY: no argument, and the call cannot fail.
+        let own = unsafe { getegid() };
+        let others = list[..count as usize].iter().filter(|group| **group != own);
+        let mut out = own.to_string();
+        for group in others {
+            out.push_str(&format!(" {group}"));
+        }
+        out + "\n"
+    }
+
     /// The file creation mask of a child, alone and with everything else
     /// a command can set: on macOS these children are made another way.
     #[test]
@@ -1633,23 +1668,60 @@ mod children {
             #[cfg(not(target_os = "macos"))]
             assert_eq!(self::dumpable(), dumpable);
             // The user alone: the groups stay the caller's.
-            let before = run("id -G").stdout;
+            let before = own_groups();
             let output = run_configured("id -u; id -G", |c| c.uid(4243)).unwrap();
             assert_eq!(output.stdout, format!("4243\n{before}"));
-            // The limits are set before the privilege goes.
+            // The limits are set before the privilege goes. Raising a hard
+            // limit takes one (`CAP_SYS_RESOURCE` on Linux): the hard
+            // limit is lowered first, so that the second one raises it,
+            // where this process may do that. Root in a container often
+            // may not (Docker gives it no such capability): the limit
+            // asked for is then the one it has, which a child sets whoever
+            // it is.
             use oscall::process::unix::{Limit, Resource};
-            let limits = [(
-                Resource::CoreSize,
-                Limit {
-                    soft: Some(0),
-                    hard: None,
-                },
-            )];
+            let lower = Limit {
+                soft: Some(0),
+                hard: Some(0),
+            };
+            let raise = Limit {
+                soft: Some(0),
+                hard: None,
+            };
+            let both = [(Resource::CoreSize, lower), (Resource::CoreSize, raise)];
+            let may_raise = run_configured("exit 0", |command| command.limits(&both)).is_ok();
+            let limits = if may_raise { &both[..] } else { &both[1..] };
             let output = run_configured("id -u; ulimit -H -c", |command| {
-                command.uid(4243).limits(&limits)
+                command.uid(4243).limits(limits)
             })
             .unwrap();
             assert_eq!(output.stdout, "4243\nunlimited\n", "{}", output.stderr);
+            // A group and groups that are not it: the child has them all.
+            // (On macOS the list of a process starts with its own group,
+            // which `setgid` writes there: over the first of the groups
+            // given, were they given to `setgroups` as they are.)
+            let output = run_configured("id -g; id -G", |command| {
+                command.uid(4243).gid(4242).groups(&[7, 8])
+            })
+            .unwrap();
+            assert_eq!(output.stdout, "4242\n4242 7 8\n", "{}", output.stderr);
+            // Groups and no group: the child keeps the caller's.
+            let output = run_configured("id -g; id -G", |c| c.uid(4243).groups(&[7, 8])).unwrap();
+            assert_eq!(
+                output.stdout,
+                format!("{gid}\n{gid} 7 8\n"),
+                "{}",
+                output.stderr
+            );
+            // An empty list is no supplementary group.
+            let output = run_configured("id -G", |c| c.uid(4243).gid(4242).groups(&[])).unwrap();
+            assert_eq!(output.stdout, "4242\n", "{}", output.stderr);
+            // As many as the system takes, and one more.
+            let most = if cfg!(target_os = "macos") { 15 } else { 65536 };
+            let many: Vec<u32> = (5000..=5000 + most).collect();
+            let output = run_configured("exit 0", |c| c.groups(&many[..most as usize]));
+            assert!(output.unwrap().status.success());
+            let error = run_configured("exit 0", |c| c.groups(&many)).err().unwrap();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
         } else {
             // Not without privilege: the reason, and no child.
             for configure in [
@@ -1768,6 +1840,24 @@ mod children {
         .join()
         .unwrap();
         assert_eq!(wait(&mut child).signal(), Some(unix::SIGTERM));
+
+        // A child that is given another identity too: the kernel forgets
+        // the signal of a process whose user or group changes, so it has
+        // to be asked for afterwards. Only root can change them.
+        if is_root() {
+            use oscall::process::unix::CommandExt as _;
+            let (mut child, _input) = std::thread::spawn(|| {
+                blocked_child_with(|command| {
+                    command
+                        .uid(4243)
+                        .gid(4242)
+                        .parent_death_signal(unix::SIGTERM)
+                })
+            })
+            .join()
+            .unwrap();
+            assert_eq!(wait(&mut child).signal(), Some(unix::SIGTERM));
+        }
 
         // Not a signal: no child.
         for signal in [0, -1, 65, 1000] {
@@ -1933,8 +2023,10 @@ mod children {
         assert_eq!(wait(&mut third).code(), Some(77));
         wait_for_active(&job, 0);
 
-        // With no standard handle at all, the list of jobs is the only
-        // attribute.
+        // A program that exits by itself, with its code. (These children
+        // all have standard handles, the null device included: the list
+        // of jobs goes with the list of handles. For the list of jobs
+        // alone, see `job_spawn_without_handles`.)
         let shell = shell();
         let mut child = Command::new(&shell)
             .args(&[RUN, "exit 5"])
@@ -1949,6 +2041,55 @@ mod children {
 
         // What the full job said: `ERROR_NOT_ENOUGH_QUOTA`.
         assert_eq!(full.raw_os_error(), 1816, "{full:?}");
+    }
+
+    /// A child created in a job by a process that has no standard handle
+    /// to give it: the list of jobs is then the only attribute of the
+    /// child, and nothing is inherited. Such a process is a helper: the
+    /// harness has its standard handles, and the null device is one too.
+    #[test]
+    #[cfg(windows)]
+    fn job_spawn_without_handles() {
+        let status = helper("bare-job", &[]).unwrap();
+        // Any other code is the step of the helper that failed.
+        assert_eq!(status.code(), Some(0));
+    }
+
+    /// What the helper does for the test above. It has nothing to write
+    /// to: what goes wrong is told by the exit code.
+    #[cfg(windows)]
+    pub(super) fn bare_job_helper() -> ! {
+        use oscall::process::exit;
+        use oscall::process::windows::{CommandExt, Job};
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetStdHandle(which: u32, handle: *mut core::ffi::c_void) -> i32;
+        }
+        // `STD_INPUT_HANDLE`, `STD_OUTPUT_HANDLE`, `STD_ERROR_HANDLE`.
+        for which in [-10i32, -11, -12] {
+            // SAFETY: no memory is involved; the process then has no such
+            // handle, which is a state the system knows.
+            if unsafe { SetStdHandle(which as u32, std::ptr::null_mut()) } == 0 {
+                exit(10);
+            }
+        }
+        let Ok(job) = Job::new() else { exit(11) };
+        let shell = shell();
+        // Every standard handle is inherited, and there is none.
+        let spawned = Command::new(&shell)
+            .args(&[RUN, "exit 5"])
+            .job(&job)
+            .spawn();
+        let Ok(mut child) = spawned else { exit(12) };
+        if child.wait().ok().and_then(|status| status.code()) != Some(5) {
+            exit(13);
+        }
+        // It was in the job.
+        match job.accounting() {
+            Ok(accounting) if accounting.total_processes == 1 => exit(0),
+            _ => exit(14),
+        }
     }
 
     /// Waits until `job` has `count` processes: a process that has exited
