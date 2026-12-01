@@ -31,14 +31,23 @@ fn mismatch_returns_at_once() {
 ///
 /// A spurious wake-up is allowed, if rare (Windows hashes addresses, and
 /// the test harness has locks of its own): wait again for what is left, like
-/// a real caller.
+/// a real caller. That holds with nothing left to wait for as well: a
+/// comparison that another thread's wake-up crosses is reported as woken
+/// (seen once on Windows, where the harness's own locks wake by address).
+/// Only a wait that never times out is a failure.
 fn wait_out(atomic: &AtomicU32, value: u32, timeout: Duration) -> Duration {
     let start = Instant::now();
+    let mut woken_at_zero = 0;
     loop {
         let left = timeout.saturating_sub(start.elapsed());
         match sync::wait(atomic, value, Some(left)).unwrap() {
             WaitOutcome::TimedOut => return start.elapsed(),
-            WaitOutcome::Woken => assert!(!left.is_zero(), "woken with nothing to wait for"),
+            WaitOutcome::Woken => {
+                if left.is_zero() {
+                    woken_at_zero += 1;
+                    assert!(woken_at_zero < 1000, "a zero timeout never times out");
+                }
+            }
         }
     }
 }
