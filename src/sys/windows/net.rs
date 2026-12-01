@@ -211,6 +211,32 @@ mod ws2 {
             len: *mut i32,
         ) -> i32;
         pub(super) fn ioctlsocket(socket: usize, command: i32, arg: *mut u32) -> i32;
+        #[cfg(feature = "alloc")]
+        pub(super) fn WSAIoctl(
+            socket: usize,
+            code: u32,
+            input: *const c_void,
+            input_length: u32,
+            output: *mut c_void,
+            output_length: u32,
+            returned: *mut u32,
+            overlapped: *mut c_void,
+            completion: *const c_void,
+        ) -> i32;
+    });
+
+    dll!("mswsock.dll" {
+        #[cfg(feature = "alloc")]
+        pub(super) fn AcceptEx(
+            listener: usize,
+            socket: usize,
+            output: *mut c_void,
+            receive_length: u32,
+            local_length: u32,
+            remote_length: u32,
+            received: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
     });
 
     dll!("iphlpapi.dll" {
@@ -1002,4 +1028,239 @@ pub(crate) fn interface_addrs(f: &mut crate::net::AddrVisitor<'_>) -> Result<()>
             }
         }
     })
+}
+
+// ---------------------------------------------------------------------------
+// Overlapped operations: `io::windows`
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "alloc")]
+pub(crate) use overlapped::*;
+
+#[cfg(feature = "alloc")]
+mod overlapped {
+    use core::ffi::c_void;
+    use core::ptr;
+
+    use super::*;
+    use crate::sys::io::RawIoSlice;
+
+    /// `ERROR_IO_PENDING`, which is `WSA_IO_PENDING`.
+    const WSA_IO_PENDING: i32 = 997;
+    const SO_UPDATE_ACCEPT_CONTEXT: i32 = 0x700B;
+    const SO_UPDATE_CONNECT_CONTEXT: i32 = 0x7010;
+    const SIO_GET_EXTENSION_FUNCTION_POINTER: u32 = 0xC800_0006;
+
+    /// `WSAID_CONNECTEX`: {25a207b9-ddf3-4660-8ee9-76e58c74063e}.
+    #[repr(C)]
+    struct Guid(u32, u16, u16, [u8; 8]);
+    static WSAID_CONNECTEX: Guid = Guid(
+        0x25a2_07b9,
+        0xddf3,
+        0x4660,
+        [0x8e, 0xe9, 0x76, 0xe5, 0x8c, 0x74, 0x06, 0x3e],
+    );
+
+    /// `LPFN_CONNECTEX`.
+    type ConnectEx = unsafe extern "system" fn(
+        socket: usize,
+        addr: *const u8,
+        addr_len: i32,
+        send_buffer: *const c_void,
+        send_length: u32,
+        sent: *mut u32,
+        overlapped: *mut c_void,
+    ) -> i32;
+
+    /// The room `AcceptEx` wants for each of the two addresses it writes:
+    /// sixteen bytes more than the largest address.
+    pub(crate) const ACCEPT_ADDR: usize = RawAddr::CAPACITY + 16;
+
+    /// Whether a call that starts an overlapped operation started one:
+    /// `ok` is whether it reported success, which like "pending" means
+    /// that the operation will complete, and a completion packet be queued
+    /// if the socket has a port. Any other error means nothing was started.
+    fn started(ok: bool) -> Result<()> {
+        if ok {
+            return Ok(());
+        }
+        let error = last_error();
+        if error.raw_os_error() == WSA_IO_PENDING {
+            Ok(())
+        } else {
+            Err(error)
+        }
+    }
+
+    /// `WSARecv`, overlapped.
+    ///
+    /// # Safety
+    ///
+    /// `overlapped` must point to an `OVERLAPPED` that lives, with the
+    /// `len` writable bytes at `buf`, until the operation is complete.
+    pub(crate) unsafe fn recv_overlapped(
+        socket: RawSocket,
+        buf: *mut u8,
+        len: u32,
+        flags: RecvFlags,
+        overlapped: *mut c_void,
+    ) -> Result<()> {
+        // The array of buffers and the flags are read by the call, not by
+        // the operation.
+        let mut bufs = RawIoSlice::new(buf, len as usize);
+        let mut flags = recv_flags(flags) as u32;
+        // SAFETY: the caller's contract. No count is asked for: the
+        // operation reports it.
+        let ret = unsafe {
+            ws2::WSARecv(
+                socket,
+                (&raw mut bufs).cast(),
+                1,
+                ptr::null_mut(),
+                &raw mut flags,
+                overlapped,
+                ptr::null(),
+            )
+        };
+        started(ret == 0)
+    }
+
+    /// `WSASend`, overlapped.
+    ///
+    /// # Safety
+    ///
+    /// As [`recv_overlapped`]; the bytes are read.
+    pub(crate) unsafe fn send_overlapped(
+        socket: RawSocket,
+        buf: *const u8,
+        len: u32,
+        flags: SendFlags,
+        overlapped: *mut c_void,
+    ) -> Result<()> {
+        let bufs = RawIoSlice::new(buf.cast_mut(), len as usize);
+        // SAFETY: the caller's contract.
+        let ret = unsafe {
+            ws2::WSASend(
+                socket,
+                (&raw const bufs).cast(),
+                1,
+                ptr::null_mut(),
+                send_flags(flags) as u32,
+                overlapped,
+                ptr::null(),
+            )
+        };
+        started(ret == 0)
+    }
+
+    /// `AcceptEx`: accepts a connection of `listener` on `socket`, which
+    /// is new, and writes the two addresses to `output`.
+    ///
+    /// # Safety
+    ///
+    /// `overlapped` must point to an `OVERLAPPED` that lives, with the
+    /// `2 * ACCEPT_ADDR` writable bytes at `output`, until the operation
+    /// is complete.
+    pub(crate) unsafe fn accept_overlapped(
+        listener: RawSocket,
+        socket: RawSocket,
+        output: *mut u8,
+        overlapped: *mut c_void,
+    ) -> Result<()> {
+        let mut received = 0;
+        // SAFETY: the caller's contract. No data is waited for.
+        let ok = unsafe {
+            ws2::AcceptEx(
+                listener,
+                socket,
+                output.cast(),
+                0,
+                ACCEPT_ADDR as u32,
+                ACCEPT_ADDR as u32,
+                &raw mut received,
+                overlapped,
+            )
+        };
+        started(ok != 0)
+    }
+
+    /// Makes a socket `AcceptEx` connected one like any other
+    /// (`SO_UPDATE_ACCEPT_CONTEXT`): until then it has no addresses and
+    /// cannot be shut down.
+    pub(crate) fn accept_finish(listener: RawSocket, socket: RawSocket) -> Result<()> {
+        // SAFETY: the option reads one `SOCKET`.
+        cvt(unsafe {
+            ws2::setsockopt(
+                socket,
+                SOL_SOCKET,
+                SO_UPDATE_ACCEPT_CONTEXT,
+                (&raw const listener).cast(),
+                size_of::<usize>() as i32,
+            )
+        })
+    }
+
+    /// `ConnectEx`, which each socket's provider has to be asked for.
+    fn connect_ex(socket: RawSocket) -> Result<ConnectEx> {
+        let mut function: Option<ConnectEx> = None;
+        let mut returned = 0;
+        // SAFETY: the call reads a GUID and writes one function pointer.
+        cvt(unsafe {
+            ws2::WSAIoctl(
+                socket,
+                SIO_GET_EXTENSION_FUNCTION_POINTER,
+                (&raw const WSAID_CONNECTEX).cast(),
+                size_of::<Guid>() as u32,
+                (&raw mut function).cast(),
+                size_of::<Option<ConnectEx>>() as u32,
+                &raw mut returned,
+                ptr::null_mut(),
+                ptr::null(),
+            )
+        })?;
+        function.ok_or_else(|| ErrorKind::Unsupported.into())
+    }
+
+    /// `ConnectEx`: connects `socket`, which must be bound, to `addr`.
+    ///
+    /// # Safety
+    ///
+    /// `overlapped` must point to an `OVERLAPPED` that lives until the
+    /// operation is complete.
+    pub(crate) unsafe fn connect_overlapped(
+        socket: RawSocket,
+        addr: &RawAddr,
+        overlapped: *mut c_void,
+    ) -> Result<()> {
+        let connect_ex = connect_ex(socket)?;
+        // SAFETY: the address is read by the call; the rest is the
+        // caller's contract. Nothing is sent with the connection.
+        let ok = unsafe {
+            connect_ex(
+                socket,
+                addr.as_ptr(),
+                addr.len() as i32,
+                ptr::null(),
+                0,
+                ptr::null_mut(),
+                overlapped,
+            )
+        };
+        started(ok != 0)
+    }
+
+    /// Makes a socket `ConnectEx` connected one like any other
+    /// (`SO_UPDATE_CONNECT_CONTEXT`).
+    pub(crate) fn connect_finish(socket: RawSocket) -> Result<()> {
+        // SAFETY: the option takes no value.
+        cvt(unsafe {
+            ws2::setsockopt(
+                socket,
+                SOL_SOCKET,
+                SO_UPDATE_CONNECT_CONTEXT,
+                ptr::null(),
+                0,
+            )
+        })
+    }
 }

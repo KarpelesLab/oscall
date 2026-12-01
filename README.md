@@ -26,7 +26,7 @@ It is `no_std`; the default `std` feature only adds conversions to and from
 | Module | |
 |---|---|
 | `mem` | page size, anonymous and file mappings, protection, reservations |
-| `io` | read/write on any handle, positional and vectored, pipes, standard handles |
+| `io` | read/write on any handle, positional and vectored, pipes, standard handles; per system, I/O that completes later: io_uring (`io::linux`), overlapped I/O and completion ports (`io::windows`) |
 | `fs` | files, metadata, directories, links, locks, copy, directory-relative operations |
 | `time`, `rand` | clocks, sleep, the system random generator |
 | `sync`, `thread` | wait/wake on an address; the current thread |

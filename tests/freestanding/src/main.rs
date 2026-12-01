@@ -314,6 +314,7 @@ unsafe extern "C" fn main(stack: *const usize) -> ! {
     polling();
     sockets();
     processes();
+    ring();
     say!("all passed");
     process::exit(0)
 }
@@ -685,4 +686,66 @@ fn processes() {
     // Whatever whoever started this chose.
     let _ = ok!(process::linux::no_new_privileges());
     say!("ok process");
+}
+
+/// io_uring, where there is one: its queues are mapped with `mmap2` on a
+/// 32-bit target, and its entries have 64-bit members whatever the target.
+fn ring() {
+    use io::linux::{CURRENT_POSITION, Ring, Sqe, Timespec};
+
+    let mut ring = match Ring::new(4) {
+        Ok(ring) => ring,
+        // An emulator without it, a system call filter, a limit on locked
+        // memory: not this program's to decide.
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::Unsupported | ErrorKind::PermissionDenied | ErrorKind::OutOfMemory
+            ) =>
+        {
+            say!("skipped io_uring: {error}");
+            return;
+        }
+        Err(error) => fail(line!(), "Ring::new", format_args!("{error}")),
+    };
+    ensure!(ring.sq_entries() == 4 && ring.cq_entries() == 8);
+    ok!(ring.push(Sqe::nop().user_data(u64::MAX - 7)));
+    ensure!(ok!(ring.wait(1, None)) == 1);
+    let Some(done) = ring.pop() else {
+        fail(line!(), "ring.pop()", format_args!("nothing completed"))
+    };
+    ensure!(done.user_data() == u64::MAX - 7);
+    ensure!(ok!(done.result()) == 0);
+
+    // A read that completes later, and a timeout that does not get to.
+    let (reader, writer) = ok!(io::pipe());
+    let mut buf = [0u8; 16];
+    let time = Timespec::from(Duration::from_secs(60));
+    // SAFETY: `buf` and `time` live, and `buf` is not used, until both
+    // completions are taken, below; a failure exits the process.
+    unsafe {
+        ok!(ring.push(Sqe::read(&reader, buf.as_mut_ptr(), 16, CURRENT_POSITION).user_data(1)));
+        ok!(ring.push(Sqe::timeout(&raw const time, 0).user_data(2)));
+    }
+    ensure!(ok!(ring.submit()) == 2);
+    ensure!(ring.ready() == 0);
+    ensure!(ok!(io::write(&writer, b"ring")) == 4);
+    ok!(ring.push(Sqe::timeout_remove(2).user_data(3)));
+    let mut seen = 0;
+    while seen < 3 {
+        let Some(done) = ring.pop() else {
+            ok!(ring.wait(1, None));
+            continue;
+        };
+        seen += 1;
+        match done.user_data() {
+            1 => ensure!(ok!(done.result()) == 4),
+            2 => fails_with!(done.result(), ErrorKind::Canceled),
+            3 => ensure!(ok!(done.result()) == 0),
+            _ => fail(line!(), "user_data", format_args!("{done:?}")),
+        }
+    }
+    ensure!(&buf[..4] == b"ring");
+    ensure!(ring.in_flight() == 0);
+    say!("ok io_uring");
 }

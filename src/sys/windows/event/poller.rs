@@ -83,6 +83,7 @@ use crate::event::lock::Lock;
 use crate::event::timers::{Op, Timers};
 use crate::event::{Interest, ModeKind, Readiness};
 use crate::sys::RawHandle;
+use crate::sys::io::OverlappedEntry;
 use crate::sys::net::RawSocket;
 use crate::sys::time::{to_units, unbiased};
 use crate::sys::{dll, last_error};
@@ -208,30 +209,10 @@ struct ObjectAttributes {
     security_quality_of_service: *const c_void,
 }
 
-/// `OVERLAPPED_ENTRY`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct OverlappedEntry {
-    key: usize,
-    overlapped: *mut c_void,
-    internal: usize,
-    bytes: u32,
-}
-
 const _: () = {
     assert!(size_of::<AfdPollInfo>() == 32);
     assert!(size_of::<IoStatusBlock>() == 2 * size_of::<usize>());
-    assert!(size_of::<OverlappedEntry>() == 4 * size_of::<usize>());
 };
-
-impl OverlappedEntry {
-    const EMPTY: Self = Self {
-        key: 0,
-        overlapped: null_mut(),
-        internal: 0,
-        bytes: 0,
-    };
-}
 
 dll!("ntdll.dll" {
     fn NtCreateFile(

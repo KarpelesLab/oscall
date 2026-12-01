@@ -37,9 +37,34 @@ impl Overlapped {
     }
 }
 
+/// `OVERLAPPED_ENTRY`: a packet taken from an I/O completion port.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct OverlappedEntry {
+    pub(crate) key: usize,
+    pub(crate) overlapped: *mut c_void,
+    /// The status of the operation, an `NTSTATUS`.
+    pub(crate) internal: usize,
+    pub(crate) bytes: u32,
+}
+
+impl OverlappedEntry {
+    pub(crate) const EMPTY: Self = Self {
+        key: 0,
+        overlapped: ptr::null_mut(),
+        internal: 0,
+        bytes: 0,
+    };
+}
+
+const _: () = {
+    assert!(size_of::<OverlappedEntry>() == 4 * size_of::<usize>());
+    assert!(size_of::<Overlapped>() == 3 * size_of::<usize>() + 8);
+};
+
 dll!("kernel32.dll" {
-    fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
-    fn Sleep(milliseconds: u32);
+    pub(crate) fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+    pub(crate) fn Sleep(milliseconds: u32);
     fn SetFilePointerEx(handle: *mut c_void, distance: i64, pos: *mut i64, method: u32) -> i32;
     fn CreatePipe(
         read: *mut *mut c_void,
@@ -113,7 +138,7 @@ struct FilePipeLocalInformation {
 dll!("ntdll.dll" {
     // What `ReadFile` and `WriteFile` are made of. `offset` is null for the
     // position of the handle.
-    fn NtReadFile(
+    pub(crate) fn NtReadFile(
         handle: *mut c_void,
         event: *mut c_void,
         apc_routine: *const c_void,
@@ -124,7 +149,7 @@ dll!("ntdll.dll" {
         offset: *const i64,
         key: *const u32,
     ) -> i32;
-    fn NtWriteFile(
+    pub(crate) fn NtWriteFile(
         handle: *mut c_void,
         event: *mut c_void,
         apc_routine: *const c_void,

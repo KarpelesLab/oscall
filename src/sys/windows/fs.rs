@@ -474,7 +474,12 @@ fn with_path<R>(path: &[u8], f: impl FnOnce(&[u16]) -> Result<R>) -> Result<R> {
 }
 
 /// `CreateFileW`, with every sharing mode and no inheritance.
-fn create_file(path: &[u16], access: u32, creation: u32, flags: u32) -> Result<OwnedHandle> {
+pub(crate) fn create_file(
+    path: &[u16],
+    access: u32,
+    creation: u32,
+    flags: u32,
+) -> Result<OwnedHandle> {
     // SAFETY: `path` is a NUL-terminated wide string. Without security
     // attributes the handle is not inheritable.
     let handle = unsafe {
@@ -527,6 +532,15 @@ fn is_link(attributes: u32, reparse_tag: u32) -> bool {
 }
 
 pub(crate) fn open(path: &[u8], options: &OpenOptions) -> Result<OwnedHandle> {
+    open_with(path, options, 0)
+}
+
+/// `FILE_FLAG_OVERLAPPED`: the handle is for operations that complete
+/// later.
+pub(crate) const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+
+/// [`open`], with more `FILE_FLAG_*` of `CreateFileW`.
+pub(crate) fn open_with(path: &[u8], options: &OpenOptions, extra: u32) -> Result<OwnedHandle> {
     // As `std`: appending is the right to write less the right to write
     // anywhere but at the end.
     let mut access = 0;
@@ -551,7 +565,7 @@ pub(crate) fn open(path: &[u8], options: &OpenOptions) -> Result<OwnedHandle> {
             (true, _) => OPEN_ALWAYS,
         }
     };
-    let mut flags = 0;
+    let mut flags = extra;
     if options.directory {
         flags |= FILE_FLAG_BACKUP_SEMANTICS;
     }

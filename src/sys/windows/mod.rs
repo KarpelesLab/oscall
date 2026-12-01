@@ -17,6 +17,7 @@ pub(crate) mod fs;
 pub(crate) mod io;
 pub(crate) mod mem;
 pub(crate) mod net;
+pub(crate) mod overlapped;
 pub(crate) mod process;
 pub(crate) mod rand;
 pub(crate) mod sync;
@@ -191,6 +192,8 @@ pub(crate) const ERRORS: &[(i32, ErrorKind)] = {
         (1232, HostUnreachable),     // ERROR_HOST_UNREACHABLE
         (10040, MessageTooLong),     // WSAEMSGSIZE
         (234, MessageTooLong),       // ERROR_MORE_DATA
+        (995, Canceled),             // ERROR_OPERATION_ABORTED
+        (1223, Canceled),            // ERROR_CANCELLED
     ]
 };
 

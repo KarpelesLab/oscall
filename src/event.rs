@@ -240,11 +240,14 @@
 //!
 //! # Not here
 //!
-//! Out-of-band data, and completion based I/O (overlapped I/O, `io_uring`)
-//! as an interface of its own, are future work. Pipes are event sources on
+//! Out-of-band data is future work. Completion-based I/O, where the
+//! system does the operation and tells when it is done, is not portable
+//! and is each system's own: `io::linux` (io_uring) and `io::windows`
+//! (overlapped I/O and completion ports). Pipes are event sources on
 //! Linux, macOS and WASI ([`unix`]) and cannot be on Windows: an anonymous
 //! pipe has no readiness to ask for, and no handle that is signaled when
-//! there is something to read.
+//! there is something to read. (`io::windows::pipe` makes a pipe whose
+//! reads and writes complete on a port instead.)
 //!
 //! # WebAssembly
 //!

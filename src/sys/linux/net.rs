@@ -31,7 +31,7 @@ const SOCK_DGRAM: i32 = 2;
 const SOCK_RAW: i32 = 3;
 const SOCK_SEQPACKET: i32 = 5;
 /// `O_CLOEXEC`, which has this value on every supported architecture.
-const SOCK_CLOEXEC: i32 = 0o2000000;
+pub(crate) const SOCK_CLOEXEC: i32 = 0o2000000;
 
 const MSG_OOB: i32 = 1;
 const MSG_PEEK: i32 = 2;
@@ -168,7 +168,7 @@ pub(crate) fn accept(socket: RawSocket, addr: &mut RawAddr) -> Result<RawSocket>
     Ok(fd as RawSocket)
 }
 
-fn send_flags(flags: SendFlags) -> i32 {
+pub(crate) fn send_flags(flags: SendFlags) -> i32 {
     let mut raw = MSG_NOSIGNAL;
     if flags.contains(SendFlags::OUT_OF_BAND) {
         raw |= MSG_OOB;
@@ -182,7 +182,7 @@ fn send_flags(flags: SendFlags) -> i32 {
     raw
 }
 
-fn recv_flags(flags: RecvFlags) -> i32 {
+pub(crate) fn recv_flags(flags: RecvFlags) -> i32 {
     let mut raw = 0;
     if flags.contains(RecvFlags::PEEK) {
         raw |= MSG_PEEK;

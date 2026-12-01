@@ -162,6 +162,45 @@ numbers.
   emulator is itself a process with several threads. A cgroup can only be
   written by root in a privileged container: nothing in CI does that, and
   it is run by hand (`docker run --privileged --cgroupns private`).
+- **io_uring** (`io::linux`; the system calls and the layouts are in
+  `sys/linux/uring.rs`).
+  - The structures shared with the kernel (`io_uring_sqe`, `io_uring_cqe`,
+    `io_uring_params`) have one layout on the six architectures: each
+    64-bit member is at a multiple of eight, so that the alignment of
+    `u64` (four on 32-bit x86) changes nothing. Their sizes are asserted.
+    Pointers go in 64-bit members, zero-extended. On 32-bit targets the
+    queues are mapped with `mmap2`, whose offset is in units of 4096
+    bytes: the kernel's three offsets are multiples of it.
+  - The queues: the program writes an entry and then the tail of the
+    submission queue (`Release`), the kernel the head; the kernel writes a
+    completion and then the tail of the completion queue, which the
+    program loads (`Acquire`) before it reads the entry, and the program
+    the head (`Release`). Without `SQPOLL` the kernel reads the submission
+    queue during `io_uring_enter` only, which is why `push` publishes the
+    tail at once and `submit` keeps no state: what there is to submit is
+    the tail less the head. The array of indexes the kernel reads entries
+    through is written once, as the identity.
+  - `Setup` has no option that changes the size of an entry or the
+    protocol (`SQE128`, `CQE32`, `SQPOLL`, `NO_SQARRAY`, `NO_MMAP`): safe
+    code indexes the queues with the sizes it knows.
+  - `io_uring_enter` returns the count of entries it submitted rather
+    than the error of the wait, when it submitted any: a timeout
+    (`ETIME`) or a signal only shows when nothing was submitted.
+  - Closing the ring does not end its operations before `close` returns:
+    the kernel cancels them from a work queue (as its sources read; not
+    measured). Hence the contract of the constructors that take a
+    pointer: valid until the completion is taken, not until the ring is
+    dropped.
+  - **Where there is none**, as measured: Docker's default system call
+    filter answers `EPERM` to `io_uring_setup` (the fullrust jobs of CI
+    and of `scripts/check.sh`), and the qemu-user of the fullrust image
+    `ENOSYS`. The tests then skip, and say so; `OSCALL_REQUIRE_IO_URING=1`
+    makes a skip a failure, which CI sets for the Linux runners
+    themselves (x86_64 and aarch64, and the static musl builds that run
+    natively, 32-bit x86 included). To run them under fullrust, by hand:
+    `docker run --security-opt seccomp=unconfined ...` with the command of
+    `scripts/check.sh` (x86_64 and x86 then pass; aarch64 and armv7 are
+    emulated, and skip).
 - A libc may be present in the process (plain Linux targets) and knows nothing
   of what oscall does. Do not touch what libc keeps state about: the program
   break, thread creation, `fork` without an immediate `exec`, signal
@@ -253,6 +292,50 @@ a `Result`.
   `sys::io::wait_completion`. Calls that query or set information
   (`NtQueryInformationFile`, `NtSetInformationFile`, `FlushFileBuffers`) are
   waited for by the system itself. A handle oscall opened is synchronous.
+- **Overlapped operations and completion ports** (`io::windows`,
+  `sys/windows/overlapped.rs`), as measured on the three architectures:
+  - *When the status block is written depends on the event.* An operation
+    given an event (`OVERLAPPED.hEvent`, the `Event` of `NtReadFile`) has
+    its status written when it completes, while its packet is still in
+    the port, and the structure is not touched when the packet is taken.
+    One given no event, on a handle that
+    has a port, has its status written when its packet is *taken from the
+    port*, by the thread that takes it: two seconds after the operation
+    completed, the status still said pending. So the memory of an
+    operation without an event must outlive its packet, and nothing can
+    tell that such an operation is over without taking the packet. An
+    `Operation` gives every operation an event for that reason; it is
+    what lets `Drop` cancel and wait.
+  - *The price of the event is the thread.* An operation with an event is
+    cancelled when the thread that started it ends, on a handle with a
+    port too (`ERROR_OPERATION_ABORTED`); one without an event survives
+    its thread if the handle has a port, and is cancelled if it has none.
+  - *What starts nothing.* A call that returns an error status (the two
+    top bits set) started nothing: no status is written, no event set, no
+    packet queued. Success, a warning and "pending" all mean a completion
+    will come, also when the operation was over before the call returned.
+  - A read at the end of an overlapped file is started and *completes*
+    with `ERROR_HANDLE_EOF`; a read of a pipe whose write end is closed
+    fails at once with `ERROR_BROKEN_PIPE`. Closing the read end under a
+    read in flight completes it with `ERROR_BROKEN_PIPE`.
+  - A port refuses (`ERROR_INVALID_PARAMETER`) a handle that is not
+    overlapped, and one that has a port already.
+  - The synchronous functions (`sys::io`, which give an operation neither
+    an event nor a context for the port) work on a handle that has a port,
+    also when the operation has to wait: the status is written, and no
+    packet is queued.
+  - The read end of `io::windows::pipe` cannot be made non-blocking:
+    `SetNamedPipeHandleState` answers `ERROR_ACCESS_DENIED`. (Presumably
+    for want of `FILE_WRITE_ATTRIBUTES`, which `CreateNamedPipeW` does not
+    ask for the inbound end of a pipe and `CreatePipe` does; the cause was
+    not measured.) The write end can.
+  - A completion port is not a target for a wait completion packet
+    (`ERROR_INVALID_PARAMETER`): it cannot be an event source of the
+    poller.
+  - `ConnectEx` is not exported: it is asked of the socket's provider
+    (`SIO_GET_EXTENSION_FUNCTION_POINTER`), wants a bound socket, and like
+    `AcceptEx` leaves a socket that is only like the others after
+    `SO_UPDATE_CONNECT_CONTEXT` or `SO_UPDATE_ACCEPT_CONTEXT`.
 - **A child is put in a job at creation** with
   `PROC_THREAD_ATTRIBUTE_JOB_LIST` (Windows 10), in the same attribute list
   as the handles to inherit; a list is initialised for the number of

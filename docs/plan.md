@@ -164,7 +164,12 @@ that run on every tested target.
 What only one family of systems has is in extension modules named after it:
 `mem::linux` (remap, huge pages, populating, more advice, locking
 everything), `mem::macos` (`MAP_JIT`, regions), `mem::windows` (regions),
-`mem::unix` (access patterns), `fs::unix` (owners, FIFOs), `net::unix`
+`mem::unix` (access patterns), `io::linux` (io_uring: the ring and its two
+queues, typed entries for reads, writes, sockets, timeouts, cancelling,
+polling, opening and closing, the raw entry for the rest, registered
+buffers, files and event descriptors), `io::windows` (handles and pipes
+opened for overlapped operation, a completion port, and an operation that
+owns the memory the system writes to), `fs::unix` (owners, FIFOs), `net::unix`
 (socket pairs, handle passing, peer credentials), `net::linux`,
 `net::windows`, `event::unix` (polling any handle), `event::windows` (waiting
 for any waitable handle), `thread::linux` and
@@ -179,9 +184,55 @@ terminating a whole tree, also when the parent ends).
 
 ## Not there yet
 
-- **Completion-based I/O** (io_uring, overlapped I/O) as an interface of its
-  own. `event` reports readiness; pipes are event sources where the system
-  has readiness for them, which Windows has not.
+- **A portable interface for completion-based I/O.** Each system's own is
+  there: io_uring in `io::linux`, overlapped I/O and completion ports in
+  `io::windows`. Nothing portable is made of them ("submit operations with
+  a token, wait for completions"), because there is no promise such an
+  interface could keep on the three systems:
+  - **macOS has nothing to make it of.** A queue of readiness (kqueue) and
+    calls that do not wait emulate completion for sockets and pipes, but a
+    file is always ready and reading it takes as long as the storage
+    takes: the emulation would do, in the thread that submits or in the
+    one that waits, what the other two systems do in the kernel while the
+    thread goes on. The alternatives are not there either: POSIX AIO
+    reports by signal on macOS (`kevent` refuses the `EVFILT_AIO` filter
+    with `EPERM`) and runs 16 operations at a time for a process
+    (`kern.aioprocmax`; both measured on the CI runners of the two
+    architectures), and a pool of threads is what oscall does not create.
+  - **Linux has io_uring only where it is allowed.** Docker's default
+    system call filter answers `EPERM`, as does
+    `kernel.io_uring_disabled` by the kernel's documentation; qemu-user
+    answers `ENOSYS` (the first and the last measured). A portable function may not fail for want of a feature, so
+    the emulation above would have to stand behind it on Linux too, and a
+    program could not tell which one it runs on: its file reads would
+    complete in the kernel on one machine and block the caller in a
+    container on the same machine.
+  - **Windows completes on handles made for it, and only those.** A
+    handle is overlapped from its creation and belongs to one port for its
+    whole life: the handles `fs::open` and `io::pipe` return are refused by
+    a port (measured), and an overlapped file has no position. "Any
+    handle", which io_uring takes, is not an operand all three have.
+  - **The outcomes differ where they do work.** A send on a stream
+    completes on Windows when everything was taken and on Linux with what
+    fitted; the end of a file is a count of zero on Linux and an error on
+    Windows, at the start or at completion as the system chooses;
+    Linux looks a handle up when an entry is submitted and Windows when
+    the call is made.
+
+  What the three have in common is waiting until a socket is ready and
+  then doing the operation, which is `event::Poller`. A program that wants
+  completions takes the extension of its system, and falls back on the
+  poller where io_uring is refused.
+- **More of io_uring**: the submission queue polled by a kernel thread
+  (`SQPOLL`), buffers the kernel picks from (provided buffers), multishot
+  operations, zero-copy sends, and the operations that have no typed
+  constructor (`Sqe::from_raw` makes them). Options that change the size
+  of the entries (`SQE128`, `CQE32`) cannot be asked for.
+- **More of overlapped I/O**: operations on memory the caller keeps
+  (an `Operation` owns its buffer, a `Vec<u8>`), vectored and datagram
+  operations with addresses (`WSARecvFrom`, `WSASendTo`), sending files,
+  `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`, and named pipes that wait for a
+  client to connect.
 - **Name resolution.** Not an operating system service on Linux; out of scope.
 - **Mapping over an arbitrary mapping** (`MAP_FIXED` proper) and **address
   hints**: Windows has neither. `MapOptions::at` fails when the address is
@@ -232,5 +283,8 @@ still change between 0.x releases, as what uses it shows what is missing.
   hierarchy, a system call an emulator or a container's filter lacks) is
   tested where the environment has it, and elsewhere the test says what it
   skipped and why. `tests/process_linux_single.rs` has no test harness: it
-  must be a process with a single thread.
+  must be a process with a single thread. io_uring is such a thing too:
+  its tests skip where there is none, and CI makes that a failure on the
+  runners that do have it (`OSCALL_REQUIRE_IO_URING`), so that they cannot
+  all skip unnoticed.
 - The MSRV (1.95) is checked on every push.

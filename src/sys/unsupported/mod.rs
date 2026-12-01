@@ -85,5 +85,6 @@ pub(crate) const ERRORS: &[(i32, ErrorKind)] = {
         (EHOSTUNREACH, HostUnreachable),
         (EMSGSIZE, MessageTooLong),
         (ESRCH, NoSuchProcess),
+        (ECANCELED, Canceled),
     ]
 };

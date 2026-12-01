@@ -1,0 +1,396 @@
+//! Overlapped I/O and completion ports: what `io::windows` is made of.
+//!
+//! An operation started with an `OVERLAPPED` on a handle open for
+//! overlapped operation returns at once; the system writes the status
+//! block at the head of the structure, and the buffers, when the operation
+//! completes, then sets the event the structure names and queues a packet
+//! to the completion port of the handle, if it has one.
+
+// Without `alloc` there is no `Operation`, and nothing starts an operation.
+#![cfg_attr(not(feature = "alloc"), allow(dead_code))]
+
+use core::ffi::c_void;
+use core::mem::MaybeUninit;
+use core::ptr;
+use core::sync::atomic::{AtomicU32, Ordering};
+use core::time::Duration;
+
+use crate::sys::io::{
+    IoStatusBlock, NtReadFile, NtWriteFile, Overlapped, OverlappedEntry, STATUS_PENDING, Sleep,
+    WaitForSingleObject,
+};
+use crate::sys::time::{to_units, unbiased};
+use crate::sys::{RawHandle, cvt, dll, last_error};
+use crate::{BorrowedHandle, Error, OwnedHandle, Result};
+
+dll!("kernel32.dll" {
+    fn CreateIoCompletionPort(
+        file: *mut c_void,
+        port: *mut c_void,
+        key: usize,
+        threads: u32,
+    ) -> *mut c_void;
+    fn GetQueuedCompletionStatusEx(
+        port: *mut c_void,
+        entries: *mut OverlappedEntry,
+        count: u32,
+        removed: *mut u32,
+        milliseconds: u32,
+        alertable: i32,
+    ) -> i32;
+    fn PostQueuedCompletionStatus(
+        port: *mut c_void,
+        bytes: u32,
+        key: usize,
+        overlapped: *const c_void,
+    ) -> i32;
+    fn CancelIoEx(handle: *mut c_void, overlapped: *const Overlapped) -> i32;
+    fn CreateEventW(
+        security: *const c_void,
+        manual_reset: i32,
+        initial_state: i32,
+        name: *const u16,
+    ) -> *mut c_void;
+    fn CreateNamedPipeW(
+        name: *const u16,
+        open_mode: u32,
+        pipe_mode: u32,
+        max_instances: u32,
+        out_buffer_size: u32,
+        in_buffer_size: u32,
+        default_timeout: u32,
+        security: *const c_void,
+    ) -> *mut c_void;
+    fn GetCurrentProcessId() -> u32;
+});
+
+const INVALID_HANDLE_VALUE: *mut c_void = usize::MAX as *mut c_void;
+const INFINITE: u32 = u32::MAX;
+const WAIT_TIMEOUT: u32 = 258;
+/// The interrupt time counts in units of 100 ns.
+const UNITS_PER_MS: u64 = 10_000;
+
+const ERROR_ACCESS_DENIED: i32 = 5;
+const ERROR_PIPE_BUSY: i32 = 231;
+const ERROR_NOT_FOUND: i32 = 1168;
+
+const PIPE_ACCESS_INBOUND: u32 = 1;
+const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
+const PIPE_REJECT_REMOTE_CLIENTS: u32 = 8;
+const GENERIC_WRITE: u32 = 0x4000_0000;
+const FILE_READ_ATTRIBUTES: u32 = 0x80;
+const OPEN_EXISTING: u32 = 3;
+/// What `CreatePipe` gives its pipes too.
+const PIPE_BUFFER: u32 = 64 * 1024;
+
+/// Whether a status returned by the call that starts an operation means
+/// that nothing was started: an error (the two top bits set). Then no
+/// event is set, no packet queued and the status block is left alone.
+/// Success, a warning or "pending" all mean the operation will complete.
+pub(crate) fn failed_to_start(status: i32) -> bool {
+    (status as u32) >> 30 == 3
+}
+
+/// A new completion port, with as many threads running at once as there
+/// are processors.
+pub(crate) fn port_new() -> Result<OwnedHandle> {
+    // SAFETY: no memory is involved.
+    let port = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, ptr::null_mut(), 0, 0) };
+    if port.is_null() {
+        return Err(last_error());
+    }
+    // SAFETY: the handle was just created.
+    Ok(unsafe { OwnedHandle::from_raw(port) })
+}
+
+/// Binds a file handle (a socket is one, to this call) to the port for
+/// good: the operations that complete on it queue a packet with `key`.
+pub(crate) fn port_associate(
+    port: BorrowedHandle<'_>,
+    handle: RawHandle,
+    key: usize,
+) -> Result<()> {
+    // SAFETY: no memory is involved.
+    let bound = unsafe { CreateIoCompletionPort(handle, port.as_raw(), key, 0) };
+    if bound.is_null() {
+        return Err(last_error());
+    }
+    Ok(())
+}
+
+pub(crate) fn port_post(
+    port: BorrowedHandle<'_>,
+    key: usize,
+    overlapped: usize,
+    bytes: u32,
+) -> Result<()> {
+    // SAFETY: the "pointer" is a number to the port, which hands it back.
+    cvt(unsafe { PostQueuedCompletionStatus(port.as_raw(), bytes, key, overlapped as *const _) })
+}
+
+/// Takes packets from the port, waiting for the first if there is none.
+/// The deadline is on the unbiased interrupt time, the clock
+/// `Clock::Monotonic` reads: the port counts in milliseconds and in timer
+/// ticks, and gives up early by as much as a tick.
+pub(crate) fn port_wait(
+    port: BorrowedHandle<'_>,
+    entries: &mut [OverlappedEntry],
+    timeout: Option<Duration>,
+) -> Result<usize> {
+    let deadline = timeout.map(|timeout| unbiased().saturating_add(to_units(timeout)));
+    let want = u32::try_from(entries.len()).unwrap_or(u32::MAX);
+    loop {
+        let (milliseconds, last) = match deadline {
+            None => (INFINITE, false),
+            Some(deadline) => {
+                let left = deadline.saturating_sub(unbiased()).div_ceil(UNITS_PER_MS);
+                // In pieces if it is more than the port counts (49 days;
+                // the largest value means no timeout).
+                match u32::try_from(left) {
+                    Ok(left) if left < INFINITE => (left, left == 0),
+                    _ => (INFINITE - 1, false),
+                }
+            }
+        };
+        let mut removed = 0;
+        // SAFETY: the function writes at most `want` entries, and how many
+        // it wrote.
+        let collected = unsafe {
+            GetQueuedCompletionStatusEx(
+                port.as_raw(),
+                entries.as_mut_ptr(),
+                want,
+                &raw mut removed,
+                milliseconds,
+                0,
+            )
+        };
+        if collected != 0 {
+            return Ok((removed as usize).min(entries.len()));
+        }
+        let error = last_error();
+        if error.raw_os_error() != WAIT_TIMEOUT as i32 {
+            return Err(error);
+        }
+        if last {
+            return Ok(0);
+        }
+    }
+}
+
+/// An event that stays set until it is reset, not set: what an operation
+/// signals when it completes.
+pub(crate) fn event_new() -> Result<OwnedHandle> {
+    // SAFETY: no memory is involved.
+    let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+    if event.is_null() {
+        return Err(last_error());
+    }
+    // SAFETY: the handle was just created.
+    Ok(unsafe { OwnedHandle::from_raw(event) })
+}
+
+/// Starts a read (`NtReadFile`, which `ReadFile` is made of) and returns
+/// the status of the call: see [`failed_to_start`].
+///
+/// # Safety
+///
+/// `overlapped` must point to an `OVERLAPPED` whose status is pending and
+/// whose event is an event, and that lives, with the `len` writable bytes
+/// at `buf`, until the operation is complete.
+pub(crate) unsafe fn read(
+    handle: RawHandle,
+    overlapped: *mut Overlapped,
+    buf: *mut u8,
+    len: u32,
+    offset: Option<i64>,
+) -> i32 {
+    // SAFETY: the caller's contract. The structure starts with the status
+    // block of the operation, and is also what the completion packet
+    // names; the offset is read by the call.
+    unsafe {
+        NtReadFile(
+            handle,
+            (*overlapped).event,
+            ptr::null(),
+            overlapped.cast(),
+            overlapped.cast::<IoStatusBlock>(),
+            buf,
+            len,
+            offset.as_ref().map_or(ptr::null(), ptr::from_ref),
+            ptr::null(),
+        )
+    }
+}
+
+/// Starts a write (`NtWriteFile`): as [`read`].
+///
+/// # Safety
+///
+/// As [`read`]; the bytes are read.
+pub(crate) unsafe fn write(
+    handle: RawHandle,
+    overlapped: *mut Overlapped,
+    buf: *const u8,
+    len: u32,
+    offset: Option<i64>,
+) -> i32 {
+    // SAFETY: as in `read`.
+    unsafe {
+        NtWriteFile(
+            handle,
+            (*overlapped).event,
+            ptr::null(),
+            overlapped.cast(),
+            overlapped.cast::<IoStatusBlock>(),
+            buf,
+            len,
+            offset.as_ref().map_or(ptr::null(), ptr::from_ref),
+            ptr::null(),
+        )
+    }
+}
+
+/// Asks for the operation of `overlapped` on `handle` to be cancelled.
+/// `false` if the system found no such operation: it is complete, or about
+/// to be.
+///
+/// # Safety
+///
+/// None about memory: the pointer is only compared. It is `unsafe` for the
+/// handle, which must be open or be nothing.
+pub(crate) unsafe fn cancel(handle: RawHandle, overlapped: *const Overlapped) -> Result<bool> {
+    // SAFETY: the caller's contract.
+    if unsafe { CancelIoEx(handle, overlapped) } != 0 {
+        return Ok(true);
+    }
+    let error = last_error();
+    if error.raw_os_error() == ERROR_NOT_FOUND {
+        Ok(false)
+    } else {
+        Err(error)
+    }
+}
+
+/// Waits until the status at `status` is no longer pending and returns it,
+/// or `None` if `limit` passes first. `event` is what the operation sets
+/// when it completes; the status is what tells.
+///
+/// # Safety
+///
+/// `status` must point to the status of an `OVERLAPPED` that lives until
+/// this returns, and that was pending before its operation was started.
+pub(crate) unsafe fn wait_status(
+    event: RawHandle,
+    status: *const usize,
+    limit: Option<Duration>,
+) -> Option<i32> {
+    // The system writes the status from outside of what the compiler sees.
+    // SAFETY: `status` is valid, as the caller promised.
+    let current = || unsafe { ptr::read_volatile(status) } as i32;
+    let deadline = limit.map(|limit| unbiased().saturating_add(to_units(limit)));
+    loop {
+        let status = current();
+        if status != STATUS_PENDING {
+            return Some(status);
+        }
+        let milliseconds = match deadline {
+            None => INFINITE,
+            Some(deadline) => {
+                let left = deadline.saturating_sub(unbiased()).div_ceil(UNITS_PER_MS);
+                if left == 0 {
+                    return None;
+                }
+                u32::try_from(left).unwrap_or(INFINITE).min(INFINITE - 1)
+            }
+        };
+        // SAFETY: no memory is involved.
+        let waited = unsafe { WaitForSingleObject(event, milliseconds) };
+        if waited != WAIT_TIMEOUT && current() == STATUS_PENDING {
+            // The event of an earlier operation, or a wait that failed: do
+            // not spin.
+            // SAFETY: Sleep has no requirement; the wait is not alertable.
+            unsafe { Sleep(1) };
+        }
+    }
+}
+
+/// A name for a pipe, that nothing else has: the process, a count, and
+/// random bits against guessing. NUL-terminated.
+fn pipe_name() -> Result<[u16; 64]> {
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let mut random = [MaybeUninit::<u8>::uninit(); 8];
+    crate::sys::rand::fill(&mut random)?;
+    // SAFETY: `fill` wrote every byte.
+    let random = u64::from_ne_bytes(random.map(|byte| unsafe { byte.assume_init() }));
+    // SAFETY: takes nothing and cannot fail.
+    let process = unsafe { GetCurrentProcessId() };
+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
+
+    let mut name = [0u16; 64];
+    let mut len = 0;
+    let mut push = |unit: u8| {
+        name[len] = u16::from(unit);
+        len += 1;
+    };
+    for &unit in b"\\\\.\\pipe\\oscall." {
+        push(unit);
+    }
+    for (value, digits) in [(u64::from(process), 8), (u64::from(count), 8), (random, 16)] {
+        for digit in (0..digits).rev() {
+            push(b"0123456789abcdef"[(value >> (digit * 4)) as usize & 15]);
+        }
+        push(b'.');
+    }
+    // 16 + 8 + 8 + 16 + 3 units, and the NUL the array ends with.
+    Ok(name)
+}
+
+/// A pipe both ends of which are open for overlapped operation, which
+/// those of `CreatePipe` are not: a named pipe with one instance, and a
+/// client connected to it. The read end comes first.
+pub(crate) fn pipe() -> Result<(OwnedHandle, OwnedHandle)> {
+    let mut tries = 0;
+    let (name, read) = loop {
+        let name = pipe_name()?;
+        // SAFETY: the name is NUL-terminated. Without security attributes
+        // the handle is not inheritable.
+        let read = unsafe {
+            CreateNamedPipeW(
+                name.as_ptr(),
+                PIPE_ACCESS_INBOUND
+                    | FILE_FLAG_FIRST_PIPE_INSTANCE
+                    | crate::sys::fs::FILE_FLAG_OVERLAPPED,
+                // A stream of bytes, which waits.
+                PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                PIPE_BUFFER,
+                PIPE_BUFFER,
+                0,
+                ptr::null(),
+            )
+        };
+        if read != INVALID_HANDLE_VALUE {
+            // SAFETY: the handle was just created.
+            break (name, unsafe { OwnedHandle::from_raw(read) });
+        }
+        let error = last_error();
+        // The name is taken, however unlikely: another one.
+        tries += 1;
+        if tries > 8 || !matches!(error.raw_os_error(), ERROR_ACCESS_DENIED | ERROR_PIPE_BUSY) {
+            return Err(error);
+        }
+    };
+    let write = crate::sys::fs::create_file(
+        &name,
+        GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+        OPEN_EXISTING,
+        crate::sys::fs::FILE_FLAG_OVERLAPPED,
+    )?;
+    Ok((read, write))
+}
+
+/// The error of a status, for callers that have no use of the `sys` path.
+pub(crate) fn status_error(status: i32) -> Error {
+    crate::sys::nt_error(status)
+}

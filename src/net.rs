@@ -557,6 +557,10 @@ const SIZE_V6: usize = 28;
 impl RawAddr {
     pub(crate) const CAPACITY: usize = 128;
 
+    /// Where the length is, for the calls that are given a pointer to it.
+    #[allow(dead_code)] // io_uring alone
+    pub(crate) const LEN_OFFSET: usize = core::mem::offset_of!(Self, len);
+
     /// An empty buffer for the system to fill, then [`set_len`](Self::set_len).
     pub(crate) const fn new() -> Self {
         Self {
@@ -623,7 +627,7 @@ impl RawAddr {
         true
     }
 
-    fn encode(addr: &Address) -> Result<Self> {
+    pub(crate) fn encode(addr: &Address) -> Result<Self> {
         let mut raw = Self::new();
         let b = &mut raw.bytes;
         let (family, len) = match addr {
@@ -671,7 +675,7 @@ impl RawAddr {
     }
 
     /// `None` if the system wrote no address, or one of another family.
-    fn decode(&self) -> Option<Address> {
+    pub(crate) fn decode(&self) -> Option<Address> {
         let len = self.len as usize;
         let b = &self.bytes;
         if len < 2 {

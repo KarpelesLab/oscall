@@ -44,7 +44,7 @@ const O_BASE: usize = if cfg!(target_pointer_width = "32") {
     O_CLOEXEC
 };
 
-const AT_FDCWD: i32 = -100;
+pub(crate) const AT_FDCWD: i32 = -100;
 const AT_SYMLINK_NOFOLLOW: usize = 0x100;
 const AT_REMOVEDIR: usize = 0x200;
 const AT_EMPTY_PATH: usize = 0x1000;
@@ -128,8 +128,8 @@ pub(crate) fn open_at(
     open_in(dir.as_raw(), path, options)
 }
 
-/// `openat`: `path` is relative to the directory `dirfd`, unless absolute.
-fn open_in(dirfd: i32, path: &[u8], options: &OpenOptions) -> Result<OwnedHandle> {
+/// The flags of `openat` for `options`: always close-on-exec.
+pub(crate) fn open_flags(options: &OpenOptions) -> usize {
     let mut flags = O_BASE;
     flags |= match (options.read, options.write || options.append) {
         (_, false) => 0, // O_RDONLY
@@ -155,6 +155,12 @@ fn open_in(dirfd: i32, path: &[u8], options: &OpenOptions) -> Result<OwnedHandle
     if options.directory {
         flags |= O_DIRECTORY;
     }
+    flags
+}
+
+/// `openat`: `path` is relative to the directory `dirfd`, unless absolute.
+fn open_in(dirfd: i32, path: &[u8], options: &OpenOptions) -> Result<OwnedHandle> {
+    let flags = open_flags(options);
     with_cstr(path, |path| {
         // SAFETY: `path` is a NUL-terminated string.
         match unsafe { syscall!(OPENAT, dirfd, path.as_ptr(), flags, options.mode) } {

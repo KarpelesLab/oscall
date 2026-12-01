@@ -64,11 +64,17 @@ jobs:
       - name: Clippy (no_std, warnings denied)
         run: cargo clippy --all-targets --no-default-features -- -D warnings
 
+      # io_uring works on the Linux runners: its tests must not all skip
+      # there unnoticed (tests/io_linux.rs).
       - name: Test (all features)
         run: cargo test --all-features
+        env:
+          OSCALL_REQUIRE_IO_URING: ${{ runner.os == 'Linux' && '1' || '' }}
 
       - name: Test (no_std)
         run: cargo test --no-default-features
+        env:
+          OSCALL_REQUIRE_IO_URING: ${{ runner.os == 'Linux' && '1' || '' }}
 
   cross:
     # Not on wip/** branches: scripts/check.sh covers this locally.
@@ -118,11 +124,17 @@ jobs:
 
       # Doc-tests are skipped: the static linking flags do not reach rustdoc,
       # and the native jobs run them.
+      # Natively io_uring works and its tests must not skip; qemu-user does
+      # not have it.
       - name: Test (all features)
         run: cargo test --lib --tests --all-features --target ${{ matrix.target }}
+        env:
+          OSCALL_REQUIRE_IO_URING: ${{ !matrix.qemu && '1' || '' }}
 
       - name: Test (no_std)
         run: cargo test --lib --tests --no-default-features --target ${{ matrix.target }}
+        env:
+          OSCALL_REQUIRE_IO_URING: ${{ !matrix.qemu && '1' || '' }}
 
   fullrust:
     # Not on wip/** branches: scripts/check.sh covers this locally.

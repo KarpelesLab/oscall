@@ -285,6 +285,22 @@ pub(crate) fn reserve(len: usize, options: &MapOptions, _placeholder: bool) -> R
     )
 }
 
+/// Maps `len` bytes of what `fd` shares with the kernel at `offset` (the
+/// rings of an io_uring), readable and writable, with its pages in place.
+pub(crate) fn map_shared(fd: BorrowedHandle<'_>, offset: u64, len: usize) -> Result<*mut u8> {
+    // SAFETY: a new mapping, wherever the kernel likes.
+    unsafe {
+        mmap(
+            0,
+            len,
+            PROT_READ | PROT_WRITE,
+            MAP_SHARED | MAP_POPULATE,
+            fd.as_raw(),
+            offset,
+        )
+    }
+}
+
 pub(crate) fn create_shared(len: usize) -> Result<OwnedHandle> {
     // The name only shows in `/proc`, and need not be unique.
     // SAFETY: the name is NUL-terminated; the call makes a descriptor and

@@ -171,6 +171,8 @@ pub enum ErrorKind {
     MessageTooLong,
     /// The process does not exist.
     NoSuchProcess,
+    /// The operation was cancelled before it completed.
+    Canceled,
     /// An error with no portable classification.
     Other,
 }
@@ -219,6 +221,7 @@ impl ErrorKind {
             Self::HostUnreachable => "host unreachable",
             Self::MessageTooLong => "message too long",
             Self::NoSuchProcess => "no such process",
+            Self::Canceled => "operation canceled",
             Self::Other => "other error",
         }
     }

@@ -194,7 +194,7 @@ impl OpenOptions {
     }
 
     /// The checks that are the same on every platform.
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         let writes = self.write || self.append;
         let truncate = self.truncate && !self.create_new;
         let valid = if self.directory {

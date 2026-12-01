@@ -55,6 +55,7 @@ pub(crate) mod rand;
 pub(crate) mod sync;
 pub(crate) mod thread;
 pub(crate) mod time;
+pub(crate) mod uring;
 
 use crate::{Error, ErrorKind, Result};
 
@@ -165,6 +166,7 @@ pub(crate) const ERRORS: &[(i32, ErrorKind)] = {
         (EINTR, Interrupted),
         (EINVAL, InvalidInput),
         (ETIMEDOUT, TimedOut),
+        (ETIME, TimedOut),
         (ENOSYS, Unsupported),
         (EOPNOTSUPP, Unsupported),
         (EAFNOSUPPORT, Unsupported),
@@ -203,6 +205,7 @@ pub(crate) const ERRORS: &[(i32, ErrorKind)] = {
         (EHOSTUNREACH, HostUnreachable),
         (EMSGSIZE, MessageTooLong),
         (ESRCH, NoSuchProcess),
+        (ECANCELED, Canceled),
     ]
 };
 

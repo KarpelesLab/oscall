@@ -23,6 +23,24 @@
 //! On WebAssembly without WASI every function fails with
 //! [`ErrorKind::Unsupported`]. What WASI
 //! itself lacks is said in each function.
+//!
+//! # I/O that completes later
+//!
+//! Everything above is synchronous: a call returns when its operation is
+//! done. Starting an operation and being told later that it completed is
+//! something Linux and Windows each do in their own way, and macOS does
+//! not do: there is no portable form of it (`docs/plan.md` says why), and
+//! two extension modules.
+//!
+//! - `io::linux`: io_uring. A `Ring` of submissions and completions shared
+//!   with the kernel, typed entries for the common operations, and the raw
+//!   entry for the others.
+//! - `io::windows`: handles opened for overlapped operation, a
+//!   `CompletionPort`, and an `Operation` that owns the memory of an
+//!   operation in flight.
+//!
+//! What is portable is waiting until a socket can be read or written
+//! without waiting, and then doing it: [`event`](crate::event).
 
 use core::fmt;
 use core::marker::PhantomData;
@@ -370,3 +388,14 @@ impl fmt::Debug for IoSliceMut<'_> {
         fmt::Debug::fmt(self.as_slice(), f)
     }
 }
+
+// ---------------------------------------------------------------------------
+// Extensions
+// ---------------------------------------------------------------------------
+
+// Their documentation is in the files: a module each.
+#[cfg(any(target_os = "linux", target_os = "fullrust"))]
+pub mod linux;
+
+#[cfg(windows)]
+pub mod windows;

@@ -53,6 +53,20 @@ impl PollFd {
         self.fd
     }
 
+    /// The events asked for, as the kernel takes them (io_uring's poll).
+    pub(crate) fn events(&self) -> i16 {
+        self.events
+    }
+
+    /// An entry the kernel answered `revents` for.
+    pub(crate) fn answered(revents: i16) -> Self {
+        Self {
+            fd: -1,
+            events: 0,
+            revents,
+        }
+    }
+
     pub(crate) fn interest(&self) -> Interest {
         let mut interest = Interest::empty();
         if self.events & POLLIN != 0 {
