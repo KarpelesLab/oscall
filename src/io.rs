@@ -28,9 +28,9 @@
 //!
 //! Everything above is synchronous: a call returns when its operation is
 //! done. Starting an operation and being told later that it completed is
-//! something Linux and Windows each do in their own way, and macOS does
-//! not do: there is no portable form of it (`docs/plan.md` says why), and
-//! two extension modules.
+//! something each system does in its own way, and for its own things:
+//! there is no portable form of it (`docs/plan.md` says why), and three
+//! extension modules.
 //!
 //! - `io::linux`: io_uring. A `Ring` of submissions and completions shared
 //!   with the kernel, typed entries for the common operations, and the raw
@@ -38,6 +38,10 @@
 //! - `io::windows`: handles opened for overlapped operation, a
 //!   `CompletionPort`, and an `Operation` that owns the memory of an
 //!   operation in flight.
+//! - `io::macos`: POSIX asynchronous I/O, which is for files, and for 16
+//!   operations of a process at a time. An `Operation` that owns the
+//!   memory of a read, a write or a flush in flight, and a wait for one of
+//!   several.
 //!
 //! What is portable is waiting until a socket can be read or written
 //! without waiting, and then doing it: [`event`](crate::event).
@@ -396,6 +400,9 @@ impl fmt::Debug for IoSliceMut<'_> {
 // Their documentation is in the files: a module each.
 #[cfg(any(target_os = "linux", target_os = "fullrust"))]
 pub mod linux;
+
+#[cfg(target_os = "macos")]
+pub mod macos;
 
 #[cfg(windows)]
 pub mod windows;

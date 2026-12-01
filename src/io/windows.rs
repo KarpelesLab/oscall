@@ -134,6 +134,14 @@ use crate::{AsHandle, AsPath, BorrowedHandle, ErrorKind, OwnedHandle, Result};
 ///
 /// The handle has no position, and every read or write says its offset:
 /// see the [module documentation](self#the-synchronous-functions-on-these-handles).
+///
+/// The file goes through the system's cache, as every file oscall opens
+/// does, and on such a file **the system does a read or a write inside
+/// the call that starts it**: a write of 256 MB took its 0.7 to 1 s in
+/// [`Operation::write`] and was complete when it returned, and no
+/// operation on a file was seen pending (measured on x86_64 and aarch64).
+/// The completion is queued all the same. What is gained on a file is one
+/// way of waiting for files, pipes and sockets, not time.
 pub fn open<P: AsPath + ?Sized>(path: &P, options: &OpenOptions) -> Result<OwnedHandle> {
     options.check()?;
     crate::sys::fs::open_with(

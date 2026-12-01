@@ -13,6 +13,7 @@ compile_error!("oscall does not support this architecture on macOS");
 
 pub mod errno;
 
+pub(crate) mod aio;
 pub(crate) mod event;
 pub(crate) mod fs;
 pub(crate) mod io;

@@ -177,8 +177,10 @@ queues, typed entries for reads, writes, sockets, timeouts, cancelling,
 polling, opening and closing, the raw entry for the rest, registered
 buffers, files and event descriptors), `io::windows` (handles and pipes
 opened for overlapped operation, a completion port, and an operation that
-owns the memory the system writes to), `fs::unix` (owners, FIFOs, extended
-attributes),
+owns the memory the system writes to), `io::macos` (POSIX asynchronous I/O
+for files: an operation that owns the memory of a read, a write or a flush,
+waiting for one of several, cancelling, and the limits of the system),
+`fs::unix` (owners, FIFOs, extended attributes),
 `fs::linux` (mounting by type, bind mounts, remounting, propagation, moving
 and unmounting, `pivot_root`, `chroot`; and the same on handles: a
 filesystem configured in steps and mounted nowhere, a tree opened or
@@ -208,43 +210,81 @@ terminating a whole tree, also when the parent ends).
 
 - **A portable interface for completion-based I/O.** Each system's own is
   there: io_uring in `io::linux`, overlapped I/O and completion ports in
-  `io::windows`. Nothing portable is made of them ("submit operations with
-  a token, wait for completions"), because there is no promise such an
-  interface could keep on the three systems:
-  - **macOS has nothing to make it of.** A queue of readiness (kqueue) and
-    calls that do not wait emulate completion for sockets and pipes, but a
-    file is always ready and reading it takes as long as the storage
-    takes: the emulation would do, in the thread that submits or in the
-    one that waits, what the other two systems do in the kernel while the
-    thread goes on. The alternatives are not there either: POSIX AIO
-    reports by signal on macOS (`kevent` refuses the `EVFILT_AIO` filter
-    with `EPERM`) and runs 16 operations at a time for a process
-    (`kern.aioprocmax`; both measured on the CI runners of the two
-    architectures), and a pool of threads is what oscall does not create.
+  `io::windows`, POSIX asynchronous I/O in `io::macos`. Nothing portable is
+  made of them, and the question was asked twice.
+
+  The wide one, "submit any operation on any handle with a token, wait for
+  completions", has no operand the three share. macOS takes what has
+  positions and refuses pipes and sockets. Windows completes on handles
+  made for it, and only those: a handle is overlapped from its creation and
+  belongs to one port for its whole life, and the handles `fs::open` and
+  `io::pipe` return are refused by a port. And a send on a stream completes
+  on Windows when everything was taken, on Linux with what fitted.
+
+  The narrow one is what all three do have: reading and writing a file at
+  an offset, and flushing it, on a handle opened for the purpose, each
+  submitted with a token and collected with a timeout. The outcomes can be
+  made the same (the end of a file is a count of zero on Linux and macOS
+  and an error on Windows, which a backend translates; a cancelled
+  operation is `Canceled` on all three). What cannot is what "submitted"
+  means. All of this was measured, on the CI runners and under
+  `scripts/check.sh`, except where it says otherwise:
   - **Linux has io_uring only where it is allowed.** Docker's default
     system call filter answers `EPERM`, as does
     `kernel.io_uring_disabled` by the kernel's documentation; qemu-user
-    answers `ENOSYS` (the first and the last measured). A portable function may not fail for want of a feature, so
-    the emulation above would have to stand behind it on Linux too, and a
-    program could not tell which one it runs on: its file reads would
-    complete in the kernel on one machine and block the caller in a
-    container on the same machine.
-  - **Windows completes on handles made for it, and only those.** A
-    handle is overlapped from its creation and belongs to one port for its
-    whole life: the handles `fs::open` and `io::pipe` return are refused by
-    a port (measured), and an overlapped file has no position. "Any
-    handle", which io_uring takes, is not an operand all three have.
-  - **The outcomes differ where they do work.** A send on a stream
-    completes on Windows when everything was taken and on Linux with what
-    fitted; the end of a file is a count of zero on Linux and an error on
-    Windows, at the start or at completion as the system chooses;
-    Linux looks a handle up when an entry is submitted and Windows when
-    the call is made.
+    answers `ENOSYS`. A portable function may not fail for want of a
+    feature, so something would have to stand behind it there, and nothing
+    that does completes later. The kernel's older interface (`io_setup`,
+    `io_submit`) passes Docker's filter and is missing from qemu-user
+    (`ENOSYS`), and it does a buffered operation inside the call that
+    submits it: `io_submit` of a read of an empty pipe returned when the
+    pipe was written to, 300 ms later, and that of a file with the read
+    done. (It is documented to run in the background for files opened
+    with `O_DIRECT`, which wants aligned buffers and offsets and which not
+    every file system has; that was not tried.) What is left is to do the
+    operation in the caller, when it submits or when it waits: then nothing
+    proceeds between the two, and the timeout of a wait cannot bound a
+    read, which takes as long as the storage takes. A program could not
+    tell which of the two it has: its reads would run in the kernel on one
+    machine and block it in a container on the same machine.
+  - **Windows does the work in the call that starts it.** On a file opened
+    for overlapped operation as `fs::open` opens files, a write of 256 MB
+    took 0.7 to 1 s *to start*, and was complete when the start returned;
+    so with a write that extends the file and one that does not, with a
+    read (66 ms), on x86_64 and on aarch64: no operation on a file was
+    ever pending. (By Microsoft's documentation they are for a file opened
+    without the system's cache, `FILE_FLAG_NO_BUFFERING`, which is
+    `O_DIRECT` and its alignment again; not tried.) And flushing has no
+    overlapped form: `FlushFileBuffers` waits.
+  - **macOS runs them in the background, sixteen at a time.** A process
+    has 16 operations (`kern.aioprocmax`), everything in it that uses
+    asynchronous I/O together and counting those that are over and were
+    not collected, and the system 90 (`kern.aiomax`): one more is refused,
+    where a ring takes thousands. Up to macOS 15 the refusal is `EAGAIN`
+    whatever its cause, a closed handle included, so that "try again
+    later" and "never" look the same; and four threads run the operations
+    of every process of the machine. Nothing queues completions (`kevent`
+    refuses `EVFILT_AIO`): a wait names the operations it waits for. And
+    flushing wants a handle open for writing, and is `fsync` (by the
+    kernel's sources) where `fs::sync_all` is `F_FULLFSYNC`.
+
+  One call would thus block for the length of the operation on Windows,
+  return at once on macOS for sixteen operations and be refused for the
+  seventeenth, and do one or the other on Linux as the container has it.
+  That difference is the only thing such an interface is for.
 
   What the three have in common is waiting until a socket is ready and
   then doing the operation, which is `event::Poller`. A program that wants
   completions takes the extension of its system, and falls back on the
   poller where io_uring is refused.
+- **More of asynchronous I/O on macOS**: starting several operations with
+  one call (`lio_listio`, which takes 16), being told of a completion by a
+  signal (`SIGEV_SIGNAL`, the one notice the kernel accepts), and
+  operations on memory the caller keeps. libdispatch's `dispatch_io` is
+  the other thing the system has, and is not there either: it is given
+  blocks, which it calls on threads of its own, a different shape from
+  everything in this crate (the functions are in `libSystem`; nothing was
+  tried with them).
 - **More of io_uring**: the submission queue polled by a kernel thread
   (`SQPOLL`), buffers the kernel picks from (provided buffers), multishot
   operations, zero-copy sends, and the operations that have no typed

@@ -346,6 +346,14 @@ numbers.
     `docker run --security-opt seccomp=unconfined ...` with the command of
     `scripts/check.sh` (x86_64 and x86 then pass; aarch64 and armv7 are
     emulated, and skip).
+  - **The kernel's older asynchronous I/O is no substitute** (`io_setup`,
+    `io_submit`, `io_getevents`; nothing in oscall uses it). Docker's
+    filter allows it and qemu-user answers `ENOSYS` to `io_setup`. And
+    `io_submit` does a buffered operation before it returns: that of a
+    read of an empty pipe returned when the pipe was written to, 300 ms
+    later, and that of a read of 1 MB of a file with its completion
+    already there to collect (measured on x86_64, natively and under
+    Docker's filter).
 - A libc may be present in the process (plain Linux targets) and knows nothing
   of what oscall does. Do not touch what libc keeps state about: the program
   break, thread creation, `fork` without an immediate `exec`, signal
@@ -434,6 +442,78 @@ a `Result`.
   from a child whose user no one knows, or with `getgroups`. None of this
   runs in CI, where the tests are not root: `sudo` the test binary on a
   `wip/` branch to check a change.
+- **POSIX asynchronous I/O** (`io::macos`, `sys/apple/aio.rs`), as measured
+  on the CI runners: macOS 15.7 on x86_64 and macOS 26.7 on aarch64. They
+  differ in several places, by the version of the system rather than by
+  the processor as far as can be told.
+  - *The layouts.* `struct aiocb` is 80 bytes and `struct sigevent` 32 on
+    both (a C program compiled on each runner printed the sizes, the
+    offsets and the constants); they are asserted in the file.
+  - *What it takes.* Files, and what is a file to the kernel: a FIFO, a
+    character device (`/dev/null`, `/dev/zero`), a directory, whose read
+    completes with `EISDIR`. A pipe or a socket is refused when the
+    operation is submitted (`ESPIPE`). The offset is ignored on a FIFO,
+    and a write to a file open for appending appends whatever the offset.
+    More than `INT_MAX` bytes is `EINVAL`, as is a negative offset.
+  - *Every refusal is `EAGAIN` on macOS 15*: a closed descriptor, one open
+    the wrong way, a pipe, a negative offset, a notice the kernel does not
+    know, and too many operations. macOS 26 answers `EBADF`, `ESPIPE`,
+    `EINVAL` and keeps `EAGAIN` for the last. A test of a refusal accepts
+    `WouldBlock` in the place of any other kind.
+  - *The limits* are `kern.aioprocmax` (16) for a process and
+    `kern.aiomax` (90) for the system. An operation holds its place from
+    `aio_read` until `aio_return`, not until it is over: 16 reads that
+    were complete and not returned made the seventeenth fail. Hence
+    `sys::aio::take`, which returns as soon as `aio_error` says the
+    operation is over, and `Drop`, which does too.
+  - *`aio_error`, `aio_return` and `aio_suspend` know a block by its
+    address* and only while it holds its place: all three answer `EINVAL`
+    for a block that was returned, or never submitted, and `aio_suspend`
+    also for a list of nothing but null pointers. (It does not wait on
+    what it does not know.) `aio_return` on an operation that runs is
+    `EINPROGRESS`. The result of a cancelled operation is -1, with an
+    `errno` that `aio_return` does not set on macOS 15: the error is
+    `aio_error`'s (`ECANCELED`), which is why `take` asks it first.
+  - *`aio_suspend`* waits for the operations listed and no other: one that
+    completes and is not in the list does not end it. Its timeout is kept
+    (20 ms took 20.4 to 21.4 ms, zero 40 to 90 µs) and reported as
+    `EAGAIN`.
+  - *The threads.* macOS 15 runs the operations of every process on four
+    threads of the kernel (`kern.aiothreads`): of 16 reads of a FIFO
+    nobody writes to, 4 ran and 12 stayed queued, and a read of a file
+    submitted then was not started in 2 s, by that process or by another
+    one: four reads that wait stop the asynchronous I/O of the machine.
+    macOS 26 has the same value
+    and does not keep to it: the 16 all ran, and a read of a file by
+    another process meanwhile took 5 ms. So the number that can be
+    cancelled depends on the system: `aio_cancel` gives up what is queued
+    (`AIO_CANCELED`, and the operation is over at once with `ECANCELED`)
+    and nothing that runs (`AIO_NOTCANCELED`); a block the kernel does
+    not know is `AIO_ALLDONE`.
+  - *An operation that runs holds its descriptor, and on macOS 15 its
+    process.* `close` on a descriptor with a read of a FIFO in flight
+    did not return in 3 s, and returned when the FIFO was written to (both
+    systems); with a read still queued it returned at once and the read
+    was cancelled. A process that called `exit` with such a read in flight
+    was still there 4 s later on macOS 15, and ended at once on macOS 26.
+    The tests that hold operations in flight give each of them its byte
+    before they end.
+  - *The notices.* `SIGEV_SIGNAL` delivers its signal; `SIGEV_THREAD` and
+    anything else is refused (`EINVAL`). `kevent` refuses `EVFILT_AIO`:
+    `ENOTSUP` on macOS 15, `EPERM` on macOS 26.
+  - *Flushing.* `aio_fsync` takes `O_SYNC`, `O_DSYNC` and 0, and wants a
+    descriptor open for writing (`EBADF` on one open for reading; on a
+    FIFO it completes with 0). It is `fsync` and not `F_FULLFSYNC`, by
+    the kernel's sources; nothing here can measure the difference.
+  - *What a test can hold in flight* is a read of a FIFO opened for
+    reading and writing, which waits until a byte is written: a file is
+    read at once (64 MB of a sparse file in 40 to 180 ms). And the tests
+    of `tests/io_macos.rs` take a lock each: the 16 places are the
+    process's, and the harness runs the tests of a file in one process.
+  - *The rest of what the system has.* `lio_listio` works, for 16 blocks
+    at most; `preadv` and `pwritev` are in `libSystem`; `F_NOCACHE` is
+    accepted and asks no alignment of a read. `dispatch_io_create` and
+    `dispatch_io_read` are there too and take blocks: not tried.
 
 ## Windows
 
@@ -481,6 +561,14 @@ a `Result`.
     top bits set) started nothing: no status is written, no event set, no
     packet queued. Success, a warning and "pending" all mean a completion
     will come, also when the operation was over before the call returned.
+  - *A file is read and written in the call that starts the operation.*
+    On a file opened by `io::windows::open`, which goes through the
+    system's cache as every file of oscall does, `NtWriteFile` of 256 MB
+    took 0.7 to 1 s and returned with the operation complete, extending
+    the file or not, and a read of as much 70 ms. No operation on a file
+    was ever seen pending (x86_64 and aarch64): what an `Operation` on a
+    file saves its caller is nothing, unless the file is opened without
+    the cache, which oscall does not do.
   - A read at the end of an overlapped file is started and *completes*
     with `ERROR_HANDLE_EOF`; a read of a pipe whose write end is closed
     fails at once with `ERROR_BROKEN_PIPE`. Closing the read end under a
