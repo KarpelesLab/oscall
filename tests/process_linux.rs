@@ -260,7 +260,7 @@ fn helper_child_process() {
         // What the process is, to itself.
         let (uid, gid) = effective_ids();
         let report = format!(
-            "pid={}\nppid={}\nuid={uid}\ngid={gid}\nnnp={}\nuser={}\npidns={}\nuts={}\ntime={}\ncaps={}\nuidmap={}\ngidmap={}\ncgroup={}\n",
+            "pid={}\nppid={}\nuid={uid}\ngid={gid}\nnnp={}\nuser={}\npidns={}\nuts={}\ntime={}\ncaps={}\nuidmap={}\ngidmap={}\ncgroup={}\nmonotonic={}\nboot={}\nuptime={}\n",
             process::id(),
             process::parent_id(),
             linux::no_new_privileges().unwrap(),
@@ -274,6 +274,16 @@ fn helper_child_process() {
             std::fs::read_to_string("/proc/self/cgroup")
                 .unwrap_or_default()
                 .trim(),
+            // The clocks a time namespace moves, as this process reads
+            // them (through the vDSO where there is one), in nanoseconds,
+            // and what the kernel says of the second one in a file.
+            oscall::time::Clock::Monotonic.now().unwrap().as_nanos(),
+            oscall::time::Clock::Boottime.now().unwrap().as_nanos(),
+            std::fs::read_to_string("/proc/uptime")
+                .unwrap_or_default()
+                .split_whitespace()
+                .next()
+                .unwrap_or_default(),
         );
         std::fs::write(file, report).unwrap();
         process::exit(0);
@@ -431,9 +441,14 @@ mod children {
     use std::time::{Duration, Instant};
 
     use oscall::event::{self, Event, Interest, Mode, Poller};
-    use oscall::process::linux::{self, CommandExt as _, IdMap, Namespaces};
-    use oscall::process::unix::{ChildExt as _, ExitStatusExt as _, SIGKILL, SIGTERM};
+    use oscall::process::linux::{
+        self, ClockOffset, CommandExt as _, ConfineExt as _, IdMap, Namespaces, TimeOffsets,
+    };
+    use oscall::process::unix::{
+        ChildExt as _, CommandExt as _, ExitStatusExt as _, SIGKILL, SIGTERM,
+    };
     use oscall::process::{self, Child, Command, ExitStatus, Stdio};
+    use oscall::time::Clock;
     use oscall::{AsHandle, BorrowedHandle, Error, ErrorKind, OwnedHandle, io};
 
     use super::common::{handle_of, tmp_dir};
@@ -518,6 +533,10 @@ mod children {
         deny_setgroups: bool,
         cgroup: Option<BorrowedHandle<'a>>,
         no_new_privileges: bool,
+        time_offsets: Option<TimeOffsets>,
+        /// Sets the user and the group of the child, to those it has: a
+        /// child that does is given a copy of the memory of its parent.
+        identity: bool,
     }
 
     impl<'a> Setup<'a> {
@@ -548,6 +567,12 @@ mod children {
             }
             if self.no_new_privileges {
                 command = command.no_new_privileges();
+            }
+            if let Some(offsets) = self.time_offsets {
+                command = command.time_offsets(offsets);
+            }
+            if self.identity {
+                command = command.uid(0).gid(0);
             }
             command
         }
@@ -702,6 +727,28 @@ mod children {
             Setup {
                 namespaces: Namespaces::USER,
                 gid_map: Some(&long),
+                ..Setup::default()
+            },
+            // Offsets of no namespace, and offsets that are none.
+            Setup {
+                namespaces: Namespaces::USER | Namespaces::PID,
+                time_offsets: Some(TimeOffsets {
+                    monotonic: Some(ClockOffset::new(1, 0)),
+                    boot_time: None,
+                }),
+                ..Setup::default()
+            },
+            Setup {
+                namespaces: Namespaces::USER | Namespaces::TIME,
+                time_offsets: Some(TimeOffsets::default()),
+                ..Setup::default()
+            },
+            Setup {
+                namespaces: Namespaces::USER | Namespaces::TIME,
+                time_offsets: Some(TimeOffsets {
+                    monotonic: None,
+                    boot_time: Some(ClockOffset::new(0, 1_000_000_000)),
+                }),
                 ..Setup::default()
             },
         ];
@@ -902,6 +949,166 @@ mod children {
             assert_ne!(inside["user"], namespace("user").unwrap());
             assert_eq!(inside["uid"] == "0", mapped);
         }
+    }
+
+    #[test]
+    fn clock_offsets() {
+        let second = Duration::from_secs(1);
+        assert_eq!(ClockOffset::ahead(Duration::ZERO), ClockOffset::new(0, 0));
+        assert_eq!(ClockOffset::behind(Duration::ZERO), ClockOffset::new(0, 0));
+        assert_eq!(
+            ClockOffset::ahead(second * 5 / 2),
+            ClockOffset::new(2, 500_000_000)
+        );
+        assert_eq!(ClockOffset::behind(second * 3), ClockOffset::new(-3, 0));
+        // Two and a quarter back is three back and three quarters forth.
+        assert_eq!(
+            ClockOffset::behind(second * 9 / 4),
+            ClockOffset::new(-3, 750_000_000)
+        );
+        assert_eq!(
+            ClockOffset::behind(second / 1_000_000_000),
+            ClockOffset::new(-1, 999_999_999)
+        );
+        assert_eq!(
+            ClockOffset::ahead(Duration::MAX),
+            ClockOffset::new(i64::MAX, 999_999_999)
+        );
+        assert_eq!(ClockOffset::behind(Duration::MAX).seconds, i64::MIN);
+        assert_eq!(TimeOffsets::default().monotonic, None);
+        // Who has no time namespace of their own to fill is refused: the
+        // one this process is in has processes.
+        if namespace("time").is_some() {
+            let offsets = TimeOffsets {
+                monotonic: Some(ClockOffset::new(1, 0)),
+                boot_time: None,
+            };
+            let error = linux::write_time_offsets(process::id(), &offsets).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error:?}");
+            let error = linux::set_time_offsets(&offsets).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error:?}");
+        }
+        let error = linux::write_time_offsets(process::id(), &TimeOffsets::default()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+        let error = linux::write_time_offsets(0, &TimeOffsets::default()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+    }
+
+    /// The clocks of a child in a time namespace, moved before its
+    /// program starts: the child reads them shifted.
+    #[test]
+    fn time_namespace_offsets() {
+        const ERANGE: i32 = 34;
+        if namespace("time").is_none() {
+            super::common::no_time_namespaces();
+            return;
+        }
+        let ids = root_maps();
+        let ahead = (
+            Duration::new(1_000_000, 250_000_000),
+            Duration::new(2_000_000, 0),
+        );
+        let offsets = TimeOffsets {
+            monotonic: Some(ClockOffset::ahead(ahead.0)),
+            boot_time: Some(ClockOffset::ahead(ahead.1)),
+        };
+        // A child that shares the memory of its parent is created in the
+        // namespace; one that changes its identity makes it itself.
+        let shared = Setup {
+            time_offsets: Some(offsets),
+            ..Setup::root(Namespaces::TIME, &ids)
+        };
+        let copied = Setup {
+            time_offsets: Some(offsets),
+            identity: true,
+            ..Setup::root(Namespaces::TIME, &ids)
+        };
+        let nanos = |report: &HashMap<String, String>, name: &str| {
+            Duration::from_nanos(report[name].parse::<u64>().unwrap())
+        };
+        for (name, setup) in [
+            ("process_linux_offsets", shared),
+            ("process_linux_offsets_copy", copied),
+        ] {
+            let before = (
+                Clock::Monotonic.now().unwrap(),
+                Clock::Boottime.now().unwrap(),
+            );
+            let Some(inside) = report(name, &setup) else {
+                // Nowhere at all, or not for a child that has to make
+                // its namespace itself.
+                if setup.identity {
+                    continue;
+                }
+                return;
+            };
+            let after = (
+                Clock::Monotonic.now().unwrap(),
+                Clock::Boottime.now().unwrap(),
+            );
+            assert_ne!(inside["time"], namespace("time").unwrap());
+            let monotonic = nanos(&inside, "monotonic");
+            assert!(
+                before.0 + ahead.0 <= monotonic && monotonic <= after.0 + ahead.0,
+                "{name}: {monotonic:?} is not {:?} after {before:?}..{after:?}",
+                ahead.0
+            );
+            let boot = nanos(&inside, "boot");
+            assert!(
+                before.1 + ahead.1 <= boot && boot <= after.1 + ahead.1,
+                "{name}: {boot:?} is not {:?} after {before:?}..{after:?}",
+                ahead.1
+            );
+            // The kernel's own account of the second clock, to a
+            // hundredth of a second.
+            let uptime = Duration::from_secs_f64(inside["uptime"].parse().unwrap());
+            let slack = Duration::from_millis(20);
+            assert!(
+                before.1 + ahead.1 <= uptime + slack && uptime <= after.1 + ahead.1 + slack,
+                "{name}: /proc/uptime says {uptime:?}"
+            );
+        }
+
+        // One clock alone, and backwards, by less than it has counted.
+        let behind = Clock::Monotonic.now().unwrap() / 2;
+        let setup = Setup {
+            time_offsets: Some(TimeOffsets {
+                monotonic: Some(ClockOffset::behind(behind)),
+                boot_time: None,
+            }),
+            ..Setup::root(Namespaces::TIME, &ids)
+        };
+        let before = (
+            Clock::Monotonic.now().unwrap(),
+            Clock::Boottime.now().unwrap(),
+        );
+        let inside = report("process_linux_offsets_behind", &setup).unwrap();
+        let after = (
+            Clock::Monotonic.now().unwrap(),
+            Clock::Boottime.now().unwrap(),
+        );
+        let monotonic = nanos(&inside, "monotonic");
+        assert!(
+            before.0 - behind <= monotonic && monotonic <= after.0 - behind,
+            "{monotonic:?} is not {behind:?} before {before:?}..{after:?}"
+        );
+        let boot = nanos(&inside, "boot");
+        assert!(before.1 <= boot && boot <= after.1, "{boot:?}");
+
+        // A clock cannot be made negative: the write is refused, and with
+        // it the child.
+        let setup = Setup {
+            time_offsets: Some(TimeOffsets {
+                monotonic: None,
+                boot_time: Some(ClockOffset::behind(Duration::from_secs(1 << 40))),
+            }),
+            ..Setup::root(Namespaces::TIME, &ids)
+        };
+        let error = setup
+            .apply(Program::new("block").command())
+            .spawn()
+            .unwrap_err();
+        assert_eq!(error.raw_os_error(), ERANGE, "{error:?}");
     }
 
     #[test]

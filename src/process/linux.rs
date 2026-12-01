@@ -1,7 +1,8 @@
 //! What Linux alone has, and what containing a process is made of there:
-//! namespaces, the identifier maps of a user namespace, process
-//! descriptors (pidfds), starting a child in a cgroup, capabilities,
-//! system call filters ([`seccomp`]), the identity of the caller, and a
+//! namespaces, the identifier maps of a user namespace and the clocks of
+//! a time namespace, process descriptors (pidfds), starting a child in a
+//! cgroup, capabilities, of a thread and of a file, system call filters
+//! and their supervisors ([`seccomp`]), the identity of the caller, and a
 //! few process attributes (`prctl`).
 //!
 //! # Namespaces
@@ -10,6 +11,12 @@
 //! [`Namespaces`] names the kinds. A child is started in new ones with
 //! [`CommandExt::namespaces`]; [`unshare`] gives new ones to the caller,
 //! and [`setns`] moves it into those of another process.
+//!
+//! A **time namespace** has its own monotonic and boot-time clocks, each
+//! at a fixed distance from the system's: [`TimeOffsets`], which
+//! [`ConfineExt::time_offsets`] sets for a child and [`set_time_offsets`]
+//! for the children to come of a thread that called [`unshare`]. They are
+//! set once, before the first process is in the namespace.
 //!
 //! Creating a namespace needs `CAP_SYS_ADMIN`, except a **user namespace**,
 //! which anyone may create where the system allows it, and whose creator
@@ -80,13 +87,19 @@
 //! and [`drop_bounding`] for the limit of what a program it runs can get,
 //! [`ambient_set`] and [`raise_ambient`] for what passes to a program
 //! that is not root. A child gives them up before its program starts with
-//! [`CommandExt::bounding_set`], [`CommandExt::capabilities`] and
-//! [`CommandExt::ambient_capabilities`].
+//! [`ConfineExt::bounding_set`], [`ConfineExt::capabilities`] and
+//! [`ConfineExt::ambient_capabilities`].
+//!
+//! A program file can carry capabilities too, which whoever runs it gets:
+//! [`FileCapabilities`], read and written with [`file_capabilities`] and
+//! [`set_file_capabilities`].
 //!
 //! # System call filters
 //!
 //! [`seccomp`] limits the system calls a thread, or a child
-//! ([`CommandExt::seccomp`]), may make from then on.
+//! ([`ConfineExt::seccomp`]), may make from then on. A filter can also
+//! hand calls to a supervisor that answers them
+//! ([`seccomp::install_listener`], [`ConfineExt::seccomp_listener`]).
 //!
 //! # A thread, not the process
 //!
@@ -102,16 +115,17 @@
 //!
 //! # Not covered
 //!
-//! The offsets of a time namespace, managing cgroups (they are files),
-//! file capabilities (an extended attribute), and the notification of a
-//! supervisor by a filter (`SECCOMP_RET_USER_NOTIF`):
+//! Managing cgroups (they are files), Landlock, and tracing
+//! (`ptrace`, and with it `SECCOMP_RET_TRACE`):
 //! [`raw::linux`](crate::raw::linux) makes those calls. Mounting and the
 //! root directory are in [`fs::linux`](crate::fs::linux).
 
 mod caps;
+mod filecaps;
 pub mod seccomp;
 
 pub use caps::*;
+pub use filecaps::*;
 
 use crate::{AsHandle, Result, sys};
 
@@ -294,6 +308,119 @@ pub fn allow_setgroups(pid: u32, allow: bool) -> Result<()> {
     sys::process::contain::allow_setgroups(super::checked_pid(pid)?, allow)
 }
 
+/// How far a clock of a time namespace is from the same clock outside of
+/// any: `seconds` and `nanoseconds` are added to it. The offset is
+/// `seconds + nanoseconds / 1e9`, with `nanoseconds` below a thousand
+/// million: half a second back is `-1` and `500_000_000`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ClockOffset {
+    /// Whole seconds, negative for a clock that is behind.
+    pub seconds: i64,
+    /// Nanoseconds to add to them: less than 1 000 000 000.
+    pub nanoseconds: u32,
+}
+
+impl ClockOffset {
+    /// An offset from its two parts.
+    pub const fn new(seconds: i64, nanoseconds: u32) -> Self {
+        Self {
+            seconds,
+            nanoseconds,
+        }
+    }
+
+    /// A clock that is `by` ahead. A duration of more seconds than the
+    /// kernel counts becomes the most it counts, which it refuses.
+    pub const fn ahead(by: core::time::Duration) -> Self {
+        let seconds = by.as_secs();
+        Self {
+            seconds: if seconds > i64::MAX as u64 {
+                i64::MAX
+            } else {
+                seconds as i64
+            },
+            nanoseconds: by.subsec_nanos(),
+        }
+    }
+
+    /// A clock that is `by` behind.
+    pub const fn behind(by: core::time::Duration) -> Self {
+        let ahead = Self::ahead(by);
+        if ahead.nanoseconds == 0 {
+            Self {
+                seconds: -ahead.seconds,
+                nanoseconds: 0,
+            }
+        } else {
+            // One second further back, and the rest of it forward.
+            Self {
+                seconds: (-ahead.seconds).saturating_sub(1),
+                nanoseconds: 1_000_000_000 - ahead.nanoseconds,
+            }
+        }
+    }
+}
+
+/// The offsets of the two clocks a time namespace has its own of: the
+/// lines of `/proc/<pid>/timens_offsets`. `None` leaves a clock as it is
+/// (not moved, in a new namespace).
+///
+/// The wall clock ([`time::now`](crate::time::now)) has no offset: a time
+/// namespace does not change the date.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TimeOffsets {
+    /// For the monotonic clock (`CLOCK_MONOTONIC`, and with it
+    /// `CLOCK_MONOTONIC_RAW` and `CLOCK_MONOTONIC_COARSE`):
+    /// [`Clock::Monotonic`](crate::time::Clock::Monotonic).
+    pub monotonic: Option<ClockOffset>,
+    /// For the clock that also counts the time the system was suspended
+    /// (`CLOCK_BOOTTIME`): [`Clock::Boottime`](crate::time::Clock::Boottime). What
+    /// `/proc/uptime` says follows it.
+    pub boot_time: Option<ClockOffset>,
+}
+
+/// Sets the offsets of the clocks of the time namespace the *children* of
+/// the process `pid` will be in: `/proc/<pid>/timens_offsets`. That
+/// namespace is the one [`unshare`] with [`Namespaces::TIME`] made, which
+/// no process has entered yet; `pid` may also be a child that waits to
+/// run its program, which is how [`ConfineExt::time_offsets`] does it.
+///
+/// **The offsets can only be written while the namespace is empty.** Once
+/// a process is in it (the first child created after the [`unshare`], or
+/// the program a child was spawned to run), they are fixed:
+/// [`PermissionDenied`](crate::ErrorKind::PermissionDenied) (`EACCES`).
+///
+/// For the calling thread after [`unshare`], use [`set_time_offsets`]:
+/// `pid` names a process by its first thread, and `unshare` changes the
+/// thread that called it.
+///
+/// # Errors
+///
+/// [`PermissionDenied`](crate::ErrorKind::PermissionDenied) without
+/// `CAP_SYS_TIME` in the user namespace that owns the time namespace
+/// (`EPERM`), and for a namespace that has a process (`EACCES`);
+/// [`InvalidInput`](crate::ErrorKind::InvalidInput) for offsets that name
+/// no clock, and for nanoseconds that are not below 1 000 000 000;
+/// `ERANGE` (which reads as
+/// [`BufferTooSmall`](crate::ErrorKind::BufferTooSmall)) for an offset
+/// that would make the clock negative, or larger than the kernel counts;
+/// [`NotFound`](crate::ErrorKind::NotFound) when there is no such process,
+/// no `/proc`, or a kernel without time namespaces.
+pub fn write_time_offsets(pid: u32, offsets: &TimeOffsets) -> Result<()> {
+    sys::process::contain::write_time_offsets(super::checked_pid(pid)?, offsets)
+}
+
+/// Sets the offsets of the clocks of the time namespace the calling
+/// **thread** made with [`unshare`]`(`[`Namespaces::TIME`]`)`, which the
+/// processes it creates from then on will be in: [`write_time_offsets`]
+/// for the calling thread. Before the first of them is created.
+///
+/// The caller itself stays in the namespace it was in, with the clocks it
+/// had.
+pub fn set_time_offsets(offsets: &TimeOffsets) -> Result<()> {
+    sys::process::contain::write_time_offsets(sys::thread::id() as u32, offsets)
+}
+
 /// Opens a descriptor of the process `pid`: `pidfd_open` (Linux 5.3).
 ///
 /// The descriptor names that process even after it has exited and its
@@ -433,6 +560,7 @@ pub(crate) struct Options<'a> {
     pub(crate) uid_map: Option<&'a [IdMap]>,
     pub(crate) gid_map: Option<&'a [IdMap]>,
     pub(crate) deny_setgroups: bool,
+    pub(crate) time_offsets: Option<TimeOffsets>,
     pub(crate) cgroup: Option<BorrowedHandle<'a>>,
     pub(crate) no_new_privileges: bool,
     pub(crate) parent_death_signal: Option<i32>,
@@ -440,6 +568,7 @@ pub(crate) struct Options<'a> {
     pub(crate) capabilities: Option<Capabilities>,
     pub(crate) ambient: Option<CapabilitySet>,
     pub(crate) seccomp: Option<(&'a [seccomp::Instruction], seccomp::FilterFlags)>,
+    pub(crate) seccomp_listener: bool,
 }
 
 /// More to set on a [`Command`] on Linux.
@@ -473,8 +602,9 @@ pub trait CommandExt<'a> {
     ///
     /// With [`TIME`](Namespaces::TIME) the child enters the new namespace
     /// when the program starts, and the offsets of its clocks, which can
-    /// only be written before that, are zero. It also needs `clone3`,
-    /// which an emulator or a system call filter may lack:
+    /// only be written before that, are zero unless
+    /// [`time_offsets`](ConfineExt::time_offsets) sets them. It also needs
+    /// `clone3`, which an emulator or a system call filter may lack:
     /// [`spawn`](Command::spawn) then fails with
     /// [`Unsupported`](crate::ErrorKind::Unsupported).
     ///
@@ -581,6 +711,56 @@ pub trait CommandExt<'a> {
     /// object that is closed with the parent does it
     /// (`process::windows::Job`).
     fn parent_death_signal(self, signal: i32) -> Self;
+}
+
+#[cfg(feature = "alloc")]
+mod sealed {
+    /// What keeps a trait of this module from being implemented
+    /// elsewhere, so that it can grow.
+    pub trait Sealed {}
+    #[cfg(feature = "alloc")]
+    impl Sealed for crate::process::Command<'_> {}
+    #[cfg(feature = "alloc")]
+    impl Sealed for crate::process::Child {}
+}
+
+/// What confines the child of a [`Command`] on Linux, and the clocks it
+/// reads: capabilities, a system call filter, the offsets of a time
+/// namespace.
+///
+/// This is the rest of [`CommandExt`], in a trait of its own that only
+/// [`Command`] implements: [`CommandExt`] was published open to other
+/// implementations, and a trait that is cannot be given a method without
+/// breaking them.
+#[cfg(feature = "alloc")]
+pub trait ConfineExt<'a>: sealed::Sealed {
+    /// Sets the offsets of the clocks of the child's new time namespace
+    /// ([`Namespaces::TIME`] must be asked for): what
+    /// [`write_time_offsets`] writes, written by the caller **before the
+    /// program starts**, the only moment they can be. As for
+    /// [`uid_map`](CommandExt::uid_map), the child waits while the caller
+    /// writes `/proc/<pid>/timens_offsets`, after the maps if there are
+    /// any; the program then reads its monotonic and boot-time clocks
+    /// shifted, and so does everything it starts.
+    ///
+    /// The caller needs `CAP_SYS_TIME` in the user namespace that owns
+    /// the time namespace: it has it when the child is also given a new
+    /// user namespace ([`Namespaces::USER`]), which the caller owns, and
+    /// must be root otherwise.
+    ///
+    /// A child that is given a copy of the memory of the caller (one that
+    /// changes its user or group, or has a [`seccomp`](Self::seccomp)
+    /// filter) makes the time namespace itself, with `unshare`, instead
+    /// of being created in it: the result is the same, with one more
+    /// thing the child must be allowed to do, and no need for `clone3`.
+    ///
+    /// # Errors
+    ///
+    /// [`spawn`](Command::spawn) fails as [`write_time_offsets`] does,
+    /// and with [`InvalidInput`](crate::ErrorKind::InvalidInput) for
+    /// offsets without a new time namespace, and for offsets that name no
+    /// clock.
+    fn time_offsets(self, offsets: TimeOffsets) -> Self;
 
     /// Leaves in the bounding set of the child the capabilities of `keep`
     /// alone: [`drop_bounding`] for every other, in the child, before it
@@ -591,7 +771,7 @@ pub trait CommandExt<'a> {
     ///
     /// The child needs `CAP_SETPCAP`, as the caller has it: as root, or as
     /// root of the new user namespace it is created in
-    /// ([`namespaces`](Self::namespaces) with a user map).
+    /// ([`namespaces`](CommandExt::namespaces) with a user map).
     /// [`spawn`](Command::spawn) fails with
     /// [`PermissionDenied`](crate::ErrorKind::PermissionDenied)
     /// otherwise.
@@ -660,7 +840,7 @@ pub trait CommandExt<'a> {
     /// caller, as `unix::fork` would, instead of sharing it.
     ///
     /// As for [`seccomp::install`], the child needs
-    /// [`no_new_privileges`](Self::no_new_privileges), which a caller
+    /// [`no_new_privileges`](CommandExt::no_new_privileges), which a caller
     /// without privilege must ask for too, or `CAP_SYS_ADMIN`.
     /// [`seccomp::FilterFlags::ALL_THREADS`] means nothing here: the
     /// child has one thread.
@@ -671,6 +851,66 @@ pub trait CommandExt<'a> {
     /// [`InvalidInput`](crate::ErrorKind::InvalidInput) for an empty or
     /// oversized program before any child is created.
     fn seccomp(self, program: &'a [seccomp::Instruction], flags: seccomp::FilterFlags) -> Self;
+
+    /// Installs a system call filter in the child as
+    /// [`seccomp`](Self::seccomp) does, and brings its *listener* back to
+    /// the caller: [`seccomp::install_listener`] in the child, and
+    /// [`ChildExt::take_seccomp_listener`] on the [`Child`](super::Child)
+    /// that [`spawn`](Command::spawn) returns. The caller, or whoever it
+    /// gives the handle to, then answers the calls of the program that
+    /// the filter hands over with [`seccomp::Action::UserNotify`]: see
+    /// the
+    /// [module documentation](seccomp#a-supervisor-that-answers-for-the-kernel).
+    ///
+    /// The listener is with the caller before the program has made its
+    /// first call, and nothing of how it gets there is subject to the
+    /// filter: the filter may notify for any call, `execve` aside, which
+    /// is the one that starts the program and must be allowed as for
+    /// [`seccomp`](Self::seccomp). (A filter that notifies for `execve`
+    /// makes [`spawn`](Command::spawn) wait for an answer no one can give
+    /// yet.)
+    ///
+    /// **A short-lived process is left behind for this.** The listener
+    /// only exists once the filter is installed, when the child may no
+    /// longer be trusted to make a call; it is sent by a process the
+    /// child creates beforehand, which shares its handles, waits for the
+    /// program to start, sends, and exits. That process is an orphan: the
+    /// `init` of the process namespace collects it, as it does any other.
+    /// When the child is itself that `init`
+    /// ([`Namespaces::PID`]), or the caller adopts orphans
+    /// ([`set_child_subreaper`]), the process shows as a child that
+    /// exited, to be waited for like the orphans such a process expects.
+    ///
+    /// # Errors
+    ///
+    /// [`spawn`](Command::spawn) fails as for [`seccomp`](Self::seccomp).
+    fn seccomp_listener(
+        self,
+        program: &'a [seccomp::Instruction],
+        flags: seccomp::FilterFlags,
+    ) -> Self;
+}
+
+/// More to do with a [`Child`](super::Child) on Linux.
+#[cfg(feature = "alloc")]
+pub trait ChildExt: sealed::Sealed {
+    /// The listener of the filter the child was given with
+    /// [`ConfineExt::seccomp_listener`]: the handle to
+    /// [`seccomp::receive`] its system calls on. `None` for a child that
+    /// has no such filter, and once the listener was taken.
+    ///
+    /// The filter has this one listener: while it is open, the calls the
+    /// filter hands over wait for it, and once it is closed they fail
+    /// with `ENOSYS`. Dropping the [`Child`](super::Child) closes a
+    /// listener that was not taken.
+    fn take_seccomp_listener(&mut self) -> Option<crate::OwnedHandle>;
+}
+
+#[cfg(feature = "alloc")]
+impl ChildExt for super::Child {
+    fn take_seccomp_listener(&mut self) -> Option<crate::OwnedHandle> {
+        self.inner.take_listener()
+    }
 }
 
 #[cfg(feature = "alloc")]
@@ -709,6 +949,14 @@ impl<'a> CommandExt<'a> for Command<'a> {
         self.linux.parent_death_signal = Some(signal);
         self
     }
+}
+
+#[cfg(feature = "alloc")]
+impl<'a> ConfineExt<'a> for Command<'a> {
+    fn time_offsets(mut self, offsets: TimeOffsets) -> Self {
+        self.linux.time_offsets = Some(offsets);
+        self
+    }
 
     fn bounding_set(mut self, keep: CapabilitySet) -> Self {
         self.linux.bounding = Some(keep);
@@ -727,6 +975,17 @@ impl<'a> CommandExt<'a> for Command<'a> {
 
     fn seccomp(mut self, program: &'a [seccomp::Instruction], flags: seccomp::FilterFlags) -> Self {
         self.linux.seccomp = Some((program, flags));
+        self.linux.seccomp_listener = false;
+        self
+    }
+
+    fn seccomp_listener(
+        mut self,
+        program: &'a [seccomp::Instruction],
+        flags: seccomp::FilterFlags,
+    ) -> Self {
+        self.linux.seccomp = Some((program, flags));
+        self.linux.seccomp_listener = true;
         self
     }
 }

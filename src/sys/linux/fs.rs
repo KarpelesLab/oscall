@@ -1,6 +1,7 @@
 //! `fs` on Linux and fullrust.
 
 pub(crate) mod mount;
+pub(crate) mod xattr;
 
 use core::ffi::CStr;
 

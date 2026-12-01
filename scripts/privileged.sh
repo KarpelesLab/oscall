@@ -21,13 +21,18 @@
 # - what root alone may do: `unshare`, `setns` and the host name in the
 #   initial user namespace, user maps of several ranges, the identity and
 #   the capabilities of a thread and of a child, the bounding and ambient
-#   sets, mounting without a user namespace;
+#   sets, mounting without a user namespace, mounts whose identifiers are
+#   mapped to other users;
+# - the capabilities of a file, with a root that is another user's, and
+#   what a program run by someone else gets from them;
 # - system call filters with nothing filtering the tests themselves.
 #
 # The tests run with OSCALL_REQUIRE_PRIVILEGED=1, which makes a failure of
 # what they would otherwise skip for want of privilege (`skipped: ...`).
 # The checkout is mounted read-only and the tests' files go to a tmpfs:
-# root leaves nothing behind.
+# root leaves nothing behind. (`suid`, because docker mounts a tmpfs
+# `nosuid`, and a filesystem mounted so gives a program nothing of the
+# capabilities of its file.)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -126,7 +131,7 @@ for target in "${targets[@]}"; do
     for program in "${programs[@]}"; do
         echo "== test privileged $target $(basename "$program")"
         docker run --rm --init --privileged --cgroupns private \
-            -v "$PWD":/src:ro --tmpfs /src/target/oscall-tests:exec,mode=1777 -w /src \
+            -v "$PWD":/src:ro --tmpfs /src/target/oscall-tests:exec,suid,mode=1777 -w /src \
             -e OSCALL_REQUIRE_PRIVILEGED=1 \
             "$RUN_IMAGE" "/src/$program" || status=1
     done

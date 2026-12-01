@@ -1362,7 +1362,11 @@ pub mod windows {
 #[cfg(any(target_os = "linux", target_os = "fullrust"))]
 pub mod linux;
 
-/// What Linux and macOS have in common and the other systems lack.
+/// What Linux and macOS have in common and the other systems lack: the
+/// owner of a file, FIFOs, and extended attributes ([`get_xattr`] says
+/// what the two systems do not have in common about those).
+///
+/// [`get_xattr`]: unix::get_xattr
 #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
 pub mod unix {
     use crate::{AsHandle, AsPath, Result, sys};
@@ -1481,5 +1485,198 @@ pub mod unix {
     #[inline]
     pub fn mkfifo<P: AsPath + ?Sized>(path: &P, mode: u32) -> Result<()> {
         sys::fs::mkfifo(path.as_path_bytes(), mode & 0o7777)
+    }
+
+    /// Whether [`set_xattr`] may create the attribute, or replace it.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    #[non_exhaustive]
+    pub enum XattrMode {
+        /// Creates the attribute, or replaces its value.
+        #[default]
+        Any,
+        /// Fails with [`AlreadyExists`](crate::ErrorKind::AlreadyExists) if
+        /// the file has the attribute (`XATTR_CREATE`).
+        Create,
+        /// Fails if the file does not have the attribute
+        /// (`XATTR_REPLACE`), with the error of the system for that: see
+        /// the [extended attributes](get_xattr#what-differs).
+        Replace,
+    }
+
+    /// Reads the extended attribute `name` of what `path` names, following
+    /// symbolic links, into `buf`. Returns the length of the value, or
+    /// `None` if there is no such attribute.
+    ///
+    /// An extended attribute is a value with a name, kept with a file next
+    /// to its data: [`set_xattr`] writes one, [`remove_xattr`] removes it,
+    /// [`list_xattr`] names those a file has. Each has a form that does
+    /// not follow a symbolic link (`l`) and one for an open file (`f`).
+    ///
+    /// **An empty `buf` asks for the length**: nothing is written and the
+    /// length of the value is returned. Otherwise a `buf` shorter than the
+    /// value fails with
+    /// [`BufferTooSmall`](crate::ErrorKind::BufferTooSmall). The value can
+    /// change between two calls: read into a buffer of the length asked
+    /// for, and ask again if that fails.
+    ///
+    /// # What differs
+    ///
+    /// The calls are the same on Linux and macOS; what an attribute may
+    /// be called, and where it may be, are not.
+    ///
+    /// - **Names.** On Linux a name starts with a class and a dot, which
+    ///   decide who may use it: `user.` (whoever may read or write the
+    ///   file), `trusted.` (`CAP_SYS_ADMIN`), `security.` (the kernel's:
+    ///   file capabilities are `security.capability`), `system.` (access
+    ///   control lists). A name of no class fails with
+    ///   [`Unsupported`](crate::ErrorKind::Unsupported). On macOS any name
+    ///   that is valid UTF-8 will do, and reverse domain names are the
+    ///   custom (`com.example.thing`). `user.something` is a name both
+    ///   accept. A name is at most 255 bytes on Linux and 127 on macOS.
+    /// - **What has them.** On Linux `user.` attributes are for regular
+    ///   files and directories only: a symbolic link, a FIFO or a device
+    ///   has none, and writing one fails with
+    ///   [`PermissionDenied`](crate::ErrorKind::PermissionDenied). On
+    ///   macOS a symbolic link has its own.
+    /// - **Which filesystems.** Those that cannot store them answer
+    ///   [`Unsupported`](crate::ErrorKind::Unsupported): on Linux, a
+    ///   `tmpfs` before Linux 6.6 for `user.` attributes, and `/proc`.
+    /// - **The size of a value.** At most 64 KiB on Linux, less on most
+    ///   filesystems (what fits in a block, on ext4): `E2BIG` or
+    ///   [`StorageFull`](crate::ErrorKind::StorageFull) beyond.
+    /// - **No such attribute** is `None` here; where it is an error (to
+    ///   remove or to replace one), it is `ENODATA` on Linux and `ENOATTR`
+    ///   on macOS, two numbers no [`ErrorKind`](crate::ErrorKind) names.
+    ///
+    /// Windows has nothing of the kind: its alternate data streams are
+    /// files within a file, with their own handles, not values.
+    ///
+    /// `getxattr` on both systems.
+    pub fn get_xattr<P: AsPath + ?Sized>(
+        path: &P,
+        name: &str,
+        buf: &mut [u8],
+    ) -> Result<Option<usize>> {
+        sys::fs::xattr::get(path.as_path_bytes(), name.as_bytes(), buf, true)
+    }
+
+    /// As [`get_xattr`], without following a symbolic link in the last
+    /// component of the path: the attribute is the link's own.
+    ///
+    /// `lgetxattr` on Linux, `getxattr` with `XATTR_NOFOLLOW` on macOS.
+    pub fn lget_xattr<P: AsPath + ?Sized>(
+        path: &P,
+        name: &str,
+        buf: &mut [u8],
+    ) -> Result<Option<usize>> {
+        sys::fs::xattr::get(path.as_path_bytes(), name.as_bytes(), buf, false)
+    }
+
+    /// As [`get_xattr`], for an open file.
+    ///
+    /// `fgetxattr` on both systems.
+    pub fn fget_xattr(handle: impl AsHandle, name: &str, buf: &mut [u8]) -> Result<Option<usize>> {
+        sys::fs::xattr::fget(handle.as_handle(), name.as_bytes(), buf)
+    }
+
+    /// Sets the extended attribute `name` of what `path` names, following
+    /// symbolic links, to `value`, which may be empty. See [`get_xattr`]
+    /// for the names and the files that can have one.
+    ///
+    /// `setxattr` on both systems.
+    pub fn set_xattr<P: AsPath + ?Sized>(
+        path: &P,
+        name: &str,
+        value: &[u8],
+        mode: XattrMode,
+    ) -> Result<()> {
+        sys::fs::xattr::set(path.as_path_bytes(), name.as_bytes(), value, mode, true)
+    }
+
+    /// As [`set_xattr`], without following a symbolic link in the last
+    /// component of the path.
+    ///
+    /// `lsetxattr` on Linux, `setxattr` with `XATTR_NOFOLLOW` on macOS.
+    pub fn lset_xattr<P: AsPath + ?Sized>(
+        path: &P,
+        name: &str,
+        value: &[u8],
+        mode: XattrMode,
+    ) -> Result<()> {
+        sys::fs::xattr::set(path.as_path_bytes(), name.as_bytes(), value, mode, false)
+    }
+
+    /// As [`set_xattr`], for an open file.
+    ///
+    /// `fsetxattr` on both systems.
+    pub fn fset_xattr(
+        handle: impl AsHandle,
+        name: &str,
+        value: &[u8],
+        mode: XattrMode,
+    ) -> Result<()> {
+        sys::fs::xattr::fset(handle.as_handle(), name.as_bytes(), value, mode)
+    }
+
+    /// Removes the extended attribute `name` of what `path` names,
+    /// following symbolic links.
+    ///
+    /// # Errors
+    ///
+    /// When there is no such attribute: `ENODATA` on Linux, `ENOATTR` on
+    /// macOS (see [`get_xattr`]).
+    ///
+    /// `removexattr` on both systems.
+    pub fn remove_xattr<P: AsPath + ?Sized>(path: &P, name: &str) -> Result<()> {
+        sys::fs::xattr::remove(path.as_path_bytes(), name.as_bytes(), true)
+    }
+
+    /// As [`remove_xattr`], without following a symbolic link in the last
+    /// component of the path.
+    ///
+    /// `lremovexattr` on Linux, `removexattr` with `XATTR_NOFOLLOW` on
+    /// macOS.
+    pub fn lremove_xattr<P: AsPath + ?Sized>(path: &P, name: &str) -> Result<()> {
+        sys::fs::xattr::remove(path.as_path_bytes(), name.as_bytes(), false)
+    }
+
+    /// As [`remove_xattr`], for an open file.
+    ///
+    /// `fremovexattr` on both systems.
+    pub fn fremove_xattr(handle: impl AsHandle, name: &str) -> Result<()> {
+        sys::fs::xattr::fremove(handle.as_handle(), name.as_bytes())
+    }
+
+    /// Writes into `buf` the names of the extended attributes of what
+    /// `path` names, following symbolic links: each name followed by a NUL
+    /// byte, in no particular order. Returns the number of bytes written;
+    /// `buf[..n].split(|&byte| byte == 0)` yields the names, and one empty
+    /// slice after the last.
+    ///
+    /// As for [`get_xattr`], an empty `buf` asks for the length, and one
+    /// that is too short fails with
+    /// [`BufferTooSmall`](crate::ErrorKind::BufferTooSmall).
+    ///
+    /// On Linux the list has the names the caller may know of: the
+    /// `trusted.` ones are left out for who lacks `CAP_SYS_ADMIN`.
+    ///
+    /// `listxattr` on both systems.
+    pub fn list_xattr<P: AsPath + ?Sized>(path: &P, buf: &mut [u8]) -> Result<usize> {
+        sys::fs::xattr::list(path.as_path_bytes(), buf, true)
+    }
+
+    /// As [`list_xattr`], without following a symbolic link in the last
+    /// component of the path.
+    ///
+    /// `llistxattr` on Linux, `listxattr` with `XATTR_NOFOLLOW` on macOS.
+    pub fn llist_xattr<P: AsPath + ?Sized>(path: &P, buf: &mut [u8]) -> Result<usize> {
+        sys::fs::xattr::list(path.as_path_bytes(), buf, false)
+    }
+
+    /// As [`list_xattr`], for an open file.
+    ///
+    /// `flistxattr` on both systems.
+    pub fn flist_xattr(handle: impl AsHandle, buf: &mut [u8]) -> Result<usize> {
+        sys::fs::xattr::flist(handle.as_handle(), buf)
     }
 }

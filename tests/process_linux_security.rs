@@ -23,7 +23,9 @@ macro_rules! skip {
 use common::{status_capabilities, status_field};
 use oscall::ErrorKind;
 use oscall::process::linux::seccomp::{self, Action, FilterFlags, Instruction};
-use oscall::process::linux::{self, Capabilities, Capability, CapabilitySet, SecureBits};
+use oscall::process::linux::{
+    self, Capabilities, Capability, CapabilitySet, FileCapabilities, SecureBits,
+};
 use oscall::raw::linux::nr;
 
 #[cfg(feature = "alloc")]
@@ -91,6 +93,113 @@ fn capability_sets() {
 }
 
 /// The sets of this thread are what `/proc` says. Nothing is changed.
+/// The value of the attribute that holds the capabilities of a file, in
+/// the three revisions the kernel has written.
+#[test]
+fn file_capability_values() {
+    let low = CapabilitySet::of(&[Capability::NetBindService, Capability::Chown]);
+    let high = CapabilitySet::of(&[Capability::CheckpointRestore, Capability::Setfcap]);
+    let none = CapabilitySet::EMPTY;
+    assert_eq!(FileCapabilities::MAX_LEN, 24);
+    assert_eq!(
+        FileCapabilities::default(),
+        FileCapabilities::new(none, none, false)
+    );
+
+    // Revision 2: the flags, then the low halves and the high halves of
+    // the permitted and inheritable sets, little-endian.
+    let mut buf = [0xffu8; FileCapabilities::MAX_LEN];
+    let capabilities = FileCapabilities::new(low | high, low, true);
+    assert_eq!(capabilities.root_id, None);
+    let value = capabilities.to_bytes(&mut buf);
+    #[rustfmt::skip]
+    assert_eq!(value, [
+        0x01, 0, 0, 0x02,
+        0x01, 0x04, 0, 0x80,  0x01, 0x04, 0, 0,
+        0, 0x01, 0, 0,  0, 0, 0, 0,
+    ]);
+    assert_eq!(FileCapabilities::from_bytes(value), Ok(capabilities));
+    // What `setcap cap_net_raw+p` writes.
+    #[rustfmt::skip]
+    let ping = [
+        0, 0, 0, 0x02,
+        0, 0x20, 0, 0,  0, 0, 0, 0,
+        0, 0, 0, 0,  0, 0, 0, 0,
+    ];
+    let parsed = FileCapabilities::from_bytes(&ping).unwrap();
+    let raw = CapabilitySet::of(&[Capability::NetRaw]);
+    assert_eq!(parsed, FileCapabilities::new(raw, none, false));
+    assert_eq!(parsed.to_bytes(&mut buf), ping);
+
+    // Revision 3: the same, and the root of a user namespace.
+    let rooted = FileCapabilities::new(high, none, false).with_root_id(0x0102_0304);
+    assert_eq!(rooted.root_id, Some(0x0102_0304));
+    let value = rooted.to_bytes(&mut buf);
+    #[rustfmt::skip]
+    assert_eq!(value, [
+        0, 0, 0, 0x03,
+        0, 0, 0, 0x80,  0, 0, 0, 0,
+        0, 0x01, 0, 0,  0, 0, 0, 0,
+        0x04, 0x03, 0x02, 0x01,
+    ]);
+    assert_eq!(FileCapabilities::from_bytes(value), Ok(rooted));
+    // The root of the initial namespace is a root like another.
+    let zero = FileCapabilities::new(low, low, true).with_root_id(0);
+    let value = zero.to_bytes(&mut buf);
+    assert_eq!(value.len(), 24);
+    assert_eq!(FileCapabilities::from_bytes(value), Ok(zero));
+
+    // Revision 1 had sets of 32 bits.
+    #[rustfmt::skip]
+    let old = [
+        0x01, 0, 0, 0x01,
+        0x01, 0x04, 0, 0x80,  0x01, 0, 0, 0,
+    ];
+    let parsed = FileCapabilities::from_bytes(&old).unwrap();
+    let chown = CapabilitySet::of(&[Capability::Chown]);
+    assert_eq!(
+        parsed,
+        FileCapabilities::new(low.with(Capability::Setfcap), chown, true)
+    );
+
+    // What is none of them.
+    let mut unknown = ping;
+    unknown[3] = 0x04;
+    let wrong: [&[u8]; 8] = [
+        &[],
+        &[0, 0, 0],
+        &[0, 0, 0, 0x02],
+        &ping[..19],
+        &old[..8],
+        &unknown,
+        // The length of another revision.
+        &[0u8, 0, 0, 0x02, 0, 0, 0, 0, 0, 0, 0, 0],
+        &[0u8; 24],
+    ];
+    for value in wrong {
+        let error = FileCapabilities::from_bytes(value).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{value:?}");
+    }
+    let mut long = [0u8; 28];
+    long[3] = 0x03;
+    assert!(FileCapabilities::from_bytes(&long).is_err());
+    assert!(FileCapabilities::from_bytes(&long[..24]).is_ok());
+
+    // A file that has none, a filesystem that has no attributes, and
+    // what is no file.
+    let exe = std::env::current_exe().unwrap();
+    match linux::file_capabilities(exe.to_str().unwrap()) {
+        Ok(found) => assert_eq!(found, None),
+        Err(error) => assert_eq!(error.kind(), ErrorKind::Unsupported, "{error:?}"),
+    }
+    let error = linux::file_capabilities("/proc/self/status").unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported, "{error:?}");
+    let error = linux::file_capabilities("/oscall/no/such/file").unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NotFound, "{error:?}");
+    let error = linux::remove_file_capabilities("/oscall/no/such/file").unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NotFound, "{error:?}");
+}
+
 #[test]
 fn capabilities_of_the_thread() {
     let capabilities = linux::capabilities().unwrap();
@@ -373,6 +482,91 @@ fn seccomp_programs() {
 
 /// The mode of this thread, which the tests leave alone, is what `/proc`
 /// says: no filter, or the one of a container.
+/// The values a supervisor exchanges with the kernel.
+#[test]
+fn seccomp_notification_values() {
+    use seccomp::{Notification, Response, SyscallData};
+    assert_eq!(Action::UserNotify.value(), 0x7fc0_0000);
+    assert_eq!(size_of::<SyscallData>(), 64);
+    assert_eq!(size_of::<Notification>(), 80);
+    assert_eq!(size_of::<Response>(), 24);
+    let empty = Notification::default();
+    assert_eq!((empty.id, empty.pid, empty.flags), (0, 0, 0));
+    assert_eq!(empty.data, SyscallData::default());
+    assert_eq!(empty.data.args, [0; 6]);
+    // The offsets a filter reads at are those of the structure.
+    assert_eq!(
+        std::mem::offset_of!(SyscallData, number),
+        seccomp::DATA_NUMBER as usize
+    );
+    assert_eq!(
+        std::mem::offset_of!(SyscallData, arch),
+        seccomp::DATA_ARCH as usize
+    );
+    assert_eq!(
+        std::mem::offset_of!(SyscallData, instruction_pointer),
+        seccomp::DATA_INSTRUCTION_POINTER as usize
+    );
+    assert_eq!(
+        std::mem::offset_of!(SyscallData, args),
+        seccomp::DATA_ARGS as usize
+    );
+    // An answer is one of three things.
+    let debug = |response: Response| format!("{response:?}");
+    assert_eq!(
+        debug(Response::success(7, -3)),
+        "Response { id: 7, val: -3, error: 0, flags: 0 }"
+    );
+    assert_eq!(
+        debug(Response::error(7, 13)),
+        "Response { id: 7, val: 0, error: -13, flags: 0 }"
+    );
+    assert_eq!(
+        debug(Response::continue_syscall(9)),
+        "Response { id: 9, val: 0, error: 0, flags: 1 }"
+    );
+    assert_ne!(Response::success(1, 0), Response::continue_syscall(1));
+    assert!(!seccomp::AddHandleFlags::CLOSE_ON_EXEC.intersects(seccomp::AddHandleFlags::RESPOND));
+    assert!(
+        !FilterFlags::WAIT_KILLABLE.intersects(
+            FilterFlags::ALL_THREADS | FilterFlags::LOG | FilterFlags::ALLOW_SPECULATION
+        )
+    );
+
+    // What the running kernel has for them.
+    match seccomp::notification_sizes() {
+        Ok(sizes) => {
+            assert_eq!(
+                (sizes.notification, sizes.response, sizes.data),
+                (80, 24, 64),
+                "{sizes:?}"
+            );
+        }
+        Err(error) if common::emulated() && error.raw_os_error() == 38 => {
+            skip!("qemu-user has no seccomp: {error}");
+        }
+        // The filter of a container may refuse the question.
+        Err(error) => assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error:?}"),
+    }
+    // A handle that is no listener.
+    let file = std::fs::File::open("/proc/self/status").unwrap();
+    let file = common::handle_of(&file);
+    match seccomp::receive(&file) {
+        Err(error) if error.raw_os_error() == 25 => {}
+        Err(error) if common::emulated() => {
+            assert!(
+                matches!(error.raw_os_error(), 38 | 25 | EINVAL),
+                "{error:?}"
+            );
+        }
+        other => panic!("receive: {other:?}"),
+    }
+    let error = seccomp::respond(&file, &Response::success(1, 0)).unwrap_err();
+    assert_eq!(error.raw_os_error(), 25, "{error:?}");
+    let error = seccomp::is_valid(&file, 1).unwrap_err();
+    assert_eq!(error.raw_os_error(), 25, "{error:?}");
+}
+
 #[test]
 fn seccomp_mode() {
     let mode = match linux::seccomp::mode() {
@@ -411,8 +605,8 @@ mod children {
 
     use oscall::process::linux::seccomp::{self, Action, FilterFlags, Instruction, Mode};
     use oscall::process::linux::{
-        self, Capabilities, Capability, CapabilitySet, CommandExt as _, IdMap, Namespaces,
-        SecureBits,
+        self, Capabilities, Capability, CapabilitySet, CommandExt as _, ConfineExt as _,
+        FileCapabilities, IdMap, Namespaces, SecureBits,
     };
     use oscall::process::unix::{self, CommandExt as _, ExitStatusExt as _, Fork, SIGKILL};
     use oscall::process::{self, Child, Command, ExitStatus, Stdio};
@@ -640,6 +834,9 @@ mod children {
         }
         match mode {
             "capabilities" => helper_capabilities(),
+            mode if mode.starts_with("filecaps:") => {
+                helper_file_capabilities(std::path::Path::new(&mode["filecaps:".len()..]));
+            }
             "identity" => helper_identity(),
             "filtered" => helper_filtered(),
             "killed" => {
@@ -651,9 +848,18 @@ mod children {
                 let error = unix::session(process::id()).unwrap_err();
                 assert_eq!(error.raw_os_error(), i32::from(FIRST), "{error:?}");
             }
+            "unanswered" => {
+                // No one listens: the kernel answers that there is no
+                // such call. Until the parent has closed the listener,
+                // the call waits.
+                let error = unix::session(process::id()).unwrap_err();
+                assert_eq!(error.raw_os_error(), ENOSYS, "{error:?}");
+            }
             "threads" => helper_threads(),
             "strict" => helper_strict(),
             "allow" => helper_allow(),
+            "notify" => helper_notify(),
+            mode if mode.starts_with("notified:") => helper_notified(&mode["notified:".len()..]),
             _ => return,
         }
         process::exit(0);
@@ -858,6 +1064,309 @@ mod children {
             let status = result.unwrap();
             assert!(status.success(), "{status}");
         }
+    }
+
+    /// Whether this process is root of the system, with what it takes to
+    /// give files capabilities and to become someone else.
+    fn real_root() -> bool {
+        let effective = linux::capabilities().unwrap().effective;
+        linux::effective_user_id() == 0
+            && std::fs::read_to_string("/proc/self/uid_map")
+                .is_ok_and(|map| map.split_whitespace().eq(["0", "0", "4294967295"]))
+            && effective.is_superset(CapabilitySet::of(&[
+                Capability::Setfcap,
+                Capability::Setuid,
+                Capability::Setgid,
+            ]))
+    }
+
+    /// The capabilities of files, written and read back by who has
+    /// `CAP_SETFCAP`: root, or root of a user namespace. `dir` is a
+    /// directory of the test, where a file named `kept` is left with
+    /// capabilities for the parent to read, or `skipped` with the reason
+    /// there are none.
+    fn helper_file_capabilities(dir: &std::path::Path) {
+        let path = |name: &str| dir.join(name).into_os_string().into_string().unwrap();
+        let skipped = |reason: String| {
+            std::fs::write(dir.join("skipped"), &reason).unwrap();
+            skip!("(filecaps) {reason}");
+        };
+        let file = path("program");
+        std::fs::write(&file, b"#!/bin/true\n").unwrap();
+        assert_eq!(linux::file_capabilities(&file), Ok(None));
+
+        let wide = CapabilitySet::of(&[Capability::NetBindService, Capability::CheckpointRestore]);
+        let chown = CapabilitySet::of(&[Capability::Chown]);
+        let first = FileCapabilities::new(wide, chown, true);
+        match linux::set_file_capabilities(&file, &first) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::Unsupported => {
+                return skipped(format!(
+                    "the filesystem of the tests has no such attribute: {error}"
+                ));
+            }
+            // Root of its namespace on paper: see `helper_capabilities`.
+            Err(error) if error.raw_os_error() == EPERM && !real_root() => {
+                return skipped(format!(
+                    "no use of capabilities in the user namespace ({})",
+                    common::confinement()
+                ));
+            }
+            Err(error) => panic!("set_file_capabilities: {error:?}"),
+        }
+        // Read from the namespace they are for, they have no root.
+        assert_eq!(linux::file_capabilities(&file), Ok(Some(first)));
+        // A file that has none has none to remove.
+        let bare = path("bare");
+        std::fs::write(&bare, b"").unwrap();
+        assert_eq!(linux::remove_file_capabilities(&bare), Ok(false));
+        // The attribute itself, as the kernel gives it to this process.
+        let mut raw = [0u8; 64];
+        let len = oscall::fs::unix::get_xattr(&file, "security.capability", &mut raw)
+            .unwrap()
+            .unwrap();
+        assert_eq!(FileCapabilities::from_bytes(&raw[..len]), Ok(first));
+        let mut buf = [0u8; FileCapabilities::MAX_LEN];
+        assert_eq!(&raw[..len], first.to_bytes(&mut buf));
+
+        // By handle, and replaced.
+        let handle = std::fs::File::open(&file).unwrap();
+        let handle = common::handle_of(&handle);
+        assert_eq!(linux::handle_file_capabilities(handle), Ok(Some(first)));
+        let second = FileCapabilities::new(chown, CapabilitySet::EMPTY, false);
+        linux::set_handle_file_capabilities(handle, &second).unwrap();
+        assert_eq!(linux::file_capabilities(&file), Ok(Some(second)));
+        assert_eq!(linux::remove_handle_file_capabilities(handle), Ok(true));
+        assert_eq!(linux::remove_handle_file_capabilities(handle), Ok(false));
+        assert_eq!(linux::handle_file_capabilities(handle), Ok(None));
+        linux::set_file_capabilities(&file, &first).unwrap();
+        // Through a link, the file's.
+        std::os::unix::fs::symlink("program", dir.join("link")).unwrap();
+        assert_eq!(linux::file_capabilities(&path("link")), Ok(Some(first)));
+        assert_eq!(linux::remove_file_capabilities(&path("link")), Ok(true));
+        assert_eq!(linux::file_capabilities(&file), Ok(None));
+
+        // Writing to the file takes them away.
+        linux::set_file_capabilities(&file, &first).unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap()
+            .set_len(4)
+            .unwrap();
+        std::fs::write(&file, b"changed").unwrap();
+        assert_eq!(linux::file_capabilities(&file), Ok(None));
+
+        // A root that is someone else: for who prepares the files of a
+        // namespace from the initial one.
+        if real_root() {
+            let other = first.with_root_id(100_000);
+            linux::set_file_capabilities(&file, &other).unwrap();
+            assert_eq!(linux::file_capabilities(&file), Ok(Some(other)));
+            // The root of the initial namespace is no root to record.
+            linux::set_file_capabilities(&file, &first.with_root_id(0)).unwrap();
+            assert_eq!(linux::file_capabilities(&file), Ok(Some(first)));
+        }
+
+        let kept = path("kept");
+        std::fs::write(&kept, b"").unwrap();
+        linux::set_file_capabilities(&kept, &first).unwrap();
+    }
+
+    /// The capabilities of a file, from within the namespace they are
+    /// for and from above.
+    #[test]
+    fn file_capabilities() {
+        let dir = tmp_dir("process_linux_filecaps");
+        let dir = std::path::absolute(dir).unwrap();
+        let place = if real_root() {
+            Place::Here
+        } else {
+            Place::UserNamespace
+        };
+        // Without the capability, nothing is written.
+        if !linux::capabilities()
+            .unwrap()
+            .effective
+            .contains(Capability::Setfcap)
+        {
+            let file = dir.join("refused");
+            std::fs::write(&file, b"").unwrap();
+            let file = file.to_str().unwrap();
+            let capabilities = FileCapabilities::new(
+                CapabilitySet::of(&Capability::ALL),
+                CapabilitySet::EMPTY,
+                true,
+            );
+            match linux::set_file_capabilities(file, &capabilities) {
+                Err(error) if error.kind() == ErrorKind::Unsupported => {}
+                result => {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error:?}");
+                    assert_eq!(linux::file_capabilities(file), Ok(None));
+                    // Asked before the kernel looks for anything to
+                    // remove.
+                    let error = linux::remove_file_capabilities(file).unwrap_err();
+                    assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error:?}");
+                }
+            }
+        }
+        let helper = Helper::new(&format!("filecaps:{}", dir.display()));
+        let Some(result) = helper.run(place, |command| command) else {
+            return;
+        };
+        let status = result.unwrap();
+        assert!(status.success(), "{status}");
+        if dir.join("skipped").exists() {
+            return;
+        }
+        let kept = dir.join("kept");
+        let read = linux::file_capabilities(kept.to_str().unwrap())
+            .unwrap()
+            .unwrap();
+        let wide = CapabilitySet::of(&[Capability::NetBindService, Capability::CheckpointRestore]);
+        let chown = CapabilitySet::of(&[Capability::Chown]);
+        let written = FileCapabilities::new(wide, chown, true);
+        if place == Place::Here {
+            assert_eq!(read, written);
+        } else {
+            // Written by the root of a user namespace, they are for that
+            // namespace: from here they have a root, who is this user.
+            assert_eq!(read, written.with_root_id(linux::effective_user_id()));
+        }
+    }
+
+    /// The options of the mount point `path` is under.
+    fn mount_options(path: &std::path::Path) -> Vec<String> {
+        let text = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        let mut best: Option<(usize, &str)> = None;
+        for line in text.lines() {
+            let fields: Vec<&str> = line.split(' ').collect();
+            let point = std::path::Path::new(fields[4]);
+            // The last of the longest is on top.
+            if path.starts_with(point) && best.is_none_or(|(len, _)| fields[4].len() >= len) {
+                best = Some((fields[4].len(), fields[5]));
+            }
+        }
+        best.unwrap().1.split(',').map(str::to_owned).collect()
+    }
+
+    /// What a program gets from the capabilities of its file, when it is
+    /// run by someone who has none.
+    #[test]
+    fn file_capabilities_of_a_program() {
+        if !real_root() {
+            // A matter of who runs the tests, not of what they may do:
+            // the root of a user namespace of one user has no one else to
+            // run a program as.
+            common::note("skipped: only root can run a program as a user without capabilities");
+            return;
+        }
+        let mut report = Report::new("process_linux_filecaps_run");
+        let dir = report.file.parent().unwrap().to_owned();
+        if mount_options(&dir).iter().any(|option| option == "nosuid") {
+            skip!(
+                "the tests are on a filesystem mounted nosuid, where file capabilities are ignored"
+            );
+            return;
+        }
+        let program = dir.join("program");
+        std::fs::copy(&report.helper.exe, &program).unwrap();
+        std::fs::set_permissions(
+            &program,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        report.helper.exe = program.clone();
+        let program = program.to_str().unwrap();
+        // A file that is open for writing is not run (`ETXTBSY`), and
+        // the copy was: by this process, which closed it, and by every
+        // child another test created meanwhile, which has the descriptor
+        // until it runs its own program. They are given the time.
+        let start = Instant::now();
+        loop {
+            let probe = Command::new(program)
+                .args(&["--exact", "--list", "no-such-test"])
+                .stdin(Stdio::Null)
+                .stdout(Stdio::Null)
+                .spawn();
+            match probe {
+                Ok(mut child) => {
+                    wait(&mut child);
+                    break;
+                }
+                Err(error) if error.kind() == ErrorKind::ExecutableFileBusy => {
+                    assert!(start.elapsed() < Duration::from_secs(30), "{error:?}");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) if error.raw_os_error() == ENOEXEC => break,
+                Err(error) => panic!("spawn: {error:?}"),
+            }
+        }
+        // Run as someone else, the program has nothing.
+        let Some(inside) = report.run(Place::Here, |command| command.uid(54321).gid(54321)) else {
+            return;
+        };
+        let inside = inside.unwrap();
+        assert_eq!(inside["uid"], "54321");
+        assert_eq!(set_of(&inside, "CapPrm"), CapabilitySet::EMPTY);
+
+        // With capabilities on its file, it has them: in effect when the
+        // file says so.
+        let bind = CapabilitySet::of(&[Capability::NetBindService]);
+        let both = bind.with(Capability::Chown);
+        let capabilities = FileCapabilities::new(both, CapabilitySet::EMPTY, true);
+        match linux::set_file_capabilities(program, &capabilities) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::Unsupported => {
+                skip!("the filesystem of the tests has no such attribute: {error}");
+                return;
+            }
+            Err(error) => panic!("set_file_capabilities: {error:?}"),
+        }
+        let run = |report: &Report| {
+            report
+                .run(Place::Here, |command| command.uid(54321).gid(54321))
+                .unwrap()
+                .unwrap()
+        };
+        let inside = run(&report);
+        assert_eq!(inside["uid"], "54321");
+        assert_eq!(set_of(&inside, "CapPrm"), both);
+        assert_eq!(set_of(&inside, "CapEff"), both);
+        assert_eq!(set_of(&inside, "CapInh"), CapabilitySet::EMPTY);
+        let capabilities = FileCapabilities::new(bind, CapabilitySet::EMPTY, false);
+        linux::set_file_capabilities(program, &capabilities).unwrap();
+        let inside = run(&report);
+        assert_eq!(set_of(&inside, "CapPrm"), bind);
+        assert_eq!(set_of(&inside, "CapEff"), CapabilitySet::EMPTY);
+
+        // Not past the bounding set: a file that wants in effect what the
+        // process may not have is not run.
+        let capabilities = FileCapabilities::new(both, CapabilitySet::EMPTY, true);
+        linux::set_file_capabilities(program, &capabilities).unwrap();
+        let keep = CapabilitySet::of(&[Capability::Setuid, Capability::Setgid, Capability::Chown]);
+        let error = report
+            .run(Place::Here, |command| {
+                command.uid(54321).gid(54321).bounding_set(keep)
+            })
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error:?}");
+        // And not for a process that may gain nothing.
+        let inside = report
+            .run(Place::Here, |command| {
+                command.uid(54321).gid(54321).no_new_privileges()
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(set_of(&inside, "CapPrm"), CapabilitySet::EMPTY);
+
+        // For another namespace than the one of who runs it, nothing.
+        linux::set_file_capabilities(program, &capabilities.with_root_id(100_000)).unwrap();
+        let inside = run(&report);
+        assert_eq!(set_of(&inside, "CapPrm"), CapabilitySet::EMPTY);
+        assert_eq!(linux::remove_file_capabilities(program), Ok(true));
     }
 
     /// The identity of a thread, changed by who may: root, in a process of
@@ -1411,5 +1920,441 @@ mod children {
     #[test]
     fn allow_list() {
         helper("allow");
+    }
+
+    /// Waits for the listener to be readable, and receives the call.
+    fn next_call(
+        poller: &oscall::event::Poller,
+        listener: &oscall::OwnedHandle,
+    ) -> seccomp::Notification {
+        let mut events = [oscall::event::Event::EMPTY; 4];
+        let long = Some(Duration::from_secs(60));
+        assert_eq!(poller.wait(&mut events, long).unwrap(), 1, "no call came");
+        assert_eq!(events[0].token(), 7);
+        assert!(events[0].readiness().is_readable(), "{:?}", events[0]);
+        seccomp::receive(listener).unwrap()
+    }
+
+    /// A poller that waits for the calls of a listener.
+    fn listener_poller(listener: &oscall::OwnedHandle) -> oscall::event::Poller {
+        use oscall::event::{self, Interest, Mode, Poller};
+        let poller = Poller::new().unwrap();
+        event::unix::register(&poller, listener, 7, Interest::READABLE, Mode::LEVEL).unwrap();
+        poller
+    }
+
+    /// Whether `tid` is a thread of the process `pid`.
+    fn is_thread_of(tid: u32, pid: u32) -> bool {
+        std::path::Path::new(&format!("/proc/{pid}/task/{tid}")).exists()
+    }
+
+    /// The filter of the tests of a supervisor: two calls are handed
+    /// over, the rest is allowed.
+    fn notifying() -> Vec<Instruction> {
+        let mut buf = [Instruction::default(); seccomp::len_for(2)];
+        let rules = [
+            (nr::GETSID, Action::UserNotify),
+            (nr::GETPGID, Action::UserNotify),
+        ];
+        seccomp::build(&mut buf, &rules, Action::Allow)
+            .unwrap()
+            .to_vec()
+    }
+
+    /// Gives the caller of `call` the write end of a new pipe as the
+    /// result of its call, and returns the read end.
+    fn answer_with_pipe(
+        listener: &oscall::OwnedHandle,
+        call: &seccomp::Notification,
+    ) -> oscall::OwnedHandle {
+        use seccomp::{AddHandleFlags, Response};
+        let (read, write) = io::pipe().unwrap();
+        // A place of the supervisor's choosing first, which is not an
+        // answer.
+        let at = seccomp::add_handle(
+            listener,
+            call.id,
+            &write,
+            Some(700),
+            AddHandleFlags::empty(),
+        );
+        assert_eq!(at, Ok(700));
+        assert!(seccomp::is_valid(listener, call.id).unwrap());
+        // What is not there to give, and whom there is no one to give to.
+        // SAFETY: the number is used for one call, which finds nothing.
+        let closed = unsafe { oscall::BorrowedHandle::borrow_raw(999_999) };
+        let flags = AddHandleFlags::CLOSE_ON_EXEC;
+        let error = seccomp::add_handle(listener, call.id, &closed, None, flags).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::BadHandle, "{error:?}");
+        let error = seccomp::add_handle(listener, !call.id, &write, None, flags).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound, "{error:?}");
+        // Then the answer and the handle in one step.
+        let flags = AddHandleFlags::CLOSE_ON_EXEC | AddHandleFlags::RESPOND;
+        match seccomp::add_handle(listener, call.id, &write, None, flags) {
+            Ok(number) => assert!(number > 2 && number != 700, "{number}"),
+            // Before Linux 5.14: in two.
+            Err(error) if error.kind() == ErrorKind::InvalidInput => {
+                common::note(&format!(
+                    "no answer with a handle in one step here: {error}"
+                ));
+                let number =
+                    seccomp::add_handle(listener, call.id, &write, None, AddHandleFlags::empty())
+                        .unwrap();
+                let response = Response::success(call.id, i64::from(number));
+                seccomp::respond(listener, &response).unwrap();
+            }
+            Err(error) => panic!("add_handle: {error:?}"),
+        }
+        assert!(!seccomp::is_valid(listener, call.id).unwrap());
+        read
+    }
+
+    /// A thread whose calls another thread of the process answers.
+    fn helper_notify() {
+        use seccomp::Response;
+        use std::sync::mpsc;
+
+        let me = process::id();
+        let program = notifying();
+        let (send, installed) = mpsc::channel();
+        let (said, results) = mpsc::channel();
+        let filtered = std::thread::spawn(move || {
+            let tid = oscall::thread::id();
+            if let Err(error) = linux::set_no_new_privileges() {
+                send.send(Err(error)).unwrap();
+                return;
+            }
+            // Waiting until killed is for a filter that has a listener.
+            let plain = seccomp::install(&program, FilterFlags::WAIT_KILLABLE).unwrap_err();
+            let listener = match seccomp::install_listener(&program, FilterFlags::empty()) {
+                Ok(listener) => listener,
+                Err(error) => {
+                    send.send(Err(error)).unwrap();
+                    return;
+                }
+            };
+            // One listener for the filters of a thread.
+            let second = seccomp::install_listener(&program, FilterFlags::empty()).unwrap_err();
+            send.send(Ok((listener, tid, plain, second))).unwrap();
+            // From here on these calls are another thread's to answer.
+            let code = |result: oscall::Result<u32>| match result {
+                Ok(value) => i64::from(value),
+                Err(error) => -i64::from(error.raw_os_error()),
+            };
+            for _ in 0..3 {
+                said.send(code(unix::session(me))).unwrap();
+            }
+            let pipe = code(unix::process_group(me));
+            // What the supervisor gave: two numbers for one pipe.
+            for (fd, text) in [(pipe, b"via"), (700, b"700")] {
+                // SAFETY: the bytes written are readable.
+                let _ = unsafe { syscall!(WRITE, fd as usize, text.as_ptr(), 3usize) };
+            }
+            said.send(pipe).unwrap();
+        });
+        let (listener, tid, plain, second) = match installed.recv().unwrap() {
+            Ok(installed) => installed,
+            Err(error) => {
+                assert!(no_seccomp(&error), "install_listener: {error:?}");
+                skip!("(notify) qemu-user has no seccomp: {error}");
+                filtered.join().unwrap();
+                return;
+            }
+        };
+        assert_eq!(plain.kind(), ErrorKind::InvalidInput, "{plain:?}");
+        assert_eq!(second.kind(), ErrorKind::ResourceBusy, "{second:?}");
+        // Close-on-exec, like every handle.
+        assert!(!io::is_inheritable(&listener).unwrap());
+        let poller = listener_poller(&listener);
+
+        // A call, and what is known of it.
+        let call = next_call(&poller, &listener);
+        assert_eq!(u64::from(call.pid), tid);
+        assert_eq!(call.data.number as usize, nr::GETSID);
+        assert_eq!(call.data.arch, seccomp::AUDIT_ARCH);
+        assert_eq!(call.data.args[0], u64::from(me));
+        assert_ne!(call.data.instruction_pointer, 0);
+        assert_eq!(call.flags, 0);
+        assert!(seccomp::is_valid(&listener, call.id).unwrap());
+        assert!(!seccomp::is_valid(&listener, !call.id).unwrap());
+        // It waits: nothing was said.
+        assert!(results.try_recv().is_err());
+        // An answer for a call there is not, then for this one, once.
+        let error = seccomp::respond(&listener, &Response::success(!call.id, 1)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound, "{error:?}");
+        seccomp::respond(&listener, &Response::success(call.id, 4242)).unwrap();
+        assert_eq!(results.recv().unwrap(), 4242);
+        assert!(!seccomp::is_valid(&listener, call.id).unwrap());
+        let error = seccomp::respond(&listener, &Response::success(call.id, 1)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound, "{error:?}");
+
+        // An error of the supervisor's choosing.
+        let second = next_call(&poller, &listener);
+        assert_ne!(second.id, call.id);
+        seccomp::respond(&listener, &Response::error(second.id, i32::from(FIRST))).unwrap();
+        assert_eq!(results.recv().unwrap(), -i64::from(FIRST));
+
+        // The call made after all, by the kernel.
+        let third = next_call(&poller, &listener);
+        seccomp::respond(&listener, &Response::continue_syscall(third.id)).unwrap();
+        let session = results.recv().unwrap();
+        assert_eq!(session, i64::from(unix::session(me).unwrap()));
+
+        // A handle for the caller, as the result of its call.
+        let fourth = next_call(&poller, &listener);
+        assert_eq!(fourth.data.number as usize, nr::GETPGID);
+        let pipe = answer_with_pipe(&listener, &fourth);
+        let number = results.recv().unwrap();
+        assert!(number > 2, "{number}");
+        let mut text = [0u8; 6];
+        let mut len = 0;
+        while len < text.len() {
+            len += io::read(&pipe, &mut text[len..]).unwrap();
+        }
+        assert_eq!(&text, b"via700");
+
+        // The settings of a listener, where the kernel has any.
+        match seccomp::set_listener_flags(&listener, seccomp::ListenerFlags::SYNC_WAKE_UP) {
+            Ok(()) => {
+                seccomp::set_listener_flags(&listener, seccomp::ListenerFlags::empty()).unwrap()
+            }
+            // Before Linux 6.7.
+            Err(error) => assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}"),
+        }
+
+        // When nothing is left that the filter applies to, the listener
+        // says so.
+        filtered.join().unwrap();
+        let mut events = [oscall::event::Event::EMPTY; 4];
+        let long = Some(Duration::from_secs(60));
+        assert_eq!(poller.wait(&mut events, long).unwrap(), 1);
+        let readiness = events[0].readiness();
+        assert!(
+            readiness.contains(oscall::event::Readiness::HANGUP),
+            "{readiness:?}"
+        );
+        // This thread never had the filter.
+        assert_eq!(unix::session(me).map(i64::from), Ok(session));
+    }
+
+    #[test]
+    fn notifications_of_a_thread() {
+        helper("notify");
+    }
+
+    /// Run under a filter whose listener the parent holds: says what its
+    /// two calls returned.
+    fn helper_notified(file: &str) {
+        let me = process::id();
+        let session = unix::session(me).unwrap();
+        // The answer to this one is a handle to write to.
+        let pipe = unix::process_group(me).unwrap();
+        // SAFETY: the bytes written are readable.
+        let written = unsafe { syscall!(WRITE, pipe as usize, b"through".as_ptr(), 7usize) };
+        assert_eq!(written, Ok(7));
+        // A third call, which the supervisor refuses.
+        let other = unix::session(me).unwrap_err();
+        std::fs::write(
+            file,
+            format!(
+                "session={session}\nother={}\npid={me}\n",
+                other.raw_os_error()
+            ),
+        )
+        .unwrap();
+    }
+
+    /// A child whose calls its parent answers.
+    #[test]
+    fn child_listener() {
+        use linux::ChildExt as _;
+        use seccomp::Response;
+
+        let program = notifying();
+        let flags = FilterFlags::empty();
+        let report = Report::new("process_linux_notified");
+        let helper = Helper::new(&format!("notified:{}", report.file.display()));
+        fn command(helper: &Helper) -> Command<'_> {
+            Command::new(helper.exe.as_os_str().as_encoded_bytes())
+                .args(&["--exact", "--nocapture", "helper_child_process"])
+                .env(&helper.env)
+                .stdin(Stdio::Null)
+                .stdout(Stdio::Null)
+        }
+        let spawned = command(&helper)
+            .no_new_privileges()
+            .seccomp_listener(&program, flags)
+            .spawn();
+        let mut child = match spawned {
+            Ok(child) => child,
+            Err(error) if error.raw_os_error() == ENOEXEC => {
+                skip!("the system cannot execute {}", helper.exe.display());
+                return;
+            }
+            Err(error) if no_seccomp(&error) => {
+                skip!("qemu-user has no seccomp: {error}");
+                return;
+            }
+            Err(error) => panic!("spawn: {error:?}"),
+        };
+        // The listener is here before the program has asked anything.
+        let listener = child.take_seccomp_listener().unwrap();
+        assert!(child.take_seccomp_listener().is_none());
+        assert!(!io::is_inheritable(&listener).unwrap());
+        let poller = listener_poller(&listener);
+
+        let call = next_call(&poller, &listener);
+        // The thread that asked: one of the child (its test runs on a
+        // thread of the harness).
+        assert!(is_thread_of(call.pid, child.id()), "{call:?}");
+        assert_eq!(call.data.number as usize, nr::GETSID);
+        assert_eq!(call.data.args[0], u64::from(child.id()));
+        seccomp::respond(&listener, &Response::success(call.id, 777)).unwrap();
+        let call = next_call(&poller, &listener);
+        assert_eq!(call.data.number as usize, nr::GETPGID);
+        let pipe = answer_with_pipe(&listener, &call);
+        let mut text = [0u8; 7];
+        let mut len = 0;
+        while len < text.len() {
+            match io::read(&pipe, &mut text[len..]).unwrap() {
+                0 => panic!("the child wrote {:?}", &text[..len]),
+                n => len += n,
+            }
+        }
+        assert_eq!(&text, b"through");
+        let call = next_call(&poller, &listener);
+        seccomp::respond(&listener, &Response::error(call.id, i32::from(SECOND))).unwrap();
+        let status = wait(&mut child);
+        assert!(status.success(), "{status}");
+        let said = std::fs::read_to_string(&report.file).unwrap();
+        assert_eq!(
+            said,
+            format!("session=777\nother={SECOND}\npid={}\n", child.id())
+        );
+        // No process is left under the filter.
+        let mut events = [oscall::event::Event::EMPTY; 4];
+        let long = Some(Duration::from_secs(60));
+        assert_eq!(poller.wait(&mut events, long).unwrap(), 1);
+        assert!(
+            events[0]
+                .readiness()
+                .contains(oscall::event::Readiness::HANGUP)
+        );
+        // The caller has no filter for that, and no child it did not
+        // create.
+        unix::session(process::id()).unwrap();
+
+        // A child that has none has no listener.
+        let mut plain = command(&Helper::new("report:/dev/null")).spawn().unwrap();
+        assert!(plain.take_seccomp_listener().is_none());
+        assert!(wait(&mut plain).success());
+        let mut buf = [Instruction::default(); seccomp::len_for(1)];
+        let errors = seccomp::deny_list(&mut buf, &[nr::GETSID], Action::Errno(FIRST)).unwrap();
+        let mut filtered = command(&Helper::new("inherited"))
+            .no_new_privileges()
+            .seccomp(errors, flags)
+            .spawn()
+            .unwrap();
+        assert!(filtered.take_seccomp_listener().is_none());
+        assert!(wait(&mut filtered).success());
+
+        // A listener closed: the calls it was to answer fail.
+        let report = Report::new("process_linux_notified_closed");
+        let helper = Helper::new(&format!("report:{}", report.file.display()));
+        let mut child = command(&helper)
+            .no_new_privileges()
+            .seccomp_listener(&program, FilterFlags::LOG)
+            .spawn()
+            .unwrap();
+        // With the `Child`, which holds it.
+        assert!(wait(&mut child).success());
+        drop(child);
+        let mut child = command(&Helper::new("unanswered"))
+            .no_new_privileges()
+            .seccomp_listener(&program, flags)
+            .stdin(Stdio::Null)
+            .spawn()
+            .unwrap();
+        drop(child.take_seccomp_listener());
+        let status = wait(&mut child);
+        assert!(status.success(), "{status}");
+
+        // What `spawn` refuses, and what the child cannot do: the caller
+        // is told, and waits for nothing.
+        let error = command(&helper)
+            .no_new_privileges()
+            .seccomp_listener(&[], flags)
+            .spawn()
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+        if !linux::capabilities()
+            .unwrap()
+            .effective
+            .contains(Capability::SysAdmin)
+            && !linux::no_new_privileges().unwrap()
+        {
+            let error = command(&helper)
+                .seccomp_listener(&program, flags)
+                .spawn()
+                .unwrap_err();
+            assert_eq!(error.raw_os_error(), EACCES, "{error:?}");
+        }
+        let mut buf = [Instruction::default(); seccomp::len_for(2)];
+        let rules = [
+            (nr::EXECVE, Action::Errno(FIRST)),
+            (nr::GETSID, Action::UserNotify),
+        ];
+        let no_exec = seccomp::build(&mut buf, &rules, Action::Allow).unwrap();
+        let error = command(&helper)
+            .no_new_privileges()
+            .seccomp_listener(no_exec, flags)
+            .spawn()
+            .unwrap_err();
+        assert_eq!(error.raw_os_error(), i32::from(FIRST), "{error:?}");
+
+        // With everything else a child may be given: namespaces whose
+        // maps the caller writes while the child waits, in which it is
+        // the first process.
+        let ids = root_maps();
+        let report = Report::new("process_linux_notified_namespaces");
+        let helper = Helper::new(&format!("notified:{}", report.file.display()));
+        let spawned = command(&helper)
+            .namespaces(Namespaces::USER | Namespaces::PID)
+            .uid_map(&ids.0)
+            .gid_map(&ids.1)
+            .deny_setgroups()
+            .no_new_privileges()
+            .seccomp_listener(&program, flags)
+            .spawn();
+        let mut child = match spawned {
+            Ok(child) => child,
+            Err(error) => match common::namespace_refusal(&error) {
+                Some(reason) => {
+                    skip!("(notified) {reason}: {error}");
+                    return;
+                }
+                None => panic!("spawn: {error:?}"),
+            },
+        };
+        let listener = child.take_seccomp_listener().unwrap();
+        let poller = listener_poller(&listener);
+        let call = next_call(&poller, &listener);
+        // The process is the first of its namespace, and one like
+        // another in this one.
+        assert!(is_thread_of(call.pid, child.id()), "{call:?}");
+        assert_eq!(call.data.args[0], 1);
+        seccomp::respond(&listener, &Response::success(call.id, 778)).unwrap();
+        let call = next_call(&poller, &listener);
+        let pipe = answer_with_pipe(&listener, &call);
+        let call = next_call(&poller, &listener);
+        // What the child wrote before it asked again.
+        let mut text = [0u8; 7];
+        assert_eq!(io::read(&pipe, &mut text), Ok(7));
+        assert_eq!(&text, b"through");
+        seccomp::respond(&listener, &Response::error(call.id, i32::from(SECOND))).unwrap();
+        let status = wait(&mut child);
+        assert!(status.success(), "{status}");
+        let said = std::fs::read_to_string(&report.file).unwrap();
+        assert_eq!(said, format!("session=778\nother={SECOND}\npid=1\n"));
     }
 }

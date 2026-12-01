@@ -20,7 +20,10 @@ macro_rules! skip {
 }
 
 use oscall::ErrorKind;
-use oscall::fs::linux::{self as mounts, MountFlags, Propagation, UnmountFlags};
+use oscall::fs::linux::{
+    self as mounts, FsConfig, FsPickFlags, MountAttributes, MountFlags, MountSetAttr,
+    MountSetAttrFlags, MoveMountFlags, OpenTreeFlags, Propagation, UnmountFlags,
+};
 use oscall::process::linux::{self, Capability};
 
 #[test]
@@ -61,6 +64,29 @@ fn flags() {
         union |= flag;
     }
     assert_eq!(UnmountFlags::default(), UnmountFlags::empty());
+    // Those of the calls on handles.
+    macro_rules! distinct {
+        ($type:ident: $($flag:ident),+) => {{
+            let mut union = $type::empty();
+            for flag in [$($type::$flag),+] {
+                assert!(!flag.is_empty() && !union.intersects(flag));
+                union |= flag;
+            }
+        }};
+    }
+    distinct!(MountAttributes: READ_ONLY, NO_SUID, NO_DEV, NO_EXEC, NO_ATIME, STRICT_ATIME,
+        REL_ATIME, NO_DIR_ATIME, NO_SYMLINK_FOLLOW);
+    distinct!(FsPickFlags: NO_FOLLOW, NO_AUTOMOUNT, EMPTY_PATH);
+    distinct!(OpenTreeFlags: CLONE, RECURSIVE, EMPTY_PATH, NO_FOLLOW, NO_AUTOMOUNT);
+    distinct!(MoveMountFlags: FROM_SYMLINKS, FROM_AUTOMOUNTS, FROM_EMPTY_PATH, TO_SYMLINKS,
+        TO_AUTOMOUNTS, TO_EMPTY_PATH, SET_GROUP, BENEATH);
+    distinct!(MountSetAttrFlags: RECURSIVE, EMPTY_PATH, NO_FOLLOW, NO_AUTOMOUNT);
+    assert_eq!(
+        format!("{:?}", FsConfig::SetString("size", "1m")),
+        r#"SetString("size", "1m")"#
+    );
+    let change = MountSetAttr::new().set(MountAttributes::READ_ONLY);
+    assert!(format!("{change:?}").contains("READ_ONLY"));
     assert_ne!(Propagation::Private, Propagation::Slave);
     assert_eq!(format!("{:?}", Propagation::Unbindable), "Unbindable");
 }
@@ -104,6 +130,48 @@ fn refused() {
         let error = mounts::chroot(dir).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error:?}");
     }
+
+    // The calls on handles. An emulator of programs has none of them.
+    let refusal = |error: oscall::Error| {
+        let expected = if common::emulated() && error.kind() == ErrorKind::Unsupported {
+            ErrorKind::Unsupported
+        } else {
+            ErrorKind::PermissionDenied
+        };
+        assert_eq!(error.kind(), expected, "{error:?}");
+    };
+    let error = mounts::fsopen("a\0b").unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+    let error = mounts::open_tree(None, "a\0b", OpenTreeFlags::empty()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+    if !effective.contains(Capability::SysAdmin) {
+        let read_only = MountSetAttr::new().set(MountAttributes::READ_ONLY);
+        let empty = MoveMountFlags::empty();
+        refusal(mounts::fsopen("tmpfs").unwrap_err());
+        refusal(mounts::fspick(None, dir, FsPickFlags::empty()).unwrap_err());
+        refusal(mounts::open_tree(None, dir, OpenTreeFlags::CLONE).unwrap_err());
+        refusal(mounts::move_mount_at(None, dir, None, dir, empty).unwrap_err());
+        refusal(
+            mounts::mount_setattr(None, "/", MountSetAttrFlags::empty(), &read_only).unwrap_err(),
+        );
+        // A handle of a place is anyone's to have, where the call may be
+        // made at all (the default filter of a container refuses it to
+        // who lacks the capability).
+        match mounts::open_tree(None, dir, OpenTreeFlags::empty()) {
+            Ok(place) => {
+                // No configuration (and, like a handle opened for its
+                // path alone, nothing a call may act through), and
+                // nothing it may move.
+                let error = mounts::fsconfig(&place, FsConfig::Create).unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::BadHandle, "{error:?}");
+                let from = Some(oscall::AsHandle::as_handle(&place));
+                let flags = MoveMountFlags::FROM_EMPTY_PATH;
+                refusal(mounts::move_mount_at(from, "", None, dir, flags).unwrap_err());
+                refusal(mounts::fsmount(&place, MountAttributes::empty()).unwrap_err());
+            }
+            Err(error) => refusal(error),
+        }
+    }
     // Nothing happened.
     assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
 }
@@ -119,6 +187,15 @@ fn helper_child_process() {
     #[cfg(feature = "alloc")]
     if let Some(root) = mode.strip_prefix("root:") {
         container::helper_root(std::path::Path::new(root));
+        oscall::process::exit(0);
+    } else if let Some(root) = mode.strip_prefix("api:") {
+        container::helper_api(std::path::Path::new(root));
+        oscall::process::exit(0);
+    }
+    if mode == "wait" {
+        // Until the other end of its input is closed.
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
         oscall::process::exit(0);
     }
     panic!("unknown helper mode {mode}");
@@ -181,6 +258,530 @@ mod container {
             .collect();
         names.sort();
         names
+    }
+
+    /// Run in a new mount namespace, with `CAP_SYS_ADMIN` there: mounts
+    /// under `root`, an empty directory, by the calls that work on
+    /// handles, and checks each step.
+    pub(super) fn helper_api(root: &Path) {
+        use oscall::fs::{OpenOptions, linux::*};
+        use oscall::{AsHandle as _, BorrowedHandle, io};
+
+        const ENODATA: i32 = 61;
+        let at = |name: &str| root.join(name);
+        let path = |name: &str| at(name).into_os_string().into_string().unwrap();
+        let read = |name: &str| std::fs::read_to_string(at(name)).unwrap();
+        let options = |name: &str| mount_info(&at(name)).unwrap().options;
+        let read_only = |result: std::io::Result<()>| {
+            let error = result.unwrap_err();
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::ReadOnlyFilesystem,
+                "{error:?}"
+            );
+        };
+        let from_handle = MoveMountFlags::FROM_EMPTY_PATH;
+        let no_flags = MountSetAttrFlags::empty();
+
+        // Nothing of what follows leaves this namespace.
+        if let Err(error) = mounts::set_propagation("/", Propagation::Private, true) {
+            // Root of its namespace on paper, and denied the use of it:
+            // what Ubuntu's AppArmor restriction of user namespaces does.
+            assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error:?}");
+            skip!(
+                "(api) no use of capabilities in the user namespace ({})",
+                common::confinement()
+            );
+            return;
+        }
+        for name in ["new", "copy", "single", "moved", "mapped", "mapped-root"] {
+            std::fs::create_dir(at(name)).unwrap();
+        }
+
+        // A filesystem configured one option at a time.
+        let error = fsopen("oscall-no-such-type").unwrap_err();
+        assert_eq!(error.raw_os_error(), ENODEV, "{error:?}");
+        let fs = fsopen("tmpfs").unwrap();
+        fsconfig(&fs, FsConfig::SetString("source", "oscall-new")).unwrap();
+        fsconfig(&fs, FsConfig::SetString("size", "1m")).unwrap();
+        fsconfig(&fs, FsConfig::SetString("mode", "755")).unwrap();
+        // What the filesystem refuses, and what it says about it.
+        let mut message = [0u8; 256];
+        let error = io::read(&fs, &mut message).unwrap_err();
+        assert_eq!(error.raw_os_error(), ENODATA, "{error:?}");
+        let error = fsconfig(&fs, FsConfig::SetString("oscall-no-option", "1")).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+        let n = io::read(&fs, &mut message).unwrap();
+        let said = String::from_utf8_lossy(&message[..n]).into_owned();
+        assert!(
+            said.starts_with("e ") && said.contains("oscall-no-option"),
+            "{said:?}"
+        );
+        let refused = [
+            FsConfig::SetString("size", "oscall"),
+            // An option that wants a value, and of another kind.
+            FsConfig::SetFlag("size"),
+            FsConfig::SetBinary("size", &[1, 2, 3]),
+            FsConfig::SetHandle("size", fs.as_handle()),
+            FsConfig::SetFlag("oscall-no-flag"),
+        ];
+        for step in refused {
+            let error = fsconfig(&fs, step).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput, "{step:?}: {error:?}");
+        }
+        // A handle that is not open is looked for, which shows where the
+        // call takes it.
+        // SAFETY: the number is used for one call, which finds nothing.
+        let closed = unsafe { BorrowedHandle::borrow_raw(999_999) };
+        let error = fsconfig(&fs, FsConfig::SetHandle("source", closed)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::BadHandle, "{error:?}");
+        // Nothing to mount yet, and then one filesystem, once.
+        let attributes =
+            MountAttributes::NO_SUID | MountAttributes::NO_DEV | MountAttributes::NO_DIR_ATIME;
+        let error = fsmount(&fs, attributes).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+        fsconfig(&fs, FsConfig::Create).unwrap();
+        for step in [FsConfig::Create, FsConfig::SetString("size", "2m")] {
+            let error = fsconfig(&fs, step).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::ResourceBusy, "{step:?}: {error:?}");
+        }
+        let mount = fsmount(&fs, attributes).unwrap();
+        let error = fsmount(&fs, attributes).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ResourceBusy, "{error:?}");
+        // A mount is no configuration, nor is a file.
+        let error = fsconfig(&mount, FsConfig::Create).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::BadHandle, "{error:?}");
+        let file = std::fs::File::open("/proc/self/status").unwrap();
+        let error = fsconfig(&common::handle_of(&file), FsConfig::Create).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+        let error = fsmount(&common::handle_of(&file), attributes).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+
+        // Attached nowhere, it is used through its handle.
+        fs::create_dir_at(&mount, "data").unwrap();
+        let create = OpenOptions::new().write(true).create_new(true);
+        let file = fs::open_at(&mount, "data/file", &create).unwrap();
+        assert_eq!(io::write(&file, b"one"), Ok(3));
+        drop(file);
+        assert!(mount_info(&at("new")).is_none());
+        assert!(names(&path("new")).is_empty());
+        // An empty path is a path unless said otherwise.
+        let from = Some(mount.as_handle());
+        let error =
+            move_mount_at(from, "", None, &path("new"), MoveMountFlags::empty()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound, "{error:?}");
+        move_mount_at(from, "", None, &path("new"), from_handle).unwrap();
+        drop((mount, fs));
+        let info = mount_info(&at("new")).unwrap();
+        assert_eq!(
+            (info.fstype.as_str(), info.source.as_str()),
+            ("tmpfs", "oscall-new")
+        );
+        for option in ["rw", "nosuid", "nodev", "nodiratime", "relatime"] {
+            assert!(has(&info.options, option), "{option}: {:?}", info.options);
+        }
+        assert!(!has(&info.options, "noexec"), "{:?}", info.options);
+        for option in ["size=1024k", "mode=755"] {
+            assert!(
+                has(&info.super_options, option),
+                "{option}: {:?}",
+                info.super_options
+            );
+        }
+        assert_eq!(read("new/data/file"), "one");
+
+        // The filesystem, picked up where it is mounted and changed.
+        let error = fspick(None, &path("missing"), FsPickFlags::empty()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound, "{error:?}");
+        // By its mount point, and nothing under it.
+        let error = fspick(None, &path("new/data"), FsPickFlags::empty()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+        let picked = fspick(None, &path("new"), FsPickFlags::NO_FOLLOW).unwrap();
+        fsconfig(&picked, FsConfig::SetString("size", "2m")).unwrap();
+        fsconfig(&picked, FsConfig::SetFlag("ro")).unwrap();
+        // It exists already.
+        let error = fsconfig(&picked, FsConfig::Create).unwrap_err();
+        assert!(
+            matches!(
+                error.kind(),
+                ErrorKind::InvalidInput | ErrorKind::ResourceBusy
+            ),
+            "{error:?}"
+        );
+        assert!(has(&mount_info(&at("new")).unwrap().super_options, "rw"));
+        fsconfig(&picked, FsConfig::Reconfigure).unwrap();
+        let info = mount_info(&at("new")).unwrap();
+        assert!(
+            has(&info.super_options, "size=2048k"),
+            "{:?}",
+            info.super_options
+        );
+        assert!(has(&info.super_options, "ro"), "{:?}", info.super_options);
+        read_only(std::fs::write(at("new/data/file"), "no"));
+        // By a handle of the mount point, and an empty path.
+        let new_dir = std::fs::File::open(at("new")).unwrap();
+        let inside = common::handle_of(&new_dir);
+        let error = fspick(Some(inside), "", FsPickFlags::empty()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound, "{error:?}");
+        let picked = fspick(Some(inside), "", FsPickFlags::EMPTY_PATH).unwrap();
+        fsconfig(&picked, FsConfig::SetFlag("rw")).unwrap();
+        fsconfig(&picked, FsConfig::Reconfigure).unwrap();
+        assert!(has(&mount_info(&at("new")).unwrap().super_options, "rw"));
+        std::fs::write(at("new/data/file"), "two").unwrap();
+        drop(picked);
+        drop(new_dir);
+
+        // A tree as a handle: where it is, or a copy that is nowhere.
+        std::fs::create_dir(at("new/sub")).unwrap();
+        let settings = MountFlags::NO_SUID | MountFlags::NO_DEV;
+        mounts::mount("oscall-sub", &path("new/sub"), "tmpfs", settings, "").unwrap();
+        std::fs::write(at("new/sub/inner"), "inner").unwrap();
+        let place = open_tree(None, &path("new"), OpenTreeFlags::empty()).unwrap();
+        assert!(fs::metadata_at(&place, "data/file").unwrap().is_file());
+        let error = open_tree(None, &path("new"), OpenTreeFlags::RECURSIVE).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+        let error = open_tree(None, &path("missing"), OpenTreeFlags::CLONE).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound, "{error:?}");
+        let tree = open_tree(
+            None,
+            &path("new"),
+            OpenTreeFlags::CLONE | OpenTreeFlags::RECURSIVE,
+        )
+        .unwrap();
+        // The copy has what was mounted under the original.
+        assert!(fs::metadata_at(&tree, "sub/inner").unwrap().is_file());
+        assert!(mount_info(&at("copy")).is_none());
+        move_mount_at(Some(tree.as_handle()), "", None, &path("copy"), from_handle).unwrap();
+        drop(tree);
+        assert_eq!(mount_info(&at("copy")).unwrap().source, "oscall-new");
+        assert_eq!(mount_info(&at("copy/sub")).unwrap().source, "oscall-sub");
+        assert_eq!(read("copy/data/file"), "two");
+        assert_eq!(read("copy/sub/inner"), "inner");
+        // One mount alone, from the handle of the place.
+        let flags = OpenTreeFlags::CLONE | OpenTreeFlags::EMPTY_PATH;
+        let single = open_tree(Some(place.as_handle()), "", flags).unwrap();
+        move_mount_at(
+            Some(single.as_handle()),
+            "",
+            None,
+            &path("single"),
+            from_handle,
+        )
+        .unwrap();
+        drop(single);
+        assert!(mount_info(&at("single")).is_some());
+        assert!(mount_info(&at("single/sub")).is_none());
+        assert!(names(&path("single/sub")).is_empty());
+        assert_eq!(read("single/data/file"), "two");
+
+        // A mount moved: by two paths, and by a handle of where it is.
+        let empty = MoveMountFlags::empty();
+        move_mount_at(None, &path("single"), None, &path("moved"), empty).unwrap();
+        assert!(mount_info(&at("single")).is_none());
+        assert_eq!(read("moved/data/file"), "two");
+        let there = open_tree(None, &path("moved"), OpenTreeFlags::empty()).unwrap();
+        let root_dir = std::fs::File::open(root).unwrap();
+        let root_dir = Some(common::handle_of(&root_dir));
+        move_mount_at(Some(there.as_handle()), "", root_dir, "single", from_handle).unwrap();
+        drop(there);
+        assert!(mount_info(&at("moved")).is_none());
+        assert_eq!(read("single/data/file"), "two");
+        // What is no mount point does not move.
+        let error =
+            move_mount_at(None, &path("new/data"), None, &path("moved"), empty).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+
+        // The settings of a whole tree, in one call.
+        let lock = MountSetAttr::new().set(MountAttributes::READ_ONLY | MountAttributes::NO_EXEC);
+        mount_setattr(None, &path("copy"), MountSetAttrFlags::RECURSIVE, &lock).unwrap();
+        for name in ["copy", "copy/sub"] {
+            let options = options(name);
+            assert!(
+                has(&options, "ro") && has(&options, "noexec"),
+                "{name}: {options:?}"
+            );
+            // What was there stays.
+            assert!(
+                has(&options, "nosuid") && has(&options, "nodev"),
+                "{name}: {options:?}"
+            );
+        }
+        read_only(std::fs::write(at("copy/data/file"), "no"));
+        read_only(std::fs::write(at("copy/sub/inner"), "no"));
+        // The filesystems are as they were, through their other mounts.
+        assert!(has(&options("new"), "rw") && has(&options("new/sub"), "rw"));
+        std::fs::write(at("new/sub/inner"), "written").unwrap();
+        assert_eq!(read("copy/sub/inner"), "written");
+        // One mount point alone, and one setting of it.
+        let unlock = MountSetAttr::new().clear(MountAttributes::READ_ONLY);
+        mount_setattr(None, &path("copy"), no_flags, &unlock).unwrap();
+        let top = options("copy");
+        assert!(has(&top, "rw") && has(&top, "noexec"), "{top:?}");
+        assert!(has(&options("copy/sub"), "ro"));
+        std::fs::write(at("copy/data/file"), "three").unwrap();
+        read_only(std::fs::write(at("copy/sub/inner"), "no"));
+        // A change of nothing changes nothing.
+        mount_setattr(None, &path("copy"), no_flags, &MountSetAttr::new()).unwrap();
+        assert_eq!(options("copy"), top);
+
+        // How access times are kept is one setting.
+        let times = |attributes| MountSetAttr::new().set(attributes);
+        assert!(has(&top, "relatime") && has(&top, "nodiratime"), "{top:?}");
+        mount_setattr(
+            None,
+            &path("copy"),
+            no_flags,
+            &times(MountAttributes::NO_ATIME),
+        )
+        .unwrap();
+        let now = options("copy");
+        assert!(has(&now, "noatime") && !has(&now, "relatime"), "{now:?}");
+        mount_setattr(
+            None,
+            &path("copy"),
+            no_flags,
+            &times(MountAttributes::STRICT_ATIME),
+        )
+        .unwrap();
+        let now = options("copy");
+        assert!(!has(&now, "noatime") && !has(&now, "relatime"), "{now:?}");
+        let both = MountAttributes::NO_ATIME | MountAttributes::STRICT_ATIME;
+        let error = mount_setattr(None, &path("copy"), no_flags, &times(both)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+        let relative = MountSetAttr::new()
+            .clear(MountAttributes::STRICT_ATIME | MountAttributes::NO_DIR_ATIME);
+        mount_setattr(None, &path("copy"), no_flags, &relative).unwrap();
+        let now = options("copy");
+        assert!(has(&now, "relatime") && !has(&now, "nodiratime"), "{now:?}");
+        mount_setattr(
+            None,
+            &path("copy"),
+            no_flags,
+            &times(MountAttributes::NO_ATIME),
+        )
+        .unwrap();
+        mount_setattr(
+            None,
+            &path("copy"),
+            no_flags,
+            &times(MountAttributes::REL_ATIME),
+        )
+        .unwrap();
+        assert!(has(&options("copy"), "relatime"));
+
+        // How it propagates, with the rest or alone.
+        let shared = MountSetAttr::new()
+            .set(MountAttributes::NO_EXEC)
+            .propagation(Propagation::Shared);
+        mount_setattr(None, &path("copy"), MountSetAttrFlags::RECURSIVE, &shared).unwrap();
+        for name in ["copy", "copy/sub"] {
+            let tags = mount_info(&at(name)).unwrap().tags;
+            assert!(
+                tags.iter().any(|tag| tag.starts_with("shared:")),
+                "{name}: {tags:?}"
+            );
+        }
+        let private = MountSetAttr::new().propagation(Propagation::Private);
+        mount_setattr(None, &path("copy"), MountSetAttrFlags::RECURSIVE, &private).unwrap();
+        assert!(mount_info(&at("copy/sub")).unwrap().tags.is_empty());
+        // Only a mount point has settings.
+        let error = mount_setattr(None, &path("copy/data"), no_flags, &lock).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+        let error = mount_setattr(None, &path("missing"), no_flags, &lock).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound, "{error:?}");
+
+        // A copy that is read-only before it shows anywhere.
+        let tree = open_tree(None, &path("new"), OpenTreeFlags::CLONE).unwrap();
+        let by_handle = MountSetAttrFlags::EMPTY_PATH;
+        let error = mount_setattr(Some(tree.as_handle()), "", no_flags, &lock).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound, "{error:?}");
+        mount_setattr(Some(tree.as_handle()), "", by_handle, &lock).unwrap();
+        move_mount_at(
+            Some(tree.as_handle()),
+            "",
+            None,
+            &path("moved"),
+            from_handle,
+        )
+        .unwrap();
+        drop(tree);
+        assert!(has(&options("moved"), "ro"));
+        read_only(std::fs::write(at("moved/data/file"), "no"));
+
+        id_mapped(root);
+        for name in ["moved", "single", "copy/sub", "copy", "new/sub"] {
+            mounts::unmount(&path(name), UnmountFlags::empty())
+                .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+        }
+        // A handle of a place is a use of its mount.
+        let error = mounts::unmount(&path("new"), UnmountFlags::empty()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ResourceBusy, "{error:?}");
+        drop(place);
+        mounts::unmount(&path("new"), UnmountFlags::empty()).unwrap();
+    }
+
+    /// A process that waits, in a user namespace whose maps are `uid` and
+    /// `gid`, and what keeps it waiting.
+    fn in_user_namespace(maps: &[IdMap; 1]) -> (oscall::process::Child, oscall::OwnedHandle) {
+        use oscall::AsHandle as _;
+        let exe = std::env::current_exe().unwrap();
+        let env = helper_env("wait");
+        let (input, hold) = oscall::io::pipe().unwrap();
+        let child = Command::new(exe.as_os_str().as_encoded_bytes())
+            .args(&["--exact", "--nocapture", "helper_child_process"])
+            .env(&env)
+            .stdin(Stdio::Handle(input.as_handle()))
+            .stdout(Stdio::Null)
+            .namespaces(Namespaces::USER)
+            .uid_map(maps)
+            .gid_map(maps)
+            .spawn()
+            .unwrap();
+        (child, hold)
+    }
+
+    /// The owners of files, mapped by a mount: `root/new` is a `tmpfs`
+    /// this process mounted, with a file of its own in `data/file`.
+    fn id_mapped(root: &Path) {
+        use oscall::AsHandle as _;
+        use oscall::fs::linux::*;
+        use oscall::fs::unix::MetadataExt as _;
+
+        let at = |name: &str| root.join(name);
+        let path = |name: &str| at(name).into_os_string().into_string().unwrap();
+        let owner = |name: &str| {
+            let metadata = fs::metadata(&path(name)).unwrap();
+            (metadata.uid(), metadata.gid())
+        };
+        let sysctl = |name: &str| -> u32 {
+            let text = std::fs::read_to_string(format!("/proc/sys/kernel/{name}")).unwrap();
+            text.trim().parse().unwrap()
+        };
+        let nobody = (sysctl("overflowuid"), sysctl("overflowgid"));
+        let by_handle = MountSetAttrFlags::EMPTY_PATH;
+        let from_handle = MoveMountFlags::FROM_EMPTY_PATH;
+        assert_eq!(owner("new/data/file"), (0, 0));
+
+        // A map that has no place for the owner of the file: user 1
+        // there is the root of here, and nobody is its user 0.
+        let (mut child, hold) = in_user_namespace(&[IdMap {
+            inside: 1,
+            outside: 0,
+            count: 1,
+        }]);
+        let namespace = std::fs::File::open(format!("/proc/{}/ns/user", child.id())).unwrap();
+        let map = MountSetAttr::new().id_map(common::handle_of(&namespace));
+        let tree = open_tree(None, &path("new"), OpenTreeFlags::CLONE).unwrap();
+        match mount_setattr(Some(tree.as_handle()), "", by_handle, &map) {
+            Ok(()) => {}
+            // `tmpfs` has had them since Linux 6.3.
+            Err(error) if error.kind() == ErrorKind::InvalidInput && kernel_before(6, 3) => {
+                common::note(&format!(
+                    "skipped: no mapped mounts of tmpfs before Linux 6.3: {error}"
+                ));
+                drop(hold);
+                child.wait().unwrap();
+                return;
+            }
+            Err(error) => panic!("mount_setattr: {error:?}"),
+        }
+        move_mount_at(
+            Some(tree.as_handle()),
+            "",
+            None,
+            &path("mapped"),
+            from_handle,
+        )
+        .unwrap();
+        let info = mount_info(&at("mapped")).unwrap();
+        assert!(has(&info.options, "idmapped"), "{:?}", info.options);
+        assert_eq!(owner("mapped/data/file"), nobody);
+        assert_eq!(owner("new/data/file"), (0, 0));
+        // Who the map does not know creates nothing through it
+        // (`EOVERFLOW`). Root of the system is known to it, as the user
+        // 1 of the filesystem: a user like another, to whom the
+        // directory of someone the map does not know is closed.
+        let real_root = std::fs::read_to_string("/proc/self/uid_map")
+            .is_ok_and(|map| map.split_whitespace().eq(["0", "0", "4294967295"]));
+        let error = std::fs::write(at("mapped/data/other"), "").unwrap_err();
+        let expected = if real_root { 13 } else { 75 };
+        assert_eq!(error.raw_os_error(), Some(expected), "{error:?}");
+        std::fs::write(at("new/data/other"), "").unwrap();
+
+        // Mapped once, and never where it shows already.
+        let error = mount_setattr(Some(tree.as_handle()), "", by_handle, &map).unwrap_err();
+        assert!(
+            matches!(
+                error.kind(),
+                ErrorKind::InvalidInput | ErrorKind::PermissionDenied
+            ),
+            "{error:?}"
+        );
+        let flags = MountSetAttrFlags::empty();
+        let error = mount_setattr(None, &path("copy"), flags, &map).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+        // The namespace must be one, and another than the filesystem's.
+        drop(tree);
+        let tree = open_tree(None, &path("new"), OpenTreeFlags::CLONE).unwrap();
+        let file = std::fs::File::open(at("new/data/file")).unwrap();
+        let not_one = MountSetAttr::new().id_map(common::handle_of(&file));
+        let error = mount_setattr(Some(tree.as_handle()), "", by_handle, &not_one).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+        let own = std::fs::File::open("/proc/self/ns/user").unwrap();
+        let own = MountSetAttr::new().id_map(common::handle_of(&own));
+        let error = mount_setattr(Some(tree.as_handle()), "", by_handle, &own).unwrap_err();
+        assert!(
+            matches!(
+                error.kind(),
+                ErrorKind::InvalidInput | ErrorKind::PermissionDenied
+            ),
+            "{error:?}"
+        );
+        // SAFETY: the number is used for one call, which finds nothing.
+        let closed = unsafe { oscall::BorrowedHandle::borrow_raw(999_999) };
+        let closed = MountSetAttr::new().id_map(closed);
+        let error = mount_setattr(Some(tree.as_handle()), "", by_handle, &closed).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::BadHandle, "{error:?}");
+        drop(hold);
+        assert!(child.wait().unwrap().success());
+        // The map is the mount's: the namespace it was read from is gone.
+        assert_eq!(owner("mapped/data/file"), nobody);
+
+        // Root of the system maps whom it pleases: the files of root, as
+        // those of the first user of a container.
+        if real_root {
+            let (mut child, hold) = in_user_namespace(&[IdMap {
+                inside: 0,
+                outside: 100_000,
+                count: 65_536,
+            }]);
+            let namespace = std::fs::File::open(format!("/proc/{}/ns/user", child.id())).unwrap();
+            let map = MountSetAttr::new()
+                .set(MountAttributes::NO_SUID)
+                .id_map(common::handle_of(&namespace));
+            mount_setattr(Some(tree.as_handle()), "", by_handle, &map).unwrap();
+            drop(hold);
+            assert!(child.wait().unwrap().success());
+            let to = path("mapped-root");
+            move_mount_at(Some(tree.as_handle()), "", None, &to, from_handle).unwrap();
+            assert_eq!(owner("mapped-root/data/file"), (100_000, 100_000));
+            drop(tree);
+            mounts::unmount(&to, UnmountFlags::empty()).unwrap();
+        } else {
+            common::note("skipped: only root may map identifiers that are not its own");
+        }
+        mounts::unmount(&path("mapped"), UnmountFlags::empty()).unwrap();
+    }
+
+    /// Whether the kernel is older than the release `major.minor`.
+    fn kernel_before(major: u32, minor: u32) -> bool {
+        let name = linux::system_name().unwrap();
+        let release = String::from_utf8_lossy(name.release()).into_owned();
+        let mut parts = release
+            .split(|c: char| !c.is_ascii_digit())
+            .map(|part| part.parse::<u32>().unwrap_or(0));
+        let found = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+        found < (major, minor)
     }
 
     /// Run in new mount and process namespaces, with `CAP_SYS_ADMIN`
@@ -447,10 +1048,37 @@ mod container {
         );
     }
 
+    /// The environment of this process, and what tells the helper its
+    /// mode.
+    fn helper_env(mode: &str) -> Vec<Vec<u8>> {
+        let mut env: Vec<Vec<u8>> = std::env::vars_os()
+            .filter(|(name, _)| name != "OSCALL_TEST_HELPER")
+            .map(|(name, value)| [name.as_encoded_bytes(), b"=", value.as_encoded_bytes()].concat())
+            .collect();
+        env.push(format!("OSCALL_TEST_HELPER={mode}").into_bytes());
+        env
+    }
+
     /// A root built and entered, by a child with the capability for it.
     #[test]
     fn container_root() {
-        let dir = std::path::absolute(common::tmp_dir("fs_linux_root")).unwrap();
+        mounting("fs_linux_root", "root", Namespaces::PID);
+    }
+
+    /// The calls that mount by handles, by a child with the capability
+    /// for them. Its process namespace is the caller's: it writes the
+    /// maps of a child of its own, through a `/proc` that must show it.
+    #[test]
+    fn mount_handles() {
+        mounting("fs_linux_api", "api", Namespaces::empty());
+    }
+
+    /// Runs the helper `mode` on the directory `root` of a new directory
+    /// `name`, in a mount namespace of its own and in `namespaces`, with
+    /// `CAP_SYS_ADMIN` there, and checks that nothing it mounted shows
+    /// here.
+    fn mounting(name: &str, mode: &str, namespaces: Namespaces) {
+        let dir = std::path::absolute(common::tmp_dir(name)).unwrap();
         let dir = dir.canonicalize().unwrap();
         let root = dir.join("root");
         std::fs::create_dir(&root).unwrap();
@@ -458,11 +1086,7 @@ mod container {
         let before = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
 
         let exe = std::env::current_exe().unwrap();
-        let mut env: Vec<Vec<u8>> = std::env::vars_os()
-            .filter(|(name, _)| name != "OSCALL_TEST_HELPER")
-            .map(|(name, value)| [name.as_encoded_bytes(), b"=", value.as_encoded_bytes()].concat())
-            .collect();
-        env.push(format!("OSCALL_TEST_HELPER=root:{}", root.display()).into_bytes());
+        let env = helper_env(&format!("{mode}:{}", root.display()));
         let map = |outside| {
             [IdMap {
                 inside: 0,
@@ -487,10 +1111,10 @@ mod container {
                 .effective
                 .contains(Capability::SysAdmin);
         command = if privileged {
-            command.namespaces(Namespaces::MOUNT | Namespaces::PID)
+            command.namespaces(Namespaces::MOUNT | namespaces)
         } else {
             command
-                .namespaces(Namespaces::USER | Namespaces::MOUNT | Namespaces::PID)
+                .namespaces(Namespaces::USER | Namespaces::MOUNT | namespaces)
                 .uid_map(&ids.0)
                 .gid_map(&ids.1)
                 .deny_setgroups()
@@ -525,11 +1149,7 @@ mod container {
         // Nothing of it shows here: the mounts were the namespace's, and
         // went with it.
         let after = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-        let under = |text: &str| {
-            text.lines()
-                .filter(|line| line.contains("fs_linux_root"))
-                .count()
-        };
+        let under = |text: &str| text.lines().filter(|line| line.contains(name)).count();
         assert_eq!(under(&after), under(&before), "{after}");
         assert!(dir.join("outside").exists());
     }

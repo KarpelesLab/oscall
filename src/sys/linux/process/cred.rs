@@ -274,6 +274,173 @@ pub(crate) struct ChildSecurity {
     ambient: Option<u64>,
     /// A `struct sock_fprog` and the flags of `seccomp`.
     filter: Option<(super::seccomp::Program, usize)>,
+    /// How the listener of the filter gets to the parent, if it is to.
+    relay: Option<Relay>,
+}
+
+/// How the listener of the filter a child installs reaches its parent.
+///
+/// The descriptor exists once the filter is installed, and from then on
+/// the child may make no call the filter could stop, answer with an
+/// error, or hand to the listener no one holds yet: it cannot send the
+/// descriptor itself. And the descriptor is close-on-exec, gone from the
+/// child the moment its program starts.
+///
+/// So before the filter, the child creates a process that shares its
+/// memory and its table of descriptors, and so has no filter and will
+/// have the descriptor. That process waits, on a futex, for the kernel to
+/// say that the child has run its program or ended (which the kernel does
+/// for the address given to `set_tid_address`), reads the number of the
+/// descriptor the child left in the shared memory, sends it to the parent
+/// over a socket, and exits. It still has the descriptor then, because
+/// `execve` gave the child a table of its own before closing anything.
+///
+/// It is created by a first process that exits at once, which the child
+/// waits for: the one that waits is then nobody's child (an orphan, which
+/// the `init` of its process namespace collects), and the program finds
+/// no child it did not create.
+#[cfg(feature = "alloc")]
+pub(crate) struct Relay {
+    /// The socket to the parent, in the child.
+    socket: i32,
+    /// Where the stacks of the two processes end.
+    stacks: [*mut u8; 2],
+    /// 1 until the child runs its program or ends: the kernel then writes
+    /// 0 and wakes who waits for it.
+    running: core::sync::atomic::AtomicU32,
+    /// The descriptor of the listener in the child, once there is one.
+    listener: core::sync::atomic::AtomicI32,
+    /// What kept the process that waits from being created.
+    error: core::sync::atomic::AtomicI32,
+}
+
+#[cfg(feature = "alloc")]
+impl Relay {
+    /// The first process: creates the one that waits, and exits.
+    ///
+    /// # Safety
+    ///
+    /// `arg` points to the `Relay` of a child of `spawn`, in the memory
+    /// this process shares with it: system calls only.
+    unsafe extern "C" fn first(arg: *mut core::ffi::c_void) -> ! {
+        use core::sync::atomic::Ordering;
+        // SAFETY: the caller's contract.
+        let relay = unsafe { &*arg.cast::<Self>() };
+        let flags = super::spawn::CLONE_VM | super::spawn::CLONE_FILES;
+        // SAFETY: the stack is this relay's own, and `second` makes
+        // system calls only. No exit signal: no one is to be told.
+        let created = unsafe {
+            super::spawn::clone_vfork(
+                flags,
+                relay.stacks[1],
+                core::ptr::null_mut(),
+                Self::second,
+                arg,
+            )
+        };
+        if created < 0 {
+            relay.error.store(-created as i32, Ordering::SeqCst);
+        }
+        loop {
+            // SAFETY: no memory is involved.
+            let _ = unsafe { syscall!(EXIT_GROUP, 0) };
+        }
+    }
+
+    /// The process that waits for the child to start its program, and
+    /// sends the listener.
+    ///
+    /// # Safety
+    ///
+    /// As [`first`](Self::first).
+    unsafe extern "C" fn second(arg: *mut core::ffi::c_void) -> ! {
+        use core::sync::atomic::Ordering;
+        const FUTEX_WAIT: usize = 0;
+        const SIG_SETMASK: usize = 2;
+        // SAFETY: the caller's contract.
+        let relay = unsafe { &*arg.cast::<Self>() };
+        // No signal meant for the child is for this process: one sent to
+        // their process group while it waits must not end it (only
+        // `SIGKILL` can, and the parent is then told by the end of the
+        // socket). The kernel's set of signals is 64 bits everywhere.
+        let all: u64 = !0;
+        // SAFETY: the set is valid for the call.
+        let _ = unsafe { syscall!(RT_SIGPROCMASK, SIG_SETMASK, &raw const all, 0usize, 8usize) };
+        while relay.running.load(Ordering::SeqCst) != 0 {
+            let address = relay.running.as_ptr();
+            // SAFETY: the kernel reads the number at the address, and no
+            // timeout.
+            #[cfg(target_pointer_width = "32")]
+            let waited = unsafe { syscall!(FUTEX_TIME64, address, FUTEX_WAIT, 1usize, 0usize) };
+            // SAFETY: as above.
+            #[cfg(target_pointer_width = "64")]
+            let waited = unsafe { syscall!(FUTEX, address, FUTEX_WAIT, 1usize, 0usize) };
+            match waited {
+                Ok(_) => {}
+                // The number changed first, or a signal came.
+                Err(error) if matches!(error.raw_os_error(), errno::EAGAIN | errno::EINTR) => {}
+                // No way to wait: nothing is sent, and the parent is told
+                // so by the end of the socket.
+                Err(_) => break,
+            }
+        }
+        let listener = relay.listener.load(Ordering::SeqCst);
+        if listener >= 0 && relay.running.load(Ordering::SeqCst) == 0 {
+            // SAFETY: a system call, on this stack.
+            let _ = unsafe { crate::sys::net::send_handle(relay.socket, listener) };
+        }
+        loop {
+            // SAFETY: no memory is involved.
+            let _ = unsafe { syscall!(EXIT_GROUP, 0) };
+        }
+    }
+
+    /// Creates the process that will send the listener. In the child,
+    /// before the filter.
+    ///
+    /// # Safety
+    ///
+    /// For a child of `spawn` that has its own copy of the memory of its
+    /// parent: system calls only.
+    unsafe fn start(&self) -> Result<()> {
+        use core::sync::atomic::Ordering;
+        /// Children that have no exit signal are waited for with this.
+        const WALL: usize = 0x4000_0000;
+        let arg = core::ptr::from_ref(self)
+            .cast_mut()
+            .cast::<core::ffi::c_void>();
+        // SAFETY: the kernel keeps the address, and writes to it when
+        // this process runs a program or ends: memory that the process
+        // that waits shares, and that nothing frees before.
+        unsafe { syscall!(SET_TID_ADDRESS, self.running.as_ptr()) }?;
+        let flags = super::spawn::CLONE_VM | super::spawn::CLONE_FILES;
+        // SAFETY: the stack is this relay's own, and `first` makes system
+        // calls only.
+        let first = crate::sys::check(unsafe {
+            super::spawn::clone_vfork(
+                flags,
+                self.stacks[0],
+                core::ptr::null_mut(),
+                Self::first,
+                arg,
+            ) as usize
+        })?;
+        // SAFETY: no memory is involved (no `siginfo` is asked for).
+        unsafe {
+            syscall!(
+                WAITID,
+                super::spawn::P_PID,
+                first,
+                0usize,
+                super::spawn::WEXITED | WALL,
+                0usize
+            )
+        }?;
+        match self.error.load(Ordering::SeqCst) {
+            0 => Ok(()),
+            error => Err(crate::Error::from_raw_os_error(error)),
+        }
+    }
 }
 
 #[cfg(feature = "alloc")]
@@ -283,7 +450,12 @@ impl ChildSecurity {
     pub(crate) fn new(
         options: &crate::process::linux::Options<'_>,
         changes_user: bool,
+        relay: Option<(i32, *mut u8)>,
     ) -> Result<Self> {
+        // A listener is a filter's.
+        if options.seccomp_listener && options.seccomp.is_none() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
         let sets = |capabilities: crate::process::linux::Capabilities| {
             [
                 capabilities.effective.bits(),
@@ -306,7 +478,23 @@ impl ChildSecurity {
                 )),
                 None => None,
             },
+            relay: relay.map(|(socket, stacks)| {
+                let size = super::spawn::STACK_SIZE;
+                Relay {
+                    socket,
+                    // SAFETY: the mapping is two stacks long.
+                    stacks: unsafe { [stacks.add(size), stacks.add(2 * size)] },
+                    running: core::sync::atomic::AtomicU32::new(1),
+                    listener: core::sync::atomic::AtomicI32::new(-1),
+                    error: core::sync::atomic::AtomicI32::new(0),
+                }
+            }),
         })
+    }
+
+    /// The descriptor the child must keep open for its relay, or -1.
+    pub(crate) fn relay_socket(&self) -> i32 {
+        self.relay.as_ref().map_or(-1, |relay| relay.socket)
     }
 
     /// Whether the child must have a copy of the memory of its parent
@@ -403,8 +591,21 @@ impl ChildSecurity {
             }
         }
         if let Some((program, flags)) = &self.filter {
-            // SAFETY: the caller's contract.
-            unsafe { program.install(*flags) }?;
+            match &self.relay {
+                Some(relay) => {
+                    // SAFETY: the caller's contract; a child with a
+                    // filter has its own memory.
+                    unsafe { relay.start() }?;
+                    // SAFETY: the caller's contract.
+                    let listener = unsafe { program.install_listener(*flags) }?;
+                    // Not a system call: none is safe from here on.
+                    relay
+                        .listener
+                        .store(listener, core::sync::atomic::Ordering::SeqCst);
+                }
+                // SAFETY: the caller's contract.
+                None => unsafe { program.install(*flags) }?,
+            }
         }
         Ok(())
     }

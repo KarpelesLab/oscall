@@ -69,6 +69,10 @@ mod linux {
         match what {
             "host" => println!("{}", host_name()),
             "time" => println!("{}", namespace("time")),
+            "clock" => println!(
+                "{}",
+                oscall::time::Clock::Monotonic.now().unwrap().as_secs()
+            ),
             "pid" => println!("{}", process::id()),
             _ => panic!("unknown helper mode {what}"),
         }
@@ -211,7 +215,40 @@ mod linux {
                 number(namespace("time_for_children")),
                 number(before.clone())
             );
+            // The clocks of the namespace, while nothing is in it: those
+            // of the children, not of this process.
+            let ahead = 3_000_000;
+            let offsets = linux::TimeOffsets {
+                monotonic: Some(linux::ClockOffset::new(ahead, 0)),
+                boot_time: Some(linux::ClockOffset::new(-1, 999_999_999)),
+            };
+            let clock = || oscall::time::Clock::Monotonic.now().unwrap().as_secs();
+            let started = clock();
+            linux::set_time_offsets(&offsets).unwrap();
+            // What the kernel shows of it.
+            let shown = std::fs::read_to_string("/proc/self/timens_offsets").unwrap();
+            let shown: Vec<Vec<&str>> = shown
+                .lines()
+                .map(|line| line.split_whitespace().collect())
+                .collect();
+            assert_eq!(
+                shown,
+                [
+                    ["monotonic", "3000000", "0"],
+                    ["boottime", "-1", "999999999"]
+                ]
+            );
+            let child: u64 = run("clock").unwrap().parse().unwrap();
+            let ended = clock();
+            assert!(ended - started < 600, "the clock of this process moved");
+            assert!(
+                started + ahead as u64 <= child && child <= ended + ahead as u64,
+                "{child} is not {ahead} after {started}..{ended}"
+            );
             assert_ne!(run("time").unwrap(), before);
+            // The namespace has had a process: its clocks are set.
+            let error = linux::set_time_offsets(&offsets).unwrap_err();
+            assert_eq!(error.raw_os_error(), EACCES, "{error:?}");
         } else {
             super::common::no_time_namespaces();
         }

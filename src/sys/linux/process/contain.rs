@@ -5,11 +5,11 @@
 //! The constants are those of `include/uapi/linux/sched.h` and
 //! `include/uapi/linux/prctl.h`, which every architecture shares.
 
-use crate::process::linux::{IdMap, Namespaces};
+use crate::process::linux::{IdMap, Namespaces, TimeOffsets};
 use crate::sys::{errno, syscall};
 use crate::{Error, ErrorKind, OwnedHandle, Result};
 
-const CLONE_NEWTIME: usize = 0x80;
+pub(crate) const CLONE_NEWTIME: usize = 0x80;
 const CLONE_NEWNS: usize = 0x0002_0000;
 const CLONE_NEWCGROUP: usize = 0x0200_0000;
 const CLONE_NEWUTS: usize = 0x0400_0000;
@@ -219,6 +219,86 @@ pub(crate) fn allow_setgroups(pid: u32, allow: bool) -> Result<()> {
     write_proc(pid, b"setgroups", text)
 }
 
+/// The text of a `timens_offsets` file: a line per clock, `name seconds
+/// nanoseconds`.
+pub(crate) struct OffsetsText {
+    /// Two lines of at most 42 bytes: a name of nine letters, a number of
+    /// twenty characters with its sign, one of ten digits, two spaces and
+    /// the end of the line.
+    buf: [u8; 96],
+    len: usize,
+}
+
+impl OffsetsText {
+    pub(crate) fn new(offsets: &TimeOffsets) -> Result<Self> {
+        let mut text = Self {
+            buf: [0; 96],
+            len: 0,
+        };
+        let clocks = [
+            (b"monotonic".as_slice(), offsets.monotonic),
+            (b"boottime".as_slice(), offsets.boot_time),
+        ];
+        for (name, offset) in clocks {
+            let Some(offset) = offset else { continue };
+            // The kernel refuses it with the same error.
+            if offset.nanoseconds >= 1_000_000_000 {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            text.push(name);
+            text.push(b" ");
+            if offset.seconds < 0 {
+                text.push(b"-");
+            }
+            let mut digits = [0u8; 20];
+            text.push(decimal64(offset.seconds.unsigned_abs(), &mut digits));
+            text.push(b" ");
+            let mut digits = [0u8; 10];
+            text.push(decimal(offset.nanoseconds, &mut digits));
+            text.push(b"\n");
+        }
+        // As the kernel does of a write that names no clock.
+        if text.len == 0 {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        Ok(text)
+    }
+
+    /// The buffer holds the longest text there is: see its size.
+    fn push(&mut self, part: &[u8]) {
+        if let Some(buf) = self.buf.get_mut(self.len..self.len + part.len()) {
+            buf.copy_from_slice(part);
+            self.len += part.len();
+        }
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+/// `value` in decimal, at the end of `buf`.
+fn decimal64(mut value: u64, buf: &mut [u8; 20]) -> &[u8] {
+    let mut start = buf.len();
+    loop {
+        start -= 1;
+        buf[start] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    &buf[start..]
+}
+
+pub(crate) fn write_time_offsets(pid: u32, offsets: &TimeOffsets) -> Result<()> {
+    write_proc(
+        pid,
+        b"timens_offsets",
+        OffsetsText::new(offsets)?.as_bytes(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{IdMap, MapText};
@@ -244,6 +324,36 @@ mod tests {
         assert_eq!(text(&[range(u32::MAX, u32::MAX, u32::MAX); 124]), Ok(4092));
         assert!(text(&[range(u32::MAX, u32::MAX, u32::MAX); 125]).is_err());
     }
+
+    #[test]
+    fn offsets_text() {
+        use super::OffsetsText;
+        use crate::process::linux::{ClockOffset, TimeOffsets};
+        let text = |monotonic, boot_time| {
+            OffsetsText::new(&TimeOffsets {
+                monotonic,
+                boot_time,
+            })
+        };
+        let written = text(
+            Some(ClockOffset::new(-5, 7)),
+            Some(ClockOffset::new(86400, 0)),
+        )
+        .unwrap();
+        assert_eq!(written.as_bytes(), b"monotonic -5 7\nboottime 86400 0\n");
+        let written = text(None, Some(ClockOffset::new(0, 999_999_999))).unwrap();
+        assert_eq!(written.as_bytes(), b"boottime 0 999999999\n");
+        // The longest there is fits.
+        let far = Some(ClockOffset::new(i64::MIN, 999_999_999));
+        let written = text(far, far).unwrap();
+        assert_eq!(
+            written.as_bytes(),
+            b"monotonic -9223372036854775808 999999999\nboottime -9223372036854775808 999999999\n"
+                .as_slice()
+        );
+        assert!(text(None, None).is_err());
+        assert!(text(Some(ClockOffset::new(0, 1_000_000_000)), None).is_err());
+    }
 }
 
 #[cfg(feature = "alloc")]
@@ -253,7 +363,7 @@ pub(crate) use spawn::{CLONE_INTO_CGROUP, CloneArgs, Maps, clone3_vfork, join_cg
 mod spawn {
     use core::ffi::c_void;
 
-    use super::{MapText, O_CLOEXEC, O_WRONLY, allow_setgroups, write_proc};
+    use super::{MapText, O_CLOEXEC, O_WRONLY, OffsetsText, allow_setgroups, write_proc};
     use crate::process::linux::{Namespaces, Options};
     use crate::sys::{nr, syscall};
     use crate::{ErrorKind, Result};
@@ -286,30 +396,47 @@ mod spawn {
     const _: () = assert!(size_of::<CloneArgs>() == 88 && align_of::<CloneArgs>() == 8);
 
     /// What the parent writes to `/proc/<pid>` for a child created in a new
-    /// user namespace, while the child waits. Prepared before the child
-    /// exists.
+    /// user namespace or a new time namespace, while the child waits.
+    /// Prepared before the child exists.
     pub(crate) struct Maps {
         deny_setgroups: bool,
         uid: Option<MapText>,
         gid: Option<MapText>,
+        time: Option<OffsetsText>,
     }
 
     impl Maps {
         /// `None` when the command asks for nothing of the kind, and the
         /// child need not wait.
         pub(crate) fn new(options: &Options<'_>) -> Result<Option<Self>> {
-            if options.uid_map.is_none() && options.gid_map.is_none() && !options.deny_setgroups {
+            let maps =
+                options.uid_map.is_some() || options.gid_map.is_some() || options.deny_setgroups;
+            if !maps && options.time_offsets.is_none() {
                 return Ok(None);
             }
-            // They are the files of a user namespace the child owns.
-            if !options.namespaces.contains(Namespaces::USER) {
+            // They are the files of a user namespace the child owns, and
+            // of a time namespace it is the first to enter.
+            if (maps && !options.namespaces.contains(Namespaces::USER))
+                || (options.time_offsets.is_some()
+                    && !options.namespaces.contains(Namespaces::TIME))
+            {
                 return Err(ErrorKind::InvalidInput.into());
             }
             Ok(Some(Self {
                 deny_setgroups: options.deny_setgroups,
                 uid: options.uid_map.map(MapText::new).transpose()?,
                 gid: options.gid_map.map(MapText::new).transpose()?,
+                time: match &options.time_offsets {
+                    Some(offsets) => Some(OffsetsText::new(offsets)?),
+                    None => None,
+                },
             }))
+        }
+
+        /// Whether the offsets of a time namespace are among what is
+        /// written.
+        pub(crate) fn has_time_offsets(&self) -> bool {
+            self.time.is_some()
         }
 
         /// Writes the files of the child `pid`. Only system calls.
@@ -324,6 +451,11 @@ mod spawn {
             }
             if let Some(uid) = &self.uid {
                 write_proc(pid, b"uid_map", uid.as_bytes())?;
+            }
+            // The child is not in its time namespace yet: it enters it
+            // when it runs its program.
+            if let Some(time) = &self.time {
+                write_proc(pid, b"timens_offsets", time.as_bytes())?;
             }
             Ok(())
         }

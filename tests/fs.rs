@@ -2882,6 +2882,216 @@ fn unix_owner_and_metadata() {
     );
 }
 
+/// Extended attributes: values with names, on a path, on a link and on a
+/// handle.
+#[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+#[test]
+fn unix_extended_attributes() {
+    use fs::unix::{self, XattrMode};
+
+    /// What the systems say of an attribute that is not there, where it
+    /// is an error.
+    const NO_ATTRIBUTE: i32 = if cfg!(target_os = "macos") { 93 } else { 61 };
+
+    let (dir, _guard) = tmp("fs-unix-xattr");
+    let path = dir.join("file");
+    std::fs::write(&path, b"data").unwrap();
+    let p = s(&path);
+    let file = fs::open(p, &READ_WRITE).unwrap();
+    let mut buf = [0u8; 64];
+
+    // The names of a list, sorted.
+    fn names(list: &[u8]) -> Vec<String> {
+        assert!(list.is_empty() || list.ends_with(&[0]));
+        let mut names: Vec<String> = list
+            .split(|&byte| byte == 0)
+            .filter(|name| !name.is_empty())
+            .map(|name| String::from_utf8(name.to_vec()).unwrap())
+            // What a security module adds to every file is not the
+            // test's.
+            .filter(|name| name.starts_with("user."))
+            .collect();
+        names.sort();
+        names
+    }
+
+    // A file has none to begin with.
+    assert_eq!(unix::get_xattr(p, "user.oscall.one", &mut buf), Ok(None));
+    if let Err(error) = unix::set_xattr(p, "user.oscall.one", b"first", XattrMode::Any) {
+        // A filesystem that keeps none (a tmpfs before Linux 6.6).
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{error:?}");
+        common::note(&format!(
+            "skipped: no extended attributes on the filesystem of the tests: {error}"
+        ));
+        return;
+    }
+    assert_eq!(unix::get_xattr(p, "user.oscall.one", &mut buf), Ok(Some(5)));
+    assert_eq!(&buf[..5], b"first");
+    // An empty buffer asks for the length, and a short one is refused.
+    assert_eq!(unix::get_xattr(p, "user.oscall.one", &mut []), Ok(Some(5)));
+    let error = unix::get_xattr(p, "user.oscall.one", &mut buf[..4]).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::BufferTooSmall, "{error:?}");
+    assert_eq!(
+        unix::get_xattr(p, "user.oscall.one", &mut buf[..5]),
+        Ok(Some(5))
+    );
+
+    // Creating what is there and replacing what is not are refused.
+    let error = unix::set_xattr(p, "user.oscall.one", b"again", XattrMode::Create).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::AlreadyExists, "{error:?}");
+    let error = unix::set_xattr(p, "user.oscall.two", b"second", XattrMode::Replace).unwrap_err();
+    assert_eq!(error.raw_os_error(), NO_ATTRIBUTE, "{error:?}");
+    unix::set_xattr(p, "user.oscall.one", b"replaced", XattrMode::Replace).unwrap();
+    unix::set_xattr(p, "user.oscall.two", b"", XattrMode::Create).unwrap();
+    assert_eq!(unix::get_xattr(p, "user.oscall.one", &mut buf), Ok(Some(8)));
+    assert_eq!(&buf[..8], b"replaced");
+    // A value may be empty, which is not the same as none.
+    assert_eq!(unix::get_xattr(p, "user.oscall.two", &mut buf), Ok(Some(0)));
+    assert_eq!(XattrMode::default(), XattrMode::Any);
+
+    // By handle: the same file, the same attributes. Bytes of any value.
+    let binary: Vec<u8> = (0..=255).collect();
+    unix::fset_xattr(&file, "user.oscall.three", &binary, XattrMode::Any).unwrap();
+    let mut large = [0u8; 512];
+    assert_eq!(
+        unix::get_xattr(p, "user.oscall.three", &mut large),
+        Ok(Some(256))
+    );
+    assert_eq!(&large[..256], &binary[..]);
+    assert_eq!(
+        unix::fget_xattr(&file, "user.oscall.one", &mut buf),
+        Ok(Some(8))
+    );
+    assert_eq!(&buf[..8], b"replaced");
+    assert_eq!(
+        unix::fget_xattr(&file, "user.oscall.none", &mut buf),
+        Ok(None)
+    );
+    let error = unix::fset_xattr(&file, "user.oscall.one", b"", XattrMode::Create).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::AlreadyExists, "{error:?}");
+
+    // The list, by path and by handle.
+    let all = ["user.oscall.one", "user.oscall.three", "user.oscall.two"];
+    let len = unix::list_xattr(p, &mut []).unwrap();
+    assert!(len >= all.iter().map(|name| name.len() + 1).sum());
+    let n = unix::list_xattr(p, &mut large).unwrap();
+    assert_eq!(n, len);
+    assert_eq!(names(&large[..n]), all);
+    let error = unix::list_xattr(p, &mut large[..len - 1]).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::BufferTooSmall, "{error:?}");
+    let n = unix::flist_xattr(&file, &mut large).unwrap();
+    assert_eq!(names(&large[..n]), all);
+    assert_eq!(unix::flist_xattr(&file, &mut []), Ok(len));
+
+    // Removing, once.
+    unix::remove_xattr(p, "user.oscall.two").unwrap();
+    let error = unix::remove_xattr(p, "user.oscall.two").unwrap_err();
+    assert_eq!(error.raw_os_error(), NO_ATTRIBUTE, "{error:?}");
+    unix::fremove_xattr(&file, "user.oscall.three").unwrap();
+    let error = unix::fremove_xattr(&file, "user.oscall.three").unwrap_err();
+    assert_eq!(error.raw_os_error(), NO_ATTRIBUTE, "{error:?}");
+    let n = unix::list_xattr(p, &mut large).unwrap();
+    assert_eq!(names(&large[..n]), ["user.oscall.one"]);
+
+    // A directory has them too.
+    unix::set_xattr(s(&dir), "user.oscall.dir", b"d", XattrMode::Create).unwrap();
+    assert_eq!(
+        unix::get_xattr(s(&dir), "user.oscall.dir", &mut buf),
+        Ok(Some(1))
+    );
+    unix::remove_xattr(s(&dir), "user.oscall.dir").unwrap();
+
+    // A link is followed, or is not: its own attributes are not the
+    // file's.
+    let link = dir.join("link");
+    assert!(symlink("file", &link));
+    let l = s(&link);
+    assert_eq!(unix::get_xattr(l, "user.oscall.one", &mut buf), Ok(Some(8)));
+    assert_eq!(unix::lget_xattr(l, "user.oscall.one", &mut buf), Ok(None));
+    assert_eq!(
+        unix::lget_xattr(p, "user.oscall.one", &mut buf),
+        Ok(Some(8))
+    );
+    let n = unix::llist_xattr(l, &mut large).unwrap();
+    assert!(names(&large[..n]).is_empty());
+    let n = unix::llist_xattr(p, &mut large).unwrap();
+    assert_eq!(names(&large[..n]), ["user.oscall.one"]);
+    let own = unix::lset_xattr(l, "user.oscall.link", b"l", XattrMode::Any);
+    if cfg!(target_os = "macos") {
+        // A link has attributes of its own there.
+        own.unwrap();
+        assert_eq!(
+            unix::lget_xattr(l, "user.oscall.link", &mut buf),
+            Ok(Some(1))
+        );
+        assert_eq!(unix::get_xattr(l, "user.oscall.link", &mut buf), Ok(None));
+        let n = unix::llist_xattr(l, &mut large).unwrap();
+        assert_eq!(names(&large[..n]), ["user.oscall.link"]);
+        unix::lremove_xattr(l, "user.oscall.link").unwrap();
+        assert_eq!(unix::lget_xattr(l, "user.oscall.link", &mut buf), Ok(None));
+    } else {
+        // On Linux a link has none of the user's.
+        let error = own.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error:?}");
+        let error = unix::lremove_xattr(l, "user.oscall.one").unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error:?}");
+    }
+    // Through the path of the file itself, the `l` forms are the plain
+    // ones.
+    unix::lset_xattr(p, "user.oscall.four", b"4", XattrMode::Create).unwrap();
+    assert_eq!(
+        unix::get_xattr(p, "user.oscall.four", &mut buf),
+        Ok(Some(1))
+    );
+    unix::lremove_xattr(p, "user.oscall.four").unwrap();
+    assert_eq!(unix::get_xattr(p, "user.oscall.four", &mut buf), Ok(None));
+    // Removing through the link removes the file's.
+    unix::remove_xattr(l, "user.oscall.one").unwrap();
+    assert_eq!(unix::get_xattr(p, "user.oscall.one", &mut buf), Ok(None));
+
+    // A name of no class means nothing to Linux; macOS takes any.
+    let plain = unix::set_xattr(p, "oscall-plain", b"x", XattrMode::Any);
+    if cfg!(target_os = "macos") {
+        plain.unwrap();
+        assert_eq!(unix::get_xattr(p, "oscall-plain", &mut buf), Ok(Some(1)));
+    } else {
+        let error = plain.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{error:?}");
+    }
+
+    // What is not there, and what is no name.
+    let missing = dir.join("missing");
+    let m = s(&missing);
+    let name = "user.oscall.one";
+    let any = XattrMode::Any;
+    let errors = [
+        unix::get_xattr(m, name, &mut buf).unwrap_err(),
+        unix::lget_xattr(m, name, &mut buf).unwrap_err(),
+        unix::set_xattr(m, name, b"", any).unwrap_err(),
+        unix::lset_xattr(m, name, b"", any).unwrap_err(),
+        unix::remove_xattr(m, name).unwrap_err(),
+        unix::lremove_xattr(m, name).unwrap_err(),
+        unix::list_xattr(m, &mut buf).unwrap_err(),
+        unix::llist_xattr(m, &mut buf).unwrap_err(),
+    ];
+    for (i, error) in errors.into_iter().enumerate() {
+        assert_eq!(error.kind(), ErrorKind::NotFound, "{i}: {error:?}");
+    }
+    let errors = [
+        unix::fget_xattr(invalid_handle(), name, &mut buf).unwrap_err(),
+        unix::fset_xattr(invalid_handle(), name, b"", any).unwrap_err(),
+        unix::fremove_xattr(invalid_handle(), name).unwrap_err(),
+        unix::flist_xattr(invalid_handle(), &mut buf).unwrap_err(),
+    ];
+    for (i, error) in errors.into_iter().enumerate() {
+        assert_eq!(error.kind(), ErrorKind::BadHandle, "{i}: {error:?}");
+    }
+    let error = unix::get_xattr(p, "user.a\0b", &mut buf).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+    let error = unix::set_xattr("a\0b", name, b"", any).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+}
+
 #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
 #[test]
 fn unix_mkfifo() {

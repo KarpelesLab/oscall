@@ -21,6 +21,39 @@
 //!
 //! [`unmount`] detaches, [`pivot_root`] and [`chroot`] change what `/` is.
 //!
+//! # Mounts as handles
+//!
+//! Linux 5.2 has a second set of calls, which do the same in steps, on
+//! handles instead of paths, and a few things the first set cannot:
+//!
+//! - [`fsopen`] starts the configuration of a filesystem of a type,
+//!   [`fsconfig`] gives it its options one at a time and then creates it,
+//!   and [`fsmount`] makes a mount of it that is attached nowhere yet.
+//!   Each option is refused or accepted by itself, and the handle can be
+//!   read for what the filesystem had to say about one it refused.
+//! - [`open_tree`] opens a mount point as a handle, or, with
+//!   [`OpenTreeFlags::CLONE`], makes a detached copy of the tree there:
+//!   what [`bind`] does, without attaching it.
+//! - [`move_mount_at`] attaches a detached mount to a directory, or moves
+//!   an attached one.
+//! - [`mount_setattr`] (Linux 5.12) changes the settings of a mount point,
+//!   and of every mount point under it in one call that changes all or
+//!   none: a tree made read-only *recursively*, which [`remount_bind`]
+//!   cannot do. It also gives a detached mount a map of identifiers
+//!   ([`MountSetAttr::id_map`]): the files of the tree then show, through
+//!   that mount alone, as owned by other users.
+//! - [`fspick`] opens the filesystem mounted somewhere for
+//!   reconfiguration: what [`remount`] does, one option at a time.
+//!
+//! A detached mount is a handle like another: the files under it are
+//! reached with the functions of [`fs`](crate::fs) that take a directory
+//! handle ([`open_at`](crate::fs::open_at)...), before it shows anywhere,
+//! and it goes away with its last handle if it was never attached.
+//!
+//! These calls need the same capability as the others. An emulator may
+//! lack them ([`Unsupported`](crate::ErrorKind::Unsupported), measured
+//! with qemu-user), as does a kernel older than the call.
+//!
 //! All of it needs `CAP_SYS_ADMIN` in the user namespace that owns the
 //! mount namespace of the caller ([`chroot`]: `CAP_SYS_CHROOT`). A process
 //! has that without being root of the system once it is root of a user
@@ -68,12 +101,12 @@
 //!
 //! # Not covered
 //!
-//! The mount API of Linux 5.2 (`fsopen`, `fsconfig`, `fsmount`,
-//! `move_mount`, `open_tree`, `mount_setattr`), which does the same with
-//! file descriptors, and listing what is mounted (`/proc/self/mountinfo`,
-//! `statmount`): [`raw::linux`](crate::raw::linux) makes those calls.
+//! Listing what is mounted (`/proc/self/mountinfo`, a file to read, and
+//! `statmount`, `listmount` of Linux 6.8), the options of [`fsconfig`]
+//! that take a path, and `open_tree_attr`:
+//! [`raw::linux`](crate::raw::linux) makes those calls.
 
-use crate::{AsPath, Result, sys};
+use crate::{AsHandle, AsPath, BorrowedHandle, OwnedHandle, Result, sys};
 
 crate::macros::flags! {
     /// How a filesystem is mounted, or what a mount point allows: the
@@ -233,8 +266,8 @@ pub fn remount<T: AsPath + ?Sized>(target: &T, flags: MountFlags, data: &str) ->
 /// `NO_EXEC`, the access time setting) cannot be removed: leaving one out
 /// fails with [`PermissionDenied`](crate::ErrorKind::PermissionDenied).
 ///
-/// It applies to one mount point: those under it are not changed (the
-/// recursive form is `mount_setattr`, not covered).
+/// It applies to one mount point: those under it are not changed
+/// ([`mount_setattr`] is the recursive form).
 pub fn remount_bind<T: AsPath + ?Sized>(target: &T, flags: MountFlags) -> Result<()> {
     sys::fs::mount::remount_bind(target.as_path_bytes(), flags)
 }
@@ -261,7 +294,11 @@ pub fn set_propagation<T: AsPath + ?Sized>(
 }
 
 /// Moves the mount point `from`, with what is mounted under it, to the
-/// directory `to`: `MS_MOVE`.
+/// directory `to`: `mount` with `MS_MOVE`.
+///
+/// [`move_mount_at`] is the system call of that name, which also attaches
+/// a mount that is attached nowhere; this one is in every kernel and
+/// under every emulator.
 ///
 /// # Errors
 ///
@@ -274,6 +311,417 @@ where
     T: AsPath + ?Sized,
 {
     sys::fs::mount::move_mount(from.as_path_bytes(), to.as_path_bytes())
+}
+
+crate::macros::flags! {
+    /// What a mount point allows, as the calls on handles say it: the
+    /// `MOUNT_ATTR_*` flags of [`fsmount`] and [`mount_setattr`]. They are
+    /// the settings of a mount point among [`MountFlags`], without those
+    /// that belong to the filesystem.
+    pub struct MountAttributes: u32 {
+        /// Nothing may be written through it (`MOUNT_ATTR_RDONLY`).
+        const READ_ONLY = 1;
+        /// Set-user-ID and set-group-ID bits and file capabilities are
+        /// ignored when a program is run from it (`MOUNT_ATTR_NOSUID`).
+        const NO_SUID = 1 << 1;
+        /// Device files are not devices there (`MOUNT_ATTR_NODEV`).
+        const NO_DEV = 1 << 2;
+        /// No program may be run from it (`MOUNT_ATTR_NOEXEC`).
+        const NO_EXEC = 1 << 3;
+        /// Reading a file does not update its access time
+        /// (`MOUNT_ATTR_NOATIME`).
+        const NO_ATIME = 1 << 4;
+        /// The access time is updated at every access
+        /// (`MOUNT_ATTR_STRICTATIME`).
+        const STRICT_ATIME = 1 << 5;
+        /// The access time is updated when it is older than the
+        /// modification time, or than a day (`MOUNT_ATTR_RELATIME`): what
+        /// a mount point does when neither of the two above is said.
+        /// The three are one setting; give one of them at most.
+        const REL_ATIME = 1 << 6;
+        /// Reading a directory does not update its access time
+        /// (`MOUNT_ATTR_NODIRATIME`).
+        const NO_DIR_ATIME = 1 << 7;
+        /// Symbolic links are not followed (`MOUNT_ATTR_NOSYMFOLLOW`,
+        /// Linux 5.14 for these calls).
+        const NO_SYMLINK_FOLLOW = 1 << 8;
+    }
+}
+
+/// One step of the configuration of a filesystem: what [`fsconfig`] does.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub enum FsConfig<'a> {
+    /// Sets the option of this name, which has no value: `ro`,
+    /// `noswap`... (`FSCONFIG_SET_FLAG`).
+    SetFlag(&'a str),
+    /// Sets the option named first to the text given second: `size` to
+    /// `16m`, `source` to the device or the name the filesystem is
+    /// mounted from (`FSCONFIG_SET_STRING`).
+    SetString(&'a str, &'a str),
+    /// Sets the option named first to bytes that are no text
+    /// (`FSCONFIG_SET_BINARY`).
+    SetBinary(&'a str, &'a [u8]),
+    /// Sets the option named first to an open file
+    /// (`FSCONFIG_SET_FD`): for the filesystems that take one, as
+    /// `fuse` does of its device.
+    SetHandle(&'a str, BorrowedHandle<'a>),
+    /// Creates the filesystem from what was set, or finds the one that
+    /// exists already for the same source (`FSCONFIG_CMD_CREATE`). After
+    /// it, [`fsmount`].
+    Create,
+    /// Applies what was set to the filesystem [`fspick`] opened
+    /// (`FSCONFIG_CMD_RECONFIGURE`).
+    Reconfigure,
+}
+
+/// Starts the configuration of a new filesystem of the type `fstype`
+/// (`tmpfs`, `proc`, `ext4`...): `fsopen` (Linux 5.2).
+///
+/// The handle is for [`fsconfig`], then [`fsmount`]. Nothing exists until
+/// [`FsConfig::Create`]. When the filesystem refuses a step, it may leave
+/// a line saying why, which [`io::read`](crate::io::read) on the handle
+/// returns: `e`, `w` or `i` (error, warning, information), a space, and
+/// the message. Reading fails with `ENODATA` when there is none.
+///
+/// # Errors
+///
+/// [`PermissionDenied`](crate::ErrorKind::PermissionDenied) without
+/// `CAP_SYS_ADMIN` (see the [module documentation](self#mounts)); `ENODEV`
+/// for a type the kernel does not have;
+/// [`Unsupported`](crate::ErrorKind::Unsupported) under an emulator that
+/// lacks the call.
+pub fn fsopen(fstype: &str) -> Result<OwnedHandle> {
+    sys::fs::mount::fsopen(fstype.as_bytes())
+}
+
+/// Does one step of the configuration `fs`, a handle of [`fsopen`] or
+/// [`fspick`]: `fsconfig`.
+///
+/// The options are those the type takes in the text of [`mount`], one per
+/// call, and those every type has: `source`, and the flags `ro`, `rw`,
+/// `sync`, `dirsync`, `lazytime`...
+///
+/// # Errors
+///
+/// [`InvalidInput`](crate::ErrorKind::InvalidInput) for an option the
+/// filesystem does not have, a value it refuses, and a handle that is no
+/// configuration ([`BadHandle`](crate::ErrorKind::BadHandle) for a mount
+/// or a tree, which are handles of a path alone); [`ResourceBusy`](crate::ErrorKind::ResourceBusy) for a
+/// step that comes at the wrong time (an option, or a second
+/// [`Create`](FsConfig::Create), after the filesystem was created);
+/// [`BadHandle`](crate::ErrorKind::BadHandle) for a handle given as a
+/// value that is not open.
+pub fn fsconfig<H: AsHandle + ?Sized>(fs: &H, command: FsConfig<'_>) -> Result<()> {
+    sys::fs::mount::fsconfig(fs.as_handle(), &command)
+}
+
+/// Makes a mount of the filesystem the configuration `fs` created, with
+/// the settings `attributes`: `fsmount`. The mount is attached nowhere:
+/// [`move_mount_at`] attaches it, and it can be used through its handle
+/// before that (see the [module documentation](self#mounts-as-handles)).
+///
+/// # Errors
+///
+/// [`InvalidInput`](crate::ErrorKind::InvalidInput) for a configuration
+/// that has not created its filesystem;
+/// [`ResourceBusy`](crate::ErrorKind::ResourceBusy) for one that was
+/// mounted already.
+pub fn fsmount<H: AsHandle + ?Sized>(fs: &H, attributes: MountAttributes) -> Result<OwnedHandle> {
+    sys::fs::mount::fsmount(fs.as_handle(), attributes)
+}
+
+crate::macros::flags! {
+    /// How [`fspick`] looks its path up.
+    pub struct FsPickFlags: u32 {
+        /// Does not follow a symbolic link in the last component
+        /// (`FSPICK_SYMLINK_NOFOLLOW`).
+        const NO_FOLLOW = 1;
+        /// Does not trigger an automount (`FSPICK_NO_AUTOMOUNT`).
+        const NO_AUTOMOUNT = 1 << 1;
+        /// An empty path names the handle itself (`FSPICK_EMPTY_PATH`).
+        const EMPTY_PATH = 1 << 2;
+    }
+}
+
+/// Opens the filesystem mounted at `path` for reconfiguration: `fspick`.
+/// `path` is relative to the directory `dir`, or to the current directory
+/// without one, and must name a mount point (the root of a mount):
+/// [`InvalidInput`](crate::ErrorKind::InvalidInput) for a directory under
+/// one.
+///
+/// The handle is for [`fsconfig`]: options, then
+/// [`FsConfig::Reconfigure`], which changes the filesystem for every
+/// place it is mounted at, as [`remount`] does.
+pub fn fspick<P: AsPath + ?Sized>(
+    dir: Option<BorrowedHandle<'_>>,
+    path: &P,
+    flags: FsPickFlags,
+) -> Result<OwnedHandle> {
+    sys::fs::mount::fspick(dir, path.as_path_bytes(), flags)
+}
+
+crate::macros::flags! {
+    /// What [`open_tree`] opens, and how it looks its path up.
+    pub struct OpenTreeFlags: u32 {
+        /// Makes a copy of the mount, attached nowhere, instead of
+        /// opening the one that is there (`OPEN_TREE_CLONE`): a bind
+        /// mount without a place yet. It takes `CAP_SYS_ADMIN`.
+        const CLONE = 1;
+        /// With [`CLONE`](Self::CLONE), copies every mount under it as
+        /// well (`AT_RECURSIVE`).
+        const RECURSIVE = 1 << 1;
+        /// An empty path names the handle itself (`AT_EMPTY_PATH`).
+        const EMPTY_PATH = 1 << 2;
+        /// Does not follow a symbolic link in the last component
+        /// (`AT_SYMLINK_NOFOLLOW`).
+        const NO_FOLLOW = 1 << 3;
+        /// Does not trigger an automount (`AT_NO_AUTOMOUNT`).
+        const NO_AUTOMOUNT = 1 << 4;
+    }
+}
+
+/// Opens what is at `path` as a handle to give [`move_mount_at`] or
+/// [`mount_setattr`]: `open_tree` (Linux 5.2). `path` is relative to the
+/// directory `dir`, or to the current directory without one.
+///
+/// Without [`OpenTreeFlags::CLONE`] the handle names the place itself, as
+/// one opened with `O_PATH` does, and anyone may have it. With it, the
+/// handle is a copy of the tree there (of the mount, or of the directory
+/// and what is under it in its mount), which is attached nowhere, and
+/// which goes away with the handle unless it is attached.
+///
+/// # Errors
+///
+/// [`PermissionDenied`](crate::ErrorKind::PermissionDenied) for a copy
+/// without `CAP_SYS_ADMIN`;
+/// [`InvalidInput`](crate::ErrorKind::InvalidInput) for
+/// [`RECURSIVE`](OpenTreeFlags::RECURSIVE) without
+/// [`CLONE`](OpenTreeFlags::CLONE), and for a copy of a tree that may not
+/// be bound ([`Propagation::Unbindable`]).
+pub fn open_tree<P: AsPath + ?Sized>(
+    dir: Option<BorrowedHandle<'_>>,
+    path: &P,
+    flags: OpenTreeFlags,
+) -> Result<OwnedHandle> {
+    sys::fs::mount::open_tree(dir, path.as_path_bytes(), flags)
+}
+
+crate::macros::flags! {
+    /// How [`move_mount_at`] looks its two paths up, and what it does:
+    /// the `MOVE_MOUNT_*` flags.
+    pub struct MoveMountFlags: u32 {
+        /// Follows a symbolic link at the end of the source path
+        /// (`MOVE_MOUNT_F_SYMLINKS`): it is not followed otherwise.
+        const FROM_SYMLINKS = 1;
+        /// Triggers an automount at the source
+        /// (`MOVE_MOUNT_F_AUTOMOUNTS`).
+        const FROM_AUTOMOUNTS = 1 << 1;
+        /// An empty source path names the source handle itself
+        /// (`MOVE_MOUNT_F_EMPTY_PATH`): the way to give a mount that
+        /// [`fsmount`] or [`open_tree`] returned.
+        const FROM_EMPTY_PATH = 1 << 2;
+        /// Follows a symbolic link at the end of the target path
+        /// (`MOVE_MOUNT_T_SYMLINKS`).
+        const TO_SYMLINKS = 1 << 3;
+        /// Triggers an automount at the target
+        /// (`MOVE_MOUNT_T_AUTOMOUNTS`).
+        const TO_AUTOMOUNTS = 1 << 4;
+        /// An empty target path names the target handle itself
+        /// (`MOVE_MOUNT_T_EMPTY_PATH`).
+        const TO_EMPTY_PATH = 1 << 5;
+        /// Moves nothing: makes the target mount a peer of the source
+        /// one, in its propagation group (`MOVE_MOUNT_SET_GROUP`, Linux
+        /// 5.15).
+        const SET_GROUP = 1 << 6;
+        /// Attaches the mount under the one that is on top at the
+        /// target, instead of over it (`MOVE_MOUNT_BENEATH`, Linux 6.5).
+        const BENEATH = 1 << 7;
+    }
+}
+
+/// Attaches the mount `from` names to the directory `to` names, or moves
+/// it there if it was attached: `move_mount` (Linux 5.2). Each path is
+/// relative to its directory handle, or to the current directory without
+/// one.
+///
+/// A mount [`fsmount`] or [`open_tree`] made is given as the source
+/// handle, with an empty path and [`MoveMountFlags::FROM_EMPTY_PATH`]:
+///
+/// ```no_run
+/// # #[cfg(any(target_os = "linux", target_os = "fullrust"))] {
+/// use oscall::AsHandle;
+/// use oscall::fs::linux::{self, FsConfig, MountAttributes, MoveMountFlags};
+///
+/// let fs = linux::fsopen("tmpfs")?;
+/// linux::fsconfig(&fs, FsConfig::SetString("size", "16m"))?;
+/// linux::fsconfig(&fs, FsConfig::Create)?;
+/// let mount = linux::fsmount(&fs, MountAttributes::NO_SUID | MountAttributes::NO_DEV)?;
+/// let from = Some(mount.as_handle());
+/// linux::move_mount_at(from, "", None, "/mnt", MoveMountFlags::FROM_EMPTY_PATH)?;
+/// # }
+/// # Ok::<(), oscall::Error>(())
+/// ```
+///
+/// [`move_mount`] is the same for two paths and an attached mount, by the
+/// older call.
+///
+/// # Errors
+///
+/// [`InvalidInput`](crate::ErrorKind::InvalidInput) if the source is not
+/// a mount point or a detached mount, or is under a mount point that is
+/// shared ([`Propagation::Shared`]);
+/// [`NotFound`](crate::ErrorKind::NotFound) for an empty path without the
+/// flag that allows it.
+pub fn move_mount_at<S, T>(
+    from_dir: Option<BorrowedHandle<'_>>,
+    from: &S,
+    to_dir: Option<BorrowedHandle<'_>>,
+    to: &T,
+    flags: MoveMountFlags,
+) -> Result<()>
+where
+    S: AsPath + ?Sized,
+    T: AsPath + ?Sized,
+{
+    sys::fs::mount::move_mount_at(
+        from_dir,
+        from.as_path_bytes(),
+        to_dir,
+        to.as_path_bytes(),
+        flags,
+    )
+}
+
+crate::macros::flags! {
+    /// What [`mount_setattr`] changes, and how it looks its path up.
+    pub struct MountSetAttrFlags: u32 {
+        /// Changes every mount under the one named as well
+        /// (`AT_RECURSIVE`): all of them, or none if one refuses.
+        const RECURSIVE = 1;
+        /// An empty path names the handle itself (`AT_EMPTY_PATH`).
+        const EMPTY_PATH = 1 << 1;
+        /// Does not follow a symbolic link in the last component
+        /// (`AT_SYMLINK_NOFOLLOW`).
+        const NO_FOLLOW = 1 << 2;
+        /// Does not trigger an automount (`AT_NO_AUTOMOUNT`).
+        const NO_AUTOMOUNT = 1 << 3;
+    }
+}
+
+/// A change to the settings of a mount point: what [`mount_setattr`]
+/// applies (`struct mount_attr`). It starts empty, and changes nothing.
+///
+/// ```
+/// # #[cfg(any(target_os = "linux", target_os = "fullrust"))] {
+/// use oscall::fs::linux::{MountAttributes, MountSetAttr, Propagation};
+///
+/// // Read-only, programs allowed again, and nothing propagated.
+/// let change = MountSetAttr::new()
+///     .set(MountAttributes::READ_ONLY)
+///     .clear(MountAttributes::NO_EXEC)
+///     .propagation(Propagation::Private);
+/// # let _ = change;
+/// # }
+/// ```
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MountSetAttr<'a> {
+    pub(crate) set: MountAttributes,
+    pub(crate) clear: MountAttributes,
+    pub(crate) propagation: Option<Propagation>,
+    pub(crate) id_map: Option<BorrowedHandle<'a>>,
+}
+
+impl<'a> MountSetAttr<'a> {
+    /// A change of nothing.
+    pub const fn new() -> Self {
+        Self {
+            set: MountAttributes::empty(),
+            clear: MountAttributes::empty(),
+            propagation: None,
+            id_map: None,
+        }
+    }
+
+    /// Switches these settings on. How access times are kept is one
+    /// setting of three values ([`NO_ATIME`](MountAttributes::NO_ATIME),
+    /// [`STRICT_ATIME`](MountAttributes::STRICT_ATIME),
+    /// [`REL_ATIME`](MountAttributes::REL_ATIME)): setting one replaces
+    /// the one there was.
+    pub const fn set(mut self, attributes: MountAttributes) -> Self {
+        self.set = attributes;
+        self
+    }
+
+    /// Switches these settings off. Clearing a value of the access time
+    /// setting puts it back to [`REL_ATIME`](MountAttributes::REL_ATIME).
+    pub const fn clear(mut self, attributes: MountAttributes) -> Self {
+        self.clear = attributes;
+        self
+    }
+
+    /// Sets how mount events propagate, as [`set_propagation`] does.
+    pub const fn propagation(mut self, propagation: Propagation) -> Self {
+        self.propagation = Some(propagation);
+        self
+    }
+
+    /// Maps the owners of the files, through this mount alone, by the
+    /// maps of the user namespace `user_namespace`
+    /// (`MOUNT_ATTR_IDMAP`): an open `/proc/<pid>/ns/user` of a process
+    /// in a user namespace whose maps were written
+    /// ([`write_uid_map`](crate::process::linux::write_uid_map)). The
+    /// namespace is only a way to say a map; nothing has to stay in it.
+    ///
+    /// A file the filesystem has as owned by the user `inside` of a range
+    /// of that map shows through the mount as owned by the matching
+    /// `outside` user, and a file created through the mount by that
+    /// `outside` user is stored as owned by `inside`. Users the map does
+    /// not have show as the overflow user (`nobody`), and may create
+    /// nothing. This is how one tree of files serves containers whose
+    /// users are different ranges of the system's.
+    ///
+    /// The mount must be a detached one that was never attached
+    /// ([`open_tree`] with [`OpenTreeFlags::CLONE`], [`fsmount`]), of a
+    /// filesystem that supports it (ext4, xfs, btrfs; `tmpfs` since
+    /// Linux 6.3), and the caller needs `CAP_SYS_ADMIN` in the user
+    /// namespace the filesystem was mounted in: the initial one for
+    /// those on disks. The namespace may be neither that one nor the
+    /// initial one.
+    pub const fn id_map(mut self, user_namespace: BorrowedHandle<'a>) -> Self {
+        self.id_map = Some(user_namespace);
+        self
+    }
+}
+
+/// Changes the settings of the mount `path` is on, and with
+/// [`MountSetAttrFlags::RECURSIVE`] of every mount under it:
+/// `mount_setattr` (Linux 5.12). `path` is relative to the directory
+/// `dir`, or to the current directory without one; a mount that is
+/// attached nowhere is given as `dir`, with an empty path and
+/// [`MountSetAttrFlags::EMPTY_PATH`].
+///
+/// Unlike [`remount_bind`], which replaces every setting of one mount
+/// point, this changes the settings named and leaves the others, and does
+/// it to a whole tree or not at all.
+///
+/// # Errors
+///
+/// [`InvalidInput`](crate::ErrorKind::InvalidInput) if `path` is not a
+/// mount point, for two values of the access time setting at once, and
+/// for a map of identifiers on a mount that cannot have one (see
+/// [`MountSetAttr::id_map`]);
+/// [`PermissionDenied`](crate::ErrorKind::PermissionDenied) without the
+/// capability, and to remove a restriction a mount point of a user
+/// namespace came with; [`Unsupported`](crate::ErrorKind::Unsupported)
+/// before Linux 5.12.
+pub fn mount_setattr<P: AsPath + ?Sized>(
+    dir: Option<BorrowedHandle<'_>>,
+    path: &P,
+    flags: MountSetAttrFlags,
+    change: &MountSetAttr<'_>,
+) -> Result<()> {
+    sys::fs::mount::mount_setattr(dir, path.as_path_bytes(), flags, change)
 }
 
 /// Detaches what is mounted at `target`, the topmost mount if several are

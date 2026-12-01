@@ -39,7 +39,9 @@
 //!   a user, groups and a file creation mask;
 //! - `linux::CommandExt`: new namespaces and their user maps, a cgroup
 //!   (which is what limits the memory of a child and of everything it
-//!   starts), a signal to receive when the parent goes away;
+//!   starts), a signal to receive when the parent goes away; and
+//!   `linux::ConfineExt`: the capabilities it keeps, a system call filter
+//!   and who answers for it, the clocks of a time namespace;
 //! - `windows::CommandExt`: a console process group, a console, and a
 //!   `windows::Job` to be created in, which limits the memory, the
 //!   processor time and the number of the processes in it, and can

@@ -390,6 +390,112 @@ pub(crate) fn received_handle(_fd: i32) -> Result<()> {
     Ok(())
 }
 
+/// One control message that holds one descriptor: a `struct cmsghdr` (a
+/// length that is a `size_t`, the level and the type) and its data, padded
+/// to the alignment of the header as `CMSG_SPACE` says.
+#[cfg(feature = "alloc")]
+#[repr(C)]
+struct HandleMessage {
+    len: usize,
+    level: i32,
+    kind: i32,
+    fd: i32,
+}
+
+/// `CMSG_LEN(sizeof(int))`: the header and the data, without the padding.
+#[cfg(feature = "alloc")]
+const HANDLE_MESSAGE_LEN: usize = core::mem::offset_of!(HandleMessage, fd) + size_of::<i32>();
+
+#[cfg(feature = "alloc")]
+const _: () = assert!(
+    size_of::<HandleMessage>() == 2 * size_of::<usize>() + 8
+        && HANDLE_MESSAGE_LEN == size_of::<usize>() + 12
+);
+
+/// Two connected sockets to pass a descriptor of this process through,
+/// as handles: `spawn` gives one to its child.
+#[cfg(feature = "alloc")]
+pub(crate) fn handle_channel() -> Result<(crate::OwnedHandle, crate::OwnedHandle)> {
+    let mut fds = [0i32; 2];
+    let ty = SOCK_STREAM | SOCK_CLOEXEC;
+    // SAFETY: socketpair writes two descriptors to `fds`.
+    unsafe { syscall!(SOCKETPAIR, AF_UNIX, ty, 0, fds.as_mut_ptr()) }?;
+    // SAFETY: both descriptors were just created.
+    Ok(unsafe {
+        (
+            crate::OwnedHandle::from_raw(fds[0]),
+            crate::OwnedHandle::from_raw(fds[1]),
+        )
+    })
+}
+
+/// Sends the descriptor `fd` over `socket`, with one byte of data.
+///
+/// # Safety
+///
+/// Makes one system call and touches nothing but its own stack: it is
+/// what a process that may do nothing else calls.
+#[cfg(feature = "alloc")]
+pub(crate) unsafe fn send_handle(socket: i32, fd: i32) -> Result<()> {
+    let byte = 0u8;
+    // A `struct iovec`.
+    let iov = [(&raw const byte).addr(), 1usize];
+    let control = HandleMessage {
+        len: HANDLE_MESSAGE_LEN,
+        level: SOL_SOCKET,
+        kind: SCM_RIGHTS,
+        fd,
+    };
+    let msg = MsgHdr {
+        name: core::ptr::null_mut(),
+        name_len: 0,
+        iov: iov.as_ptr().cast_mut().cast(),
+        iov_len: 1,
+        control: (&raw const control).cast_mut().cast(),
+        control_len: size_of::<HandleMessage>(),
+        flags: 0,
+    };
+    // SAFETY: the kernel reads the structures above, which are on this
+    // stack.
+    unsafe { syscall!(SENDMSG, socket, &raw const msg, MSG_NOSIGNAL) }.map(drop)
+}
+
+/// Receives what `send_handle` sent: the descriptor, or `None` if the
+/// other end was closed without sending one.
+#[cfg(feature = "alloc")]
+pub(crate) fn recv_handle(socket: i32) -> Result<Option<crate::OwnedHandle>> {
+    let mut byte = 0u8;
+    let mut iov = [(&raw mut byte).addr(), 1usize];
+    let mut control = HandleMessage {
+        len: 0,
+        level: 0,
+        kind: 0,
+        fd: -1,
+    };
+    let mut msg = MsgHdr {
+        name: core::ptr::null_mut(),
+        name_len: 0,
+        iov: iov.as_mut_ptr().cast(),
+        iov_len: 1,
+        control: (&raw mut control).cast(),
+        control_len: size_of::<HandleMessage>(),
+        flags: 0,
+    };
+    // SAFETY: the kernel writes one byte of data and at most one control
+    // message of the size given, to structures on this stack.
+    let received = unsafe { syscall!(RECVMSG, socket, &raw mut msg, MSG_CMSG_CLOEXEC) }?;
+    let whole = msg.control_len >= HANDLE_MESSAGE_LEN
+        && control.len == HANDLE_MESSAGE_LEN
+        && control.level == SOL_SOCKET
+        && control.kind == SCM_RIGHTS
+        && control.fd >= 0;
+    if received == 0 || !whole {
+        return Ok(None);
+    }
+    // SAFETY: the kernel has just created the descriptor for this process.
+    Ok(Some(unsafe { crate::OwnedHandle::from_raw(control.fd) }))
+}
+
 /// `struct ucred`.
 #[repr(C)]
 struct Ucred {

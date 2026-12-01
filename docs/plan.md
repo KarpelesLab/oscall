@@ -177,21 +177,29 @@ queues, typed entries for reads, writes, sockets, timeouts, cancelling,
 polling, opening and closing, the raw entry for the rest, registered
 buffers, files and event descriptors), `io::windows` (handles and pipes
 opened for overlapped operation, a completion port, and an operation that
-owns the memory the system writes to), `fs::unix` (owners, FIFOs),
+owns the memory the system writes to), `fs::unix` (owners, FIFOs, extended
+attributes),
 `fs::linux` (mounting by type, bind mounts, remounting, propagation, moving
-and unmounting, `pivot_root`, `chroot`), `net::unix`
+and unmounting, `pivot_root`, `chroot`; and the same on handles: a
+filesystem configured in steps and mounted nowhere, a tree opened or
+copied, attached and moved, the settings of a whole tree changed at once,
+and mounts that map the owners of files), `net::unix`
 (socket pairs, handle passing, peer credentials), `net::linux`,
 `net::windows`, `event::unix` (polling any handle), `event::windows` (waiting
 for any waitable handle), `thread::linux` and
 `thread::windows` (affinity), `process::unix` (signals, groups and sessions,
 limits of the process and of a child, the user, groups and file creation
-mask of a child, `fork`), `process::linux` (namespaces and the maps of a
-user namespace, process descriptors, starting a child in new namespaces or
+mask of a child, `fork`), `process::linux` (namespaces, the maps of a
+user namespace and the clock offsets of a time namespace, process
+descriptors, starting a child in new namespaces or
 in a cgroup, `prctl` attributes, a signal for the child whose parent goes
 away; capabilities: the sets of a thread, the bounding and ambient sets,
-the secure bits, and what a child keeps of them; `seccomp`: filters and
-strict mode for a thread, a filter for a child, and a writer of allow and
-deny lists; the user and groups of the calling thread; `uname`),
+the secure bits, what a child keeps of them, and those of a program
+file; `seccomp`: filters and
+strict mode for a thread, a filter for a child, a writer of allow and
+deny lists, and a supervisor that answers the calls a filter hands it,
+for a thread or for a child; the user and groups of the calling thread;
+`uname`),
 `process::windows` (console groups and events, job objects: limits
 on memory, processor time and the number of processes, accounting,
 terminating a whole tree, also when the parent ends).
@@ -271,14 +279,19 @@ terminating a whole tree, also when the parent ends).
 
 - **What is left of a container on Linux.** `process::linux` and
   `fs::linux` have the namespaces, the cgroup of a child, capabilities,
-  system call filters and mounts a container is made of. Not there: the
-  mount API of Linux 5.2 (`fsopen`, `fsmount`, `open_tree`, `move_mount`,
-  `mount_setattr`, and with it recursive read-only and mounts whose
-  identifiers are mapped) and listing what is mounted; the offsets of a
-  time namespace; anything that manages cgroups (they are files: `fs` reads
-  and writes them); the notification of a supervisor by a filter
-  (`SECCOMP_RET_USER_NOTIF`); file capabilities; Landlock.
-  `raw::linux` makes those calls meanwhile.
+  system call filters with their supervisors, and mounts, by paths and by
+  handles, that a container is made of. Not there: listing what is mounted
+  (`statmount` and `listmount` of Linux 6.8; `/proc/self/mountinfo` is a
+  file to read), the options of `fsconfig` that take a path, and
+  `open_tree_attr`; anything that manages cgroups (they are files: `fs`
+  reads and writes them); Landlock; tracing (`ptrace`, and the
+  `SECCOMP_RET_TRACE` of a filter); reading the memory of the caller for a
+  supervisor (`/proc/<pid>/mem` is a file, `process_vm_readv` a call
+  `raw::linux` makes). `raw::linux` makes those calls meanwhile.
+- **Extended attributes as a portable thing.** Linux and macOS have them
+  (`fs::unix`), with names that mean different things; Windows has
+  alternate data streams, which are files within a file, opened and read
+  like files, and not values: nothing is made of them.
 - **A root directory as an option of `Command`.** Building a root is a
   sequence of mounts that depends on what is built and can fail half-way,
   where the child of `spawn` makes a fixed list of system calls. The way is
@@ -335,4 +348,23 @@ still change between 0.x releases, as what uses it shows what is missing.
 - The tests of `process::linux` and `fs::linux` run no program but
   themselves (a helper mode of the test binary): they also run where there
   is no shell.
+- **Where the rest of a container has run.** The mounts by handles need
+  the capability to mount: as root of a user namespace on a developer
+  machine, as root in the privileged container and in the virtual
+  machines, and nowhere else (GitHub's runners deny it to the root of a
+  user namespace, Docker's default filter to everyone, and qemu-user has
+  none of the calls). A mount that maps identifiers to those of other
+  users, a file capability with a root that is someone else's, and a
+  program that gets capabilities from its file, take the root of the
+  system: the privileged container and the virtual machines. The clocks
+  of a time namespace are moved wherever a child can be created in one,
+  GitHub's runners included (not on the 32-bit kernels of arm and riscv,
+  which have none, nor under Docker's default filter, which has no
+  `clone3`); the child that has to make its time namespace itself, for
+  having a copy of its parent's memory, is refused that on GitHub's
+  runners like any other use of a capability, and runs in the other
+  places. The supervisor of a filter needs nothing but `seccomp`: it runs
+  in every job that is not emulated, fullrust in a container included,
+  and the listener of a child comes back by the same path in all of them,
+  from a child that is the first process of a namespace too.
 - The MSRV (1.95) is checked on every push.

@@ -61,6 +61,16 @@ file exposes the same `pub(crate)` items, so `src/<module>.rs` contains no
   condition oscall detects itself, `ErrorKind::X.into()`. If a new
   `ErrorKind` is really needed, add it to `error.rs` and to every backend's
   `ERRORS` table.
+- **What a release published stays.** `cargo semver-checks --baseline-rev
+  v0.1.0 --all-features`, for a Linux target, `--target
+  x86_64-pc-windows-gnu` and `--target aarch64-apple-darwin`, must ask for
+  no more than a minor version. New variants go at the end of an enum;
+  new public enums and structures that may grow are `#[non_exhaustive]`;
+  and **an extension trait is sealed from its first release** (a private
+  supertrait, as in `process::linux`), because a method added to a trait
+  anyone may implement breaks whoever did. `process::linux::CommandExt`
+  was published open in 0.1.0 and has the methods it had then: what came
+  later is in `process::linux::ConfineExt`.
 - **Documentation.** Every public item is documented (`missing_docs` is
   denied in CI): what it does, which system call it maps to on each platform
   when that is not obvious, and any difference in behaviour that could not be
@@ -160,8 +170,10 @@ numbers.
   developer machine: everything but a writable cgroup. GitHub's Ubuntu
   runners (AppArmor's `unprivileged_userns` profile, enforced): a child is
   created in new namespaces, user, PID and time included, and its maps of
-  one identifier are written, but it may not *use* a capability there
-  (`sethostname`, a later `unshare`, `/proc/self/setgroups` all fail with
+  one identifier are written, as are the offsets of its time namespace
+  (the parent's doing, which the profile does not confine), but it may
+  not *use* a capability there (`sethostname`, a later `unshare`,
+  `/proc/self/setgroups`, writing `security.capability` all fail with
   `EPERM`). Docker's default filter (the fullrust jobs): `EPERM` for
   `unshare`, `setns`, `mount` and `clone` with a namespace flag, `ENOSYS`
   for `clone3`, and a read-only cgroup hierarchy; `seccomp` itself is
@@ -219,7 +231,78 @@ numbers.
   32-bit program on a 64-bit kernel has them. And musl on arm makes the
   32-bit time system calls first for values that fit: a kernel built
   without `CONFIG_COMPAT_32BIT_TIME` answers `ENOSYS` to `nanosleep`.
-- **The peak resident size of a small process can read 0** (`ru_maxrss`:
+- **The offsets of a time namespace are written while it is empty**
+  (`EACCES` afterwards), and when a child enters the one it was created
+  for depends on its memory: a child that shares the memory of its parent
+  (`CLONE_VM`) enters when it runs its program, and one that has a copy
+  enters at once, in `clone` itself (as `kernel/nsproxy.c` of Linux 6.18
+  reads; the first is measured, the second is not). So the parent writes `/proc/<pid>/timens_offsets` of a
+  waiting child of the first kind, and a child of the second kind (one
+  that changes its identity, or has a filter) is created *outside* the
+  namespace, calls `unshare(CLONE_NEWTIME)` itself, tells the parent on a
+  pipe, waits for the offsets and enters with its program too. The file
+  of a process is about the time namespace of its *children*, and
+  `unshare` moves one thread: `set_time_offsets` writes
+  `/proc/<tid>/timens_offsets`, which exists for a thread that is not the
+  first although no listing shows it. An offset that would make a clock
+  negative is `ERANGE`, which reads as `BufferTooSmall`.
+- **`/proc/<pid>` means the process `<pid>` of the process namespace
+  `/proc` was mounted in**, not of the caller's. A process that is the
+  first of a new process namespace and still has the old `/proc` cannot
+  write the maps of a child it spawns: the identifier `spawn` got names
+  someone else there. The helper of `tests/fs_linux.rs` that spawns a
+  child in a user namespace is therefore not given a process namespace.
+- **The mount calls on handles** (`fs::linux`), as measured on Linux 6.18:
+  - `fspick` wants the root of a mount: a directory under one is
+    `EINVAL`.
+  - A mount `fsmount` made and a tree `open_tree` opened are handles of a
+    path alone (`O_PATH`): `fsconfig` on one is `EBADF`, where a file is
+    `EINVAL`. While one is open its mount is in use, and `umount` says
+    `EBUSY`.
+  - After `FSCONFIG_CMD_CREATE` another option, or a second creation, is
+    `EBUSY`; `fsmount` before it is `EINVAL`, and a second `fsmount`
+    `EBUSY`. What a filesystem says of an option it refused is read from
+    the handle (`e tmpfs: Unknown parameter '...'`), and reading when it
+    said nothing is `ENODATA`.
+  - `mount_setattr` wants the three bits of the access time setting
+    cleared whenever one of its values is set (`EINVAL` otherwise), and
+    "relative" is the value 0: the backend clears them for any mention of
+    the setting, in what is set or in what is cleared.
+  - Through a mount that maps identifiers, a file whose owner the map
+    does not have belongs to nobody, *and so does not answer to
+    `CAP_DAC_OVERRIDE`*: root of the namespace that mounted the
+    filesystem is refused (`EACCES`) by a directory of mode 750 it
+    created itself. Creating a file as a user the map does not have is
+    `EOVERFLOW`. The user namespace a map is taken from may not be the
+    one of the filesystem (`EINVAL`), and need not outlive the call.
+- **File capabilities** (`process::linux`), as measured: removing them
+  without `CAP_SETFCAP` is `EPERM` also when there are none, the kernel
+  asking before it looks; root of a user namespace writes revision 2 and
+  a reader above it finds revision 3 with the writer's root (the kernel
+  converts, both ways); a directory takes the attribute (xfs); `/proc`
+  has no extended attributes (`EOPNOTSUPP`). They do nothing on a
+  filesystem mounted `nosuid`, which is how docker mounts a `--tmpfs`:
+  `scripts/privileged.sh` asks for `suid`.
+- **The listener of a child's filter** (`CommandExt::seccomp_listener`).
+  The descriptor exists once the filter is installed, is close-on-exec,
+  and from that moment the child may make no system call the filter could
+  refuse or hand to a supervisor that does not hold the listener yet:
+  it cannot send it, clear the flag, or wait. So the child, before the
+  filter, creates a process that shares its memory and its descriptor
+  table (`CLONE_VM | CLONE_FILES`), which has no filter. That process
+  waits on a futex for the kernel to clear the address the child gave
+  `set_tid_address`, which the kernel does, with a wake-up, when a
+  process whose memory is shared runs a program or ends; it then reads
+  the number the child stored (a write to memory, not a call) and sends
+  the descriptor to the parent over a socket (`SCM_RIGHTS`). It still has
+  the descriptor: `execve` gave the child a table of its own before it
+  closed anything. To leave the program no child it does not know, that
+  process is created by another that exits at once and is waited for
+  (`__WALL`: it has no exit signal): it is an orphan. It also holds the
+  write end of the pipe `spawn` learns of failures by, so `spawn` returns
+  when it has sent and gone. A listener's `SECCOMP_IOCTL_NOTIF_SET_FLAGS`
+  takes its flags as the argument itself, whatever its number says of a
+  pointer; and the `pid` of a notification is a *thread*. of a small process can read 0** (`ru_maxrss`:
   the pages are counted per processor and added up in batches that grow
   with the number of processors). Measured for a libc-free test program
   started by a small parent on a machine with 192 processors; when the
@@ -291,7 +374,11 @@ numbers.
   threads opened included, for as long as it lives: a pipe another test
   has closed its end of stays open, and its writer gets no `SIGPIPE`, its
   reader no end of stream. Tests of `fork` run in a helper process for
-  that reason, never in the harness process.
+  that reason, never in the harness process. The child of a `spawn` is
+  such a process too, until it runs its program: a test that writes a
+  program and runs it finds it "busy" (`ETXTBSY`, measured once on a CI
+  runner) when another test created a child while the file was open for
+  writing, and has to try again.
 
 ## macOS
 
@@ -307,6 +394,17 @@ a `Result`.
   `$INODE64` symbol suffix (see `sys/apple/mod.rs`); `$NOCANCEL` and
   `$DARWIN_EXTSN` variants exist for some others. Check what the `libc` crate
   or Apple's headers do for each function.
+- **Extended attributes** (`fs::unix`, `sys/apple/fs/xattr.rs`), as
+  measured on the CI runners of both architectures: the functions take a
+  position, which is 0 for anything but the resource fork, and options,
+  where `XATTR_NOFOLLOW` replaces Linux's `l` functions. A length is
+  asked for with a *null* buffer: a buffer of size 0 that is not null is
+  one that is too short (`ERANGE`), which is what an empty Rust slice
+  would be. A missing attribute is `ENOATTR` (93), where Linux says
+  `ENODATA` (61, a number macOS has for something else). A symbolic link
+  has attributes of its own, and a name needs no prefix: on Linux a link
+  has no `user.` attribute (`EPERM` to set or remove one) and a name
+  without a class is `EOPNOTSUPP`.
 - The oldest macOS supported is 11. Do not use functions newer than that
   without a fallback: look them up with `dlsym(RTLD_DEFAULT, ..)` when
   first needed, as `sys/apple/sync.rs` does, never by declaring them.

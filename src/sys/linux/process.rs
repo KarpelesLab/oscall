@@ -267,14 +267,15 @@ mod spawn {
 
     /// The bits of the flags of `clone` that are the exit signal.
     const CSIGNAL: usize = 0xff;
-    const CLONE_VM: usize = 0x100;
+    pub(crate) const CLONE_VM: usize = 0x100;
+    pub(crate) const CLONE_FILES: usize = 0x400;
     const CLONE_PIDFD: usize = 0x1000;
     const CLONE_VFORK: usize = 0x4000;
 
-    const P_PID: usize = 1;
+    pub(crate) const P_PID: usize = 1;
     const P_PIDFD: usize = 3;
     const WNOHANG: usize = 1;
-    const WEXITED: usize = 4;
+    pub(crate) const WEXITED: usize = 4;
     const CLD_EXITED: i32 = 1;
     const CLD_KILLED: i32 = 2;
     const CLD_DUMPED: i32 = 3;
@@ -284,7 +285,7 @@ mod spawn {
 
     /// The stack the child runs on until it calls `execve`. It runs a few
     /// small functions that make system calls.
-    const STACK_SIZE: usize = 64 * 1024;
+    pub(crate) const STACK_SIZE: usize = 64 * 1024;
 
     /// What the child needs. Everything is prepared by the parent: the
     /// child only makes system calls.
@@ -308,8 +309,12 @@ mod spawn {
         /// The two ends of a pipe, or -1: the child closes the second and
         /// reads a byte from the first before anything else, which the
         /// parent writes once it has written the maps of the child's user
-        /// namespace.
+        /// namespace and the offsets of its time namespace.
         sync: [i32; 2],
+        /// The write end of a pipe, or -1: the child first makes itself a
+        /// time namespace for its program (`unshare`), and writes a byte
+        /// there to say that the parent may write its offsets.
+        unshare_time: i32,
         /// The directory of a cgroup to join by writing to its
         /// `cgroup.procs`, where `clone3` could not put the child there;
         /// -1 otherwise.
@@ -324,9 +329,10 @@ mod spawn {
 
     /// Creates a child process that shares the memory of the caller, runs
     /// `f(arg)` on the stack that ends at `stack`, and suspends the caller
-    /// until the child calls `execve` or exits (`flags` must have
-    /// `CLONE_VM | CLONE_VFORK`). Returns the child's process identifier,
-    /// or a negative error number.
+    /// until the child calls `execve` or exits (`flags` has
+    /// `CLONE_VM | CLONE_VFORK`; without the second the two run at once,
+    /// and without the first the child runs the same code on a copy).
+    /// Returns the child's process identifier, or a negative error number.
     ///
     /// The first three arguments of `clone` are the same on every
     /// architecture (flags, stack, parent tid pointer, which with
@@ -345,7 +351,7 @@ mod spawn {
     /// not allocate, panic, take locks nor touch thread-local state.
     #[cfg(target_arch = "x86_64")]
     #[unsafe(naked)]
-    unsafe extern "C" fn clone_vfork(
+    pub(crate) unsafe extern "C" fn clone_vfork(
         flags: usize,
         stack: *mut u8,
         pidfd: *mut i32,
@@ -381,7 +387,7 @@ mod spawn {
     /// See the x86_64 version.
     #[cfg(target_arch = "x86")]
     #[unsafe(naked)]
-    unsafe extern "C" fn clone_vfork(
+    pub(crate) unsafe extern "C" fn clone_vfork(
         flags: usize,
         stack: *mut u8,
         pidfd: *mut i32,
@@ -422,7 +428,7 @@ mod spawn {
     /// See the x86_64 version.
     #[cfg(target_arch = "aarch64")]
     #[unsafe(naked)]
-    unsafe extern "C" fn clone_vfork(
+    pub(crate) unsafe extern "C" fn clone_vfork(
         flags: usize,
         stack: *mut u8,
         pidfd: *mut i32,
@@ -456,7 +462,7 @@ mod spawn {
     /// See the x86_64 version.
     #[cfg(target_arch = "arm")]
     #[unsafe(naked)]
-    unsafe extern "C" fn clone_vfork(
+    pub(crate) unsafe extern "C" fn clone_vfork(
         flags: usize,
         stack: *mut u8,
         pidfd: *mut i32,
@@ -494,7 +500,7 @@ mod spawn {
     /// See the x86_64 version.
     #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
     #[unsafe(naked)]
-    unsafe extern "C" fn clone_vfork(
+    pub(crate) unsafe extern "C" fn clone_vfork(
         flags: usize,
         stack: *mut u8,
         pidfd: *mut i32,
@@ -575,6 +581,10 @@ mod spawn {
         // the descriptors closed and replaced are the child's own copies.
         let result: Result<usize> = unsafe {
             (|| {
+                if exec.unshare_time >= 0 {
+                    syscall!(UNSHARE, contain::CLONE_NEWTIME)?;
+                    syscall!(WRITE, exec.unshare_time, b"t".as_ptr(), 1usize)?;
+                }
                 if exec.sync[0] >= 0 {
                     // The copy of the parent's end first: the read must
                     // end if the parent dies.
@@ -624,13 +634,26 @@ mod spawn {
                 // Nothing else passes: close every other descriptor, which
                 // catches those opened without close-on-exec by code that
                 // is not oscall's. The error pipe stays, and closes itself
-                // when the program starts. (`close_range` is from Linux
-                // 5.9; an emulator may lack it, and the close-on-exec
-                // flags then do what they can.)
-                if exec.error > 3 {
-                    let _ = syscall!(CLOSE_RANGE, 3, exec.error - 1, 0);
+                // when the program starts, as does the socket the listener
+                // of a filter is sent through. (`close_range` is from
+                // Linux 5.9; an emulator may lack it, and the
+                // close-on-exec flags then do what they can.)
+                let relay = exec.security.relay_socket();
+                let kept = if relay < 0 {
+                    [exec.error, exec.error]
+                } else if relay < exec.error {
+                    [relay, exec.error]
+                } else {
+                    [exec.error, relay]
+                };
+                let mut first = 3;
+                for keep in kept {
+                    if keep > first {
+                        let _ = syscall!(CLOSE_RANGE, first, keep - 1, 0);
+                    }
+                    first = first.max(keep + 1);
                 }
-                let _ = syscall!(CLOSE_RANGE, exec.error + 1, u32::MAX, 0);
+                let _ = syscall!(CLOSE_RANGE, first, u32::MAX, 0);
 
                 // While the child has the privileges it started with.
                 exec.security.before_identity()?;
@@ -728,6 +751,46 @@ mod spawn {
     pub(crate) struct Child {
         pid: u32,
         pidfd: OwnedHandle,
+        /// The listener of the filter the child installed, until it is
+        /// taken.
+        listener: Option<OwnedHandle>,
+    }
+
+    /// What it takes to bring the listener of a child's filter back: the
+    /// two ends of a socket, and the memory two short-lived processes run
+    /// on (see `cred::Relay`).
+    struct RelayParts {
+        ours: OwnedHandle,
+        /// The child's end, until the child has its copy.
+        theirs: Option<OwnedHandle>,
+        stacks: *mut u8,
+    }
+
+    impl RelayParts {
+        fn new() -> Result<Self> {
+            let (ours, mut theirs) = crate::sys::net::handle_channel()?;
+            // The child installs its standard descriptors before it uses
+            // this one.
+            if theirs.as_raw() < 3 {
+                theirs = duplicate_above_stdio(theirs.as_raw())?;
+            }
+            let stacks =
+                crate::mem::map_anonymous(2 * STACK_SIZE, Protection::READ | Protection::WRITE)?;
+            Ok(Self {
+                ours,
+                theirs: Some(theirs),
+                stacks,
+            })
+        }
+    }
+
+    impl Drop for RelayParts {
+        fn drop(&mut self) {
+            // SAFETY: the mapping is ours. The child has a copy of it,
+            // not this one: a child with a filter does not share the
+            // memory of its parent.
+            let _ = unsafe { mem::unmap(self.stacks, 2 * STACK_SIZE) };
+        }
     }
 
     pub(crate) fn spawn(command: &Command<'_>) -> Result<Child> {
@@ -774,16 +837,41 @@ mod spawn {
         let envp = envp.pointers()?;
         let mut limits = alloc::vec::Vec::new();
         let setup = Setup::new(command, &mut limits)?;
-        let security = ChildSecurity::new(&command.linux, command.setup.uid.is_some())?;
+        let relay = if command.linux.seccomp_listener {
+            Some(RelayParts::new()?)
+        } else {
+            None
+        };
+        let security = ChildSecurity::new(
+            &command.linux,
+            command.setup.uid.is_some(),
+            relay.as_ref().and_then(|relay| {
+                let theirs = relay.theirs.as_ref()?;
+                Some((theirs.as_raw(), relay.stacks))
+            }),
+        )?;
         let own_memory = setup.changes_identity() || security.needs_own_memory();
 
         // Linux's own (`process::linux`). The maps of a new user namespace
         // are written by this thread while the child waits on a pipe.
-        let namespaces = contain::clone_flags(command.linux.namespaces);
+        let mut namespaces = contain::clone_flags(command.linux.namespaces);
         let maps = contain::Maps::new(&command.linux)?;
         let sync = match maps {
             Some(_) => Some(crate::sys::io::pipe()?),
             None => None,
+        };
+        // The offsets of a time namespace can be written until a process
+        // is in it. A child that shares this memory enters the namespace
+        // it was created for when it runs its program; one that has a copy
+        // is in it from the start, too early for that. Such a child is
+        // created outside, makes the namespace itself, says so, and
+        // enters it with its program like the other.
+        let unshare_time = match &maps {
+            Some(maps) if own_memory && maps.has_time_offsets() => {
+                namespaces &= !contain::CLONE_NEWTIME;
+                Some(crate::sys::io::pipe()?)
+            }
+            _ => None,
         };
         let cgroup = command.linux.cgroup.map(|cgroup| cgroup.as_raw());
 
@@ -854,6 +942,10 @@ mod spawn {
             sync: match &sync {
                 Some((read, write)) => [read.as_raw(), write.as_raw()],
                 None => [-1, -1],
+            },
+            unshare_time: match &unshare_time {
+                Some((_, write)) => write.as_raw(),
+                None => -1,
             },
             cgroup: -1,
             no_new_privileges: command.linux.no_new_privileges,
@@ -966,14 +1058,37 @@ mod spawn {
         // nothing when `execve` closed the last copy. Signals are still
         // blocked: nothing interrupts these calls.
         drop(error_write);
+        // Whether the child has the time namespace its offsets are for:
+        // a byte, or the end of the pipe if it could not and went away,
+        // having said why on the other one.
+        let prepared = match unshare_time {
+            Some((read, write)) if cloned.is_ok() => {
+                drop(write);
+                let mut byte = 0u8;
+                // SAFETY: `byte` is one writable byte.
+                let read = unsafe { syscall!(READ, read.as_raw(), &raw mut byte, 1usize) };
+                read == Ok(1)
+            }
+            _ => true,
+        };
+        // The listener of the child's filter comes from a process that
+        // holds the child's end of the socket: ours is closed first, for
+        // the wait below to end if nothing is sent.
+        let mut relay = relay;
+        if let Some(relay) = &mut relay {
+            relay.theirs = None;
+        }
+        let mut listener = None;
         let mut failure = None;
         if let Ok(pid) = cloned {
             // A child that waits: write its maps, then let it go.
             let released = match (&maps, &sync) {
-                (Some(maps), Some((_, write))) => maps.write(pid as u32).and_then(|()| {
-                    // SAFETY: the byte written is readable.
-                    unsafe { syscall!(WRITE, write.as_raw(), b"m".as_ptr(), 1usize) }.map(drop)
-                }),
+                (Some(maps), Some((_, write))) if prepared => {
+                    maps.write(pid as u32).and_then(|()| {
+                        // SAFETY: the byte written is readable.
+                        unsafe { syscall!(WRITE, write.as_raw(), b"m".as_ptr(), 1usize) }.map(drop)
+                    })
+                }
                 _ => Ok(()),
             };
             let mut code: i32 = 0;
@@ -982,6 +1097,32 @@ mod spawn {
                 unsafe { syscall!(READ, error_read.as_raw(), &raw mut code, size_of::<i32>()) }
             });
             match read {
+                // The program runs, under a filter whose listener is on
+                // its way: whoever sends it held the error pipe open
+                // until it had.
+                Ok(0) if relay.is_some() => {
+                    let received = relay.as_ref().map_or(Ok(None), |relay| {
+                        crate::sys::net::recv_handle(relay.ours.as_raw())
+                    });
+                    match received {
+                        Ok(Some(handle)) => listener = Some(handle),
+                        // A filter with no one to answer for it: the
+                        // program would be refused every call it has to
+                        // ask about.
+                        other => {
+                            failure = Some(match other {
+                                Err(error) => error,
+                                Ok(_) => Error::from_raw_os_error(errno::EIO),
+                            });
+                            // SAFETY: no memory is involved. The child is
+                            // ours and was not waited for.
+                            unsafe {
+                                let _ = syscall!(KILL, pid, SIGKILL);
+                                let _ = syscall!(WAITID, P_PID, pid, 0, WEXITED, 0);
+                            }
+                        }
+                    }
+                }
                 // The program runs.
                 Ok(0) => {}
                 Ok(n) if n == size_of::<i32>() => {
@@ -1059,6 +1200,7 @@ mod spawn {
         Ok(Child {
             pid: pid as u32,
             pidfd,
+            listener,
         })
     }
 
@@ -1111,6 +1253,7 @@ mod spawn {
         Ok(Some(Child {
             pid: pid as u32,
             pidfd,
+            listener: None,
         }))
     }
 
@@ -1138,6 +1281,10 @@ mod spawn {
 
         pub(crate) fn handle(&self) -> BorrowedHandle<'_> {
             self.pidfd.as_handle()
+        }
+
+        pub(crate) fn take_listener(&mut self) -> Option<OwnedHandle> {
+            self.listener.take()
         }
 
         pub(crate) fn wait(

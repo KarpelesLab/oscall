@@ -1,5 +1,7 @@
 //! `fs` on macOS.
 
+pub(crate) mod xattr;
+
 use core::ffi::{CStr, c_char, c_int, c_uint, c_void};
 
 use crate::fs::{
