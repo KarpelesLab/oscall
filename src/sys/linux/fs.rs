@@ -1,5 +1,7 @@
 //! `fs` on Linux and fullrust.
 
+pub(crate) mod mount;
+
 use core::ffi::CStr;
 
 use crate::fs::{

@@ -9,8 +9,16 @@
 //! what counts as the environment's doing. What does not depend on any of
 //! that (the checks oscall makes itself, pidfds, `prctl`) always runs.
 //!
+//! A run that exists to cover all of it (`OSCALL_REQUIRE_PRIVILEGED`:
+//! root, in a privileged container or a virtual machine) fails where
+//! another would skip: `skip!`, as opposed to `note!`.
+//!
 //! What needs a process with a single thread, which a test never is, is in
 //! `process_linux_single.rs`.
+//!
+//! The only program these tests run is this one, as a helper
+//! (`OSCALL_TEST_HELPER`): they also run where there is nothing else, not
+//! even a shell (`scripts/vm.sh`).
 #![cfg(any(target_os = "linux", target_os = "fullrust"))]
 
 mod common;
@@ -21,6 +29,13 @@ mod common;
 macro_rules! note {
     ($($arg:tt)*) => {
         crate::common::note(&format!($($arg)*))
+    };
+}
+
+/// Says what the environment kept a test from doing: see `common::skip`.
+macro_rules! skip {
+    ($($arg:tt)*) => {
+        crate::common::skip(&format!($($arg)*))
     };
 }
 
@@ -131,7 +146,7 @@ fn pidfd_of_processes() {
     let me = match linux::pidfd_open(process::id()) {
         Ok(pidfd) => pidfd,
         Err(error) if error.raw_os_error() == ENOSYS => {
-            note!("skipped: the emulator has no pidfd_open");
+            skip!("the emulator has no pidfd_open");
             return;
         }
         Err(error) => panic!("pidfd_open: {error}"),
@@ -232,6 +247,15 @@ fn helper_child_process() {
         return;
     };
     let mode = mode.into_string().unwrap();
+    #[cfg(feature = "alloc")]
+    if let Some(file) = mode.strip_prefix("nested:") {
+        // What this process starts says what it is.
+        children::helper_nested(file);
+        process::exit(0);
+    } else if mode == "no-clone3" {
+        children::helper_no_clone3();
+        process::exit(0);
+    }
     if let Some(file) = mode.strip_prefix("report:") {
         // What the process is, to itself.
         let (uid, gid) = effective_ids();
@@ -259,6 +283,11 @@ fn helper_child_process() {
     } else if mode == "prctl" {
         helper_prctl();
         process::exit(0);
+    } else if mode == "block" {
+        // Waits for a line, and says whether one came.
+        let mut line = String::new();
+        let read = std::io::stdin().read_line(&mut line).unwrap_or(0);
+        process::exit(if read == 0 { 1 } else { 0 });
     } else if mode == "threads" {
         // This process has a main thread and this one: the kernel does not
         // give one thread of several a user namespace of its own. (A
@@ -304,8 +333,8 @@ fn helper_uts() {
         // of the namespace checks that), and denied their use: what
         // Ubuntu's AppArmor restriction of user namespaces does.
         assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error:?}");
-        note!(
-            "skipped (uts): no use of capabilities in the user namespace ({})",
+        skip!(
+            "(uts) no use of capabilities in the user namespace ({})",
             common::confinement()
         );
         return;
@@ -427,16 +456,57 @@ mod children {
         }
     }
 
-    /// A shell that waits for a line on its standard input, which is the
-    /// other end of the handle returned.
-    fn blocked(configure: impl FnOnce(Command<'_>) -> Command<'_>) -> (Child, OwnedHandle) {
-        let (input, feed) = io::pipe().unwrap();
-        let command = Command::new("/bin/sh")
-            .args(&["-c", "read line"])
-            .stdin(Stdio::Handle(input.as_handle()))
-            .stdout(Stdio::Null)
-            .stderr(Stdio::Null);
-        (configure(command).spawn().unwrap(), feed)
+    /// This test binary, to run again as the helper of a mode.
+    struct Program {
+        exe: std::path::PathBuf,
+        env: Vec<Vec<u8>>,
+    }
+
+    impl Program {
+        fn new(mode: &str) -> Self {
+            let mut env: Vec<Vec<u8>> = std::env::vars_os()
+                .filter(|(name, _)| name != "OSCALL_TEST_HELPER")
+                .map(|(name, value)| {
+                    [name.as_encoded_bytes(), b"=", value.as_encoded_bytes()].concat()
+                })
+                .collect();
+            env.push(format!("OSCALL_TEST_HELPER={mode}").into_bytes());
+            Self {
+                exe: std::env::current_exe().unwrap(),
+                env,
+            }
+        }
+
+        /// The command that runs it, with nothing on its standard input
+        /// and output.
+        fn command(&self) -> Command<'_> {
+            const ARGS: &[&str] = &["--exact", "--nocapture", "helper_child_process"];
+            Command::new(self.exe.as_os_str().as_encoded_bytes())
+                .args(ARGS)
+                .env(&self.env)
+                .stdin(Stdio::Null)
+                .stdout(Stdio::Null)
+        }
+    }
+
+    /// A program that waits for a line on its standard input, which is
+    /// the other end of the handle returned, and has no handler for any
+    /// signal: the helper `block`. It fails if its input ends first.
+    ///
+    /// Where the system cannot execute this binary (it is for another
+    /// architecture, and runs under an emulator the kernel knows nothing
+    /// about), a shell does the same.
+    fn blocked() -> (Child, OwnedHandle) {
+        match Program::new("block").command().spawn_blocked() {
+            Ok(spawned) => spawned,
+            Err(error) if error.raw_os_error() == ENOEXEC => Command::new("/bin/sh")
+                .args(&["-c", "read line"])
+                .stdout(Stdio::Null)
+                .stderr(Stdio::Null)
+                .spawn_blocked()
+                .unwrap(),
+            Err(error) => panic!("spawn: {error:?}"),
+        }
     }
 
     /// What to add to the command of a helper.
@@ -499,29 +569,18 @@ mod children {
     /// Runs this test binary as the helper `mode`. `None`, having said
     /// why, where the environment does not let it.
     fn helper(mode: &str, setup: &Setup<'_>) -> Option<ExitStatus> {
-        let exe = std::env::current_exe().unwrap();
-        let mut env: Vec<Vec<u8>> = std::env::vars_os()
-            .filter(|(name, _)| name != "OSCALL_TEST_HELPER")
-            .map(|(name, value)| [name.as_encoded_bytes(), b"=", value.as_encoded_bytes()].concat())
-            .collect();
-        env.push(format!("OSCALL_TEST_HELPER={mode}").into_bytes());
-        let args = ["--exact", "--nocapture", "helper_child_process"];
-        let command = Command::new(exe.as_os_str().as_encoded_bytes())
-            .args(&args)
-            .env(&env)
-            .stdin(Stdio::Null)
-            .stdout(Stdio::Null);
-        match setup.apply(command).spawn() {
+        let program = Program::new(mode);
+        match setup.apply(program.command()).spawn() {
             Ok(mut child) => Some(wait(&mut child)),
             // The binary is for another architecture, and runs here under
             // an emulator the kernel knows nothing about.
             Err(error) if error.raw_os_error() == ENOEXEC => {
-                note!("skipped: the system cannot execute {}", exe.display());
+                skip!("the system cannot execute {}", program.exe.display());
                 None
             }
             Err(error) => match refusal(&error) {
                 Some(reason) => {
-                    note!("skipped ({mode}): {reason}: {error}");
+                    skip!("({mode}) {reason}: {error}");
                     None
                 }
                 None => panic!("cannot run the helper {mode}: {error:?}"),
@@ -549,11 +608,11 @@ mod children {
     /// A pidfd of a child: signals, waiting, and the poller.
     #[test]
     fn pidfd_of_a_child() {
-        let (mut child, feed) = blocked(|command| command);
+        let (mut child, feed) = blocked();
         let pidfd = match linux::pidfd_open(child.id()) {
             Ok(pidfd) => pidfd,
             Err(error) if error.raw_os_error() == ENOSYS => {
-                note!("skipped: the emulator has no pidfd_open");
+                skip!("the emulator has no pidfd_open");
                 drop(feed);
                 wait(&mut child);
                 return;
@@ -596,13 +655,13 @@ mod children {
         event::unix::deregister(&poller, &pidfd).unwrap();
 
         // The pidfd a `Child` lends is one like another.
-        let (child, feed) = blocked(|command| command);
+        let (child, feed) = blocked();
         assert_eq!(linux::pidfd_try_wait(&child).unwrap(), None);
         linux::pidfd_send_signal(&child, 0).unwrap();
         drop(feed);
         let status = linux::pidfd_wait(&child).unwrap();
-        // `read` found the end of its input.
-        assert!(!status.success() && status.signal().is_none(), "{status}");
+        // It found the end of its input.
+        assert_eq!(status.code(), Some(1), "{status}");
         let error = child.send_signal(0).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::NoSuchProcess, "{error:?}");
     }
@@ -680,7 +739,7 @@ mod children {
     fn maps_of_several_ranges() {
         let (uid, _) = effective_ids();
         if uid != 0 {
-            note!("skipped: only root may map identifiers that are not its own");
+            skip!("only root may map identifiers that are not its own");
             return;
         }
         let range = |inside, outside, count| IdMap {
@@ -762,7 +821,7 @@ mod children {
         // environment that allows no namespace says.
         if error.kind() != ErrorKind::PermissionDenied {
             match refusal(&error) {
-                Some(reason) => note!("skipped: {reason}: {error}"),
+                Some(reason) => skip!("{reason}: {error}"),
                 None => panic!("spawn: {error:?}"),
             }
         }
@@ -774,23 +833,18 @@ mod children {
     fn pid_namespace_init() {
         let ids = root_maps();
         let setup = Setup::root(Namespaces::PID, &ids);
-        let (input, feed) = io::pipe().unwrap();
-        let command = Command::new("/bin/sh")
-            .args(&["-c", "read line"])
-            .stdin(Stdio::Handle(input.as_handle()))
-            .stdout(Stdio::Null)
-            .stderr(Stdio::Null);
-        let mut child = match setup.apply(command).spawn() {
-            Ok(child) => child,
+        let program = Program::new("block");
+        let (mut child, feed) = match setup.apply(program.command()).spawn_blocked() {
+            Ok(spawned) => spawned,
             Err(error) => match refusal(&error) {
                 Some(reason) => {
-                    note!("skipped: {reason}: {error}");
+                    skip!("{reason}: {error}");
                     return;
                 }
                 None => panic!("spawn: {error:?}"),
             },
         };
-        // The shell has no handler for it: not delivered.
+        // The program has no handler for it: not delivered.
         child.send_signal(SIGTERM).unwrap();
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(child.try_wait().unwrap(), None);
@@ -826,7 +880,7 @@ mod children {
     #[test]
     fn time_namespace() {
         let Some(outside) = namespace("time") else {
-            note!("skipped: the kernel has no time namespaces");
+            super::common::no_time_namespaces();
             return;
         };
         let ids = root_maps();
@@ -902,11 +956,75 @@ mod children {
         }
     }
 
+    /// Whether there is a `clone3` to create a child with: the kernel
+    /// refuses arguments of no size, where an emulator or a system call
+    /// filter says there is no such call.
+    fn has_clone3() -> bool {
+        // SAFETY: a size of 0 is refused before anything is read.
+        let result = unsafe { oscall::raw::linux::syscall!(CLONE3, 0usize, 0usize) };
+        result.unwrap_err().raw_os_error() != ENOSYS
+    }
+
     /// A child started in a cgroup.
     #[test]
     fn cgroup() {
+        // The runs that exist to cover it have the call, on every
+        // architecture: this is where the child side of it executes.
+        if super::common::privileged_required() {
+            assert!(has_clone3(), "no clone3 in a run that must cover it");
+        }
+        cgroup_checks("process_linux_cgroup");
+    }
+
+    /// The same where there is no `clone3`, and the child moves itself:
+    /// what the default system call filter of a container runtime
+    /// answers, and qemu-user. Here a filter of the helper's own answers
+    /// it, so that this way is taken wherever the first one is.
+    #[test]
+    fn cgroup_without_clone3() {
+        if let Some(status) = helper("no-clone3", &Setup::default()) {
+            assert!(status.success(), "{status}");
+        }
+    }
+
+    /// What the helper of the test above does.
+    pub(super) fn helper_no_clone3() {
+        use oscall::process::linux::seccomp::{self, Action, FilterFlags, Instruction};
+
+        // Written by hand, without the check of the architecture that
+        // `seccomp::build` starts with: the shell the test runs may be of
+        // another one (a 64-bit `/bin/sh` under a 32-bit test), and would
+        // be ended by it. `clone3` has one number on every architecture.
+        let clone3 = oscall::raw::linux::nr::CLONE3 as u32;
+        let program = [
+            Instruction::load(seccomp::DATA_NUMBER),
+            Instruction::jump_if_equal(clone3, 0, 1),
+            Instruction::ret(Action::Errno(ENOSYS as u16)),
+            Instruction::ret(Action::Allow),
+        ];
+        let program = &program[..];
+        linux::set_no_new_privileges().unwrap();
+        if let Err(error) = seccomp::install(program, FilterFlags::empty()) {
+            // qemu-user has no `seccomp`, and no `clone3` either.
+            assert!(super::common::emulated(), "install: {error:?}");
+            skip!("(no-clone3) qemu-user has no seccomp: {error}");
+            return;
+        }
+        assert!(!has_clone3());
+        // What only `clone3` can do is no longer done.
+        let command = Command::new("/bin/sh").args(&["-c", "exit 0"]);
+        let error = command
+            .namespaces(Namespaces::USER | Namespaces::TIME)
+            .spawn()
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{error:?}");
+        cgroup_checks("process_linux_cgroup_fallback");
+    }
+
+    /// `name` is that of a directory for the test.
+    fn cgroup_checks(name: &str) {
         // Not a cgroup: refused, whichever way the child was to get there.
-        let dir = tmp_dir("process_linux_cgroup");
+        let dir = tmp_dir(name);
         let not_cgroup = std::fs::File::open(&dir).unwrap();
         let error = Command::new("/bin/sh")
             .args(&["-c", "exit 0"])
@@ -919,15 +1037,12 @@ mod children {
         );
 
         let Some(parent) = own_cgroup() else {
-            note!("skipped: no cgroup file system (version 2) at /sys/fs/cgroup");
+            skip!("no cgroup file system (version 2) at /sys/fs/cgroup");
             return;
         };
         let path = parent.join(format!("oscall-test-{}", process::id()));
         if let Err(error) = std::fs::create_dir(&path) {
-            note!(
-                "skipped: cannot create a cgroup in {}: {error}",
-                parent.display()
-            );
+            skip!("cannot create a cgroup in {}: {error}", parent.display());
             return;
         }
         let cgroup = Cgroup(path);
@@ -936,23 +1051,31 @@ mod children {
         let members = || std::fs::read_to_string(cgroup.0.join("cgroup.procs")).unwrap();
         assert_eq!(members(), "");
 
-        let (mut child, feed) = match Command::new("/bin/sh")
-            .args(&["-c", "read line"])
-            .stdout(Stdio::Null)
-            .cgroup(handle)
-            .spawn_blocked()
-        {
+        let program = Program::new("block");
+        let (mut child, feed) = match program.command().cgroup(handle).spawn_blocked() {
             Ok(spawned) => spawned,
             // Created, and yet not ours to fill: a hierarchy delegated in
             // part.
             Err(error) if error.kind() == ErrorKind::PermissionDenied => {
-                note!("skipped: may not move a process to the new cgroup: {error}");
+                skip!("may not move a process to the new cgroup: {error}");
+                return;
+            }
+            Err(error) if error.raw_os_error() == ENOEXEC => {
+                skip!("the system cannot execute {}", program.exe.display());
                 return;
             }
             Err(error) => panic!("spawn: {error:?}"),
         };
         // There from the start, and alone.
         assert_eq!(members().trim(), child.id().to_string());
+        note!(
+            "the child was put in its cgroup by {}",
+            if has_clone3() {
+                "clone3"
+            } else {
+                "itself: there is no clone3"
+            }
+        );
         drop(feed);
         wait(&mut child);
 
@@ -961,31 +1084,24 @@ mod children {
             cgroup: Some(handle),
             ..Setup::default()
         };
-        if let Some(inside) = report("process_linux_cgroup_report", &setup) {
-            let name = cgroup.0.file_name().unwrap().to_str().unwrap();
-            assert!(inside["cgroup"].ends_with(name), "{}", inside["cgroup"]);
+        let own = cgroup.0.file_name().unwrap().to_str().unwrap();
+        if let Some(inside) = report(&format!("{name}_report"), &setup) {
+            assert!(inside["cgroup"].ends_with(own), "{}", inside["cgroup"]);
         }
-        let (output, write) = io::pipe().unwrap();
-        let mut child = Command::new("/bin/sh")
-            .args(&["-c", "/bin/sh -c 'cat /proc/self/cgroup'"])
-            .stdin(Stdio::Null)
-            .stdout(Stdio::Handle(write.as_handle()))
-            .cgroup(handle)
-            .spawn()
-            .unwrap();
-        drop(write);
-        let mut text = Vec::new();
-        let mut buf = [0u8; 256];
-        loop {
-            match io::read(&output, &mut buf).unwrap() {
-                0 => break,
-                n => text.extend_from_slice(&buf[..n]),
-            }
-        }
-        assert!(wait(&mut child).success());
-        let text = String::from_utf8(text).unwrap();
-        let name = cgroup.0.file_name().unwrap().to_str().unwrap();
-        assert!(text.trim().ends_with(name), "{text}");
+        let dir = tmp_dir(&format!("{name}_nested"));
+        let file = std::path::absolute(dir.join("report")).unwrap();
+        let status = helper(&format!("nested:{}", file.display()), &setup).unwrap();
+        assert!(status.success(), "{status}");
+        let text = std::fs::read_to_string(file).unwrap();
+        let line = text.lines().find_map(|line| line.strip_prefix("cgroup="));
+        assert!(line.unwrap().ends_with(own), "{text}");
+    }
+
+    /// What the helper `nested` does: has a helper of its own write its
+    /// report to `file`.
+    pub(super) fn helper_nested(file: &str) {
+        let status = helper(&format!("report:{file}"), &Setup::default()).unwrap();
+        assert!(status.success(), "{status}");
     }
 
     /// `spawn` with a pipe to the child's standard input.

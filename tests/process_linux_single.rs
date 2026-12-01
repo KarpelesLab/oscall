@@ -55,6 +55,25 @@ mod linux {
         matches!(error.raw_os_error(), EPERM | EACCES | ENOSPC | ENOSYS)
     }
 
+    /// Says what the environment kept the test from doing, which is a
+    /// failure in a run that exists to cover it: see `common::skip`.
+    macro_rules! skip {
+        ($($arg:tt)*) => {
+            super::common::skip(&format!($($arg)*))
+        };
+    }
+
+    /// The child half of the test: says what the process is, when the
+    /// test runs this program again to ask (`OSCALL_TEST_HELPER`).
+    pub fn say(what: &str) {
+        match what {
+            "host" => println!("{}", host_name()),
+            "time" => println!("{}", namespace("time")),
+            "pid" => println!("{}", process::id()),
+            _ => panic!("unknown helper mode {what}"),
+        }
+    }
+
     pub fn main() {
         // Under qemu-user the process the kernel sees is the emulator,
         // which has threads of its own.
@@ -75,11 +94,11 @@ mod linux {
         // others.
         if let Err(error) = linux::unshare(Namespaces::USER) {
             if error.kind() == ErrorKind::InvalidInput && emulated() {
-                println!("skipped: the emulator is a process with several threads: {error}");
+                skip!("the emulator is a process with several threads: {error}");
                 return;
             }
             assert!(refused(&error), "unshare: {error:?}");
-            println!("skipped: no user namespace for this process: {error}");
+            skip!("no user namespace for this process: {error}");
             return;
         }
         assert_ne!(namespace("user"), outside_user);
@@ -104,8 +123,8 @@ mod linux {
             assert!(refused(&error), "setgroups: {error:?}");
             // Ubuntu's AppArmor restriction: the namespace is there, and
             // its creator has no use of its capabilities.
-            println!(
-                "skipped: no use of capabilities in the user namespace ({})",
+            skip!(
+                "no use of capabilities in the user namespace ({})",
                 super::common::confinement()
             );
             return;
@@ -125,8 +144,8 @@ mod linux {
         {
             // As above, found out later.
             assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error:?}");
-            println!(
-                "skipped: no use of capabilities in the user namespace ({})",
+            skip!(
+                "no use of capabilities in the user namespace ({})",
                 super::common::confinement()
             );
             return;
@@ -148,11 +167,19 @@ mod linux {
         use oscall::process::{Command, Stdio};
         use oscall::{AsHandle, io};
 
-        /// What a shell command writes.
-        fn run(script: &str) -> oscall::Result<String> {
+        /// What this program writes when it is run again to say `what`:
+        /// see `say`.
+        fn run(what: &str) -> oscall::Result<String> {
+            let exe = std::env::current_exe().unwrap();
+            let mut env: Vec<Vec<u8>> = std::env::vars_os()
+                .map(|(name, value)| {
+                    [name.as_encoded_bytes(), b"=", value.as_encoded_bytes()].concat()
+                })
+                .collect();
+            env.push(format!("OSCALL_TEST_HELPER={what}").into_bytes());
             let (output, write) = io::pipe().unwrap();
-            let mut child = Command::new("/bin/sh")
-                .args(&["-c", script])
+            let mut child = Command::new(exe.as_os_str().as_encoded_bytes())
+                .env(&env)
                 .stdin(Stdio::Null)
                 .stdout(Stdio::Handle(write.as_handle()))
                 .spawn()?;
@@ -170,10 +197,7 @@ mod linux {
         }
 
         // The children see the host name of the namespace.
-        assert_eq!(
-            run("cat /proc/sys/kernel/hostname").unwrap(),
-            "oscall-single"
-        );
+        assert_eq!(run("host").unwrap(), "oscall-single");
 
         // A time namespace: the caller stays, its children are in the new
         // one.
@@ -187,9 +211,9 @@ mod linux {
                 number(namespace("time_for_children")),
                 number(before.clone())
             );
-            assert_ne!(run("readlink /proc/self/ns/time").unwrap(), before);
+            assert_ne!(run("time").unwrap(), before);
         } else {
-            println!("skipped: the kernel has no time namespaces");
+            super::common::no_time_namespaces();
         }
 
         // A process namespace: the caller keeps its identifier, the next
@@ -197,8 +221,8 @@ mod linux {
         let pid = process::id();
         linux::unshare(Namespaces::PID).unwrap();
         assert_eq!(process::id(), pid);
-        assert_eq!(run("echo $$").unwrap(), "1");
-        let error = run("echo $$").unwrap_err();
+        assert_eq!(run("pid").unwrap(), "1");
+        let error = run("pid").unwrap_err();
         assert_eq!(error.kind(), ErrorKind::OutOfMemory, "{error:?}");
     }
 }
@@ -210,9 +234,14 @@ const NAME: &str = "single_thread";
 #[cfg(not(any(target_os = "linux", target_os = "fullrust")))]
 mod linux {
     pub fn main() {}
+    pub fn say(_: &str) {}
 }
 
 fn main() {
+    if let Some(what) = std::env::var_os("OSCALL_TEST_HELPER") {
+        linux::say(&what.into_string().unwrap());
+        return;
+    }
     // What `cargo test` passes on: options, which are ignored, and the
     // names of the tests to run, if not all.
     let mut filters = std::env::args().skip(1).filter(|arg| !arg.starts_with('-'));

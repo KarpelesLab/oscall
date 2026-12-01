@@ -1,7 +1,8 @@
 //! What Linux alone has, and what containing a process is made of there:
 //! namespaces, the identifier maps of a user namespace, process
-//! descriptors (pidfds), starting a child in a cgroup, and a few process
-//! attributes (`prctl`).
+//! descriptors (pidfds), starting a child in a cgroup, capabilities,
+//! system call filters ([`seccomp`]), the identity of the caller, and a
+//! few process attributes (`prctl`).
 //!
 //! # Namespaces
 //!
@@ -71,11 +72,46 @@
 //! has no `clone3`, and refuses to create a child in new namespaces
 //! (`EINVAL`).
 //!
+//! # Capabilities
+//!
+//! The privilege of root is divided into capabilities ([`Capability`]),
+//! which a thread holds in sets: [`capabilities`] and
+//! [`set_capabilities`] for the three it manages itself, [`bounding_set`]
+//! and [`drop_bounding`] for the limit of what a program it runs can get,
+//! [`ambient_set`] and [`raise_ambient`] for what passes to a program
+//! that is not root. A child gives them up before its program starts with
+//! [`CommandExt::bounding_set`], [`CommandExt::capabilities`] and
+//! [`CommandExt::ambient_capabilities`].
+//!
+//! # System call filters
+//!
+//! [`seccomp`] limits the system calls a thread, or a child
+//! ([`CommandExt::seccomp`]), may make from then on.
+//!
+//! # A thread, not the process
+//!
+//! Nearly everything here that changes the caller changes the calling
+//! **thread**: namespaces, capabilities, the user and the groups, the
+//! "no new privileges" flag, a system call filter. That is what the
+//! kernel does. A C library hides it for the identity (its `setuid`
+//! tells every thread); oscall calls the kernel and hides nothing. The
+//! threads and processes the thread creates afterwards inherit what it
+//! set; the threads that existed keep what they had. A process that means
+//! to change as a whole does it before it creates threads, or in a child
+//! it spawns, which has one.
+//!
 //! # Not covered
 //!
-//! Mounting (`mount`, `umount2`, `pivot_root`, `chroot`, the new mount
-//! API), capabilities (`capset`), `seccomp`, and reading the host name:
-//! [`raw::linux`](crate::raw::linux) makes those calls.
+//! The offsets of a time namespace, managing cgroups (they are files),
+//! file capabilities (an extended attribute), and the notification of a
+//! supervisor by a filter (`SECCOMP_RET_USER_NOTIF`):
+//! [`raw::linux`](crate::raw::linux) makes those calls. Mounting and the
+//! root directory are in [`fs::linux`](crate::fs::linux).
+
+mod caps;
+pub mod seccomp;
+
+pub use caps::*;
 
 use crate::{AsHandle, Result, sys};
 
@@ -334,8 +370,8 @@ pub fn pidfd_try_wait<H: AsHandle + ?Sized>(pidfd: &H) -> Result<Option<ExitStat
 /// inherit it; the other threads of the process are not affected.
 ///
 /// A process without privilege needs this before it may install a
-/// `seccomp` filter. [`CommandExt::no_new_privileges`] sets it for a child
-/// alone.
+/// [`seccomp`] filter. [`CommandExt::no_new_privileges`] sets it for a
+/// child alone.
 pub fn set_no_new_privileges() -> Result<()> {
     sys::process::contain::set_no_new_privileges()
 }
@@ -400,6 +436,10 @@ pub(crate) struct Options<'a> {
     pub(crate) cgroup: Option<BorrowedHandle<'a>>,
     pub(crate) no_new_privileges: bool,
     pub(crate) parent_death_signal: Option<i32>,
+    pub(crate) bounding: Option<CapabilitySet>,
+    pub(crate) capabilities: Option<Capabilities>,
+    pub(crate) ambient: Option<CapabilitySet>,
+    pub(crate) seccomp: Option<(&'a [seccomp::Instruction], seccomp::FilterFlags)>,
 }
 
 /// More to set on a [`Command`] on Linux.
@@ -541,6 +581,96 @@ pub trait CommandExt<'a> {
     /// object that is closed with the parent does it
     /// (`process::windows::Job`).
     fn parent_death_signal(self, signal: i32) -> Self;
+
+    /// Leaves in the bounding set of the child the capabilities of `keep`
+    /// alone: [`drop_bounding`] for every other, in the child, before it
+    /// changes its user. The program then cannot have a capability
+    /// outside of `keep`, whoever runs it and whatever its file says:
+    /// this is how capabilities are kept from a program run as root,
+    /// which otherwise gets them all back when it starts.
+    ///
+    /// The child needs `CAP_SETPCAP`, as the caller has it: as root, or as
+    /// root of the new user namespace it is created in
+    /// ([`namespaces`](Self::namespaces) with a user map).
+    /// [`spawn`](Command::spawn) fails with
+    /// [`PermissionDenied`](crate::ErrorKind::PermissionDenied)
+    /// otherwise.
+    fn bounding_set(self, keep: CapabilitySet) -> Self;
+
+    /// Sets the capability sets of the child: [`set_capabilities`], in
+    /// the child, just before the program is run, after the change of
+    /// user if there is one. When the child changes user
+    /// (`unix::CommandExt::uid`), its permitted set is kept across the
+    /// change for this ([`set_keep_capabilities`]), so that a child of
+    /// root that becomes another user can be left with a few
+    /// capabilities.
+    ///
+    /// The program does not simply inherit these sets: see
+    /// [`set_capabilities`] for what `execve` makes of them. In short, a
+    /// program run as root is limited by
+    /// [`bounding_set`](Self::bounding_set), and a program run as another
+    /// user only has what
+    /// [`ambient_capabilities`](Self::ambient_capabilities) passes.
+    ///
+    /// # Errors
+    ///
+    /// [`spawn`](Command::spawn) fails with
+    /// [`PermissionDenied`](crate::ErrorKind::PermissionDenied) for sets
+    /// the child may not have.
+    fn capabilities(self, capabilities: Capabilities) -> Self;
+
+    /// Makes `ambient` the ambient set of the child: the capabilities its
+    /// program keeps although it is neither root nor a file with
+    /// capabilities. In the child, after
+    /// [`capabilities`](Self::capabilities): the set is emptied, then
+    /// [`raise_ambient`] for each.
+    ///
+    /// Each capability must be in the permitted and inheritable sets of
+    /// the child at that point, which [`capabilities`](Self::capabilities)
+    /// sets: a child that becomes another user and is to keep
+    /// `CAP_NET_BIND_SERVICE` is given `Capabilities::all_three(set)` and
+    /// the same set here.
+    ///
+    /// # Errors
+    ///
+    /// [`spawn`](Command::spawn) fails with
+    /// [`PermissionDenied`](crate::ErrorKind::PermissionDenied) for a
+    /// capability that is not in both sets.
+    fn ambient_capabilities(self, ambient: CapabilitySet) -> Self;
+
+    /// Installs a system call filter in the child:
+    /// [`seccomp::install`], as the last thing the child does before it
+    /// runs the program. The program, and everything it starts, runs
+    /// under the filter; nothing of what [`spawn`](Command::spawn) does
+    /// to set the child up is subject to it.
+    ///
+    /// The filter must allow `execve`, which comes after it: a child
+    /// whose filter forbids it never starts its program. It should also
+    /// allow `write` and `exit_group`, which is how the child says that
+    /// `execve` failed, by the filter or for an ordinary reason, and
+    /// ends: [`spawn`](Command::spawn) then fails with that error. When
+    /// the filter does not let the child say it (it forbids `write`, or
+    /// its answer to `execve` is to end the process),
+    /// [`spawn`](Command::spawn) succeeds, and waiting for the child
+    /// finds it ended by a signal: `SIGSYS` when the filter did it, and
+    /// `SIGILL` when the child, refused every call that ends a process,
+    /// had to do it itself.
+    ///
+    /// A child with a filter is given a copy of the memory of the
+    /// caller, as `unix::fork` would, instead of sharing it.
+    ///
+    /// As for [`seccomp::install`], the child needs
+    /// [`no_new_privileges`](Self::no_new_privileges), which a caller
+    /// without privilege must ask for too, or `CAP_SYS_ADMIN`.
+    /// [`seccomp::FilterFlags::ALL_THREADS`] means nothing here: the
+    /// child has one thread.
+    ///
+    /// # Errors
+    ///
+    /// [`spawn`](Command::spawn) fails as [`seccomp::install`] does, with
+    /// [`InvalidInput`](crate::ErrorKind::InvalidInput) for an empty or
+    /// oversized program before any child is created.
+    fn seccomp(self, program: &'a [seccomp::Instruction], flags: seccomp::FilterFlags) -> Self;
 }
 
 #[cfg(feature = "alloc")]
@@ -577,6 +707,26 @@ impl<'a> CommandExt<'a> for Command<'a> {
 
     fn parent_death_signal(mut self, signal: i32) -> Self {
         self.linux.parent_death_signal = Some(signal);
+        self
+    }
+
+    fn bounding_set(mut self, keep: CapabilitySet) -> Self {
+        self.linux.bounding = Some(keep);
+        self
+    }
+
+    fn capabilities(mut self, capabilities: Capabilities) -> Self {
+        self.linux.capabilities = Some(capabilities);
+        self
+    }
+
+    fn ambient_capabilities(mut self, ambient: CapabilitySet) -> Self {
+        self.linux.ambient = Some(ambient);
+        self
+    }
+
+    fn seccomp(mut self, program: &'a [seccomp::Instruction], flags: seccomp::FilterFlags) -> Self {
+        self.linux.seccomp = Some((program, flags));
         self
     }
 }

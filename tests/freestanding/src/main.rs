@@ -685,6 +685,34 @@ fn processes() {
     ensure!(ok!(process::linux::is_child_subreaper()));
     // Whatever whoever started this chose.
     let _ = ok!(process::linux::no_new_privileges());
+    // Who the thread is and what it may do: calls whose names, or whose
+    // structures, differ between architectures.
+    let capabilities = ok!(process::linux::capabilities());
+    ensure!(capabilities.permitted.is_superset(capabilities.effective));
+    ensure!(process::linux::user_id() != u32::MAX);
+    ensure!(process::linux::effective_group_id() != u32::MAX);
+    let mut groups = [0u32; 256];
+    let count = ok!(process::linux::groups(&mut []));
+    ensure!(count > groups.len() || ok!(process::linux::groups(&mut groups)) == count);
+    ensure!(ok!(process::linux::system_name()).system() == b"Linux");
+    // A system call filter, written and not installed, and what a filter
+    // would be asked first.
+    use process::linux::seccomp;
+    let mut buf = [seccomp::Instruction::default(); seccomp::len_for(1)];
+    let denied = [oscall::raw::linux::nr::GETPPID];
+    let program = ok!(seccomp::deny_list(
+        &mut buf,
+        &denied,
+        seccomp::Action::Errno(1)
+    ));
+    ensure!(program.len() == seccomp::len_for(1));
+    ensure!(program[1].k == seccomp::AUDIT_ARCH);
+    // Mounting is not for a program that is not root, or is in a
+    // container: nothing is mounted either way.
+    ensure!(
+        oscall::fs::linux::mount("none", "/", "", oscall::fs::linux::MountFlags::empty(), "")
+            .is_err()
+    );
     say!("ok process");
 }
 

@@ -1359,6 +1359,9 @@ pub mod windows {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "fullrust"))]
+pub mod linux;
+
 /// What Linux and macOS have in common and the other systems lack.
 #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
 pub mod unix {

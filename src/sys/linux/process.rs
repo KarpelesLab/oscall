@@ -5,6 +5,8 @@
 //! `siginfo.h`); what differs is said where it matters.
 
 pub(crate) mod contain;
+pub(crate) mod cred;
+pub(crate) mod seccomp;
 pub(crate) mod signal;
 
 use core::time::Duration;
@@ -243,6 +245,7 @@ mod spawn {
     use core::ffi::{c_char, c_void};
 
     use super::contain::{self, CloneArgs};
+    use super::cred::ChildSecurity;
     use super::setup::Setup;
     use super::{
         AT_FDCWD, DefaultAction, RUsage, SIG_SETMASK, SIGCHLD, SIGKILL, SIGSET_SIZE, SIGSTOP,
@@ -315,6 +318,8 @@ mod spawn {
         no_new_privileges: bool,
         /// The mask, the limits, the identity and the parent death signal.
         setup: Setup,
+        /// The capabilities and the system call filter.
+        security: ChildSecurity,
     }
 
     /// Creates a child process that shares the memory of the caller, runs
@@ -556,9 +561,7 @@ mod spawn {
         // without running anything of the program it shares memory with.
         unsafe {
             let _ = syscall!(WRITE, exec.error, &raw const code, size_of::<i32>());
-            loop {
-                let _ = syscall!(EXIT_GROUP, 127);
-            }
+            exec.security.exit(127)
         }
     }
 
@@ -629,6 +632,8 @@ mod spawn {
                 }
                 let _ = syscall!(CLOSE_RANGE, exec.error + 1, u32::MAX, 0);
 
+                // While the child has the privileges it started with.
+                exec.security.before_identity()?;
                 exec.setup.apply()?;
 
                 if !exec.dir.is_null() {
@@ -648,6 +653,9 @@ mod spawn {
                         0usize
                     )?;
                 }
+
+                // Last: under a filter, little else may be called.
+                exec.security.before_exec()?;
 
                 syscall!(EXECVE, exec.program, exec.argv, exec.envp)
             })()
@@ -766,7 +774,8 @@ mod spawn {
         let envp = envp.pointers()?;
         let mut limits = alloc::vec::Vec::new();
         let setup = Setup::new(command, &mut limits)?;
-        let own_memory = setup.changes_identity();
+        let security = ChildSecurity::new(&command.linux, command.setup.uid.is_some())?;
+        let own_memory = setup.changes_identity() || security.needs_own_memory();
 
         // Linux's own (`process::linux`). The maps of a new user namespace
         // are written by this thread while the child waits on a pipe.
@@ -849,6 +858,7 @@ mod spawn {
             cgroup: -1,
             no_new_privileges: command.linux.no_new_privileges,
             setup,
+            security,
         };
 
         let stack = Stack(crate::mem::map_anonymous(

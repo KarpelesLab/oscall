@@ -75,3 +75,88 @@ pub fn confinement() -> String {
         read("/proc/self/attr/current"),
     )
 }
+
+/// Whether the run is one that must be able to do everything
+/// (`OSCALL_REQUIRE_PRIVILEGED`, set to anything but `0`): root, with
+/// every capability, namespaces, a writable cgroup hierarchy and no system
+/// call filter. `scripts/privileged.sh` and `scripts/vm.sh` make such
+/// runs.
+#[cfg(any(target_os = "linux", target_os = "fullrust"))]
+pub fn privileged_required() -> bool {
+    std::env::var_os("OSCALL_REQUIRE_PRIVILEGED").is_some_and(|value| value != "0")
+}
+
+/// Says that the environment does not allow what a test is about, and
+/// why. The test then passes having tested nothing, which is the best an
+/// environment without the feature can do, unless the run is one that
+/// exists to cover such features ([`privileged_required`]): there this is
+/// a failure.
+#[cfg(any(target_os = "linux", target_os = "fullrust"))]
+pub fn skip(reason: &str) {
+    note(&format!("skipped: {reason}"));
+    assert!(
+        !privileged_required(),
+        "skipped in a run that must skip nothing (OSCALL_REQUIRE_PRIVILEGED): {reason}"
+    );
+}
+
+/// Says that the kernel has no time namespaces, which is the environment's
+/// doing ([`skip`]) unless the kernel is one that cannot have them: they
+/// need a vDSO with clocks, which 32-bit ARM and 32-bit RISC-V kernels
+/// lack (as of Linux 6.18). A 32-bit program on a 64-bit kernel has them.
+#[cfg(any(target_os = "linux", target_os = "fullrust"))]
+pub fn no_time_namespaces() {
+    let kernel = std::fs::read_to_string("/proc/sys/kernel/arch").unwrap_or_default();
+    let kernel = kernel.trim();
+    if kernel == "riscv32" || (kernel.starts_with("arm") && !kernel.starts_with("arm64")) {
+        note(&format!(
+            "skipped: {kernel} kernels have no time namespaces"
+        ));
+    } else {
+        skip("the kernel has no time namespaces");
+    }
+}
+
+/// A field of the status of the calling thread (`/proc/thread-self/status`,
+/// or the one of the process where there is no such file): the word number
+/// `index` after `name:`.
+#[cfg(any(target_os = "linux", target_os = "fullrust"))]
+pub fn status_field(name: &str, index: usize) -> String {
+    let status = std::fs::read_to_string("/proc/thread-self/status")
+        .or_else(|_| std::fs::read_to_string("/proc/self/status"))
+        .unwrap();
+    let line = status
+        .lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
+        .unwrap_or_else(|| panic!("no {name} in the status of the process"));
+    line.split_whitespace()
+        .nth(index)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// A capability set of the calling thread, as `/proc` shows it: `name` is
+/// `CapEff`, `CapPrm`, `CapInh`, `CapBnd` or `CapAmb`.
+#[cfg(any(target_os = "linux", target_os = "fullrust"))]
+pub fn status_capabilities(name: &str) -> u64 {
+    u64::from_str_radix(&status_field(name, 0), 16).unwrap()
+}
+
+/// Why the environment refused to create a process in new namespaces, if
+/// the error is one an environment answers with.
+#[cfg(any(target_os = "linux", target_os = "fullrust"))]
+pub fn namespace_refusal(error: &oscall::Error) -> Option<&'static str> {
+    match error.raw_os_error() {
+        // EPERM, EACCES
+        1 | 13 => Some(
+            "not permitted here (user namespaces restricted, or a container's system call filter)",
+        ),
+        // ENOSPC
+        28 => Some("no user namespace may be created (user.max_user_namespaces)"),
+        // ENOSYS
+        38 => Some("the system call is missing (an emulator, a system call filter)"),
+        // EINVAL
+        22 if emulated() => Some("qemu-user does not create a process in new namespaces"),
+        _ => None,
+    }
+}
