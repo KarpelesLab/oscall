@@ -101,7 +101,7 @@ pub(crate) unsafe fn close(socket: RawSocket) {
     unsafe { crate::sys::close(socket) }
 }
 
-fn family(family: Family) -> i32 {
+pub(crate) fn family(family: Family) -> i32 {
     (match family {
         Family::Ipv4 => AF_INET,
         Family::Ipv6 => AF_INET6,
@@ -109,7 +109,7 @@ fn family(family: Family) -> i32 {
     }) as i32
 }
 
-fn socket_kind(ty: Type) -> i32 {
+pub(crate) fn socket_kind(ty: Type) -> i32 {
     match ty {
         Type::Stream => SOCK_STREAM,
         Type::Datagram => SOCK_DGRAM,

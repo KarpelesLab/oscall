@@ -27,7 +27,9 @@ use std::time::{Duration, Instant};
 use oscall::event::{self, Interest};
 use oscall::fs::{self, OpenOptions};
 use oscall::io::linux::{
-    CURRENT_POSITION, Features, Opcode, RawSqe, Ring, Setup, SockAddr, Sqe, SqeFlags, Timespec,
+    Advice, BufRing, CURRENT_POSITION, FallocateMode, Features, FileSlot, MsgHdr, Opcode, RawSqe,
+    RegisterOp, RenameFlags, Restriction, Ring, Setup, SockAddr, SpliceFlags, Sqe, SqeFlags, Statx,
+    Timespec, WaitInfo,
 };
 use oscall::io::{self, IoSlice, IoSliceMut, SeekFrom};
 use oscall::net::{self, Address, Family, OwnedSocket, Protocol, RecvFlags, SendFlags, Type};
@@ -35,17 +37,50 @@ use oscall::raw::linux::syscall;
 use oscall::{AsHandle, ErrorKind, OwnedHandle};
 
 const EPERM: i32 = 1;
+const ENXIO: i32 = 6;
+const ECHILD: i32 = 10;
 const ENOMEM: i32 = 12;
+const EACCES: i32 = 13;
 const EINVAL: i32 = 22;
 const ENOSYS: i32 = 38;
 const ETIME: i32 = 62;
+const EBADFD: i32 = 77;
+const ENOBUFS: i32 = 105;
 const ECANCELED: i32 = 125;
 
 /// A long wait that is never meant to end by itself.
 const LONG: Duration = Duration::from_secs(60);
 
+/// Held for reading by every test, from its first ring to its end, and
+/// for writing while a child process is created: a child holds every
+/// descriptor of the process until it runs its program, and a pipe whose
+/// other end a test has just closed is then not closed yet (no end of
+/// stream, no broken pipe). See `docs/internals.md`.
+static NO_CHILD_IS_BORN: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+thread_local! {
+    static NO_CHILD: std::cell::RefCell<Option<std::sync::RwLockReadGuard<'static, ()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Keeps child processes from being created until this test, which is
+/// this thread, ends.
+fn no_child() {
+    NO_CHILD.with(|held| {
+        let mut held = held.borrow_mut();
+        if held.is_none() {
+            *held = Some(
+                NO_CHILD_IS_BORN
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+        }
+    });
+}
+
 /// A ring, or `None` with a note when the environment has no io_uring.
 fn ring_with(entries: u32, setup: &Setup) -> Option<Ring> {
+    no_child();
     match Ring::with_setup(entries, setup) {
         Ok(ring) => Some(ring),
         Err(error) if matches!(error.raw_os_error(), EPERM | ENOMEM | ENOSYS) => {
@@ -610,8 +645,7 @@ fn sockets() {
     drop(unsafe { OwnedSocket::from_raw(of(&done, 5).result().unwrap() as i32) });
 
     // The end of the stream is a receive of nothing.
-    let probe = ring.probe().unwrap();
-    if probe.supports(Opcode::Shutdown) {
+    if ring.probe().supports(Opcode::Shutdown) {
         ring.push(Sqe::shutdown(&client, net::Shutdown::Write).user_data(7))
             .unwrap();
         assert_eq!(reap(&mut ring, 1)[0].result().unwrap(), 0);
@@ -824,7 +858,7 @@ fn event_descriptor_and_poll() {
 #[test]
 fn probe() {
     let Some(ring) = ring(2) else { return };
-    let probe = ring.probe().unwrap();
+    let probe = ring.probe();
     // What the oldest kernel oscall supports has: everything this module
     // makes an entry of, but `shutdown`.
     for opcode in [
@@ -848,6 +882,16 @@ fn probe() {
         Opcode::Write,
         Opcode::Send,
         Opcode::Recv,
+        Opcode::Sendmsg,
+        Opcode::Recvmsg,
+        Opcode::Fallocate,
+        Opcode::Statx,
+        Opcode::Fadvise,
+        Opcode::Madvise,
+        Opcode::Splice,
+        Opcode::ProvideBuffers,
+        Opcode::RemoveBuffers,
+        Opcode::Tee,
     ] {
         assert!(probe.supports(opcode), "{opcode:?}");
         assert!(probe.supports_raw(opcode as u8));
@@ -931,8 +975,8 @@ fn links_drain_and_raw() {
         assert_eq!(of(&done, user_data).result().unwrap(), 0);
     }
 
-    // An entry made by hand: the same no-operation, and an operation no
-    // kernel has.
+    // An entry made by hand: the same no-operation, and one the kernel
+    // finds wrong (a flag of `fsync` that does not exist).
     let raw = RawSqe {
         user_data: 9,
         fd: -1,
@@ -943,9 +987,9 @@ fn links_drain_and_raw() {
     unsafe {
         ring.push(Sqe::from_raw(raw)).unwrap();
         ring.push(Sqe::from_raw(RawSqe {
-            opcode: 255,
+            op_flags: 1 << 20,
             user_data: 10,
-            ..RawSqe::default()
+            ..*Sqe::fsync(&file, false).as_raw()
         }))
         .unwrap();
     }
@@ -953,6 +997,20 @@ fn links_drain_and_raw() {
     assert_eq!(of(&done, 9).result().unwrap(), 0);
     let err = of(&done, 10).result().unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert_eq!(ring.in_flight(), 0);
+
+    // An operation no kernel has is refused before it is queued: the ring
+    // asked the kernel what there is.
+    // SAFETY: the entry names no memory.
+    let unknown = unsafe {
+        Sqe::from_raw(RawSqe {
+            opcode: 255,
+            ..RawSqe::default()
+        })
+    };
+    let err = ring.push(unknown).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Unsupported);
+    assert_eq!(ring.unsubmitted(), 0);
     assert_eq!(ring.in_flight(), 0);
 }
 
@@ -986,4 +1044,2024 @@ fn moves_between_threads() {
     std::thread::scope(|scope| {
         scope.spawn(|| assert_eq!(ring.ready(), 0));
     });
+}
+
+// ---------------------------------------------------------------------------
+// What came after Linux 5.10
+// ---------------------------------------------------------------------------
+
+/// The release of the running kernel, or (0, 0) if it cannot be read.
+fn kernel() -> (u32, u32) {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    let mut parts = release
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|part| part.parse().unwrap_or(0));
+    (parts.next().unwrap_or(0), parts.next().unwrap_or(0))
+}
+
+/// Whether the kernel has the operation, which came with the release
+/// `since`. A kernel that should have it and has not is a failure; an
+/// older one is a test skipped, and said.
+fn has(ring: &Ring, opcode: Opcode, since: (u32, u32)) -> bool {
+    if ring.probe().supports(opcode) {
+        return true;
+    }
+    assert!(
+        kernel() < since,
+        "Linux {:?} has no {opcode:?}, which came with {since:?}",
+        kernel()
+    );
+    note!(
+        "skipped: Linux {:?} has no {opcode:?} (Linux {}.{})",
+        kernel(),
+        since.0,
+        since.1
+    );
+    false
+}
+
+/// Whether `error` is how a kernel older than `since` refuses `what`, a
+/// way of using something it has: `EINVAL` is all it says. From a kernel
+/// that should know, it is a failure.
+fn too_old(what: &str, since: (u32, u32), error: &oscall::Error) -> bool {
+    let refused = error.raw_os_error() == EINVAL || error.kind() == ErrorKind::Unsupported;
+    if !refused {
+        return false;
+    }
+    assert!(
+        kernel() < since,
+        "Linux {:?} refused {what}, which came with {since:?}: {error}",
+        kernel()
+    );
+    note!(
+        "skipped: Linux {:?} has no {what} (Linux {}.{})",
+        kernel(),
+        since.0,
+        since.1
+    );
+    true
+}
+
+/// A ring made with an option that came with `since`, or `None` (said)
+/// on an older kernel, and where there is no io_uring at all.
+fn ring_since(entries: u32, setup: &Setup, what: &str, since: (u32, u32)) -> Option<Ring> {
+    // Is there io_uring at all? That is said, or fails, by `ring`.
+    drop(ring(1)?);
+    match Ring::with_setup(entries, setup) {
+        Ok(ring) => Some(ring),
+        Err(error) if too_old(what, since, &error) => None,
+        Err(error) => panic!("{what}: {error}"),
+    }
+}
+
+/// Polls until `done` says so, for as long as a test may take.
+fn eventually(mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + LONG;
+    while !done() {
+        if Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+fn stream_pair() -> (OwnedSocket, OwnedSocket) {
+    net::unix::pair(Type::Stream).unwrap()
+}
+
+fn tcp_pair() -> (OwnedSocket, OwnedSocket) {
+    let listener = tcp();
+    net::bind(&listener, &v4(0)).unwrap();
+    net::listen(&listener, 8).unwrap();
+    let client = tcp();
+    net::connect(&client, &net::local_addr(&listener).unwrap()).unwrap();
+    let (server, _) = net::accept(&listener).unwrap();
+    (client, server)
+}
+
+#[test]
+fn setup_options() {
+    let Some(_) = ring(1) else { return };
+
+    // An entry the kernel cannot start ends the batch: what follows it
+    // stays queued...
+    let bad = |user_data| {
+        // SAFETY: the entry names no memory.
+        unsafe {
+            Sqe::from_raw(RawSqe {
+                op_flags: 1 << 20,
+                user_data,
+                ..*Sqe::fsync(io::stdout().unwrap(), false).as_raw()
+            })
+        }
+    };
+    let mut plain = Ring::new(8).unwrap();
+    plain.push(Sqe::nop().user_data(1)).unwrap();
+    plain.push(bad(2)).unwrap();
+    plain.push(Sqe::nop().user_data(3)).unwrap();
+    assert_eq!(plain.submit().unwrap(), 2);
+    assert_eq!(plain.unsubmitted(), 1);
+    assert_eq!(plain.in_flight(), 2);
+    let done = reap(&mut plain, 3);
+    assert_eq!(
+        of(&done, 2).result().unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(of(&done, 3).result().unwrap(), 0);
+    assert_eq!(plain.in_flight(), 0);
+    // ... unless the ring was asked to go on.
+    let all = Setup::new().submit_all(true);
+    if let Some(mut ring) = ring_since(8, &all, "submit_all", (5, 18)) {
+        ring.push(Sqe::nop().user_data(1)).unwrap();
+        ring.push(bad(2)).unwrap();
+        ring.push(Sqe::nop().user_data(3)).unwrap();
+        assert_eq!(ring.submit().unwrap(), 3);
+        assert_eq!(ring.unsubmitted(), 0);
+        let done = reap(&mut ring, 3);
+        assert!(of(&done, 2).result().is_err());
+        assert_eq!(of(&done, 3).result().unwrap(), 0);
+    }
+
+    // A ring that starts disabled takes nothing until it is enabled.
+    let mut ring = Ring::with_setup(4, &Setup::new().disabled(true)).unwrap();
+    ring.push(Sqe::nop().user_data(1)).unwrap();
+    let err = ring.submit().unwrap_err();
+    assert_eq!(err.raw_os_error(), EBADFD);
+    assert_eq!(ring.unsubmitted(), 1);
+    ring.enable().unwrap();
+    assert_eq!(ring.enable().unwrap_err().raw_os_error(), EBADFD);
+    assert_eq!(reap(&mut ring, 1)[0].user_data(), 1);
+    // And one that did not cannot be enabled.
+    assert_eq!(plain.enable().unwrap_err().raw_os_error(), EBADFD);
+
+    // Sharing the workers of another ring.
+    let attached = Ring::with_setup(4, &Setup::new().attach_wq(plain.as_handle()));
+    let mut attached = attached.unwrap();
+    attached
+        .push(Sqe::nop().flags(SqeFlags::ASYNC).user_data(4))
+        .unwrap();
+    assert_eq!(reap(&mut attached, 1)[0].result().unwrap(), 0);
+    // What is not a ring has no workers to share.
+    let (pipe, _write) = io::pipe().unwrap();
+    assert!(Ring::with_setup(4, &Setup::new().attach_wq(pipe.as_handle())).is_err());
+
+    // Completions that wait for the thread to ask.
+    let deferred = Setup::new().defer_taskrun(true);
+    if let Some(mut ring) = ring_since(4, &deferred, "defer_taskrun", (6, 1)) {
+        let (read, write) = io::pipe().unwrap();
+        let mut buf = [0u8; 8];
+        // SAFETY: `buf` lives, unused, until the completion is taken.
+        ring.push(unsafe { Sqe::read(&read, buf.as_mut_ptr(), 8, CURRENT_POSITION) })
+            .unwrap();
+        ring.submit().unwrap();
+        io::write(&write, b"deferred").unwrap();
+        // The data is there, and the completion is not: nothing posts it
+        // until this thread waits.
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(ring.ready(), 0);
+        ring.wait(0, None).unwrap();
+        assert_eq!(ring.ready(), 1);
+        assert_eq!(ring.pop().unwrap().result().unwrap(), 8);
+        assert_eq!(&buf, b"deferred");
+        // Such a ring is its thread's: another may not submit to it.
+        ring.push(Sqe::nop()).unwrap();
+        let ring = std::thread::spawn(move || {
+            let err = ring.submit().unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+            // Nor register anything with it, a group of buffers included
+            // (which is why a `BufRing` dropped elsewhere keeps its
+            // memory).
+            let err = ring.set_iowq_max_workers(0, 0).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+            let err = BufRing::new(&ring, 0, 2, 16).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+            ring
+        })
+        .join()
+        .unwrap();
+        // Dropped here, in the thread it belongs to.
+        drop(ring);
+    }
+}
+
+#[test]
+fn submission_thread() {
+    let Some(_) = ring(1) else { return };
+    // Long enough for this thread to push an entry within it, however
+    // slow the machine.
+    let idle = Duration::from_millis(500);
+    let mut ring = match Ring::with_setup(8, &Setup::new().sqpoll(idle)) {
+        Ok(ring) => ring,
+        // Before Linux 5.13 it took privilege.
+        Err(error) if error.raw_os_error() == EPERM && kernel() < (5, 13) => {
+            note!(
+                "skipped: Linux {:?} keeps SQPOLL for root: {error}",
+                kernel()
+            );
+            return;
+        }
+        Err(error) => panic!("sqpoll: {error}"),
+    };
+    assert!(ring.features().contains(Features::SQPOLL_NONFIXED));
+
+    // The thread of a new ring is asleep, or is not: a 64-bit kernel
+    // starts it asleep, and a 32-bit one awake for its first minutes
+    // (both measured). `submit` does what it takes either way.
+    std::thread::sleep(Duration::from_millis(20));
+    note!(
+        "the thread of a new ring is {}",
+        if ring.needs_wakeup() {
+            "asleep"
+        } else {
+            "awake"
+        }
+    );
+    ring.push(Sqe::nop().user_data(0)).unwrap();
+    assert!(ring.submit().unwrap() <= 1);
+    assert!(eventually(|| ring.ready() == 1), "the thread did not wake");
+    assert_eq!(ring.pop().unwrap().user_data(), 0);
+    // Awake, pushing is all it takes: the thread finds the entry, and no
+    // system call is made here. (A machine so busy that this test is
+    // kept from running for the whole idle time lets the thread go to
+    // sleep in between: then it is woken, and this is tried again.)
+    let mut without_a_call = false;
+    for _ in 0..20 {
+        ring.push(Sqe::nop().user_data(1)).unwrap();
+        assert!(eventually(|| ring.ready() == 1 || ring.needs_wakeup()));
+        without_a_call = ring.ready() == 1;
+        if !without_a_call {
+            ring.submit().unwrap();
+            assert!(eventually(|| ring.ready() == 1), "the thread did not wake");
+        }
+        assert_eq!(ring.unsubmitted(), 0);
+        assert_eq!(ring.in_flight(), 1);
+        assert_eq!(ring.pop().unwrap().user_data(), 1);
+        assert_eq!(ring.in_flight(), 0);
+        if without_a_call {
+            break;
+        }
+    }
+    assert!(without_a_call, "the entry was never taken without a call");
+
+    // Left alone, the thread goes to sleep, and says so.
+    assert!(eventually(|| ring.needs_wakeup()), "the thread never slept");
+    // An entry pushed now waits for `submit`, which wakes the thread and
+    // says how many entries it handed over.
+    ring.push(Sqe::nop().user_data(2)).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(ring.ready(), 0);
+    assert_eq!(ring.unsubmitted(), 1);
+    assert_eq!(ring.submit().unwrap(), 1);
+    assert!(eventually(|| ring.ready() == 1), "the thread did not wake");
+    assert_eq!(ring.pop().unwrap().user_data(), 2);
+    // With nothing queued, `submit` is no call at all.
+    assert_eq!(ring.submit().unwrap(), 0);
+
+    // `wait` wakes it too, and waits for the completion as on any ring.
+    assert!(eventually(|| ring.needs_wakeup()));
+    let (read, write) = io::pipe().unwrap();
+    let mut buf = [0u8; 8];
+    // SAFETY: `buf` lives, unused, until the completion is taken.
+    ring.push(unsafe { Sqe::read(&read, buf.as_mut_ptr(), 8, CURRENT_POSITION) }.user_data(3))
+        .unwrap();
+    assert_eq!(ring.wait(0, None).unwrap(), 1);
+    io::write(&write, b"polled").unwrap();
+    let done = reap(&mut ring, 1);
+    assert_eq!(done[0].user_data(), 3);
+    assert_eq!(done[0].result().unwrap(), 6);
+    assert_eq!(&buf[..6], b"polled");
+
+    // More entries than the queue holds, one burst after another: the
+    // queue empties by itself, and `wait_for_room` waits for that.
+    let mut pushed = 0u64;
+    let mut seen = 0u64;
+    while pushed < 100 {
+        match ring.push(Sqe::nop().user_data(100 + pushed)) {
+            Ok(()) => pushed += 1,
+            Err(error) => {
+                assert_eq!(error.kind(), ErrorKind::WouldBlock);
+                ring.submit().unwrap();
+                ring.wait_for_room().unwrap();
+            }
+        }
+        while let Some(cqe) = ring.pop() {
+            assert_eq!(cqe.user_data(), 100 + seen);
+            seen += 1;
+        }
+    }
+    while seen < pushed {
+        match ring.pop() {
+            Some(cqe) => {
+                assert_eq!(cqe.user_data(), 100 + seen);
+                seen += 1;
+            }
+            None => {
+                ring.wait(1, None).unwrap();
+            }
+        }
+    }
+    assert_eq!(ring.in_flight(), 0);
+    assert_eq!(ring.dropped(), 0);
+
+    // Kept on a processor this thread may use, and sharing the thread of
+    // the first ring.
+    let mut allowed = [0usize; 8192 / usize::BITS as usize];
+    oscall::thread::linux::affinity(&mut allowed).unwrap();
+    let cpu = allowed
+        .iter()
+        .enumerate()
+        .find(|(_, word)| **word != 0)
+        .map(|(index, word)| index as u32 * usize::BITS + word.trailing_zeros())
+        .unwrap();
+    let pinned = Setup::new()
+        .sqpoll(idle)
+        .sqpoll_cpu(cpu)
+        .attach_wq(ring.as_handle());
+    let mut pinned = Ring::with_setup(4, &pinned).unwrap();
+    pinned.push(Sqe::nop().user_data(7)).unwrap();
+    pinned.submit().unwrap();
+    assert!(eventually(|| pinned.ready() == 1));
+    assert_eq!(pinned.pop().unwrap().user_data(), 7);
+    // A processor without a thread to keep there is refused.
+    let err = Ring::with_setup(4, &Setup::new().sqpoll_cpu(cpu)).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+
+    // On a ring without such a thread, nothing ever needs waking, and
+    // room is made by submitting.
+    let mut plain = Ring::new(2).unwrap();
+    plain.push(Sqe::nop()).unwrap();
+    plain.push(Sqe::nop()).unwrap();
+    assert!(!plain.needs_wakeup());
+    plain.wait_for_room().unwrap();
+    assert_eq!(plain.unsubmitted(), 0);
+    assert_eq!(reap(&mut plain, 2).len(), 2);
+}
+
+#[test]
+fn provided_buffers() {
+    let Some(mut ring) = ring(8) else { return };
+    const GROUP: u16 = 7;
+    const SIZE: usize = 64;
+    // Leaked: the kernel is given this memory, and a failed assertion
+    // must not free it under an operation.
+    let memory: &'static mut [u8] = Box::leak(vec![0u8; 4 * SIZE].into_boxed_slice());
+    let base = memory.as_mut_ptr();
+    // SAFETY: the memory lives for ever, and is read below only where a
+    // completion says a buffer is the program's again.
+    ring.push(unsafe { Sqe::provide_buffers(base, SIZE as u32, 4, GROUP, 10) })
+        .unwrap();
+    assert_eq!(reap(&mut ring, 1)[0].result().unwrap(), 0);
+
+    let (read, write) = io::pipe().unwrap();
+    let select = |len: u32| {
+        // SAFETY: no buffer is named, and the group's memory is leaked.
+        unsafe {
+            Sqe::read(&read, core::ptr::null_mut(), len, CURRENT_POSITION).buffer_select(GROUP)
+        }
+    };
+    // The buffer is picked when there is something to put in it: a read
+    // in flight holds none, and the completion says which was used.
+    ring.push(select(SIZE as u32).user_data(1)).unwrap();
+    ring.submit().unwrap();
+    io::write(&write, b"picked").unwrap();
+    let cqe = reap(&mut ring, 1)[0];
+    assert_eq!(cqe.result().unwrap(), 6);
+    let id = cqe.buffer_id().expect("a buffer was picked");
+    assert!((10..14).contains(&id), "{id}");
+    // SAFETY: the completion was taken: the buffer is the program's.
+    let data = unsafe { core::slice::from_raw_parts(base.add((id as usize - 10) * SIZE), 6) };
+    assert_eq!(data, b"picked");
+    // A completion of anything else names no buffer.
+    ring.push(Sqe::nop()).unwrap();
+    assert_eq!(reap(&mut ring, 1)[0].buffer_id(), None);
+
+    // The length of the entry bounds the transfer.
+    io::write(&write, b"0123456789").unwrap();
+    ring.push(select(4)).unwrap();
+    let cqe = reap(&mut ring, 1)[0];
+    assert_eq!(cqe.result().unwrap(), 4);
+    let second = cqe.buffer_id().unwrap();
+    assert_ne!(second, id);
+    // Two more, and the group is empty: the kernel does not wait for a
+    // buffer, it says there is none.
+    let mut used = vec![id, second];
+    for _ in 0..2 {
+        ring.push(select(3)).unwrap();
+        let cqe = reap(&mut ring, 1)[0];
+        assert_eq!(cqe.result().unwrap(), 3);
+        used.push(cqe.buffer_id().unwrap());
+    }
+    used.sort_unstable();
+    assert_eq!(used, [10, 11, 12, 13]);
+    io::write(&write, b"more").unwrap();
+    ring.push(select(4)).unwrap();
+    let cqe = reap(&mut ring, 1)[0];
+    assert_eq!(cqe.result().unwrap_err().raw_os_error(), ENOBUFS);
+    assert_eq!(cqe.buffer_id(), None);
+
+    // Given again, one buffer; taken back, as many as there are.
+    // SAFETY: as above; the buffer 12 is the program's to give.
+    ring.push(unsafe { Sqe::provide_buffers(base.add(2 * SIZE), SIZE as u32, 1, GROUP, 12) })
+        .unwrap();
+    assert_eq!(reap(&mut ring, 1)[0].result().unwrap(), 0);
+    ring.push(select(4)).unwrap();
+    let cqe = reap(&mut ring, 1)[0];
+    assert_eq!(cqe.result().unwrap(), 4);
+    assert_eq!(cqe.buffer_id(), Some(12));
+    assert_eq!(&memory[2 * SIZE..2 * SIZE + 4], b"more");
+    // SAFETY: as above.
+    ring.push(unsafe { Sqe::provide_buffers(base, SIZE as u32, 3, GROUP, 10) })
+        .unwrap();
+    assert_eq!(reap(&mut ring, 1)[0].result().unwrap(), 0);
+    ring.push(Sqe::remove_buffers(8, GROUP)).unwrap();
+    assert_eq!(reap(&mut ring, 1)[0].result().unwrap(), 3);
+    // A group that never was.
+    ring.push(Sqe::remove_buffers(1, GROUP + 1)).unwrap();
+    let err = reap(&mut ring, 1)[0].result().unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::NotFound);
+    assert_eq!(ring.in_flight(), 0);
+}
+
+#[test]
+fn buffer_ring() {
+    let Some(mut ring) = ring(8) else { return };
+    const GROUP: u16 = 3;
+    let mut bufs = match BufRing::new(&ring, GROUP, 4, 256) {
+        Ok(bufs) => bufs,
+        Err(error) if too_old("rings of buffers", (5, 19), &error) => {
+            assert_eq!(error.kind(), ErrorKind::Unsupported);
+            return;
+        }
+        Err(error) => panic!("BufRing::new: {error}"),
+    };
+    assert_eq!(
+        (bufs.group(), bufs.count(), bufs.buf_len()),
+        (GROUP, 4, 256)
+    );
+    assert_eq!(bufs.held(), 0);
+    assert!(format!("{bufs:?}").contains("count: 4"));
+    // Sizes that cannot be, and a number that is taken.
+    for (count, len) in [(3, 256), (0, 256), (4, 0)] {
+        let err = BufRing::new(&ring, GROUP + 1, count, len).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+    let err = BufRing::new(&ring, GROUP, 2, 16).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+
+    let (near, far) = stream_pair();
+    let select = |user_data| {
+        // SAFETY: no buffer is named; `bufs` outlives every completion of
+        // these entries, which are all taken below.
+        unsafe {
+            Sqe::recv(&near, core::ptr::null_mut(), 256, RecvFlags::empty())
+                .buffer_select(GROUP)
+                .user_data(user_data)
+        }
+    };
+    ring.push(select(1)).unwrap();
+    ring.submit().unwrap();
+    net::send(&far, b"into a ring", SendFlags::empty()).unwrap();
+    let cqe = reap(&mut ring, 1)[0];
+    assert_eq!(cqe.result().unwrap(), 11);
+    // SAFETY: the completion is of an entry that selected from `bufs`.
+    let buf = unsafe { bufs.take(&cqe) }.expect("a buffer was picked");
+    assert_eq!(Some(buf.id()), cqe.buffer_id());
+    assert_eq!((buf.len(), buf.is_empty()), (11, false));
+    assert_eq!(bufs.bytes(&buf), b"into a ring");
+    assert_eq!(bufs.held(), 1);
+    // The same completion again names a buffer the program holds already.
+    // SAFETY: nothing is done with a buffer the kernel has.
+    assert!(unsafe { bufs.take(&cqe) }.is_none());
+    // And a completion without a buffer names none.
+    ring.push(Sqe::nop()).unwrap();
+    let nop = reap(&mut ring, 1)[0];
+    // SAFETY: as above.
+    assert!(unsafe { bufs.take(&nop) }.is_none());
+
+    // Held by the program, the buffers run out: four, and no more.
+    let mut held = vec![buf];
+    for round in 0..3u8 {
+        net::send(&far, &[b'a' + round; 5], SendFlags::empty()).unwrap();
+        ring.push(select(2)).unwrap();
+        let cqe = reap(&mut ring, 1)[0];
+        assert_eq!(cqe.result().unwrap(), 5);
+        // SAFETY: as above.
+        let buf = unsafe { bufs.take(&cqe) }.unwrap();
+        assert_eq!(bufs.bytes(&buf), [b'a' + round; 5]);
+        held.push(buf);
+    }
+    assert_eq!(bufs.held(), 4);
+    let mut ids: Vec<u16> = held.iter().map(|buf| buf.id()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, [0, 1, 2, 3]);
+    net::send(&far, b"no room", SendFlags::empty()).unwrap();
+    ring.push(select(3)).unwrap();
+    let cqe = reap(&mut ring, 1)[0];
+    assert_eq!(cqe.result().unwrap_err().raw_os_error(), ENOBUFS);
+    // Given back, a buffer is picked again: no system call was made for
+    // that, and what waited in the socket is read into it.
+    let last = held.pop().unwrap();
+    let last_id = last.id();
+    bufs.give_back(last);
+    assert_eq!(bufs.held(), 3);
+    ring.push(select(4)).unwrap();
+    let cqe = reap(&mut ring, 1)[0];
+    assert_eq!(cqe.result().unwrap(), 7);
+    assert_eq!(cqe.buffer_id(), Some(last_id));
+    // SAFETY: as above.
+    let buf = unsafe { bufs.take(&cqe) }.unwrap();
+    assert_eq!(bufs.bytes(&buf), b"no room");
+    bufs.give_back(buf);
+    // Many rounds: the ring of buffers wraps, and each is used in turn.
+    for buf in held.drain(..) {
+        bufs.give_back(buf);
+    }
+    for round in 0..40u8 {
+        net::send(&far, &[round; 9], SendFlags::empty()).unwrap();
+        ring.push(select(5)).unwrap();
+        let cqe = reap(&mut ring, 1)[0];
+        // SAFETY: as above.
+        let buf = unsafe { bufs.take(&cqe) }.unwrap();
+        assert_eq!(bufs.bytes(&buf), [round; 9]);
+        bufs.give_back(buf);
+    }
+    assert_eq!(bufs.held(), 0);
+    assert_eq!(ring.in_flight(), 0);
+
+    // Dropped, the group is gone from the ring: its number is free, and an
+    // entry that selects from it finds no buffer.
+    drop(bufs);
+    net::send(&far, b"x", SendFlags::empty()).unwrap();
+    // SAFETY: there is no group, and so no memory, to outlive.
+    ring.push(unsafe {
+        Sqe::recv(&near, core::ptr::null_mut(), 8, RecvFlags::empty()).buffer_select(GROUP)
+    })
+    .unwrap();
+    let err = reap(&mut ring, 1)[0].result().unwrap_err();
+    assert_eq!(err.raw_os_error(), ENOBUFS);
+    let again = BufRing::new(&ring, GROUP, 2, 16).unwrap();
+    // A group outlives the handle of its ring: it holds one of its own.
+    drop(ring);
+    drop(again);
+}
+
+#[test]
+fn multishot_accept() {
+    let Some(mut ring) = ring(8) else { return };
+    let listener = tcp();
+    net::bind(&listener, &v4(0)).unwrap();
+    net::listen(&listener, 8).unwrap();
+    let addr = net::local_addr(&listener).unwrap();
+    ring.push(Sqe::accept_multishot(&listener).user_data(1))
+        .unwrap();
+    ring.submit().unwrap();
+
+    // One entry, a completion for each connection.
+    let mut clients = Vec::new();
+    for round in 0..3 {
+        let client = tcp();
+        net::connect(&client, &addr).unwrap();
+        let cqe = reap(&mut ring, 1)[0];
+        assert_eq!(cqe.user_data(), 1);
+        let accepted = match cqe.result() {
+            Ok(fd) => fd,
+            Err(error) if round == 0 && too_old("multishot accept", (5, 19), &error) => return,
+            Err(error) => panic!("accept: {error}"),
+        };
+        // SAFETY: a new socket that nothing owns.
+        let server = unsafe { OwnedSocket::from_raw(accepted as i32) };
+        assert!(cqe.has_more(), "the accept ended by itself");
+        assert_eq!(
+            net::peer_addr(&server).unwrap(),
+            net::local_addr(&client).unwrap()
+        );
+        // Still in flight, whatever it has completed.
+        assert_eq!(ring.in_flight(), 1);
+        clients.push((client, server));
+    }
+    // Cancelled, it has a last completion, which says so.
+    ring.push(Sqe::cancel(1).user_data(2)).unwrap();
+    let done = reap(&mut ring, 2);
+    assert_eq!(of(&done, 2).result().unwrap(), 0);
+    let last = of(&done, 1);
+    assert_eq!(last.result().unwrap_err().kind(), ErrorKind::Canceled);
+    assert!(!last.has_more());
+    assert_eq!(ring.in_flight(), 0);
+}
+
+#[test]
+fn multishot_receive() {
+    let Some(mut ring) = ring(8) else { return };
+    const GROUP: u16 = 1;
+    let mut bufs = match BufRing::new(&ring, GROUP, 2, 64) {
+        Ok(bufs) => bufs,
+        Err(error) if too_old("rings of buffers", (5, 19), &error) => return,
+        Err(error) => panic!("BufRing::new: {error}"),
+    };
+    let (near, far) = stream_pair();
+    // SAFETY: `bufs` outlives the last completion of each of these
+    // entries: all are taken below.
+    let receive = |user_data| unsafe {
+        Sqe::recv_multishot(&near, GROUP, RecvFlags::empty()).user_data(user_data)
+    };
+    ring.push(receive(1)).unwrap();
+    ring.submit().unwrap();
+
+    // One entry, a completion for each arrival, each in a buffer of its
+    // own.
+    for round in 0..5u8 {
+        net::send(&far, &[b'0' + round; 7], SendFlags::empty()).unwrap();
+        let cqe = reap(&mut ring, 1)[0];
+        assert_eq!(cqe.user_data(), 1);
+        match cqe.result() {
+            Ok(count) => assert_eq!(count, 7),
+            Err(error) if round == 0 && too_old("multishot receive", (6, 0), &error) => return,
+            Err(error) => panic!("receive: {error}"),
+        }
+        assert!(cqe.has_more(), "the receive ended by itself");
+        // SAFETY: the completion is of an entry that selected from `bufs`.
+        let buf = unsafe { bufs.take(&cqe) }.unwrap();
+        assert_eq!(bufs.bytes(&buf), [b'0' + round; 7]);
+        bufs.give_back(buf);
+        assert_eq!(ring.in_flight(), 1);
+    }
+
+    // With no buffer left the entry ends: a last completion, with no
+    // more to come, which is no error of the socket.
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        net::send(&far, b"hold", SendFlags::empty()).unwrap();
+        let cqe = reap(&mut ring, 1)[0];
+        assert!(cqe.has_more());
+        // SAFETY: as above.
+        held.push(unsafe { bufs.take(&cqe) }.unwrap());
+    }
+    net::send(&far, b"late", SendFlags::empty()).unwrap();
+    let cqe = reap(&mut ring, 1)[0];
+    assert_eq!(cqe.result().unwrap_err().raw_os_error(), ENOBUFS);
+    assert!(!cqe.has_more());
+    assert_eq!(ring.in_flight(), 0);
+    // Pushed again once there are buffers, it goes on where it stopped.
+    for buf in held.drain(..) {
+        bufs.give_back(buf);
+    }
+    ring.push(receive(2)).unwrap();
+    let cqe = reap(&mut ring, 1)[0];
+    assert_eq!((cqe.user_data(), cqe.result().unwrap()), (2, 4));
+    assert!(cqe.has_more());
+    // SAFETY: as above.
+    let buf = unsafe { bufs.take(&cqe) }.unwrap();
+    assert_eq!(bufs.bytes(&buf), b"late");
+    bufs.give_back(buf);
+
+    // Cancelled by its handle.
+    ring.push(Sqe::cancel_fd(&near).user_data(3)).unwrap();
+    let done = reap(&mut ring, 2);
+    match of(&done, 3).result() {
+        Ok(count) => {
+            assert_eq!(count, 1);
+            let last = of(&done, 2);
+            assert_eq!(last.result().unwrap_err().kind(), ErrorKind::Canceled);
+            assert!(!last.has_more());
+        }
+        Err(error) => panic!("cancel_fd: {error}"),
+    }
+    assert_eq!(ring.in_flight(), 0);
+
+    // The end of the stream ends it too, with a count of nothing.
+    ring.push(receive(4)).unwrap();
+    ring.submit().unwrap();
+    net::send(&far, b"bye", SendFlags::empty()).unwrap();
+    drop(far);
+    let mut last = None;
+    while last.is_none() {
+        let cqe = reap(&mut ring, 1)[0];
+        // SAFETY: as above.
+        if let Some(buf) = unsafe { bufs.take(&cqe) } {
+            if !buf.is_empty() {
+                assert_eq!(bufs.bytes(&buf), b"bye");
+            }
+            bufs.give_back(buf);
+        }
+        if !cqe.has_more() {
+            last = Some(cqe);
+        }
+    }
+    assert_eq!(last.unwrap().result().unwrap(), 0);
+    assert_eq!(ring.in_flight(), 0);
+    assert_eq!(bufs.held(), 0);
+
+    // The same, for what is read and not received.
+    let (read, write) = io::pipe().unwrap();
+    // SAFETY: as above.
+    let entry = unsafe { Sqe::read_multishot(&read, GROUP) }.user_data(5);
+    match ring.push(entry) {
+        Ok(()) => {
+            ring.submit().unwrap();
+            for round in 0..3u8 {
+                io::write(&write, &[round; 3]).unwrap();
+                let cqe = reap(&mut ring, 1)[0];
+                assert_eq!(cqe.result().unwrap(), 3);
+                assert!(cqe.has_more());
+                // SAFETY: as above.
+                let buf = unsafe { bufs.take(&cqe) }.unwrap();
+                assert_eq!(bufs.bytes(&buf), [round; 3]);
+                bufs.give_back(buf);
+            }
+            ring.push(Sqe::cancel(5).user_data(6)).unwrap();
+            let done = reap(&mut ring, 2);
+            assert!(!of(&done, 5).has_more());
+            assert_eq!(ring.in_flight(), 0);
+        }
+        Err(error) => {
+            assert_eq!(error.kind(), ErrorKind::Unsupported);
+            assert!(!has(&ring, Opcode::ReadMultishot, (6, 7)));
+        }
+    }
+}
+
+#[test]
+fn multishot_poll_and_timeout() {
+    let Some(mut ring) = ring(8) else { return };
+    let (read, write) = io::pipe().unwrap();
+    ring.push(Sqe::poll_multishot(&read, Interest::READABLE).user_data(1))
+        .unwrap();
+    ring.submit().unwrap();
+    // A completion each time the pipe becomes readable.
+    let mut byte = [0u8; 1];
+    for _ in 0..3 {
+        assert_eq!(ring.wait(0, None).unwrap(), 0);
+        assert_eq!(ring.ready(), 0);
+        io::write(&write, b"x").unwrap();
+        let cqe = reap(&mut ring, 1)[0];
+        assert_eq!(cqe.user_data(), 1);
+        assert!(cqe.readiness().is_readable());
+        assert!(cqe.has_more(), "the poll ended by itself");
+        io::read(&read, &mut byte).unwrap();
+    }
+    assert_eq!(ring.in_flight(), 1);
+    ring.push(Sqe::poll_remove(1).user_data(2)).unwrap();
+    let done = reap(&mut ring, 2);
+    assert_eq!(of(&done, 2).result().unwrap(), 0);
+    let last = of(&done, 1);
+    assert_eq!(last.result().unwrap_err().kind(), ErrorKind::Canceled);
+    assert!(!last.has_more());
+    assert_eq!(ring.in_flight(), 0);
+
+    // A timeout that fires three times.
+    let tick = Timespec::from(Duration::from_millis(20));
+    let start = Instant::now();
+    // SAFETY: the time lives until the completions are taken.
+    ring.push(unsafe { Sqe::timeout_multishot(&raw const tick, 3) }.user_data(3))
+        .unwrap();
+    for round in 0..3 {
+        let cqe = reap(&mut ring, 1)[0];
+        let error = cqe.result().unwrap_err();
+        if round == 0 && too_old("multishot timeouts", (6, 4), &error) {
+            return;
+        }
+        assert_eq!(error.raw_os_error(), ETIME);
+        // The last one says it is.
+        assert_eq!(cqe.has_more(), round < 2, "round {round}");
+    }
+    assert!(start.elapsed() >= Duration::from_millis(60));
+    assert_eq!(ring.in_flight(), 0);
+    // And one that fires until it is removed.
+    // SAFETY: as above.
+    ring.push(unsafe { Sqe::timeout_multishot(&raw const tick, 0) }.user_data(4))
+        .unwrap();
+    for _ in 0..4 {
+        let cqe = reap(&mut ring, 1)[0];
+        assert_eq!(cqe.result().unwrap_err().raw_os_error(), ETIME);
+        assert!(cqe.has_more());
+    }
+    ring.push(Sqe::timeout_remove(4).user_data(5)).unwrap();
+    let last = loop {
+        let cqe = reap(&mut ring, 1)[0];
+        if cqe.user_data() == 4 && !cqe.has_more() {
+            break cqe;
+        }
+    };
+    assert_eq!(last.result().unwrap_err().kind(), ErrorKind::Canceled);
+    while ring.in_flight() > 0 {
+        reap(&mut ring, 1);
+    }
+}
+
+#[test]
+fn messages() {
+    let Some(mut ring) = ring(8) else { return };
+    let udp = || {
+        let socket = net::socket(Family::Ipv4, Type::Datagram, Protocol::Default).unwrap();
+        net::bind(&socket, &v4(0)).unwrap();
+        socket
+    };
+    let (sender, receiver) = (udp(), udp());
+    let target = SockAddr::from_address(&net::local_addr(&receiver).unwrap()).unwrap();
+
+    // A datagram from two buffers, to an address.
+    let (a, b) = (*b"two ", *b"parts");
+    let out = [IoSlice::new(&a), IoSlice::new(&b)];
+    let send = MsgHdr::new().to(&target).buffers(out.as_ptr(), 2);
+    // Into two buffers, with room for the address of the sender.
+    let (mut x, mut y) = ([0u8; 3], [0u8; 32]);
+    let mut into = [IoSliceMut::new(&mut x), IoSliceMut::new(&mut y)];
+    let mut from = SockAddr::new();
+    let mut receive = MsgHdr::default()
+        .from(&raw mut from)
+        .buffers(into.as_mut_ptr(), 2);
+    // SAFETY: the headers and all they name live, and what is written to
+    // is not used, until the completions are taken.
+    unsafe {
+        ring.push(Sqe::recvmsg(&receiver, &raw mut receive, RecvFlags::empty()).user_data(1))
+            .unwrap();
+        ring.submit().unwrap();
+        ring.push(Sqe::sendmsg(&sender, &raw const send, SendFlags::empty()).user_data(2))
+            .unwrap();
+    }
+    let done = reap(&mut ring, 2);
+    assert_eq!(of(&done, 2).result().unwrap(), 9);
+    assert_eq!(of(&done, 1).result().unwrap(), 9);
+    assert_eq!(&x, b"two");
+    assert_eq!(&y[..6], b" parts");
+    assert_eq!(receive.flags, 0);
+    from.set_received_len(receive.name_len);
+    assert_eq!(from.address(), Some(net::local_addr(&sender).unwrap()));
+
+    // A datagram longer than the room for it is cut, and the header says
+    // so (`MSG_TRUNC`).
+    const MSG_TRUNC: i32 = 0x20;
+    let mut small = [0u8; 4];
+    let mut into = [IoSliceMut::new(&mut small)];
+    let mut receive = MsgHdr::new().buffers(into.as_mut_ptr(), 1);
+    // SAFETY: as above.
+    unsafe {
+        ring.push(Sqe::sendmsg(&sender, &raw const send, SendFlags::empty()).user_data(3))
+            .unwrap();
+        ring.push(Sqe::recvmsg(&receiver, &raw mut receive, RecvFlags::empty()).user_data(4))
+            .unwrap();
+    }
+    let done = reap(&mut ring, 2);
+    assert_eq!(of(&done, 4).result().unwrap(), 4);
+    assert_eq!(&small, b"two ");
+    assert_eq!(receive.flags & MSG_TRUNC, MSG_TRUNC);
+
+    // On a stream whose reader is gone: a broken pipe, and no signal.
+    let (near, far) = stream_pair();
+    drop(far);
+    let message = MsgHdr::new().buffers(out.as_ptr(), 2);
+    // SAFETY: as above.
+    ring.push(unsafe { Sqe::sendmsg(&near, &raw const message, SendFlags::empty()) })
+        .unwrap();
+    let err = reap(&mut ring, 1)[0].result().unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::BrokenPipe);
+    assert_eq!(ring.in_flight(), 0);
+}
+
+#[test]
+fn zero_copy_send() {
+    let Some(mut ring) = ring(8) else { return };
+    if !has(&ring, Opcode::SendZc, (6, 0)) {
+        // SAFETY: nothing is sent: the entry is refused.
+        let entry = unsafe { Sqe::send_zc(tcp(), c"".as_ptr().cast(), 0, SendFlags::empty()) };
+        assert_eq!(ring.push(entry).unwrap_err().kind(), ErrorKind::Unsupported);
+        return;
+    }
+    let (client, server) = tcp_pair();
+    // Leaked: the kernel sends from these pages, until it says otherwise.
+    let data: &'static [u8] = Box::leak(vec![0x5au8; 64 * 1024].into_boxed_slice());
+    // `IORING_SEND_ZC_REPORT_USAGE` (Linux 6.2): the notification then
+    // says whether the kernel copied after all.
+    const REPORT_USAGE: u16 = 1 << 3;
+    const COPIED: u32 = 1 << 31;
+    // SAFETY: `data` lives for ever.
+    let plain = unsafe {
+        Sqe::send_zc(
+            &client,
+            data.as_ptr(),
+            data.len() as u32,
+            SendFlags::empty(),
+        )
+    };
+    let reporting = RawSqe {
+        ioprio: REPORT_USAGE,
+        user_data: 1,
+        ..*plain.as_raw()
+    };
+    // SAFETY: as above.
+    ring.push(unsafe { Sqe::from_raw(reporting) }).unwrap();
+    ring.submit().unwrap();
+
+    // The receiver takes it all, so that nothing holds the send back.
+    let reader = std::thread::spawn(move || {
+        let mut total = 0;
+        let mut buf = vec![0u8; 16 * 1024];
+        while total < 64 * 1024 {
+            let count = net::recv(&server, &mut buf, RecvFlags::empty()).unwrap();
+            assert!(count > 0);
+            assert!(buf[..count].iter().all(|byte| *byte == 0x5a));
+            total += count;
+        }
+        server
+    });
+    // Two completions: the result of the send, with more to come, and
+    // the notification that the memory is the program's again.
+    let first = reap(&mut ring, 1)[0];
+    let mut reported = true;
+    let first = match first.result() {
+        Err(error) if kernel() < (6, 2) && error.raw_os_error() == EINVAL => {
+            // The report came later than the operation: without it.
+            note!(
+                "skipped: Linux {:?} does not report zero-copy usage (Linux 6.2)",
+                kernel()
+            );
+            reported = false;
+            assert!(!first.has_more());
+            ring.push(plain.user_data(1)).unwrap();
+            reap(&mut ring, 1)[0]
+        }
+        _ => first,
+    };
+    assert_eq!(first.user_data(), 1);
+    assert!(first.result().unwrap() > 0);
+    assert!(first.has_more());
+    assert!(!first.is_notification());
+    // In flight, and its memory in use, until the second.
+    assert_eq!(ring.in_flight(), 1);
+    let second = reap(&mut ring, 1)[0];
+    assert_eq!(second.user_data(), 1);
+    assert!(second.is_notification());
+    assert!(!second.has_more());
+    assert_eq!(ring.in_flight(), 0);
+    if reported {
+        note!(
+            "zero-copy send over loopback: the kernel {} the data",
+            if second.raw_result() as u32 & COPIED != 0 {
+                "copied"
+            } else {
+                "did not copy"
+            }
+        );
+    }
+    let server = reader.join().unwrap();
+
+    // The same with a header, where the kernel has it.
+    if has(&ring, Opcode::SendmsgZc, (6, 1)) {
+        let out = [IoSlice::new(&data[..10]), IoSlice::new(&data[..5])];
+        let message = MsgHdr::new().buffers(out.as_ptr(), 2);
+        // SAFETY: the header, the array and `data` live until the
+        // notification is taken.
+        ring.push(
+            unsafe { Sqe::sendmsg_zc(&client, &raw const message, SendFlags::empty()) }
+                .user_data(2),
+        )
+        .unwrap();
+        let done = reap(&mut ring, 2);
+        assert_eq!(done[0].result().unwrap(), 15);
+        assert!(done[0].has_more() && !done[0].is_notification());
+        assert!(done[1].is_notification() && !done[1].has_more());
+        let mut buf = [0u8; 32];
+        assert_eq!(
+            net::recv(&server, &mut buf, RecvFlags::empty()).unwrap(),
+            15
+        );
+    }
+
+    // A send that cannot start: how many completions that has is the
+    // kernel's choice, and `has_more` says which it made.
+    let unconnected = tcp();
+    // SAFETY: as above.
+    ring.push(unsafe { Sqe::send_zc(&unconnected, data.as_ptr(), 16, SendFlags::empty()) })
+        .unwrap();
+    let cqe = reap(&mut ring, 1)[0];
+    assert!(cqe.result().is_err());
+    note!(
+        "a zero-copy send that fails ({}) has {} completion(s)",
+        cqe.result().unwrap_err(),
+        if cqe.has_more() { 2 } else { 1 }
+    );
+    if cqe.has_more() {
+        let notification = reap(&mut ring, 1)[0];
+        assert!(notification.is_notification());
+    }
+    assert_eq!(ring.in_flight(), 0);
+}
+
+#[test]
+fn file_operations() {
+    let Some(mut ring) = ring(8) else { return };
+    let dir = common::tmp_dir("io_linux_file_operations");
+    let dir_handle = fs::open(
+        dir.to_str().unwrap(),
+        &OpenOptions::new().read(true).directory(true),
+    )
+    .unwrap();
+    let at = Some(dir_handle.as_handle());
+    std::fs::write(dir.join("file"), b"0123456789").unwrap();
+
+    // What a file is, as `fs::metadata` says it.
+    let mut found = Statx::new();
+    // SAFETY: the name is a constant, and `found` lives, unused, until
+    // the completion is taken.
+    ring.push(unsafe { Sqe::statx(at, c"file".as_ptr(), true, &raw mut found) })
+        .unwrap();
+    assert_eq!(reap(&mut ring, 1)[0].result().unwrap(), 0);
+    let expected = fs::metadata(dir.join("file").to_str().unwrap()).unwrap();
+    let metadata = found.metadata();
+    assert_eq!(metadata.len(), 10);
+    assert!(metadata.is_file());
+    assert_eq!(metadata.inode(), expected.inode());
+    assert_eq!(metadata.modified(), expected.modified());
+    // SAFETY: as above.
+    ring.push(unsafe { Sqe::statx(at, c"missing".as_ptr(), true, &raw mut found) })
+        .unwrap();
+    let err = reap(&mut ring, 1)[0].result().unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::NotFound);
+
+    // Space, and advice.
+    let file = fs::open(
+        dir.join("file").to_str().unwrap(),
+        &OpenOptions::new().read(true).write(true),
+    )
+    .unwrap();
+    ring.push(Sqe::fallocate(&file, FallocateMode::empty(), 0, 8192).user_data(1))
+        .unwrap();
+    match reap(&mut ring, 1)[0].result() {
+        Ok(_) => {
+            assert_eq!(fs::handle_metadata(&file).unwrap().len(), 8192);
+            // Kept at its length, the file only gains storage.
+            ring.push(Sqe::fallocate(&file, FallocateMode::KEEP_SIZE, 0, 1 << 16))
+                .unwrap();
+            assert_eq!(reap(&mut ring, 1)[0].result().unwrap(), 0);
+            assert_eq!(fs::handle_metadata(&file).unwrap().len(), 8192);
+        }
+        // Not every filesystem reserves space.
+        Err(error) if error.kind() == ErrorKind::Unsupported => {
+            note!("skipped: the filesystem of the tests has no fallocate: {error}");
+        }
+        Err(error) => panic!("fallocate: {error}"),
+    }
+    for advice in [
+        Advice::Normal,
+        Advice::Random,
+        Advice::Sequential,
+        Advice::WillNeed,
+        Advice::DontNeed,
+    ] {
+        ring.push(Sqe::fadvise(&file, 0, 0, advice)).unwrap();
+        assert_eq!(reap(&mut ring, 1)[0].result().unwrap(), 0, "{advice:?}");
+    }
+    let (pipe, _write) = io::pipe().unwrap();
+    ring.push(Sqe::fadvise(&pipe, 0, 0, Advice::Normal))
+        .unwrap();
+    assert!(reap(&mut ring, 1)[0].result().is_err());
+    // Memory: discarded, private pages read as zeros.
+    let len = oscall::mem::page_size();
+    let pages = oscall::mem::map_anonymous(len, oscall::mem::Protection::READ_WRITE).unwrap();
+    // SAFETY: a mapping of this test's own, of `len` bytes.
+    unsafe {
+        pages.write_bytes(0xff, len);
+        // (Not `WillNeed`: for memory that is no file's, a kernel built
+        // without swap answers `EBADF`, as the one of `scripts/vm.sh`.)
+        ring.push(Sqe::madvise(pages, len as u32, Advice::Sequential))
+            .unwrap();
+        assert_eq!(reap(&mut ring, 1)[0].result().unwrap(), 0);
+        assert_eq!(pages.read(), 0xff);
+        ring.push(Sqe::madvise(pages, len as u32, Advice::DontNeed))
+            .unwrap();
+        assert_eq!(reap(&mut ring, 1)[0].result().unwrap(), 0);
+        assert_eq!(pages.read(), 0);
+        oscall::mem::unmap(pages, len).unwrap();
+    }
+
+    // Names: each of these came with a later kernel.
+    if has(&ring, Opcode::Renameat, (5, 11)) {
+        // SAFETY: the names are constants.
+        unsafe {
+            ring.push(Sqe::renameat(
+                at,
+                c"file".as_ptr(),
+                at,
+                c"renamed".as_ptr(),
+                RenameFlags::empty(),
+            ))
+            .unwrap();
+        }
+        assert_eq!(reap(&mut ring, 1)[0].result().unwrap(), 0);
+        assert!(!dir.join("file").exists());
+        assert!(dir.join("renamed").exists());
+        // Not over another name, when told so.
+        std::fs::write(dir.join("other"), b"other").unwrap();
+        // SAFETY: as above.
+        unsafe {
+            ring.push(Sqe::renameat(
+                at,
+                c"renamed".as_ptr(),
+                at,
+                c"other".as_ptr(),
+                RenameFlags::NO_REPLACE,
+            ))
+            .unwrap();
+        }
+        match reap(&mut ring, 1)[0].result() {
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                // Exchanged, both names stay.
+                // SAFETY: as above.
+                unsafe {
+                    ring.push(Sqe::renameat(
+                        at,
+                        c"renamed".as_ptr(),
+                        at,
+                        c"other".as_ptr(),
+                        RenameFlags::EXCHANGE,
+                    ))
+                    .unwrap();
+                }
+                assert_eq!(reap(&mut ring, 1)[0].result().unwrap(), 0);
+                assert_eq!(std::fs::read(dir.join("renamed")).unwrap(), b"other");
+            }
+            // Not every filesystem takes the flags of `renameat2`.
+            Err(error) if error.kind() == ErrorKind::InvalidInput => {
+                note!("skipped: the filesystem of the tests takes no rename flags: {error}");
+            }
+            other => panic!("renameat: {other:?}"),
+        }
+        // SAFETY: as above.
+        unsafe {
+            ring.push(Sqe::unlinkat(at, c"other".as_ptr(), false))
+                .unwrap();
+        }
+        assert_eq!(reap(&mut ring, 1)[0].result().unwrap(), 0);
+        assert!(!dir.join("other").exists());
+        // A file is not removed as a directory.
+        // SAFETY: as above.
+        unsafe {
+            ring.push(Sqe::unlinkat(at, c"renamed".as_ptr(), true))
+                .unwrap();
+        }
+        let err = reap(&mut ring, 1)[0].result().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotADirectory);
+    }
+    if has(&ring, Opcode::Mkdirat, (5, 15)) {
+        // SAFETY: the names are constants.
+        unsafe {
+            ring.push(Sqe::mkdirat(at, c"made".as_ptr(), 0o700).user_data(1))
+                .unwrap();
+            ring.push(Sqe::mkdirat(None, c"/".as_ptr(), 0o700).user_data(2))
+                .unwrap();
+        }
+        let done = reap(&mut ring, 2);
+        assert_eq!(of(&done, 1).result().unwrap(), 0);
+        assert_eq!(
+            of(&done, 2).result().unwrap_err().kind(),
+            ErrorKind::AlreadyExists
+        );
+        let made = fs::metadata(dir.join("made").to_str().unwrap()).unwrap();
+        assert!(made.is_dir());
+        assert_eq!(made.permissions().mode() & 0o777, 0o700 & !current_umask());
+
+        std::fs::write(dir.join("made/inner"), b"inner").unwrap();
+        // SAFETY: as above.
+        unsafe {
+            ring.push(Sqe::symlinkat(c"made/inner".as_ptr(), at, c"link".as_ptr()).user_data(1))
+                .unwrap();
+            ring.push(
+                Sqe::linkat(at, c"made/inner".as_ptr(), at, c"second".as_ptr(), false).user_data(2),
+            )
+            .unwrap();
+        }
+        let done = reap(&mut ring, 2);
+        assert_eq!(of(&done, 1).result().unwrap(), 0);
+        assert_eq!(of(&done, 2).result().unwrap(), 0);
+        assert_eq!(
+            std::fs::read_link(dir.join("link")).unwrap().to_str(),
+            Some("made/inner")
+        );
+        assert_eq!(std::fs::read(dir.join("second")).unwrap(), b"inner");
+        // A link is what it is, or what it leads to.
+        // SAFETY: as above; `found` is used after each completion only.
+        unsafe {
+            ring.push(Sqe::statx(at, c"link".as_ptr(), false, &raw mut found))
+                .unwrap();
+        }
+        assert_eq!(reap(&mut ring, 1)[0].result().unwrap(), 0);
+        assert!(found.metadata().is_symlink());
+        // SAFETY: as above.
+        unsafe {
+            ring.push(Sqe::statx(at, c"link".as_ptr(), true, &raw mut found))
+                .unwrap();
+        }
+        assert_eq!(reap(&mut ring, 1)[0].result().unwrap(), 0);
+        assert!(found.metadata().is_file());
+        assert_eq!(found.metadata().links(), 2);
+        // A second name for what a link leads to, when it is followed.
+        // SAFETY: as above.
+        unsafe {
+            ring.push(Sqe::linkat(
+                at,
+                c"link".as_ptr(),
+                at,
+                c"third".as_ptr(),
+                true,
+            ))
+            .unwrap();
+        }
+        assert_eq!(reap(&mut ring, 1)[0].result().unwrap(), 0);
+        assert!(
+            !std::fs::symlink_metadata(dir.join("third"))
+                .unwrap()
+                .is_symlink()
+        );
+        // A directory that is not empty stays.
+        // SAFETY: as above.
+        unsafe {
+            ring.push(Sqe::unlinkat(at, c"made".as_ptr(), true))
+                .unwrap();
+        }
+        let err = reap(&mut ring, 1)[0].result().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DirectoryNotEmpty);
+    }
+    assert_eq!(ring.in_flight(), 0);
+}
+
+/// The file creation mask of the process, read without changing it for
+/// longer than it takes.
+fn current_umask() -> u32 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Umask:"))
+        .and_then(|mask| u32::from_str_radix(mask.trim(), 8).ok())
+        .unwrap_or(0o022)
+}
+
+#[test]
+fn splice_and_tee() {
+    let Some(mut ring) = ring(8) else { return };
+    let dir = common::tmp_dir("io_linux_splice");
+    let (from_read, from_write) = io::pipe().unwrap();
+    let (to_read, to_write) = io::pipe().unwrap();
+    io::write(&from_write, b"through the kernel").unwrap();
+
+    // Copied to another pipe, the data stays in the first.
+    ring.push(Sqe::tee(&from_read, &to_write, 7, SpliceFlags::empty()))
+        .unwrap();
+    assert_eq!(reap(&mut ring, 1)[0].result().unwrap(), 7);
+    let mut buf = [0u8; 32];
+    assert_eq!(io::read(&to_read, &mut buf).unwrap(), 7);
+    assert_eq!(&buf[..7], b"through");
+
+    // Moved to a file, at an offset, it is gone from the pipe.
+    let path = dir.join("out");
+    let file = fs::open(
+        path.to_str().unwrap(),
+        &OpenOptions::new().read(true).write(true).create(true),
+    )
+    .unwrap();
+    ring.push(Sqe::splice(
+        &from_read,
+        None,
+        &file,
+        Some(4),
+        8,
+        SpliceFlags::MOVE,
+    ))
+    .unwrap();
+    assert_eq!(reap(&mut ring, 1)[0].result().unwrap(), 8);
+    assert_eq!(std::fs::read(&path).unwrap(), b"\0\0\0\0through ");
+    // The handle's own position was not used.
+    assert_eq!(io::seek(&file, SeekFrom::Current(0)).unwrap(), 0);
+    // From a file at an offset to a pipe; and at the position, which
+    // moves.
+    ring.push(Sqe::splice(
+        &file,
+        Some(4),
+        &to_write,
+        None,
+        7,
+        SpliceFlags::empty(),
+    ))
+    .unwrap();
+    assert_eq!(reap(&mut ring, 1)[0].result().unwrap(), 7);
+    assert_eq!(io::read(&to_read, &mut buf).unwrap(), 7);
+    assert_eq!(&buf[..7], b"through");
+    ring.push(Sqe::splice(
+        &file,
+        None,
+        &to_write,
+        None,
+        4,
+        SpliceFlags::empty(),
+    ))
+    .unwrap();
+    assert_eq!(reap(&mut ring, 1)[0].result().unwrap(), 4);
+    assert_eq!(io::seek(&file, SeekFrom::Current(0)).unwrap(), 4);
+    assert_eq!(io::read(&to_read, &mut buf).unwrap(), 4);
+    // What is left in the first pipe is what was not moved.
+    assert_eq!(io::read(&from_read, &mut buf).unwrap(), 10);
+    assert_eq!(&buf[..10], b"the kernel");
+    // An empty pipe makes a splice wait, unless it is told not to.
+    ring.push(Sqe::splice(
+        &from_read,
+        None,
+        &to_write,
+        None,
+        4,
+        SpliceFlags::NONBLOCK,
+    ))
+    .unwrap();
+    let err = reap(&mut ring, 1)[0].result().unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::WouldBlock);
+    // Neither end a pipe: refused.
+    ring.push(Sqe::splice(
+        &file,
+        Some(0),
+        &file,
+        Some(100),
+        4,
+        SpliceFlags::empty(),
+    ))
+    .unwrap();
+    let err = reap(&mut ring, 1)[0].result().unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert_eq!(ring.in_flight(), 0);
+}
+
+#[test]
+fn sockets_made_by_the_ring() {
+    let Some(mut ring) = ring(8) else { return };
+    if !has(&ring, Opcode::Socket, (5, 19)) {
+        let entry = Sqe::socket(Family::Ipv4, Type::Stream, Protocol::Default);
+        assert_eq!(ring.push(entry).unwrap_err().kind(), ErrorKind::Unsupported);
+        return;
+    }
+    ring.push(Sqe::socket(Family::Ipv4, Type::Stream, Protocol::Default).user_data(1))
+        .unwrap();
+    ring.push(Sqe::socket(Family::Unix, Type::Datagram, Protocol::Default).user_data(2))
+        .unwrap();
+    let done = reap(&mut ring, 2);
+    // SAFETY: new sockets that nothing owns.
+    let (stream, datagram) = unsafe {
+        (
+            OwnedSocket::from_raw(of(&done, 1).result().unwrap() as i32),
+            OwnedSocket::from_raw(of(&done, 2).result().unwrap() as i32),
+        )
+    };
+    assert_eq!(net::socket_type(&stream).unwrap(), Type::Stream);
+    assert_eq!(net::socket_type(&datagram).unwrap(), Type::Datagram);
+    // Private to the process, as every socket of oscall, and usable.
+    // SAFETY: the socket stays open while the handle is used.
+    let as_handle = unsafe { oscall::BorrowedHandle::borrow_raw(stream.as_raw()) };
+    assert!(!io::is_inheritable(as_handle).unwrap());
+    net::bind(&stream, &v4(0)).unwrap();
+    net::listen(&stream, 1).unwrap();
+}
+
+#[test]
+fn cancelling_many() {
+    let Some(mut ring) = ring(16) else { return };
+    let (first, _first_write) = io::pipe().unwrap();
+    let (second, _second_write) = io::pipe().unwrap();
+    // Leaked: reads are in flight on it while assertions may fail.
+    let buf: &'static mut [u8; 64] = Box::leak(Box::new([0u8; 64]));
+    let pointer = buf.as_mut_ptr();
+    let read = |handle: &OwnedHandle, user_data| {
+        // SAFETY: the memory lives for ever; the reads all write to it,
+        // and nothing reads it.
+        unsafe { Sqe::read(handle, pointer, 64, CURRENT_POSITION) }.user_data(user_data)
+    };
+    let submit = |ring: &mut Ring| {
+        ring.push(read(&first, 1)).unwrap();
+        ring.push(read(&first, 1)).unwrap();
+        ring.push(read(&second, 2)).unwrap();
+        ring.submit().unwrap();
+        assert_eq!(ring.in_flight(), 3);
+    };
+    let cancelled = |done: &[oscall::io::linux::Cqe], user_data, count| {
+        let of: Vec<_> = done
+            .iter()
+            .filter(|cqe| cqe.user_data() == user_data)
+            .collect();
+        assert_eq!(of.len(), count, "{done:?}");
+        for cqe in of {
+            assert_eq!(cqe.result().unwrap_err().kind(), ErrorKind::Canceled);
+        }
+    };
+
+    // Every operation of a user data, not the first found.
+    submit(&mut ring);
+    ring.push(Sqe::cancel_all(1).user_data(9)).unwrap();
+    ring.submit().unwrap();
+    let answer = reap(&mut ring, 1)[0];
+    let mut rest = Vec::new();
+    match answer.result() {
+        // The answer may come after what it cancelled.
+        _ if answer.user_data() != 9 => rest.push(answer),
+        Ok(count) => assert_eq!(count, 2),
+        Err(error) if too_old("cancelling several operations", (5, 19), &error) => {
+            // Nothing was cancelled: end what is in flight, one by one.
+            for user_data in [1, 1, 2] {
+                ring.push(Sqe::cancel(user_data).user_data(9)).unwrap();
+            }
+            reap(&mut ring, 6);
+            return;
+        }
+        Err(error) => panic!("cancel_all: {error}"),
+    }
+    rest.extend(reap(&mut ring, 2));
+    if let Some(answer) = rest.iter().find(|cqe| cqe.user_data() == 9) {
+        assert_eq!(answer.result().unwrap(), 2);
+    }
+    cancelled(&rest, 1, 2);
+    assert_eq!(ring.in_flight(), 1);
+
+    // Every operation on a handle: on its file, that is, whichever
+    // handle of it the operation was started through.
+    ring.push(read(&first, 1)).unwrap();
+    ring.submit().unwrap();
+    let duplicate = io::duplicate(&second).unwrap();
+    ring.push(Sqe::cancel_fd(&duplicate).user_data(9)).unwrap();
+    let done = reap(&mut ring, 2);
+    assert_eq!(of(&done, 9).result().unwrap(), 1);
+    cancelled(&done, 2, 1);
+    drop(duplicate);
+    // A handle with nothing in flight: none cancelled, which is no
+    // error when all are asked for.
+    ring.push(Sqe::cancel_fd(&second).user_data(9)).unwrap();
+    assert_eq!(reap(&mut ring, 1)[0].result().unwrap(), 0);
+    assert_eq!(ring.in_flight(), 1);
+
+    // Everything.
+    ring.push(read(&first, 1)).unwrap();
+    ring.push(read(&second, 2)).unwrap();
+    ring.submit().unwrap();
+    ring.push(Sqe::cancel_any().user_data(9)).unwrap();
+    let done = reap(&mut ring, 4);
+    assert_eq!(of(&done, 9).result().unwrap(), 3);
+    cancelled(&done, 1, 2);
+    cancelled(&done, 2, 1);
+    assert_eq!(ring.in_flight(), 0);
+}
+
+#[test]
+fn message_to_another_ring() {
+    let Some(mut sender) = ring(4) else { return };
+    let mut receiver = Ring::new(4).unwrap();
+    if !has(&sender, Opcode::MsgRing, (5, 18)) {
+        return;
+    }
+    // SAFETY: the ring is returned by the thread it moves to, and lives
+    // until the end of the test.
+    let target = unsafe { oscall::BorrowedHandle::borrow_raw(receiver.as_handle().as_raw()) };
+    // A thread that waits on its ring is woken by a completion another
+    // ring posts there.
+    let waiter = std::thread::spawn(move || {
+        let cqe = reap(&mut receiver, 1)[0];
+        (receiver, cqe)
+    });
+    sender
+        .push(Sqe::msg_ring(target, 42, u64::MAX - 7).user_data(1))
+        .unwrap();
+    let sent = reap(&mut sender, 1)[0];
+    assert_eq!((sent.user_data(), sent.result().unwrap()), (1, 0));
+    let (mut receiver, cqe) = waiter.join().unwrap();
+    assert_eq!(cqe.user_data(), u64::MAX - 7);
+    assert_eq!(cqe.result().unwrap(), 42);
+    assert!(!cqe.has_more());
+    assert_eq!(sender.in_flight(), 0);
+    // To what is not a ring.
+    let (pipe, _write) = io::pipe().unwrap();
+    sender.push(Sqe::msg_ring(&pipe, 0, 0)).unwrap();
+    assert!(reap(&mut sender, 1)[0].result().is_err());
+    // The receiver is none the worse for it.
+    receiver.push(Sqe::nop().user_data(3)).unwrap();
+    assert_eq!(reap(&mut receiver, 1)[0].user_data(), 3);
+}
+
+#[test]
+fn futexes() {
+    use std::sync::atomic::AtomicU32;
+    let Some(mut ring) = ring(8) else { return };
+    // Leaked: a wait is in flight on it while assertions may fail.
+    let futex: &'static AtomicU32 = Box::leak(Box::new(AtomicU32::new(5)));
+    // SAFETY: the futex lives for ever.
+    let wait =
+        |expected, user_data| unsafe { Sqe::futex_wait(futex, expected) }.user_data(user_data);
+    if !has(&ring, Opcode::FutexWait, (6, 7)) {
+        assert_eq!(
+            ring.push(wait(5, 1)).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+        return;
+    }
+    // Another value than expected: no wait.
+    ring.push(wait(4, 1)).unwrap();
+    let err = reap(&mut ring, 1)[0].result().unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::WouldBlock);
+    // The value expected: in flight, with no thread blocked, until the
+    // address is woken the way `sync` wakes.
+    ring.push(wait(5, 2)).unwrap();
+    ring.submit().unwrap();
+    assert_eq!(ring.wait(0, None).unwrap(), 0);
+    assert_eq!(ring.ready(), 0);
+    oscall::sync::wake_one(futex);
+    let cqe = reap(&mut ring, 1)[0];
+    assert_eq!((cqe.user_data(), cqe.result().unwrap()), (2, 0));
+
+    // Woken through the ring: the count of those that were.
+    ring.push(wait(5, 3)).unwrap();
+    ring.push(wait(5, 4)).unwrap();
+    ring.submit().unwrap();
+    ring.push(Sqe::futex_wake(futex, 1).user_data(5)).unwrap();
+    let done = reap(&mut ring, 2);
+    assert_eq!(of(&done, 5).result().unwrap(), 1);
+    assert_eq!(ring.in_flight(), 1);
+    ring.push(Sqe::futex_wake(futex, u32::MAX >> 1).user_data(6))
+        .unwrap();
+    let done = reap(&mut ring, 2);
+    assert_eq!(of(&done, 6).result().unwrap(), 1);
+    // Nobody waits: nobody is woken.
+    ring.push(Sqe::futex_wake(futex, 1)).unwrap();
+    assert_eq!(reap(&mut ring, 1)[0].result().unwrap(), 0);
+    // A thread that waits with `sync` is woken by the ring.
+    let sleeper = std::thread::spawn(move || {
+        while futex.load(std::sync::atomic::Ordering::SeqCst) == 5 {
+            let _ = oscall::sync::wait(futex, 5, None).unwrap();
+        }
+    });
+    futex.store(6, std::sync::atomic::Ordering::SeqCst);
+    assert!(eventually(|| {
+        ring.push(Sqe::futex_wake(futex, 1)).unwrap();
+        reap(&mut ring, 1);
+        sleeper.is_finished()
+    }));
+    sleeper.join().unwrap();
+    // A wait can be cancelled.
+    ring.push(wait(6, 7)).unwrap();
+    ring.submit().unwrap();
+    ring.push(Sqe::cancel(7).user_data(8)).unwrap();
+    let done = reap(&mut ring, 2);
+    assert_eq!(
+        of(&done, 7).result().unwrap_err().kind(),
+        ErrorKind::Canceled
+    );
+    assert_eq!(ring.in_flight(), 0);
+}
+
+/// A child process that exits with the status 0 as soon as it can: this
+/// program, asked for a test that does not exist.
+fn child() -> std::process::Child {
+    std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "no test has this name"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+// The children are collected by the ring, which is what is tested.
+#[allow(clippy::zombie_processes)]
+#[test]
+fn waiting_for_a_child() {
+    let Some(mut ring) = ring(8) else { return };
+    if !has(&ring, Opcode::Waitid, (6, 7)) {
+        let mut info = WaitInfo::new();
+        // SAFETY: the entry is refused.
+        let entry = unsafe { Sqe::waitid_pid(1, &raw mut info) };
+        assert_eq!(ring.push(entry).unwrap_err().kind(), ErrorKind::Unsupported);
+        return;
+    }
+    // The children are created while no other test runs: see
+    // `NO_CHILD_IS_BORN`, which this thread holds for reading until here.
+    let (first, mut second) = {
+        NO_CHILD.with(|held| held.borrow_mut().take());
+        let _alone = NO_CHILD_IS_BORN
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (child(), child())
+    };
+    no_child();
+    let mut info = WaitInfo::new();
+    assert_eq!(
+        (info.pid(), info.exit_code(), info.signal()),
+        (None, None, None)
+    );
+    // By its identifier: collected by the ring, the child is gone.
+    // SAFETY: `info` lives, unused, until the completion is taken.
+    ring.push(unsafe { Sqe::waitid_pid(first.id(), &raw mut info) }.user_data(1))
+        .unwrap();
+    let cqe = reap(&mut ring, 1)[0];
+    assert_eq!(cqe.result().unwrap(), 0);
+    assert_eq!(info.pid(), Some(first.id()));
+    assert_eq!(info.exit_code(), Some(0));
+    assert_eq!(info.signal(), None);
+    assert!(format!("{info:?}").contains("exit_code: Some(0)"));
+    // SAFETY: as above.
+    ring.push(unsafe { Sqe::waitid_pid(first.id(), &raw mut info) })
+        .unwrap();
+    let err = reap(&mut ring, 1)[0].result().unwrap_err();
+    assert_eq!(err.raw_os_error(), ECHILD);
+
+    // By a descriptor of the process, and ended by a signal.
+    // SAFETY: pidfd_open takes two integers and makes a descriptor.
+    let pidfd = unsafe { syscall!(PIDFD_OPEN, second.id() as usize, 0) }.unwrap();
+    // SAFETY: the descriptor was just made.
+    let pidfd = unsafe { OwnedHandle::from_raw(pidfd as i32) };
+    let mut info = WaitInfo::new();
+    // SAFETY: as above.
+    ring.push(unsafe { Sqe::waitid_pidfd(&pidfd, &raw mut info) }.user_data(2))
+        .unwrap();
+    ring.submit().unwrap();
+    // It may have exited already: either way it ends, and the ring says
+    // how.
+    let _ = second.kill();
+    let cqe = reap(&mut ring, 1)[0];
+    assert_eq!(cqe.result().unwrap(), 0);
+    assert_eq!(info.pid(), Some(second.id()));
+    match (info.exit_code(), info.signal()) {
+        (Some(0), None) | (None, Some(9)) => {}
+        other => panic!("the child ended with {other:?}"),
+    }
+    assert_eq!(ring.in_flight(), 0);
+}
+
+#[test]
+fn wide_entries() {
+    let Some(mut plain) = ring(4) else { return };
+    // An ordinary ring has neither half.
+    let err = plain.push_wide(Sqe::nop(), &[0; 64]).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    plain.push(Sqe::nop().user_data(1)).unwrap();
+    plain.wait(1, None).unwrap();
+    let (cqe, more) = plain.pop_wide().unwrap();
+    assert_eq!((cqe.user_data(), more), (1, [0, 0]));
+
+    // `IORING_NOP_CQE32` (Linux 6.18): a no-operation that answers in
+    // the second half of its completion with two members of its entry.
+    const NOP_CQE32: u32 = 1 << 5;
+    let echo = |user_data: u64| {
+        // SAFETY: the entry names no memory: the kernel copies the
+        // numbers.
+        unsafe {
+            Sqe::from_raw(RawSqe {
+                op_flags: NOP_CQE32,
+                off: user_data * 3,
+                addr: !user_data,
+                user_data,
+                ..*Sqe::nop().as_raw()
+            })
+        }
+    };
+    for (sqe128, cqe32) in [(true, true), (true, false), (false, true)] {
+        let setup = Setup::new().sqe128(sqe128).cqe32(cqe32);
+        let what = format!("wide entries (sqe128 {sqe128}, cqe32 {cqe32})");
+        let Some(mut ring) = ring_since(4, &setup, &what, (5, 19)) else {
+            return;
+        };
+        assert_eq!((ring.sq_entries(), ring.cq_entries()), (4, 8));
+        // The queues wrap, several times, with entries of either size.
+        let mut echoes = cqe32;
+        for round in 0..6u64 {
+            for i in 0..4 {
+                let user_data = round * 4 + i + 1;
+                let entry = if echoes {
+                    echo(user_data)
+                } else {
+                    Sqe::nop().user_data(user_data)
+                };
+                if sqe128 && i % 2 == 0 {
+                    ring.push_wide(entry, &[0xa5; 64]).unwrap();
+                } else {
+                    ring.push(entry).unwrap();
+                }
+            }
+            assert_eq!(
+                ring.push(Sqe::nop()).unwrap_err().kind(),
+                ErrorKind::WouldBlock
+            );
+            assert_eq!(ring.wait(4, None).unwrap(), 4);
+            for i in 0..4 {
+                let user_data = round * 4 + i + 1;
+                let (cqe, more) = ring.pop_wide().unwrap();
+                assert_eq!(cqe.user_data(), user_data, "{what}");
+                match cqe.result() {
+                    Ok(_) if echoes => assert_eq!(more, [user_data * 3, !user_data], "{what}"),
+                    Ok(_) => assert_eq!(more, [0, 0], "{what}"),
+                    Err(error) if echoes && round == 0 && i == 0 => {
+                        assert!(too_old(
+                            "no-operations that fill a wide completion",
+                            (6, 18),
+                            &error
+                        ));
+                        echoes = false;
+                    }
+                    // The rest of the first round was pushed before the
+                    // kernel said it has no such thing.
+                    Err(error) if round == 0 => assert_eq!(error.raw_os_error(), EINVAL),
+                    Err(error) => panic!("{what}: {error}"),
+                }
+            }
+            assert!(ring.pop().is_none());
+        }
+        if !cqe32 {
+            // Wide answers need a ring of wide completions.
+            ring.push(echo(1)).unwrap();
+            assert!(reap(&mut ring, 1)[0].result().is_err());
+        }
+        assert_eq!(ring.in_flight(), 0);
+    }
+
+    // A command for a driver: sockets have had two since Linux 6.5,
+    // which ask how much there is to read and how much is not sent yet.
+    if has(&plain, Opcode::UringCmd, (5, 19)) {
+        let (near, far) = tcp_pair();
+        net::send(&far, b"12345", SendFlags::empty()).unwrap();
+        let mut buf = [0u8; 1];
+        // Wait for it to be there.
+        assert_eq!(net::recv(&near, &mut buf, RecvFlags::PEEK).unwrap(), 1);
+        // SAFETY: the commands name no memory.
+        unsafe {
+            plain
+                .push(Sqe::uring_cmd(&near, 0, [0; 16]).user_data(1))
+                .unwrap();
+            plain
+                .push(Sqe::uring_cmd(&near, 1, [0; 16]).user_data(2))
+                .unwrap();
+        }
+        let done = reap(&mut plain, 2);
+        match of(&done, 1).result() {
+            Ok(pending) => {
+                assert_eq!(pending, 5);
+                assert_eq!(of(&done, 2).result().unwrap(), 0);
+            }
+            // Before, a socket had no commands at all.
+            Err(error) => {
+                assert!(kernel() < (6, 5), "a command for a socket: {error}");
+                note!(
+                    "skipped: Linux {:?} has no commands for sockets (Linux 6.5): {error}",
+                    kernel()
+                );
+            }
+        }
+        // What has no commands says so.
+        let (pipe, _write) = io::pipe().unwrap();
+        // SAFETY: as above.
+        plain
+            .push(unsafe { Sqe::uring_cmd(&pipe, 0, [0; 16]) })
+            .unwrap();
+        assert!(reap(&mut plain, 1)[0].result().is_err());
+    }
+}
+
+#[test]
+fn file_table_updates() {
+    let Some(mut ring) = ring(8) else { return };
+    let (read, write) = io::pipe().unwrap();
+    let (other_read, other_write) = io::pipe().unwrap();
+    // Without a table there is nothing to update.
+    let err = ring
+        .register_files_update(0, &[FileSlot::file(read.as_handle())])
+        .unwrap_err();
+    assert_eq!(err.raw_os_error(), ENXIO);
+
+    // A table with nothing in it, where the kernel has them; otherwise
+    // one with a file to replace.
+    let size = match ring.register_files_sparse(4) {
+        Ok(()) => 4,
+        Err(error) if too_old("sparse file tables", (5, 19), &error) => {
+            assert_eq!(error.kind(), ErrorKind::Unsupported);
+            let files = [write.as_handle(); 4];
+            ring.register_files(&files).unwrap();
+            4
+        }
+        Err(error) => panic!("register_files_sparse: {error}"),
+    };
+    assert_eq!(
+        ring.register_files_sparse(4).unwrap_err().kind(),
+        if kernel() < (5, 19) {
+            ErrorKind::Unsupported
+        } else {
+            ErrorKind::ResourceBusy
+        }
+    );
+    let mut buf = [0u8; 8];
+    let read_at = |index: u32, buf: &mut [u8; 8]| {
+        // SAFETY: `buf` lives, unused, until the completion is taken. The
+        // handle given is replaced by the index.
+        unsafe { Sqe::read(&write, buf.as_mut_ptr(), 8, CURRENT_POSITION) }.fixed_file(index)
+    };
+    // Places 1 and 2 filled, the ring holding the files and not the
+    // handles.
+    let slots = [
+        FileSlot::file(read.as_handle()),
+        FileSlot::file(other_read.as_handle()),
+    ];
+    assert!(format!("{slots:?}").contains("FileSlot("));
+    assert_eq!(ring.register_files_update(1, &slots).unwrap(), 2);
+    drop((read, other_read));
+    io::write(&write, b"one").unwrap();
+    io::write(&other_write, b"two").unwrap();
+    ring.push(read_at(1, &mut buf)).unwrap();
+    assert_eq!(reap(&mut ring, 1)[0].result().unwrap(), 3);
+    assert_eq!(&buf[..3], b"one");
+    // One place emptied, one kept as it is.
+    assert_eq!(format!("{:?}", FileSlot::EMPTY), "FileSlot::EMPTY");
+    assert_eq!(format!("{:?}", FileSlot::KEEP), "FileSlot::KEEP");
+    let changed = ring.register_files_update(1, &[FileSlot::EMPTY, FileSlot::KEEP]);
+    assert_eq!(changed.unwrap(), 2);
+    ring.push(read_at(1, &mut buf)).unwrap();
+    let err = reap(&mut ring, 1)[0].result().unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::BadHandle);
+    ring.push(read_at(2, &mut buf)).unwrap();
+    assert_eq!(reap(&mut ring, 1)[0].result().unwrap(), 3);
+    assert_eq!(&buf[..3], b"two");
+    // Beyond the table.
+    let err = ring
+        .register_files_update(size, &[FileSlot::EMPTY])
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    ring.unregister_files().unwrap();
+    assert_eq!(ring.in_flight(), 0);
+}
+
+#[test]
+fn workers_and_ring_descriptor() {
+    let Some(mut ring) = ring(8) else { return };
+    // The limits on the workers of this thread: asked, changed, and put
+    // back.
+    match ring.set_iowq_max_workers(0, 0) {
+        Ok((bounded, unbounded)) => {
+            // The second is 0 for a thread that may create any number of
+            // processes (root in a container): no limit reads as none.
+            assert!(bounded > 0, "{bounded} {unbounded}");
+            note!("the workers of a thread: {bounded} bounded, {unbounded} unbounded");
+            assert_eq!(
+                ring.set_iowq_max_workers(2, 3).unwrap(),
+                (bounded, unbounded)
+            );
+            assert_eq!(ring.set_iowq_max_workers(0, 0).unwrap(), (2, 3));
+            assert_eq!(
+                ring.set_iowq_max_workers(bounded, unbounded).unwrap(),
+                (2, 3)
+            );
+        }
+        Err(error) if too_old("limits on workers", (5, 15), &error) => {
+            assert_eq!(error.kind(), ErrorKind::Unsupported);
+        }
+        Err(error) => panic!("set_iowq_max_workers: {error}"),
+    }
+    // Where they run: on the processors of this thread, which is where
+    // they run already.
+    let mut allowed = [0usize; 8192 / usize::BITS as usize];
+    oscall::thread::linux::affinity(&mut allowed).unwrap();
+    match ring.set_iowq_affinity(&allowed) {
+        Ok(()) => {
+            // A worker does a blocking operation all the same.
+            ring.push(Sqe::nop().flags(SqeFlags::ASYNC).user_data(1))
+                .unwrap();
+            assert_eq!(reap(&mut ring, 1)[0].result().unwrap(), 0);
+            ring.clear_iowq_affinity().unwrap();
+            ring.clear_iowq_affinity().unwrap();
+        }
+        Err(error) if too_old("the affinity of workers", (5, 14), &error) => {}
+        Err(error) => panic!("set_iowq_affinity: {error}"),
+    }
+
+    // The descriptor registered with this thread: the ring works as
+    // before, by an index.
+    assert_eq!(
+        ring.unregister_ring_fd().unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    match ring.register_ring_fd() {
+        Ok(()) => {
+            assert_eq!(
+                ring.register_ring_fd().unwrap_err().kind(),
+                ErrorKind::AlreadyExists
+            );
+            let (read, write) = io::pipe().unwrap();
+            let mut buf = [0u8; 8];
+            // SAFETY: `buf` lives, unused, until the completion is taken.
+            ring.push(unsafe { Sqe::read(&read, buf.as_mut_ptr(), 8, CURRENT_POSITION) })
+                .unwrap();
+            assert_eq!(ring.submit().unwrap(), 1);
+            assert_eq!(ring.wait(1, Some(Duration::ZERO)).unwrap(), 0);
+            io::write(&write, b"by index").unwrap();
+            assert_eq!(reap(&mut ring, 1)[0].result().unwrap(), 8);
+            assert_eq!(&buf, b"by index");
+            // In another thread the index names nothing: the calls fail,
+            // and nothing is submitted.
+            ring.push(Sqe::nop().user_data(5)).unwrap();
+            ring = std::thread::spawn(move || {
+                let err = ring.submit().unwrap_err();
+                assert!(
+                    matches!(err.kind(), ErrorKind::BadHandle | ErrorKind::InvalidInput),
+                    "{err:?}"
+                );
+                assert_eq!(ring.unsubmitted(), 1);
+                note!("a ring registered with one thread, entered by another: {err}");
+                ring
+            })
+            .join()
+            .unwrap();
+            // Back in its thread, it goes on.
+            assert_eq!(reap(&mut ring, 1)[0].user_data(), 5);
+            ring.unregister_ring_fd().unwrap();
+            ring.push(Sqe::nop().user_data(6)).unwrap();
+            assert_eq!(reap(&mut ring, 1)[0].user_data(), 6);
+        }
+        Err(error) if too_old("registered ring descriptors", (5, 18), &error) => {
+            assert_eq!(error.kind(), ErrorKind::Unsupported);
+        }
+        Err(error) => panic!("register_ring_fd: {error}"),
+    }
+    assert_eq!(ring.in_flight(), 0);
+}
+
+#[test]
+fn restrictions() {
+    let Some(mut open) = ring(4) else { return };
+    // Only a ring that has not started can be restricted.
+    let allowed = [
+        Restriction::op(Opcode::Nop),
+        Restriction::op_raw(Opcode::Read as u8),
+        Restriction::register(RegisterOp::Eventfd),
+        Restriction::register_raw(RegisterOp::UnregisterEventfd as u8),
+        Restriction::flags_allowed(SqeFlags::LINK | SqeFlags::FIXED_FILE),
+    ];
+    assert_eq!(allowed[0], Restriction::op_raw(0));
+    let err = open.register_restrictions(&allowed).unwrap_err();
+    assert_eq!(err.raw_os_error(), EBADFD);
+
+    let mut ring = Ring::with_setup(8, &Setup::new().disabled(true)).unwrap();
+    ring.register_restrictions(&allowed).unwrap();
+    // Once.
+    let err = ring.register_restrictions(&allowed).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::ResourceBusy);
+    ring.enable().unwrap();
+
+    // What is allowed works; the rest completes with a refusal, or fails
+    // with one.
+    let (read, write) = io::pipe().unwrap();
+    io::write(&write, b"allowed").unwrap();
+    let mut buf = [0u8; 8];
+    ring.push(Sqe::nop().flags(SqeFlags::LINK).user_data(1))
+        .unwrap();
+    // SAFETY: `buf` lives, unused, until the completion is taken.
+    ring.push(unsafe { Sqe::read(&read, buf.as_mut_ptr(), 8, CURRENT_POSITION) }.user_data(2))
+        .unwrap();
+    let done = reap(&mut ring, 2);
+    assert_eq!(of(&done, 1).result().unwrap(), 0);
+    assert_eq!(of(&done, 2).result().unwrap(), 7);
+    // An operation that is not listed, and a flag that is not.
+    ring.push(Sqe::fsync(&read, false).user_data(3)).unwrap();
+    let refused = reap(&mut ring, 1)[0].result().unwrap_err();
+    assert_eq!(refused.raw_os_error(), EACCES);
+    assert_eq!(refused.kind(), ErrorKind::PermissionDenied);
+    ring.push(Sqe::nop().flags(SqeFlags::ASYNC).user_data(4))
+        .unwrap();
+    let refused = reap(&mut ring, 1)[0].result().unwrap_err();
+    assert_eq!(refused.raw_os_error(), EACCES);
+    // Registrations likewise.
+    const O_CLOEXEC: usize = 0o2000000;
+    // SAFETY: eventfd2 takes two integers and makes a descriptor.
+    let fd = unsafe { syscall!(EVENTFD2, 0, O_CLOEXEC) }.unwrap();
+    // SAFETY: the descriptor was just made.
+    let eventfd = unsafe { OwnedHandle::from_raw(fd as i32) };
+    ring.register_eventfd(&eventfd).unwrap();
+    ring.unregister_eventfd().unwrap();
+    let err = ring.register_files(&[read.as_handle()]).unwrap_err();
+    assert_eq!(err.raw_os_error(), EACCES);
+    let err = ring.set_iowq_max_workers(0, 0).unwrap_err();
+    assert_eq!(err.raw_os_error(), EACCES);
+    // What the ring learnt of the kernel when it was made is still
+    // there, though it may not ask again.
+    assert!(ring.probe().supports(Opcode::Fsync));
+
+    // Flags every entry must have.
+    let mut strict = Ring::with_setup(8, &Setup::new().disabled(true)).unwrap();
+    strict
+        .register_restrictions(&[
+            Restriction::op(Opcode::Nop),
+            Restriction::flags_required(SqeFlags::ASYNC),
+            Restriction::flags_allowed(SqeFlags::ASYNC),
+        ])
+        .unwrap();
+    strict.enable().unwrap();
+    strict.push(Sqe::nop().user_data(1)).unwrap();
+    let refused = reap(&mut strict, 1)[0].result().unwrap_err();
+    assert_eq!(refused.raw_os_error(), EACCES);
+    strict
+        .push(Sqe::nop().flags(SqeFlags::ASYNC).user_data(2))
+        .unwrap();
+    assert_eq!(reap(&mut strict, 1)[0].result().unwrap(), 0);
+
+    // The flags `Sqe::flags` does not set are there for this, and only
+    // for this.
+    let entry = Sqe::nop().flags(SqeFlags::FIXED_FILE | SqeFlags::BUFFER_SELECT | SqeFlags::DRAIN);
+    assert_eq!(entry.as_raw().flags, 1 << 1);
+    open.push(entry).unwrap();
+    assert_eq!(reap(&mut open, 1)[0].result().unwrap(), 0);
 }

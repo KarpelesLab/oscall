@@ -33,8 +33,10 @@
 //! extension modules.
 //!
 //! - `io::linux`: io_uring. A `Ring` of submissions and completions shared
-//!   with the kernel, typed entries for the common operations, and the raw
-//!   entry for the others.
+//!   with the kernel (with a kernel thread that submits, if asked), typed
+//!   entries for the operations on files, sockets, timers, futexes and
+//!   children, the multishot ones included, groups of buffers the kernel
+//!   picks from, and the raw entry for what is left.
 //! - `io::windows`: handles opened for overlapped operation, a
 //!   `CompletionPort`, and an `Operation` that owns the memory of an
 //!   operation in flight.

@@ -21,7 +21,10 @@
 # `/init`, which mounts what a system has and runs the tests of
 # `process::linux` and `fs::linux` with OSCALL_REQUIRE_PRIVILEGED=1 (a
 # test that would skip fails). There is no shell and no libc in it, which
-# is why those tests run no program but themselves.
+# is why those tests run no program but themselves. The tests of io_uring
+# (`io::linux`) run there too, with OSCALL_REQUIRE_IO_URING=1: qemu-user
+# has no io_uring, so this is the only place where they execute on these
+# architectures.
 #
 # It needs docker, for an image with the compiler of the kernel (clang) and
 # qemu, built on first use, and the toolchains of the targets: stable with
@@ -40,7 +43,7 @@ KERNEL_SHA256=2b69564f7d4fea0c859b1959ba33709ee6e9139bd100e30a853b57159a8221b8
 IMAGE=oscall-vm
 # The tests that run no program but themselves.
 TESTS=(process_linux process_linux_single process_linux_security
-    process_linux_landlock process_linux_trace fs_linux mem_linux)
+    process_linux_landlock process_linux_trace fs_linux mem_linux io_linux)
 # How long a machine may take to boot and run them, in seconds.
 TIMEOUT="${OSCALL_VM_TIMEOUT:-900}"
 
@@ -101,6 +104,7 @@ CONFIG_SECCOMP_FILTER=y
 CONFIG_SECURITY=y
 CONFIG_SECURITY_LANDLOCK=y
 CONFIG_CROSS_MEMORY_ATTACH=y
+CONFIG_IO_URING=y
 EOF
     case "$1" in
         riscv*)

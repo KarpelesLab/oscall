@@ -50,7 +50,27 @@ mod vm {
         mount("devtmpfs", "/dev", "devtmpfs", MountFlags::NO_SUID, "")?;
         mount("cgroup2", "/sys/fs/cgroup", "cgroup2", safe, "")?;
         mount("tmpfs", "/tmp", "tmpfs", MountFlags::NO_SUID, "")?;
+        loopback_up()?;
         Ok(oscall::fs::set_current_dir("/work")?)
+    }
+
+    /// Brings the loopback interface up, which nothing has done on a
+    /// system without an `init` of its own: the tests of sockets
+    /// (`tests/io_linux.rs`) connect to 127.0.0.1.
+    fn loopback_up() -> std::io::Result<()> {
+        use oscall::net::{Family, Protocol, Type, socket};
+        const SIOCSIFFLAGS: usize = 0x8914;
+        const IFF_UP: u8 = 1;
+        // `struct ifreq`: the name, 16 bytes, then a union whose first
+        // member here is the flags, a `short`. 40 bytes at most.
+        let mut request = [0u8; 40];
+        request[..2].copy_from_slice(b"lo");
+        request[16] = IFF_UP;
+        let any = socket(Family::Ipv4, Type::Datagram, Protocol::Default)?;
+        // SAFETY: the call reads the structure, which is as large as any
+        // `struct ifreq`.
+        unsafe { syscall!(IOCTL, any.as_raw(), SIOCSIFFLAGS, request.as_ptr()) }?;
+        Ok(())
     }
 
     /// Runs every program of `/tests`, in the order of their names, and
@@ -67,6 +87,7 @@ mod vm {
         tests.sort();
         let env = [
             "OSCALL_REQUIRE_PRIVILEGED=1",
+            "OSCALL_REQUIRE_IO_URING=1",
             "RUST_BACKTRACE=1",
             "PATH=/tests",
         ];

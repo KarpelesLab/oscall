@@ -48,8 +48,8 @@ const O_BASE: usize = if cfg!(target_pointer_width = "32") {
 };
 
 pub(crate) const AT_FDCWD: i32 = -100;
-const AT_SYMLINK_NOFOLLOW: usize = 0x100;
-const AT_REMOVEDIR: usize = 0x200;
+pub(crate) const AT_SYMLINK_NOFOLLOW: usize = 0x100;
+pub(crate) const AT_REMOVEDIR: usize = 0x200;
 const AT_EMPTY_PATH: usize = 0x1000;
 
 const STATX_BASIC_STATS: u32 = 0x7ff;
@@ -89,7 +89,7 @@ struct StatxTimestamp {
 /// `struct statx` (include/uapi/linux/stat.h): 256 bytes.
 #[derive(Default)]
 #[repr(C)]
-struct Statx {
+pub(crate) struct Statx {
     mask: u32,
     blksize: u32,
     attributes: u64,
@@ -201,10 +201,17 @@ fn file_type(mode: u32) -> FileType {
 
 fn statx(dirfd: i32, path: &CStr, flags: usize) -> Result<Metadata> {
     let mut stx = Statx::default();
-    let mask = STATX_BASIC_STATS | STATX_BTIME;
     // SAFETY: `path` is a NUL-terminated string and `stx` the structure the
     // call fills.
-    unsafe { syscall!(STATX, dirfd, path.as_ptr(), flags, mask, &raw mut stx) }?;
+    unsafe { syscall!(STATX, dirfd, path.as_ptr(), flags, STATX_MASK, &raw mut stx) }?;
+    Ok(statx_metadata(&stx))
+}
+
+/// What `statx` is asked for.
+pub(crate) const STATX_MASK: u32 = STATX_BASIC_STATS | STATX_BTIME;
+
+/// The metadata a `struct statx` filled for [`STATX_MASK`] holds.
+pub(crate) fn statx_metadata(stx: &Statx) -> Metadata {
     let time = |t: StatxTimestamp| Timestamp {
         secs: t.sec,
         nanos: t.nsec,
@@ -220,7 +227,7 @@ fn statx(dirfd: i32, path: &CStr, flags: usize) -> Result<Metadata> {
     };
     let device = makedev(stx.dev_major, stx.dev_minor);
     let mode = stx.mode as u32;
-    Ok(Metadata {
+    Metadata {
         file_type: file_type(mode),
         len: stx.size,
         mode: mode & 0o7777,
@@ -238,7 +245,7 @@ fn statx(dirfd: i32, path: &CStr, flags: usize) -> Result<Metadata> {
             blocks: stx.blocks,
             block_size: stx.blksize,
         },
-    })
+    }
 }
 
 pub(crate) fn metadata(path: &[u8], follow: bool) -> Result<Metadata> {

@@ -410,9 +410,93 @@ numbers.
     tail at once and `submit` keeps no state: what there is to submit is
     the tail less the head. The array of indexes the kernel reads entries
     through is written once, as the identity.
-  - `Setup` has no option that changes the size of an entry or the
-    protocol (`SQE128`, `CQE32`, `SQPOLL`, `NO_SQARRAY`, `NO_MMAP`): safe
-    code indexes the queues with the sizes it knows.
+  - `Setup` has no option that changes who owns the memory of the
+    queues or how they are indexed (`NO_SQARRAY`, `NO_MMAP`). The sizes of
+    the entries can be doubled (`SQE128`, `CQE32`): the ring keeps a shift
+    for each queue, maps and bounds the arrays by it, and every index goes
+    through it; an ordinary `push` zeroes the second half of a wide entry.
+  - **A thread of the kernel that submits** (`SQPOLL`) reads the tail at
+    any time, which `push` already allowed for (the entry, then the tail
+    with `Release`). What it adds is the wake-up: the thread sets
+    `IORING_SQ_NEED_WAKEUP` and then looks at the tail once more, the
+    program stores the tail and then looks at the flag, and one of the two
+    must see the other: a full barrier (`fence(SeqCst)`) between the
+    program's store and its load, as liburing has. Measured on Linux 6.18:
+    `io_uring_enter` returns the count it was given, not what the thread
+    took; and the thread of a new ring is asleep at once on the 64-bit
+    kernels (x86_64, riscv64) and awake on the 32-bit ones (arm, riscv32)
+    for as long as the test waited, a minute. (The thread compares the
+    clock with a deadline that starts at 0, and the kernel's clock starts
+    five minutes before its 32 bits wrap: `sqpoll.c`, `INITIAL_JIFFIES`.
+    The cause is read from the sources, not measured.) Nothing may count
+    on either.
+  - **What is in flight is counted from the queue**: entries pushed, less
+    those the kernel has not taken (tail less head), less final
+    completions. Not from what `io_uring_enter` returns, which a thread
+    that submits never says, and which by the sources of Linux 5.10 leaves
+    out an entry that failed to start (not measured: no such kernel at
+    hand).
+  - **The ring asks what the kernel has when it is made**
+    (`IORING_REGISTER_PROBE`, one more system call in `Ring::new`), and
+    `push` refuses the entry of an operation that is not there. For a
+    registration the kernel says `EINVAL` whether it does not know it or
+    finds it wrong; `or_unsupported` makes that `Unsupported` when an
+    operation that came with the same release is missing (`MSG_RING` for
+    registered ring descriptors, 5.18; `SOCKET` for rings of buffers and
+    sparse tables, 5.19; `MKDIRAT` for the limit on workers, 5.15). The
+    affinity of workers came with 5.14, which brought no operation: the
+    witness is the feature `RSRC_TAGS` (5.13), one release early. None of
+    this could be run on an old kernel: every machine at hand, and CI,
+    has 6.x.
+  - **`Sqe::flags` drops `FIXED_FILE` and `BUFFER_SELECT`.** With the
+    second, the kernel writes to the memory of a group, which only an
+    `unsafe` constructor may ask for (`Sqe::buffer_select`): were the
+    flag settable in safe code, dropping a `BufRing` could free memory
+    under an operation that no `unsafe` block ever vouched for.
+  - **A ring of buffers** (`BufRing`): the tail the program writes is the
+    last two bytes of the *first entry* of the ring (`struct
+    io_uring_buf_ring` is a union), so an entry is written member by
+    member, never whole. One mapping holds the ring, a byte of state for
+    each buffer, and the buffers. `Drop` asks the kernel to forget the
+    group, through a duplicate of the ring's descriptor (the `Ring` may be
+    gone, and its number reused), and unmaps only if the kernel did, or
+    says there is no such group (`ENOENT`): a ring of one thread refuses
+    another thread's registrations (`EEXIST`), a restricted ring refuses
+    them all (`EACCES`), and the kernel would go on writing to the
+    buffers. The memory is then leaked.
+  - **Several completions.** As measured on Linux 6.18 (x86_64, and the
+    virtual machines): a multishot receive that finds no buffer ends with
+    `ENOBUFS` and no `IORING_CQE_F_MORE`; a multishot timeout of a count
+    ends with the flag cleared on its last expiry, with no completion
+    after it; cancelling by handle with nothing in flight completes with
+    0, not `ENOENT`, because all are asked for
+    (`IORING_ASYNC_CANCEL_ALL`). A zero-copy send to a socket that is not
+    connected fails with `EPIPE` *and* `IORING_CQE_F_MORE`, and its
+    notification follows: the kernel had started on it. Over the loopback
+    interface the kernel copies what a zero-copy send was given
+    (`IORING_NOTIF_USAGE_ZC_COPIED`), and still posts both completions.
+  - **The limit on unbounded workers reads as 0 when there is none**:
+    it starts as `RLIMIT_NPROC`, which the kernel keeps in an `int`
+    (measured: 0 for root in the privileged container, where the limit
+    is infinite, and a number everywhere else; the cause is read from
+    `io-wq.c`).
+  - **Completions deferred to the thread** (`DEFER_TASKRUN`): measured,
+    the completion of a read of a pipe was not in the queue 50 ms after
+    the pipe was written to, and was after `io_uring_enter` with
+    `GETEVENTS` and a count of 0. `Ring::ready` is no way to wait on such
+    a ring.
+  - **A registered ring descriptor is the thread's.** Entered from
+    another thread, the index names nothing there (measured: `EINVAL`
+    from a thread that never used io_uring; `EBADF`, by the sources, from
+    one that did), or the ring *that* thread registered. Nothing in oscall
+    can tell threads apart without a system call, so `register_ring_fd`
+    documents it and `Drop` does not unregister (it may run elsewhere, and
+    would end another ring's registration).
+  - **32-bit programs on a 64-bit kernel** (the i686 tests on x86_64):
+    the kernel reads `struct msghdr`, `siginfo_t` and the mask of
+    processors in their 32-bit layouts for a ring such a program made
+    (`ctx->compat`), which the tests of `sendmsg`, `recvmsg`, `waitid` and
+    the affinity of workers pass by.
   - `io_uring_enter` returns the count of entries it submitted rather
     than the error of the wait, when it submitted any: a timeout
     (`ETIME`) or a signal only shows when nothing was submitted.
@@ -430,7 +514,12 @@ numbers.
     natively, 32-bit x86 included). To run them under fullrust, by hand:
     `docker run --security-opt seccomp=unconfined ...` with the command of
     `scripts/check.sh` (x86_64 and x86 then pass; aarch64 and armv7 are
-    emulated, and skip).
+    emulated, and skip). `scripts/privileged.sh` runs them, required, in
+    its container, which has no filter: that is where they execute for
+    the fullrust targets of x86_64 and x86. `scripts/vm.sh` runs them,
+    required, on kernels of riscv64, riscv32 and arm (Linux 6.18 built
+    with `CONFIG_IO_URING`), where qemu-user has nothing; `tests/vm_init.rs`
+    brings the loopback interface up for them.
   - **The kernel's older asynchronous I/O is no substitute** (`io_setup`,
     `io_submit`, `io_getevents`; nothing in oscall uses it). Docker's
     filter allows it and qemu-user answers `ENOSYS` to `io_setup`. And
@@ -719,8 +808,9 @@ package (`#![no_std]`, `#![no_main]`, its own `_start`): add to it when a
 module gains something whose system calls differ on 32-bit targets.
 
 `scripts/privileged.sh` runs the tests of what a container is made of
-(`process`, `process_linux*`, `fs_linux`) as root in a privileged
-container, for the targets the machine runs natively; `scripts/check.sh`
+(`process`, `process_linux*`, `fs_linux`) and those of io_uring
+(`io_linux`) as root in a privileged container, for the targets the
+machine runs natively; `scripts/check.sh`
 calls it when there is docker. `scripts/vm.sh` runs the ones that need no
 other program (all but `process`), and `mem_linux`, on riscv64, riscv32 and arm kernels in
 virtual machines (qemu-system, in a docker image it builds, with a kernel it

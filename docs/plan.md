@@ -174,9 +174,16 @@ What only one family of systems has is in extension modules named after it:
 everything; what is mapped, as a list and at an address, and which pages
 are in memory), `mem::macos` (`MAP_JIT`, regions), `mem::windows` (regions),
 `mem::unix` (access patterns), `io::linux` (io_uring: the ring and its two
-queues, typed entries for reads, writes, sockets, timeouts, cancelling,
-polling, opening and closing, the raw entry for the rest, registered
-buffers, files and event descriptors), `io::windows` (handles and pipes
+queues, also with a kernel thread that submits, with entries of twice the
+size, started disabled and restricted; typed entries for reads, writes,
+sockets and messages, zero-copy sends, timeouts, cancelling one or many,
+polling, files and names, `splice`, futexes, waiting for a child,
+messages to another ring and driver commands, with the multishot forms of
+accepting, receiving, polling and timing out; groups of buffers the kernel
+picks from, provided by entries or in a ring that owns them; the raw entry
+for the rest; registered buffers, files, tables of files that are updated,
+event descriptors, the workers and the ring's own descriptor),
+`io::windows` (handles and pipes
 opened for overlapped operation, a completion port, and an operation that
 owns the memory the system writes to), `io::macos` (POSIX asynchronous I/O
 for files: an operation that owns the memory of a read, a write or a flush,
@@ -291,11 +298,56 @@ terminating a whole tree, also when the parent ends).
   blocks, which it calls on threads of its own, a different shape from
   everything in this crate (the functions are in `libSystem`; nothing was
   tried with them).
-- **More of io_uring**: the submission queue polled by a kernel thread
-  (`SQPOLL`), buffers the kernel picks from (provided buffers), multishot
-  operations, zero-copy sends, and the operations that have no typed
-  constructor (`Sqe::from_raw` makes them). Options that change the size
-  of the entries (`SQE128`, `CQE32`) cannot be asked for.
+- **More of io_uring.** What `io::linux` leaves to `Sqe::from_raw`, or
+  out:
+  - *Direct descriptors* (an accept, an open or a socket whose file goes
+    straight into the table of registered files and has no number): each
+    constructor would need a second form, and the multishot accept a
+    third. The table itself is there (`register_files_sparse`,
+    `register_files_update`).
+  - *Bundles and incremental buffer rings* (`IORING_RECVSEND_BUNDLE`,
+    `IOU_PBUF_RING_INC`, Linux 6.10 and 6.12): a completion then covers
+    several buffers, or part of one that stays the kernel's. `BufRing`
+    keeps one state for each buffer, held by the program or not, which is
+    what makes reading one safe; these need another type, not a flag on
+    this one. `recvmsg` as a multishot is left out for a like reason: its
+    buffers start with a header of the kernel's.
+  - *What a registered ring descriptor cannot be made*: safe against use
+    from another thread. The registration belongs to the thread, a `Ring`
+    can be sent, and nothing in a process without thread-local storage
+    tells one thread from another short of a system call, which is what
+    the registration is there to save. `register_ring_fd` says so, and
+    another thread gets an error (measured: `EINVAL`), unless it has
+    registered a ring of its own at the same index.
+  - *Options of the ring* that change who owns the memory or the protocol
+    of the queues: `NO_MMAP`, `NO_SQARRAY`, `IOPOLL`, `REGISTERED_FD_ONLY`,
+    mixed entry sizes (Linux 6.18 and later), and resizing. Entries of
+    twice the size *are* there (`Setup::sqe128`, `Setup::cqe32`): the ring
+    learns the sizes when it is made and indexes by them, `push_wide` and
+    `pop_wide` carry the other halves, and the ordinary calls work on
+    such a ring. A second ring type, or a constant parameter, would have
+    doubled the interface for the sake of one operation (`uring_cmd`).
+    What could be executed of it: every combination of the two sizes with
+    no-operations, the second half of a completion with the kernel's
+    `IORING_NOP_CQE32` (Linux 6.18), and the commands of sockets, which
+    fit an ordinary entry. No device at hand takes a command of 80 bytes
+    (NVMe, ublk): that the second half of an *entry* reaches a driver is
+    by the kernel's sources only.
+  - *A setup option the kernel lacks is `InvalidInput`*, not
+    `Unsupported`: there is no ring to ask yet. For everything else the
+    ring asks once, when it is made (`IORING_REGISTER_PROBE`), and
+    `Ring::push` refuses an operation the kernel does not have before it
+    is queued; a registration the kernel answers `EINVAL` to is
+    `Unsupported` when an operation of the same release is missing too.
+    What neither covers is a *flag* of an operation the kernel has (the
+    multishot forms, cancelling by handle): `InvalidInput` in the
+    completion, as the kernel says.
+  - The remaining operations (`openat2`, `epoll_ctl` and `epoll_wait`,
+    extended attributes, `sync_file_range`, `ftruncate`, `bind` and
+    `listen`, `pipe`, updating a timeout or a poll, installing a
+    registered file as a descriptor, receiving without a copy) and
+    registrations (personalities, NAPI, clocks, cloned buffers, memory
+    regions).
 - **More of overlapped I/O**: operations on memory the caller keeps
   (an `Operation` owns its buffer, a `Vec<u8>`), vectored and datagram
   operations with addresses (`WSARecvFrom`, `WSASendTo`), sending files,
@@ -406,7 +458,12 @@ still change between 0.x releases, as what uses it shows what is missing.
   must be a process with a single thread. io_uring is such a thing too:
   its tests skip where there is none, and CI makes that a failure on the
   runners that do have it (`OSCALL_REQUIRE_IO_URING`), so that they cannot
-  all skip unnoticed.
+  all skip unnoticed. What came after Linux 5.10 is tested where the
+  kernel has it and skipped, by name, where it is older; a kernel that
+  should have a thing and refuses it is a failure. The privileged
+  container and the virtual machines run these tests too: the first is
+  where they execute for fullrust, the second for riscv64, riscv32 and
+  arm on kernels of their own.
 - Two kinds of runs exist to have that environment, and in them a test that
   would skip for want of it fails (`OSCALL_REQUIRE_PRIVILEGED`):
   - **A privileged container** (`scripts/privileged.sh`, part of

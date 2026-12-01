@@ -28,7 +28,9 @@
 # - system call filters with nothing filtering the tests themselves, and
 #   with them what a container's own filter refuses (`pidfd_getfd`);
 # - what a creation of a filesystem that must be new says of the one
-#   cgroup hierarchy.
+#   cgroup hierarchy;
+# - io_uring (OSCALL_REQUIRE_IO_URING=1), which Docker's default filter
+#   refuses.
 #
 # The tests run with OSCALL_REQUIRE_PRIVILEGED=1, which makes a failure of
 # what they would otherwise skip for want of privilege (`skipped: ...`).
@@ -43,9 +45,11 @@ export CARGO_TARGET_DIR="${OSCALL_TARGET_DIR:-$PWD/target}"
 FULLRUST_IMAGE="${FULLRUST_IMAGE:-ghcr.io/karpeleslab/fullrust:latest}"
 # Where the tests run: anything with a /bin/sh, `cat` and `readlink`.
 RUN_IMAGE="${OSCALL_PRIVILEGED_IMAGE:-debian:trixie-slim}"
-# The tests of what a container is made of.
+# The tests of what a container is made of, and those of io_uring, which
+# the system call filter of an ordinary container refuses: this is where
+# they run for the fullrust targets.
 TESTS=(process process_linux process_linux_single process_linux_security
-    process_linux_landlock process_linux_trace fs_linux)
+    process_linux_landlock process_linux_trace fs_linux io_linux)
 
 if ! command -v docker >/dev/null; then
     echo "docker not found" >&2
@@ -136,7 +140,7 @@ for target in "${targets[@]}"; do
         echo "== test privileged $target $(basename "$program")"
         docker run --rm --init --privileged --cgroupns private \
             -v "$PWD":/src:ro --tmpfs /src/target/oscall-tests:exec,suid,mode=1777 -w /src \
-            -e OSCALL_REQUIRE_PRIVILEGED=1 \
+            -e OSCALL_REQUIRE_PRIVILEGED=1 -e OSCALL_REQUIRE_IO_URING=1 \
             "$RUN_IMAGE" "/src/$program" || status=1
     done
 done
