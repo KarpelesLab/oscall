@@ -212,7 +212,8 @@ terminating a whole tree, also when the parent ends).
   namespace, and anything that manages cgroups (they are files: `fs` reads
   and writes them). `raw::linux` makes those calls meanwhile.
 
-0.1.0 is cut once the API has been used from a fullrust program.
+0.1.0 is the first release with every module on every backend. The API may
+still change between 0.x releases, as what uses it shows what is missing.
 
 ## Testing
 
