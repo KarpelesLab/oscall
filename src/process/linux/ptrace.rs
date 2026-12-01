@@ -649,9 +649,10 @@ pub fn syscall(pid: u32, signal: i32) -> Result<()> {
 ///
 /// # Errors
 ///
-/// `EIO` on an architecture whose kernel cannot do it: 32-bit ARM and
+/// `EIO` on a kernel that cannot do it: those of 32-bit ARM and of
 /// RISC-V, of 32 and 64 bits, have no such request (a debugger there
-/// puts a breakpoint after the instruction).
+/// puts a breakpoint after the instruction). It is the kernel that
+/// counts: a 32-bit ARM program on an aarch64 kernel is stepped.
 pub fn single_step(pid: u32, signal: i32) -> Result<()> {
     sys::process::ptrace::single_step(pid, signal)
 }

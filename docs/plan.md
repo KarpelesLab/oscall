@@ -455,8 +455,9 @@ still change between 0.x releases, as what uses it shows what is missing.
     under Docker's default filter, which lets it through, aarch64
     natively on the arm64 runners, arm natively there in the privileged
     container and on its own kernel in a virtual machine, riscv64 and
-    riscv32 in theirs. A single step is taken on the x86 and aarch64
-    kernels, and refused by the three others. `tests/process_linux_trace.rs`
+    riscv32 in theirs. A single step is taken on the x86_64 and aarch64
+    kernels, by their 32-bit programs too, and refused by the kernels
+    of the three virtual machines. `tests/process_linux_trace.rs`
     has no harness: a tracer and its tracee are threads, the first of
     their processes here.
   - The memory of another process in the same places; its handles
@@ -469,8 +470,9 @@ still change between 0.x releases, as what uses it shows what is missing.
   - `statmount` and `listmount` on what is mounted where the tests run
     (Linux 6.8), compared with `/proc/self/mountinfo`, and on mounts
     made for the purpose wherever the mounts by handles run;
-    `open_tree_attr` there too, on a kernel that has it (6.15: the
-    developer machine and the virtual machines).
+    `open_tree_attr` there too, on a kernel that has it (6.15), as
+    those of the runners, of the developer machine and of the virtual
+    machines are.
   - What is mapped (`mem::linux`) on every Linux target, qemu-user
     included, where the file is read as text for want of the `ioctl`;
     the `ioctl` on the kernels that have it (6.11), the 32-bit ones of

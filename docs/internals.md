@@ -336,8 +336,10 @@ numbers.
   - A wait for a child to stop, when the child has ended, is `ECHILD`,
     with `WNOHANG` or without: it does not wait for nothing.
   - `PTRACE_SINGLESTEP` is `EIO` on riscv64, riscv32 and 32-bit ARM
-    kernels (the three virtual machines), and steps on x86_64, for a
-    32-bit x86 program too: the test says which it met.
+    kernels (the three virtual machines), and steps on x86_64 and
+    aarch64 kernels, for their 32-bit programs too (i686, and armv7 on
+    the arm64 runners): the kernel counts, not the program. The test
+    says which it met.
   - `PTRACE_GETSIGINFO` in a group-stop: a tracee that was seized
     answers, with the status of the stop as `si_code`; one that was
     attached says `EINVAL`, and its group-stop reports as the stop
