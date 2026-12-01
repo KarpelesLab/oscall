@@ -602,24 +602,37 @@ pub(crate) fn pipe_client(name: &[u16], settings: PipeSettings) -> Result<OwnedH
 
 /// Waits until an instance of the pipe `name` waits for a client
 /// (`WaitNamedPipeW`): whether one does before `timeout` passes.
+///
+/// The deadline is on the unbiased interrupt time, as in [`port_wait`]: the
+/// call counts in milliseconds and gives up early (a wait of 60 ms was seen
+/// to end before 50 had passed), so it is made again for what is left.
 pub(crate) fn wait_pipe(name: &[u16], timeout: Option<Duration>) -> Result<bool> {
-    let milliseconds = match timeout {
-        None => NMPWAIT_WAIT_FOREVER,
-        // Zero means the default of the pipe to this call, and the largest
-        // value no limit.
-        Some(timeout) => u32::try_from(timeout.as_nanos().div_ceil(1_000_000))
-            .unwrap_or(NMPWAIT_WAIT_FOREVER)
-            .clamp(1, NMPWAIT_WAIT_FOREVER - 1),
-    };
-    // SAFETY: the name is NUL-terminated.
-    if unsafe { WaitNamedPipeW(name.as_ptr(), milliseconds) } != 0 {
-        return Ok(true);
-    }
-    let error = last_error();
-    if error.raw_os_error() == ERROR_SEM_TIMEOUT {
-        Ok(false)
-    } else {
-        Err(error)
+    let deadline = timeout.map(|timeout| unbiased().saturating_add(to_units(timeout)));
+    let mut first = true;
+    loop {
+        let milliseconds = match deadline {
+            None => NMPWAIT_WAIT_FOREVER,
+            Some(deadline) => {
+                let left = deadline.saturating_sub(unbiased()).div_ceil(UNITS_PER_MS);
+                if left == 0 && !first {
+                    return Ok(false);
+                }
+                // Zero means the default of the pipe to this call, and the
+                // largest value no limit.
+                u32::try_from(left)
+                    .unwrap_or(NMPWAIT_WAIT_FOREVER)
+                    .clamp(1, NMPWAIT_WAIT_FOREVER - 1)
+            }
+        };
+        first = false;
+        // SAFETY: the name is NUL-terminated.
+        if unsafe { WaitNamedPipeW(name.as_ptr(), milliseconds) } != 0 {
+            return Ok(true);
+        }
+        let error = last_error();
+        if error.raw_os_error() != ERROR_SEM_TIMEOUT {
+            return Err(error);
+        }
     }
 }
 

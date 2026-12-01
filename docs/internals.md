@@ -977,9 +977,21 @@ the same on every system, and the whole resolver of Linux.
     reads `ERROR_ACCESS_DENIED`, and message mode on a pipe of bytes
     `ERROR_INVALID_PARAMETER` (from `SetNamedPipeHandleState`, once the
     client is connected: the instance has then had its client).
+  - *`WaitNamedPipeW` gives up before its timeout*: asked for 60 ms with
+    no instance to wait for, it once returned `ERROR_SEM_TIMEOUT` before
+    50 ms had passed (aarch64; by how much was not recorded), where the
+    other runs took the 60. `wait_pipe` keeps a deadline on the unbiased
+    interrupt time and calls again for what is left, as the wait of a
+    completion port does; 60 runs of the tests on each of the three
+    targets then never saw less than the 60 ms.
   - *`TransmitFile`* reads from the offset of the `OVERLAPPED`, and moves
     the position of a file handle that has one to the end of what it
-    sent. **It reads through the handle for as long as it runs**: with
+    sent, on most machines: read right after the packet was taken, the
+    position was the new one in every run on every runner but one, where
+    it was still 0 in 60 runs of 60 (the 32-bit build on an x86_64
+    runner; the same build had the new one in 60 of 60 on another runner
+    an hour before. What differs between the two was not found). **It
+    reads through the handle for as long as it runs**: with
     the file handle closed as soon as the call had returned, the
     operation completed with `ERROR_INVALID_HANDLE` (and a test that
     waited for the bytes waited for ever), and on x86_64, 64 and 32 bits,

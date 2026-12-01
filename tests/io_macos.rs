@@ -824,9 +824,16 @@ mod operation {
     /// Which of `operations` the kernel has, or had: those that were
     /// started. One that was not has nothing to tell, and is not in
     /// flight.
+    ///
+    /// In that order: an operation that is in flight at the first look
+    /// was started, and one that is not is either over, and stays so, or
+    /// was never started. Looked at the other way round, an operation
+    /// that ends between the two looks is neither over at the first nor
+    /// in flight at the second (which is what this did at first, and
+    /// failed for about once in thirty runs).
     fn started(operations: &[Operation]) -> Vec<usize> {
         (0..operations.len())
-            .filter(|&i| operations[i].result().is_some() || operations[i].is_pending())
+            .filter(|&i| operations[i].is_pending() || operations[i].result().is_some())
             .collect()
     }
 

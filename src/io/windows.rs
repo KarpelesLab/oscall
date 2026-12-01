@@ -771,7 +771,12 @@ pub fn pipe_client<P: AsPath + ?Sized>(name: &P, options: &PipeOptions) -> Resul
 /// [`NotFound`](ErrorKind::NotFound) if there is no such pipe.
 ///
 /// This blocks the calling thread, and counts in milliseconds: a timeout
-/// of less than one is one. `WaitNamedPipeW`.
+/// of less than one is one. `timeout` is measured on the clock
+/// [`Clock::Monotonic`](crate::time::Clock::Monotonic) reads, and never
+/// ends early.
+///
+/// `WaitNamedPipeW`, called again for the time that is left when it gives
+/// up before the timeout, which it does.
 pub fn wait_pipe<P: AsPath + ?Sized>(name: &P, timeout: Option<Duration>) -> Result<bool> {
     crate::path::with_wide(name.as_path_bytes(), |name| sys::wait_pipe(name, timeout))
 }
@@ -1792,9 +1797,11 @@ mod operation {
         /// ([`BadHandle`](ErrorKind::BadHandle)), and on x86_64 the
         /// connection took no other file afterwards (measured). The
         /// position of a handle that has one is not where the file is
-        /// read from, and is moved all the same, to the end of what was
-        /// sent. From the end of the file nothing is sent, and the
-        /// outcome is 0.
+        /// read from, and the system moves it all the same, to the end
+        /// of what was sent, on most machines and not on all (measured):
+        /// it is not to be relied on once the handle was given to this.
+        /// From the end of
+        /// the file nothing is sent, and the outcome is 0.
         /// By Microsoft's documentation, one call sends at most
         /// 2<sup>31</sup> - 2 bytes, a longer file being sent in parts,
         /// and a system that is not a server runs two of these at a time

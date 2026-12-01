@@ -1218,9 +1218,12 @@ mod more {
         assert_eq!(send.result().unwrap().unwrap(), 5000);
         assert!(send.take_buffer().is_none());
         // The position of a handle that has one is not where the file
-        // is read from, and is moved all the same: to the end of what
-        // was sent.
-        assert_eq!(io::seek(&file, io::SeekFrom::Current(0)).unwrap(), 6000);
+        // is read from, and the system moves it all the same, to the
+        // end of what was sent; or does not, as the machine has it (on
+        // one runner it was 0 in 60 runs of 60, where the same build had
+        // 6000 in 60 of 60 on another an hour before).
+        let position = io::seek(&file, io::SeekFrom::Current(0)).unwrap();
+        assert!(position == 0 || position == 6000, "{position}");
         // The rest of it.
         send.send_file(&client, &file, 100_000, None).unwrap();
         assert!(receive(200_000) == content[100_000..]);
@@ -1384,10 +1387,12 @@ mod more {
             CompletionModes::SKIP_EVENT_ON_HANDLE | CompletionModes::SKIP_PORT_ON_SUCCESS,
         )
         .unwrap();
+        // The time is counted from before the thread exists: it may
+        // start reading well into the 100 ms.
+        let start = Instant::now();
         std::thread::scope(|scope| {
             let reader = scope.spawn(|| {
                 let mut buf = [0u8; 8];
-                let start = Instant::now();
                 let count = io::read(&read, &mut buf).unwrap();
                 (buf[..count].to_vec(), start.elapsed())
             });
@@ -1523,7 +1528,8 @@ mod more {
         assert_eq!(err.kind(), ErrorKind::ResourceBusy, "{err:?}");
         let start = Instant::now();
         assert!(!wait_pipe(name, Some(Duration::from_millis(60))).unwrap());
-        assert!(start.elapsed() >= Duration::from_millis(50));
+        // Whole: the system's own wait gives up early, and is made again.
+        assert!(start.elapsed() >= Duration::from_millis(60));
         // Nor is the instance waited on again while it has one.
         let again = connect.connect_pipe(&server);
         note!("waiting for a client on an instance that has one: {again:?}");
