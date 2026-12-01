@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0](https://github.com/KarpelesLab/oscall/compare/v0.0.2...v0.1.0) - 2026-12-01
+
+The first release with every module implemented on every backend (Linux and
+fullrust, macOS, Windows, WASI).
+
+### Added
+
+- `process::unix::CommandExt`: resource limits, identity, umask, process
+  group and session for a child; `process::windows::CommandExt`: a new
+  process group
+- `process::windows::Job`: job objects, and creating a child in one
+- `process::unix::fork`
+
 ## [0.0.2](https://github.com/KarpelesLab/oscall/compare/v0.0.1...v0.0.2) - 2026-12-01
 
 ### Other
