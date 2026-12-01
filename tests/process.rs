@@ -68,6 +68,12 @@ fn arguments() {
 fn environment() {
     use oscall::ErrorKind;
 
+    // Not the hidden variables of Windows, whose names start with `=`:
+    // the system writes them itself (`=C:` is the current directory of
+    // the drive), and one appeared between two readings while the other
+    // tests ran (seen on the 32-bit runner: the second list had `=C:` and
+    // the first did not).
+    let stable = |(name, _): &(Vec<u8>, Vec<u8>)| !name.starts_with(b"=");
     let mut expected: Vec<(Vec<u8>, Vec<u8>)> = std::env::vars_os()
         .map(|(name, value)| {
             (
@@ -75,18 +81,21 @@ fn environment() {
                 value.as_encoded_bytes().to_vec(),
             )
         })
+        .filter(stable)
         .collect();
     expected.sort();
     let mut buf = vec![0u8; 1 << 20];
     let mut vars: Vec<(Vec<u8>, Vec<u8>)> = process::vars(&mut buf)
         .unwrap()
         .map(|(name, value)| (name.to_vec(), value.to_vec()))
+        .filter(stable)
         .collect();
     vars.sort();
     assert_eq!(vars, expected);
     #[cfg(feature = "alloc")]
     {
         let mut vars = process::vars_vec().unwrap();
+        vars.retain(stable);
         vars.sort();
         assert_eq!(vars, expected);
     }

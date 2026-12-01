@@ -309,7 +309,9 @@ pub fn args(buf: &mut [u8]) -> Result<Args<'_>> {
 /// An entry with no `=` in it, which only a parent that writes the block
 /// by hand can produce, is left out. On Windows the names come as the
 /// system has them, which compares them without regard to case, and
-/// include its hidden variables, whose names start with `=`.
+/// include its hidden variables, whose names start with `=` and which
+/// the system writes itself (`=C:` is the current directory of that
+/// drive, and appears when something asks for it).
 ///
 /// If `buf` is too small the call fails with
 /// [`BufferTooSmall`](ErrorKind::BufferTooSmall).
