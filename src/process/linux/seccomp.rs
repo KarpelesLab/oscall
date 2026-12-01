@@ -147,7 +147,7 @@ use crate::{AsHandle, ErrorKind, OwnedHandle, Result, sys};
 /// What becomes of a system call: the `SECCOMP_RET_*` values. When several
 /// filters are installed, the action that comes first in this order is the
 /// one taken: `KillProcess`, `KillThread`, `Trap`, `Errno`, `UserNotify`,
-/// `Log`, `Allow`.
+/// `Trace`, `Log`, `Allow`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Action {
@@ -178,6 +178,15 @@ pub enum Action {
     /// installed without, or once the listener is closed, the call fails
     /// with `ENOSYS`.
     UserNotify,
+    /// The thread stops before the call, for the tracer that asked to be
+    /// told ([`ptrace::Options::TRACE_SECCOMP`](super::ptrace::Options::TRACE_SECCOMP)):
+    /// it reports [`ptrace::Stop::Seccomp`](super::ptrace::Stop::Seccomp),
+    /// with this number as its
+    /// [`event_message`](super::ptrace::event_message)
+    /// (`SECCOMP_RET_TRACE`). The tracer may change the call or skip it
+    /// before it restarts the thread. When no tracer asked, the call is
+    /// not made and fails with `ENOSYS`.
+    Trace(u16),
 }
 
 impl Action {
@@ -192,6 +201,7 @@ impl Action {
             Self::KillThread => 0,
             Self::KillProcess => 0x8000_0000,
             Self::UserNotify => 0x7fc0_0000,
+            Self::Trace(data) => 0x7ff0_0000 | data as u32,
         }
     }
 }

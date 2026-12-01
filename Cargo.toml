@@ -42,6 +42,12 @@ alloc = []
 name = "process_linux_single"
 harness = false
 
+# Tracing is about threads, and its helpers must run on the first one of
+# their process: see the file.
+[[test]]
+name = "process_linux_trace"
+harness = false
+
 # Not a test: the first process of the virtual machine scripts/vm.sh runs
 # tests in, built with them. It does nothing anywhere else: see the file.
 [[test]]

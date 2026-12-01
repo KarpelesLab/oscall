@@ -276,6 +276,11 @@ pub(crate) struct ChildSecurity {
     filter: Option<(super::seccomp::Program, usize)>,
     /// How the listener of the filter gets to the parent, if it is to.
     relay: Option<Relay>,
+    /// The descriptor of a Landlock ruleset to restrict the child with,
+    /// or -1.
+    landlock: i32,
+    /// Whether the child makes itself a tracee of its parent.
+    trace_me: bool,
 }
 
 /// How the listener of the filter a child installs reaches its parent.
@@ -451,6 +456,7 @@ impl ChildSecurity {
         options: &crate::process::linux::Options<'_>,
         changes_user: bool,
         relay: Option<(i32, *mut u8)>,
+        landlock: i32,
     ) -> Result<Self> {
         // A listener is a filter's.
         if options.seccomp_listener && options.seccomp.is_none() {
@@ -489,12 +495,19 @@ impl ChildSecurity {
                     error: core::sync::atomic::AtomicI32::new(0),
                 }
             }),
+            landlock,
+            trace_me: options.trace_me,
         })
     }
 
-    /// The descriptor the child must keep open for its relay, or -1.
-    pub(crate) fn relay_socket(&self) -> i32 {
-        self.relay.as_ref().map_or(-1, |relay| relay.socket)
+    /// The descriptors the child must keep open until it runs its
+    /// program, besides the standard ones and the error pipe: the socket
+    /// of its relay and its Landlock ruleset, or -1 for each it has not.
+    pub(crate) fn kept(&self) -> [i32; 2] {
+        [
+            self.relay.as_ref().map_or(-1, |relay| relay.socket),
+            self.landlock,
+        ]
     }
 
     /// Whether the child must have a copy of the memory of its parent
@@ -577,6 +590,12 @@ impl ChildSecurity {
     /// As [`before_identity`](Self::before_identity); the memory the
     /// filter was borrowed from must still be there.
     pub(crate) unsafe fn before_exec(&self) -> Result<()> {
+        // First, while the child may still have the capability that
+        // stands in for "no new privileges"; nothing below is something
+        // Landlock restricts.
+        if self.landlock >= 0 {
+            super::landlock::restrict_self_raw(self.landlock, 0)?;
+        }
         if let Some(sets) = self.capabilities {
             set_capabilities(sets)?;
         }
@@ -589,6 +608,10 @@ impl ChildSecurity {
                 }
                 capability += 1;
             }
+        }
+        // Before the filter, which need not allow it.
+        if self.trace_me {
+            super::ptrace::trace_me()?;
         }
         if let Some((program, flags)) = &self.filter {
             match &self.relay {

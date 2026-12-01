@@ -171,7 +171,8 @@ that run on every tested target.
 
 What only one family of systems has is in extension modules named after it:
 `mem::linux` (remap, huge pages, populating, more advice, locking
-everything), `mem::macos` (`MAP_JIT`, regions), `mem::windows` (regions),
+everything; what is mapped, as a list and at an address, and which pages
+are in memory), `mem::macos` (`MAP_JIT`, regions), `mem::windows` (regions),
 `mem::unix` (access patterns), `io::linux` (io_uring: the ring and its two
 queues, typed entries for reads, writes, sockets, timeouts, cancelling,
 polling, opening and closing, the raw entry for the rest, registered
@@ -185,7 +186,8 @@ waiting for one of several, cancelling, and the limits of the system),
 and unmounting, `pivot_root`, `chroot`; and the same on handles: a
 filesystem configured in steps and mounted nowhere, a tree opened or
 copied, attached and moved, the settings of a whole tree changed at once,
-and mounts that map the owners of files), `net::unix`
+and mounts that map the owners of files; what is mounted, by the calls
+that list mounts and describe one), `net::unix`
 (socket pairs, handle passing, peer credentials), `net::linux`,
 `net::windows`, `event::unix` (polling any handle), `event::windows` (waiting
 for any waitable handle), `thread::linux` and
@@ -200,8 +202,12 @@ the secure bits, what a child keeps of them, and those of a program
 file; `seccomp`: filters and
 strict mode for a thread, a filter for a child, a writer of allow and
 deny lists, and a supervisor that answers the calls a filter hands it,
-for a thread or for a child; the user and groups of the calling thread;
-`uname`),
+for a thread or for a child; Landlock: rulesets for files, ports and
+scopes, for a thread or for a child; `ptrace`: a child traced from its
+start, a thread taken while it runs, its stops, registers, memory and
+system calls, and the calls a filter hands to a tracer; a wait that
+reports stops, for one child or any; the memory and the handles of
+another process; the user and groups of the calling thread; `uname`),
 `process::windows` (console groups and events, job objects: limits
 on memory, processor time and the number of processes, accounting,
 terminating a whole tree, also when the parent ends).
@@ -300,9 +306,38 @@ terminating a whole tree, also when the parent ends).
   hints**: Windows has neither. `MapOptions::at` fails when the address is
   taken, and `MapOptions::in_placeholder` replaces part of a placeholder,
   which is what every system can do.
-- **Asking what is mapped at an address on Linux**, which has no system
-  call for it short of reading `/proc/self/maps`: `mem::windows::query` and
-  `mem::macos::query` are extensions for that reason.
+- **A portable `mem::query`.** Each system now says what is mapped at an
+  address (`mem::linux::query`, `mem::macos::query`,
+  `mem::windows::query`), and nothing portable is made of the three,
+  because what they answer about is not the same thing:
+  - *What a region is.* Windows answers for the pages from the one asked
+    about to the end of those that are like it *within one allocation*:
+    two mappings side by side are two answers, and the start of the
+    answer is the address asked, not the start of anything. Linux and
+    macOS answer with an entry of the kernel's map, which starts before
+    the address, and which the kernel merges with its neighbours when it
+    can and splits when a part of it changes: two mappings side by side
+    are one region or two as the kernel had it, and one mapping is
+    several once part of it is protected. The base and the length of the
+    same memory differ on the three; only "is this page mapped, and how
+    may it be accessed" could be the same.
+  - *What a page is.* Windows tells reserved from committed from free,
+    and a placeholder is reserved; on Linux and macOS a reservation is a
+    mapping without access, which nothing tells from memory that was
+    protected so. Windows reports a page that is copied when written as
+    writable and a guard page as what it becomes; macOS has two
+    protections, the current one and the most it can be given.
+  - *What it costs, and whether it can be asked at all.* One call on
+    Windows and macOS. Linux has no call: the question is put to
+    `/proc/self/maps`, by an `ioctl` since Linux 6.11 (open, ask, close)
+    and before that, as under qemu-user, by reading the file until the
+    address is passed, which takes the longer the more mappings the
+    process has. And `/proc` may not be mounted (the
+    first process of a machine, a `chroot`), or may be refused to a
+    process that is not dumpable: a portable function may not fail for
+    want of that.
+
+  A program that asks is one that knows which system it is on.
 - **Large pages on Windows**: they need a privilege
   (`SeLockMemoryPrivilege`) no test can be given.
 - **A child that ends with its parent, on macOS.** Linux has the parent
@@ -319,15 +354,20 @@ terminating a whole tree, also when the parent ends).
 
 - **What is left of a container on Linux.** `process::linux` and
   `fs::linux` have the namespaces, the cgroup of a child, capabilities,
-  system call filters with their supervisors, and mounts, by paths and by
-  handles, that a container is made of. Not there: listing what is mounted
-  (`statmount` and `listmount` of Linux 6.8; `/proc/self/mountinfo` is a
-  file to read), the options of `fsconfig` that take a path, and
-  `open_tree_attr`; anything that manages cgroups (they are files: `fs`
-  reads and writes them); Landlock; tracing (`ptrace`, and the
-  `SECCOMP_RET_TRACE` of a filter); reading the memory of the caller for a
-  supervisor (`/proc/<pid>/mem` is a file, `process_vm_readv` a call
-  `raw::linux` makes). `raw::linux` makes those calls meanwhile.
+  system call filters with their supervisors and their tracers, Landlock,
+  `ptrace`, and mounts, by paths and by handles, listed and described,
+  that a container is made of. Not there: anything that manages cgroups
+  (they are files: `fs` reads and writes them); the mounts of *another*
+  mount namespace (`statmount` and `listmount` take one since Linux 6.11)
+  and being told when mounts change; of `ptrace`, what one architecture
+  alone has (hardware breakpoints and watchpoints, the register sets
+  beyond the general ones as structures: they are read as bytes), a
+  tracer that follows every thread of a process (the requests are there;
+  the bookkeeping is the program's), changing the call a tracee is about
+  to make other than through its registers (`PTRACE_SET_SYSCALL_INFO`,
+  Linux 6.16), and reading the filters of a tracee; Landlock for every
+  thread of a process at once, which Linux 6.18 has no flag for.
+  `raw::linux` makes those calls meanwhile.
 - **Extended attributes as a portable thing.** Linux and macOS have them
   (`fs::unix`), with names that mean different things; Windows has
   alternate data streams, which are files within a file, opened and read
@@ -407,4 +447,33 @@ still change between 0.x releases, as what uses it shows what is missing.
   in every job that is not emulated, fullrust in a container included,
   and the listener of a child comes back by the same path in all of them,
   from a child that is the first process of a namespace too.
+- **Where tracing, Landlock and the listing of mounts have run.** None
+  of them needs privilege, and none exists under qemu-user, where their
+  tests say so and skip.
+  - `ptrace`, with the registers of the architecture checked against
+    what the kernel says of a system call: x86_64 and i686 natively and
+    under Docker's default filter, which lets it through, aarch64
+    natively on the arm64 runners, arm natively there in the privileged
+    container and on its own kernel in a virtual machine, riscv64 and
+    riscv32 in theirs. A single step is taken on the x86 and aarch64
+    kernels, and refused by the three others. `tests/process_linux_trace.rs`
+    has no harness: a tracer and its tracee are threads, the first of
+    their processes here.
+  - The memory of another process in the same places; its handles
+    (`pidfd_getfd`) where no container's filter stands in the way: the
+    runners themselves, the privileged container, the virtual machines.
+  - Landlock wherever the kernel runs it, Docker's default filter
+    included: files, ports and signals are refused to a helper process
+    that restricted itself, and to a child restricted by its command.
+    The kernels of the virtual machines are built with it.
+  - `statmount` and `listmount` on what is mounted where the tests run
+    (Linux 6.8), compared with `/proc/self/mountinfo`, and on mounts
+    made for the purpose wherever the mounts by handles run;
+    `open_tree_attr` there too, on a kernel that has it (6.15: the
+    developer machine and the virtual machines).
+  - What is mapped (`mem::linux`) on every Linux target, qemu-user
+    included, where the file is read as text for want of the `ioctl`;
+    the `ioctl` on the kernels that have it (6.11), the 32-bit ones of
+    the virtual machines among them. A unit test asks both ways and
+    compares.
 - The MSRV (1.95) is checked on every push.

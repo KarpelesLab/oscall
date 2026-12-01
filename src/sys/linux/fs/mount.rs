@@ -6,8 +6,8 @@
 use core::ffi::c_char;
 
 use crate::fs::linux::{
-    FsConfig, FsPickFlags, MountAttributes, MountFlags, MountSetAttr, MountSetAttrFlags,
-    MoveMountFlags, OpenTreeFlags, Propagation, UnmountFlags,
+    FsConfig, FsPickFlags, ListMountFlags, MountAttributes, MountFlags, MountSetAttr,
+    MountSetAttrFlags, MoveMountFlags, OpenTreeFlags, Propagation, StatMountFields, UnmountFlags,
 };
 use crate::path::with_cstr;
 use crate::sys::syscall;
@@ -203,9 +203,12 @@ const FSPICK_EMPTY_PATH: usize = 8;
 const FSCONFIG_SET_FLAG: usize = 0;
 const FSCONFIG_SET_STRING: usize = 1;
 const FSCONFIG_SET_BINARY: usize = 2;
+const FSCONFIG_SET_PATH: usize = 3;
+const FSCONFIG_SET_PATH_EMPTY: usize = 4;
 const FSCONFIG_SET_FD: usize = 5;
 const FSCONFIG_CMD_CREATE: usize = 6;
 const FSCONFIG_CMD_RECONFIGURE: usize = 7;
+const FSCONFIG_CMD_CREATE_EXCL: usize = 8;
 
 const OPEN_TREE_CLONE: usize = 1;
 const OPEN_TREE_CLOEXEC: usize = O_CLOEXEC;
@@ -330,6 +333,22 @@ pub(crate) fn fsconfig(fs: BorrowedHandle<'_>, command: &FsConfig<'_>) -> Result
             // SAFETY: no memory is involved.
             unsafe { syscall!(FSCONFIG, fd, FSCONFIG_CMD_RECONFIGURE, null, null, 0) }.map(drop)
         }
+        FsConfig::SetPath(key, dir, path) => with_cstr(key.as_bytes(), |key| {
+            with_cstr(path, |path| {
+                let (key, path, dir) = (key.as_ptr(), path.as_ptr(), dir_fd(dir));
+                // SAFETY: both are NUL-terminated strings.
+                unsafe { syscall!(FSCONFIG, fd, FSCONFIG_SET_PATH, key, path, dir) }.map(drop)
+            })
+        }),
+        FsConfig::SetPathEmpty(key, handle) => with_cstr(key.as_bytes(), |key| {
+            let (key, empty, handle) = (key.as_ptr(), c"".as_ptr(), handle.as_raw());
+            // SAFETY: both are NUL-terminated strings.
+            unsafe { syscall!(FSCONFIG, fd, FSCONFIG_SET_PATH_EMPTY, key, empty, handle) }.map(drop)
+        }),
+        FsConfig::CreateExclusive => {
+            // SAFETY: no memory is involved.
+            unsafe { syscall!(FSCONFIG, fd, FSCONFIG_CMD_CREATE_EXCL, null, null, 0) }.map(drop)
+        }
     }
 }
 
@@ -356,11 +375,8 @@ pub(crate) fn fspick(
     })
 }
 
-pub(crate) fn open_tree(
-    dir: Option<BorrowedHandle<'_>>,
-    path: &[u8],
-    flags: OpenTreeFlags,
-) -> Result<OwnedHandle> {
+/// The flags of `open_tree` for `flags`, close-on-exec.
+fn open_tree_flags(flags: OpenTreeFlags) -> usize {
     let table = [
         (OpenTreeFlags::CLONE, OPEN_TREE_CLONE),
         (OpenTreeFlags::RECURSIVE, AT_RECURSIVE),
@@ -368,7 +384,15 @@ pub(crate) fn open_tree(
         (OpenTreeFlags::NO_FOLLOW, AT_SYMLINK_NOFOLLOW),
         (OpenTreeFlags::NO_AUTOMOUNT, AT_NO_AUTOMOUNT),
     ];
-    let flags = translate(OPEN_TREE_CLOEXEC, &table, |flag| flags.contains(flag));
+    translate(OPEN_TREE_CLOEXEC, &table, |flag| flags.contains(flag))
+}
+
+pub(crate) fn open_tree(
+    dir: Option<BorrowedHandle<'_>>,
+    path: &[u8],
+    flags: OpenTreeFlags,
+) -> Result<OwnedHandle> {
+    let flags = open_tree_flags(flags);
     with_cstr(path, |path| {
         // SAFETY: the path is a NUL-terminated string.
         unsafe { syscall!(OPEN_TREE, dir_fd(dir), path.as_ptr(), flags) }.map(new_handle)
@@ -425,6 +449,17 @@ pub(crate) fn mount_setattr(
         (MountSetAttrFlags::NO_AUTOMOUNT, AT_NO_AUTOMOUNT),
     ];
     let flags = translate(0, &table, |flag| flags.contains(flag));
+    let attr = mount_attr(change)?;
+    with_cstr(path, |path| {
+        let (path, attr, size) = (path.as_ptr(), &raw const attr, size_of::<MountAttr>());
+        // SAFETY: the path is a NUL-terminated string, and the kernel
+        // reads `size` bytes of the structure.
+        unsafe { syscall!(MOUNT_SETATTR, dir_fd(dir), path, flags, attr, size) }.map(drop)
+    })
+}
+
+/// The `struct mount_attr` of `change`.
+fn mount_attr(change: &MountSetAttr<'_>) -> Result<MountAttr> {
     let (set, set_times) = attribute_bits(change.set);
     let (clear, clear_times) = attribute_bits(change.clear);
     let mut attr = MountAttr {
@@ -450,10 +485,238 @@ pub(crate) fn mount_setattr(
         attr.userns_fd = u64::try_from(namespace.as_raw()).map_err(|_| ErrorKind::BadHandle)?;
         attr.attr_set |= MOUNT_ATTR_IDMAP;
     }
+    Ok(attr)
+}
+
+pub(crate) fn open_tree_attr(
+    dir: Option<BorrowedHandle<'_>>,
+    path: &[u8],
+    flags: OpenTreeFlags,
+    change: &MountSetAttr<'_>,
+) -> Result<OwnedHandle> {
+    let flags = open_tree_flags(flags);
+    let attr = mount_attr(change)?;
     with_cstr(path, |path| {
         let (path, attr, size) = (path.as_ptr(), &raw const attr, size_of::<MountAttr>());
         // SAFETY: the path is a NUL-terminated string, and the kernel
         // reads `size` bytes of the structure.
-        unsafe { syscall!(MOUNT_SETATTR, dir_fd(dir), path, flags, attr, size) }.map(drop)
+        unsafe { syscall!(OPEN_TREE_ATTR, dir_fd(dir), path, flags, attr, size) }.map(new_handle)
     })
+}
+
+// What is mounted: `statmount` and `listmount` of Linux 6.8.
+
+/// `LSMT_ROOT`.
+pub(crate) const LSMT_ROOT: u64 = u64::MAX;
+const LISTMOUNT_REVERSE: usize = 1;
+/// `MNT_ID_REQ_SIZE_VER0`: the request without a mount namespace, which
+/// is the one every kernel that has the calls takes.
+const MNT_ID_REQ_SIZE_VER0: u32 = 24;
+
+const STATX_MNT_ID_UNIQUE: u32 = 0x4000;
+
+/// `struct mnt_id_req`.
+#[repr(C)]
+struct MntIdReq {
+    size: u32,
+    mnt_ns_fd: u32,
+    mnt_id: u64,
+    param: u64,
+    mnt_ns_id: u64,
+}
+
+/// `struct statmount`, without the strings that follow it. Every 64-bit
+/// member is at a multiple of eight: one layout for the six
+/// architectures.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct StatMount {
+    pub(crate) size: u32,
+    pub(crate) mnt_opts: u32,
+    pub(crate) mask: u64,
+    pub(crate) sb_dev_major: u32,
+    pub(crate) sb_dev_minor: u32,
+    pub(crate) sb_magic: u64,
+    pub(crate) sb_flags: u32,
+    pub(crate) fs_type: u32,
+    pub(crate) mnt_id: u64,
+    pub(crate) mnt_parent_id: u64,
+    pub(crate) mnt_id_old: u32,
+    pub(crate) mnt_parent_id_old: u32,
+    pub(crate) mnt_attr: u64,
+    pub(crate) mnt_propagation: u64,
+    pub(crate) mnt_peer_group: u64,
+    pub(crate) mnt_master: u64,
+    pub(crate) propagate_from: u64,
+    pub(crate) mnt_root: u32,
+    pub(crate) mnt_point: u32,
+    pub(crate) mnt_ns_id: u64,
+    pub(crate) fs_subtype: u32,
+    pub(crate) sb_source: u32,
+    pub(crate) opt_num: u32,
+    pub(crate) opt_array: u32,
+    pub(crate) opt_sec_num: u32,
+    pub(crate) opt_sec_array: u32,
+    pub(crate) supported_mask: u64,
+    pub(crate) mnt_uidmap_num: u32,
+    pub(crate) mnt_uidmap: u32,
+    pub(crate) mnt_gidmap_num: u32,
+    pub(crate) mnt_gidmap: u32,
+    spare: [u64; 43],
+}
+
+const _: () = assert!(
+    size_of::<MntIdReq>() == 32
+        && core::mem::offset_of!(MntIdReq, mnt_ns_id) == MNT_ID_REQ_SIZE_VER0 as usize
+        && size_of::<StatMount>() == 512
+        && core::mem::offset_of!(StatMount, mnt_id) == 40
+        && core::mem::offset_of!(StatMount, mnt_ns_id) == 112
+        && core::mem::offset_of!(StatMount, supported_mask) == 144
+        && core::mem::offset_of!(StatMount, mnt_gidmap) == 164
+);
+
+/// The size of `struct statmount`: the least a buffer for it holds.
+pub(crate) const STATMOUNT_SIZE: usize = size_of::<StatMount>();
+
+/// `statmount`: the structure, and the strings its offsets are in.
+pub(crate) fn statmount(
+    id: u64,
+    fields: StatMountFields,
+    buf: &mut [u8],
+) -> Result<(StatMount, &[u8])> {
+    // The kernel would say `EOVERFLOW` of this one too.
+    if buf.len() < STATMOUNT_SIZE {
+        return Err(ErrorKind::BufferTooSmall.into());
+    }
+    let request = MntIdReq {
+        size: MNT_ID_REQ_SIZE_VER0,
+        mnt_ns_fd: 0,
+        mnt_id: id,
+        param: fields.bits(),
+        mnt_ns_id: 0,
+    };
+    let (request, out, len) = (&raw const request, buf.as_mut_ptr(), buf.len());
+    // SAFETY: the kernel reads `size` bytes of the request and writes at
+    // most `len` bytes, at any alignment.
+    unsafe { syscall!(STATMOUNT, request, out, len, 0) }.map_err(|error| {
+        // What the kernel says of a buffer its answer does not fit in.
+        if error.raw_os_error() == crate::sys::errno::EOVERFLOW {
+            ErrorKind::BufferTooSmall.into()
+        } else {
+            error
+        }
+    })?;
+    // SAFETY: the buffer holds that many bytes, and any bytes are a
+    // value of the structure.
+    let stat = unsafe { buf.as_ptr().cast::<StatMount>().read_unaligned() };
+    let end = (stat.size as usize).clamp(STATMOUNT_SIZE, buf.len());
+    Ok((stat, &buf[STATMOUNT_SIZE..end]))
+}
+
+pub(crate) fn listmount(
+    parent: u64,
+    after: u64,
+    flags: ListMountFlags,
+    ids: &mut [u64],
+) -> Result<usize> {
+    let request = MntIdReq {
+        size: MNT_ID_REQ_SIZE_VER0,
+        mnt_ns_fd: 0,
+        mnt_id: parent,
+        param: after,
+        mnt_ns_id: 0,
+    };
+    let flags = if flags.contains(ListMountFlags::REVERSE) {
+        LISTMOUNT_REVERSE
+    } else {
+        0
+    };
+    let (request, out, len) = (&raw const request, ids.as_mut_ptr(), ids.len());
+    // SAFETY: the kernel reads `size` bytes of the request and writes at
+    // most `len` numbers of 64 bits.
+    unsafe { syscall!(LISTMOUNT, request, out, len, flags) }
+}
+
+/// The unique identifier of the mount a path is on: `statx` with
+/// `STATX_MNT_ID_UNIQUE`.
+pub(crate) fn mount_id(dir: Option<BorrowedHandle<'_>>, path: &[u8], follow: bool) -> Result<u64> {
+    // `struct statx`: 256 bytes, `stx_mask` first and `stx_mnt_id` at 144.
+    let mut stat = [0u64; 32];
+    let mut flags = AT_NO_AUTOMOUNT;
+    if !follow {
+        flags |= AT_SYMLINK_NOFOLLOW;
+    }
+    if path.is_empty() {
+        flags |= AT_EMPTY_PATH;
+    }
+    with_cstr(path, |path| {
+        let (path, mask) = (path.as_ptr(), STATX_MNT_ID_UNIQUE);
+        // SAFETY: the path is a NUL-terminated string, and the kernel
+        // writes one `struct statx`.
+        unsafe { syscall!(STATX, dir_fd(dir), path, flags, mask, &raw mut stat) }.map(drop)
+    })?;
+    // A kernel older than these identifiers (6.8) leaves the bit out, and
+    // writes the old kind of identifier, or nothing. `stx_mask` is the
+    // first 32 bits, on a little-endian machine the low half.
+    if stat[0] as u32 & STATX_MNT_ID_UNIQUE == 0 {
+        return Err(ErrorKind::Unsupported.into());
+    }
+    Ok(stat[18])
+}
+
+/// The settings `MOUNT_ATTR_*` bits say, and whether the mount maps
+/// identifiers.
+pub(crate) fn attributes_from(bits: u64) -> (MountAttributes, bool) {
+    let table = [
+        (MountAttributes::READ_ONLY, MOUNT_ATTR_RDONLY),
+        (MountAttributes::NO_SUID, MOUNT_ATTR_NOSUID),
+        (MountAttributes::NO_DEV, MOUNT_ATTR_NODEV),
+        (MountAttributes::NO_EXEC, MOUNT_ATTR_NOEXEC),
+        (MountAttributes::NO_ATIME, MOUNT_ATTR_NOATIME),
+        (MountAttributes::STRICT_ATIME, MOUNT_ATTR_STRICTATIME),
+        (MountAttributes::NO_DIR_ATIME, MOUNT_ATTR_NODIRATIME),
+        (MountAttributes::NO_SYMLINK_FOLLOW, MOUNT_ATTR_NOSYMFOLLOW),
+    ];
+    let mut attributes = MountAttributes::empty();
+    for (flag, value) in table {
+        if bits & value != 0 {
+            attributes |= flag;
+        }
+    }
+    // "Relative" is the value 0 of the three bits.
+    if bits & MOUNT_ATTR_ATIME == 0 {
+        attributes |= MountAttributes::REL_ATIME;
+    }
+    (attributes, bits & MOUNT_ATTR_IDMAP != 0)
+}
+
+/// The flags of a filesystem `SB_*` bits say: the same numbers as `MS_*`.
+pub(crate) fn filesystem_flags_from(bits: u32) -> MountFlags {
+    let table = [
+        (MountFlags::READ_ONLY, MS_RDONLY),
+        (MountFlags::SYNCHRONOUS, MS_SYNCHRONOUS),
+        (MountFlags::DIR_SYNC, MS_DIRSYNC),
+        (MountFlags::LAZY_TIME, MS_LAZYTIME),
+    ];
+    let mut flags = MountFlags::empty();
+    for (flag, value) in table {
+        if bits as usize & value != 0 {
+            flags |= flag;
+        }
+    }
+    flags
+}
+
+/// How a mount propagates, from the `MS_*` bits `statmount` gives.
+pub(crate) fn propagation_from(bits: u64) -> Propagation {
+    let bits = bits as usize;
+    if bits & MS_SHARED != 0 {
+        Propagation::Shared
+    } else if bits & MS_SLAVE != 0 {
+        Propagation::Slave
+    } else if bits & MS_UNBINDABLE != 0 {
+        Propagation::Unbindable
+    } else {
+        Propagation::Private
+    }
 }

@@ -8,11 +8,13 @@
 #
 # qemu-user, which runs the rest of the tests for those architectures,
 # emulates a program and answers its system calls itself: it has no
-# `clone3`, creates no process in a new namespace and has no `seccomp`.
+# `clone3`, creates no process in a new namespace and has no `seccomp`,
+# no `ptrace`, no Landlock and no call that lists mounts.
 # Here the test programs run on a real kernel, as root, with everything:
 # this is the only place where the `clone3` path of `spawn` executes on
 # riscv64 and riscv32 (on arm it also does on an aarch64 kernel, natively:
-# scripts/privileged.sh).
+# scripts/privileged.sh), and where their registers are read from a
+# tracee.
 #
 # What runs: a kernel built for the purpose, and an initial file system
 # that holds nothing but static programs of this crate: tests/vm_init.rs as
@@ -37,7 +39,8 @@ KERNEL_VERSION=6.18.52
 KERNEL_SHA256=2b69564f7d4fea0c859b1959ba33709ee6e9139bd100e30a853b57159a8221b8
 IMAGE=oscall-vm
 # The tests that run no program but themselves.
-TESTS=(process_linux process_linux_single process_linux_security fs_linux)
+TESTS=(process_linux process_linux_single process_linux_security
+    process_linux_landlock process_linux_trace fs_linux mem_linux)
 # How long a machine may take to boot and run them, in seconds.
 TIMEOUT="${OSCALL_VM_TIMEOUT:-900}"
 
@@ -95,6 +98,9 @@ CONFIG_CGROUP_PIDS=y
 CONFIG_MEMCG=y
 CONFIG_SECCOMP=y
 CONFIG_SECCOMP_FILTER=y
+CONFIG_SECURITY=y
+CONFIG_SECURITY_LANDLOCK=y
+CONFIG_CROSS_MEMORY_ATTACH=y
 EOF
     case "$1" in
         riscv*)

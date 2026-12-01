@@ -101,12 +101,27 @@
 //!    ([`process::linux`](crate::process::linux): capabilities, a system
 //!    call filter), and run the program.
 //!
+//! # What is mounted
+//!
+//! Linux 6.8 answers that without a file to read: [`mounts`] and
+//! [`listmount`] list the mounts of the mount namespace of the caller by
+//! their identifiers, [`statmount`] says of one what a line of
+//! `/proc/self/mountinfo` says, and [`mount_id`] is the identifier of the
+//! mount a path is on. They need no privilege for what the caller can
+//! reach. On an older kernel they fail with
+//! [`Unsupported`](crate::ErrorKind::Unsupported), and the file is what
+//! there is: [`fs`](crate::fs) reads it.
+//!
 //! # Not covered
 //!
-//! Listing what is mounted (`/proc/self/mountinfo`, a file to read, and
-//! `statmount`, `listmount` of Linux 6.8), the options of [`fsconfig`]
-//! that take a path, and `open_tree_attr`:
+//! The mounts of another mount namespace (`statmount` and `listmount`
+//! take the identifier of one since Linux 6.11, or a handle of one), and
+//! being told when what is mounted changes (`fanotify`):
 //! [`raw::linux`](crate::raw::linux) makes those calls.
+
+mod list;
+
+pub use list::*;
 
 use crate::{AsHandle, AsPath, BorrowedHandle, OwnedHandle, Result, sys};
 
@@ -375,6 +390,29 @@ pub enum FsConfig<'a> {
     /// Applies what was set to the filesystem [`fspick`] opened
     /// (`FSCONFIG_CMD_RECONFIGURE`).
     Reconfigure,
+    /// Sets the option named first to the file a path names
+    /// (`FSCONFIG_SET_PATH`): the path, last, is looked up by the kernel,
+    /// relative to the directory handle or to the current directory
+    /// without one, for the filesystems whose option is a file or a
+    /// device rather than its name. Few have one: a filesystem that does
+    /// not refuses with [`InvalidInput`](crate::ErrorKind::InvalidInput),
+    /// `source` included, which is text
+    /// ([`SetString`](Self::SetString)).
+    SetPath(&'a str, Option<BorrowedHandle<'a>>, &'a [u8]),
+    /// Sets the option named first to the file a handle is open on, as a
+    /// path would name it (`FSCONFIG_SET_PATH_EMPTY`): what
+    /// [`SetPath`](Self::SetPath) does with an empty path and the handle
+    /// for directory.
+    SetPathEmpty(&'a str, BorrowedHandle<'a>),
+    /// Creates the filesystem as [`Create`](Self::Create) does, and fails
+    /// with [`ResourceBusy`](crate::ErrorKind::ResourceBusy) where
+    /// `Create` would have found one that exists already
+    /// (`FSCONFIG_CMD_CREATE_EXCL`, Linux 6.6): the options set were then
+    /// those of a filesystem of one's own, and not ignored in favour of
+    /// those of whoever mounted it first. A configuration that was
+    /// refused so is over, and takes no other step: [`fsopen`] starts
+    /// another.
+    CreateExclusive,
 }
 
 /// Starts the configuration of a new filesystem of the type `fstype`
@@ -724,6 +762,33 @@ pub fn mount_setattr<P: AsPath + ?Sized>(
     change: &MountSetAttr<'_>,
 ) -> Result<()> {
     sys::fs::mount::mount_setattr(dir, path.as_path_bytes(), flags, change)
+}
+
+/// Opens what is at `path` as [`open_tree`] does, and applies `change` to
+/// the mount the handle is of, in the same call: `open_tree_attr` (Linux
+/// 6.15). With [`OpenTreeFlags::CLONE`] this is a copy of a tree that is
+/// read-only, or maps the owners of its files
+/// ([`MountSetAttr::id_map`]), from the moment it exists; and a copy can
+/// be given a map of identifiers when the tree it is made from has one
+/// already, which [`mount_setattr`] refuses.
+///
+/// With [`OpenTreeFlags::RECURSIVE`] the change is applied to every mount
+/// of the copy. Without [`OpenTreeFlags::CLONE`] nothing is copied: the
+/// change is made to the mount that is at `path`, as [`mount_setattr`]
+/// makes it, and the handle is of the place (measured on Linux 6.18). A
+/// change of nothing makes this [`open_tree`].
+///
+/// # Errors
+///
+/// As [`open_tree`] and [`mount_setattr`];
+/// [`Unsupported`](crate::ErrorKind::Unsupported) before Linux 6.15.
+pub fn open_tree_attr<P: AsPath + ?Sized>(
+    dir: Option<BorrowedHandle<'_>>,
+    path: &P,
+    flags: OpenTreeFlags,
+    change: &MountSetAttr<'_>,
+) -> Result<OwnedHandle> {
+    sys::fs::mount::open_tree_attr(dir, path.as_path_bytes(), flags, change)
 }
 
 /// Detaches what is mounted at `target`, the topmost mount if several are

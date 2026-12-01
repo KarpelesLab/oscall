@@ -25,7 +25,10 @@
 #   mapped to other users;
 # - the capabilities of a file, with a root that is another user's, and
 #   what a program run by someone else gets from them;
-# - system call filters with nothing filtering the tests themselves.
+# - system call filters with nothing filtering the tests themselves, and
+#   with them what a container's own filter refuses (`pidfd_getfd`);
+# - what a creation of a filesystem that must be new says of the one
+#   cgroup hierarchy.
 #
 # The tests run with OSCALL_REQUIRE_PRIVILEGED=1, which makes a failure of
 # what they would otherwise skip for want of privilege (`skipped: ...`).
@@ -41,7 +44,8 @@ FULLRUST_IMAGE="${FULLRUST_IMAGE:-ghcr.io/karpeleslab/fullrust:latest}"
 # Where the tests run: anything with a /bin/sh, `cat` and `readlink`.
 RUN_IMAGE="${OSCALL_PRIVILEGED_IMAGE:-debian:trixie-slim}"
 # The tests of what a container is made of.
-TESTS=(process process_linux process_linux_single process_linux_security fs_linux)
+TESTS=(process process_linux process_linux_single process_linux_security
+    process_linux_landlock process_linux_trace fs_linux)
 
 if ! command -v docker >/dev/null; then
     echo "docker not found" >&2

@@ -6,6 +6,8 @@
 
 pub(crate) mod contain;
 pub(crate) mod cred;
+pub(crate) mod landlock;
+pub(crate) mod ptrace;
 pub(crate) mod seccomp;
 pub(crate) mod signal;
 
@@ -638,14 +640,20 @@ mod spawn {
                 // of a filter is sent through. (`close_range` is from
                 // Linux 5.9; an emulator may lack it, and the
                 // close-on-exec flags then do what they can.)
-                let relay = exec.security.relay_socket();
-                let kept = if relay < 0 {
-                    [exec.error, exec.error]
-                } else if relay < exec.error {
-                    [relay, exec.error]
-                } else {
-                    [exec.error, relay]
-                };
+                // The ruleset of Landlock closes itself likewise.
+                let [relay, ruleset] = exec.security.kept();
+                let mut kept = [exec.error, relay, ruleset];
+                // In ascending order; those that are not there (-1) come
+                // first, and keep nothing.
+                if kept[0] > kept[1] {
+                    kept.swap(0, 1);
+                }
+                if kept[1] > kept[2] {
+                    kept.swap(1, 2);
+                }
+                if kept[0] > kept[1] {
+                    kept.swap(0, 1);
+                }
                 let mut first = 3;
                 for keep in kept {
                     if keep > first {
@@ -842,6 +850,18 @@ mod spawn {
         } else {
             None
         };
+        // The ruleset of Landlock, which the child needs after it has
+        // installed its standard descriptors: out of their way, and held
+        // until the child has its copy.
+        let mut ruleset_moved = None;
+        let ruleset = match command.linux.landlock {
+            None => -1,
+            Some(ruleset) if ruleset.as_raw() < 0 => return Err(ErrorKind::BadHandle.into()),
+            Some(ruleset) if ruleset.as_raw() < 3 => ruleset_moved
+                .insert(duplicate_above_stdio(ruleset.as_raw())?)
+                .as_raw(),
+            Some(ruleset) => ruleset.as_raw(),
+        };
         let security = ChildSecurity::new(
             &command.linux,
             command.setup.uid.is_some(),
@@ -849,6 +869,7 @@ mod spawn {
                 let theirs = relay.theirs.as_ref()?;
                 Some((theirs.as_raw(), relay.stacks))
             }),
+            ruleset,
         )?;
         let own_memory = setup.changes_identity() || security.needs_own_memory();
 
@@ -1165,6 +1186,7 @@ mod spawn {
         };
         drop(stack);
         drop(held);
+        drop(ruleset_moved);
 
         // Only of a child that exists: the kernel writes the number as
         // soon as it has reserved it, before the last things that can fail

@@ -278,6 +278,86 @@ numbers.
     created itself. Creating a file as a user the map does not have is
     `EOVERFLOW`. The user namespace a map is taken from may not be the
     one of the filesystem (`EINVAL`), and need not outlive the call.
+- **What is mounted** (`fs::linux`: `statmount`, `listmount`), as
+  measured on Linux 6.18:
+  - The unique identifiers start above 2³¹, to be no short identifier of
+    `/proc/self/mountinfo`: one of those, given as a mount, a parent or a
+    place to go on from, is `EINVAL`, and a unique identifier that names
+    nothing `ENOENT`. `LSMT_ROOT` lists every mount of the namespace, the
+    one at its root included, in ascending order.
+  - A mount that is attached nowhere has an identifier (`statx` gives
+    it, on the handle) and is in no namespace: `statmount` says `ENOENT`.
+  - The file joins a type and its kind (`fuse.sshfs`), which `statmount`
+    gives apart. A buffer too small for the answer is `EOVERFLOW`, which
+    reads as `BufferTooSmall`.
+  - Docker's default filter (29) lets both calls through, and qemu-user
+    has neither (`ENOSYS`). The list of a machine that runs containers
+    changes while it is read: a test compares what stayed.
+  - The options of `fsconfig` that are paths (`FSCONFIG_SET_PATH`,
+    `FSCONFIG_SET_PATH_EMPTY`) are commands the kernel takes, for options
+    no filesystem at hand has: `tmpfs`, `proc`, `cgroup2` and `ext4`
+    answer `EINVAL` for theirs, `source` included ("Non-string source").
+    `FSCONFIG_CMD_CREATE_EXCL` creates a `tmpfs`, and is `EBUSY` for
+    `cgroup2`, of which there is one; after that refusal the
+    configuration takes nothing more (`EBUSY` for a plain creation too).
+  - `open_tree_attr` without `OPEN_TREE_CLONE` changes the mount that is
+    at the path, as `mount_setattr` would, and returns a handle of the
+    place.
+- **Landlock** (`process::linux::landlock`), as measured (version 7):
+  - A restriction is the calling thread's, and of what it creates: a
+    thread that existed before goes on writing where the thread that
+    restricted itself no longer may. A seventeenth layer is `E2BIG`.
+  - A thread that may open nothing for writing cannot give a child the
+    null device: `spawn` with `Stdio::Null` opens `/dev/null` for
+    reading and writing, and fails with `EACCES`.
+  - A handle that is no ruleset is `EBADFD` (77), which is not `EBADF`;
+    a ruleset or a rule about nothing is `ENOMSG`.
+  - The child of `spawn` restricts itself first among the last things it
+    does: before `capset`, which may take away the capability that
+    stands in for "no new privileges", and before the filter. The
+    ruleset must survive the closing of every other descriptor, like the
+    error pipe: `ChildSecurity::kept`.
+  - Docker's default filter lets the calls through; qemu-user has none
+    (`ENOSYS`). The kernels of `scripts/vm.sh` are built with it.
+- **Tracing** (`process::linux::ptrace`), as measured:
+  - *A tracer is a thread, and so is a tracee.* A request by another
+    thread of the tracer's process is `ESRCH`. The child of `spawn` that
+    traces itself is traced by its first thread alone; the threads it
+    creates are not, unless asked for (`PTRACE_O_TRACECLONE`). The test
+    harness runs a test on a thread of its own, with `--test-threads=1`
+    too (measured: Rust 1.100): a helper started by it would have its
+    code on a thread no one traces, and a signal sent to the process
+    goes to the first thread, which sits in a wait that a single step
+    only restarts. `tests/process_linux_trace.rs` has no harness for
+    that reason.
+  - *The status of a stop is whole in `waitid`*: `si_status` is the
+    signal, or `event << 8 | signal`, or `SIGTRAP | 0x80`, as `wait4`
+    has it above the low byte. riscv32 has no `wait4`.
+  - A wait for a child to stop, when the child has ended, is `ECHILD`,
+    with `WNOHANG` or without: it does not wait for nothing.
+  - `PTRACE_SINGLESTEP` is `EIO` on riscv64, riscv32 and 32-bit ARM
+    kernels (the three virtual machines), and steps on x86_64, for a
+    32-bit x86 program too: the test says which it met.
+  - `PTRACE_GETSIGINFO` in a group-stop: a tracee that was seized
+    answers, with the status of the stop as `si_code`; one that was
+    attached says `EINVAL`, and its group-stop reports as the stop
+    signal coming a second time. Such a tracee is told nothing of a
+    `SIGCONT` until it is restarted.
+  - *A filter's `SECCOMP_RET_TRACE` is about the thread that makes the
+    call*: without a tracer of that thread that asked
+    (`PTRACE_O_TRACESECCOMP`), `ENOSYS`.
+  - Docker's default filter lets `ptrace`, `process_vm_readv` and
+    `process_vm_writev` through and refuses `pidfd_getfd` (`EPERM`);
+    qemu-user has no `ptrace` (`ENOSYS`: a child that is to trace itself
+    is not spawned). `process_vm_readv` needs a kernel built with
+    `CONFIG_CROSS_MEMORY_ATTACH`, which those of `scripts/vm.sh` are.
+- **What is mapped** (`mem::linux`): `/proc/self/maps` is read through
+  a buffer of the structure, and answers `PROCMAP_QUERY` since Linux
+  6.11. Under qemu-user the file is the emulator's own account of the
+  program's memory and has no `ioctl`: `query` reads the text there,
+  which is also what a unit test does everywhere, to compare the two.
+  The name the `ioctl` gives has no escapes, and its size counts the
+  byte that ends it; the text writes a line feed as `\012`.
 - **File capabilities** (`process::linux`), as measured: removing them
   without `CAP_SETFCAP` is `EPERM` also when there are none, the kernel
   asking before it looks; root of a user namespace writes revision 2 and
@@ -640,7 +720,7 @@ module gains something whose system calls differ on 32-bit targets.
 (`process`, `process_linux*`, `fs_linux`) as root in a privileged
 container, for the targets the machine runs natively; `scripts/check.sh`
 calls it when there is docker. `scripts/vm.sh` runs the ones that need no
-other program (all but `process`) on riscv64, riscv32 and arm kernels in
+other program (all but `process`), and `mem_linux`, on riscv64, riscv32 and arm kernels in
 virtual machines (qemu-system, in a docker image it builds, with a kernel it
 builds from kernel.org's sources): it is not part of `scripts/check.sh`.
 Both set `OSCALL_REQUIRE_PRIVILEGED=1`. A test of `process::linux` or

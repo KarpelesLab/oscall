@@ -974,6 +974,10 @@ pub mod linux {
     use crate::macros::flags;
     use crate::{ErrorKind, Result, sys};
 
+    mod maps;
+
+    pub use maps::*;
+
     /// The options of a mapping that only Linux has.
     pub trait MapOptionsExt: Sized {
         /// Has the kernel bring every page of the mapping in before the

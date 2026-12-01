@@ -180,6 +180,261 @@ fn refused() {
     assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
 }
 
+/// What `/proc/self/mountinfo` says of the mount with the short
+/// identifier `id`: the parent, the device, the root, the point, the
+/// settings, the type and the source. `None` for a mount that is not
+/// there, or whose line has an escape (a space in a path).
+fn mountinfo_line(id: u32) -> Option<Vec<String>> {
+    let text = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    text.lines().find_map(|line| {
+        let (before, after) = line.split_once(" - ")?;
+        let before: Vec<&str> = before.split(' ').collect();
+        let after: Vec<&str> = after.split(' ').collect();
+        if before[0].parse() != Ok(id) || line.contains('\\') {
+            return None;
+        }
+        let fields = [
+            before[1], before[2], before[3], before[4], before[5], after[0], after[1],
+        ];
+        Some(fields.map(str::to_owned).to_vec())
+    })
+}
+
+/// What is mounted, as `statmount` and `listmount` say it: no privilege
+/// is needed to ask about what the caller can reach. Nothing is mounted.
+#[test]
+fn listing() {
+    use mounts::{ListMountFlags, MountInfo, ROOT_MOUNT, StatMountFields};
+
+    const ENOSYS: i32 = 38;
+    const EPERM: i32 = 1;
+    let all = [
+        StatMountFields::FILESYSTEM,
+        StatMountFields::MOUNT,
+        StatMountFields::PROPAGATE_FROM,
+        StatMountFields::ROOT,
+        StatMountFields::POINT,
+        StatMountFields::FS_TYPE,
+        StatMountFields::NAMESPACE_ID,
+        StatMountFields::OPTIONS,
+        StatMountFields::FS_SUBTYPE,
+        StatMountFields::SOURCE,
+        StatMountFields::OPTION_LIST,
+        StatMountFields::SECURITY_OPTIONS,
+        StatMountFields::SUPPORTED,
+        StatMountFields::UID_MAP,
+        StatMountFields::GID_MAP,
+    ];
+    let mut union = StatMountFields::empty();
+    for field in all {
+        assert!(!field.is_empty() && !union.intersects(field));
+        union |= field;
+    }
+    assert_eq!(union, StatMountFields::ALL);
+    assert_eq!(MountInfo::MIN_BUFFER, 512);
+    assert_eq!(ROOT_MOUNT, u64::MAX);
+
+    // The whole namespace, in one call with room to spare.
+    let mut ids = [0u64; 4096];
+    let count = match mounts::listmount(ROOT_MOUNT, 0, ListMountFlags::empty(), &mut ids) {
+        Ok(count) => count,
+        // An emulator of programs, a kernel before 6.8, or the system
+        // call filter of a container that is older than the call.
+        Err(error) if matches!(error.raw_os_error(), ENOSYS | EPERM) => {
+            let mut buf = [0u8; 1024];
+            let stat = mounts::statmount(1, StatMountFields::MOUNT, &mut buf).unwrap_err();
+            assert_eq!(stat.raw_os_error(), error.raw_os_error(), "{stat:?}");
+            let ids: Vec<_> = mounts::mounts(ROOT_MOUNT).collect();
+            assert_eq!(ids.len(), 1, "{ids:?}");
+            assert_eq!(ids[0].unwrap_err().raw_os_error(), error.raw_os_error());
+            common::skip(&format!("no listmount here: {error}"));
+            return;
+        }
+        Err(error) => panic!("listmount: {error:?}"),
+    };
+    let ids = &ids[..count];
+    assert!(count > 0 && count < 4096, "{count}");
+    // Unique identifiers, in the order the mounts were made.
+    assert!(ids.windows(2).all(|pair| pair[0] < pair[1]), "{ids:?}");
+    // They start above the short ones, which are 31 bits.
+    assert!(ids.iter().all(|&id| id >= 1 << 31), "{ids:?}");
+
+    // The same list, a few at a time: by the iterator, and one by one.
+    // (Other processes mount and unmount meanwhile, on a machine that
+    // runs containers: only what was there at first is compared, and
+    // only as far as it stayed.)
+    let iterated: Vec<u64> = mounts::mounts(ROOT_MOUNT).map(|id| id.unwrap()).collect();
+    assert!(iterated.windows(2).all(|pair| pair[0] < pair[1]));
+    let stable = ids.iter().filter(|id| iterated.contains(id)).count();
+    assert!(
+        stable > 0 && stable + 16 > count.min(iterated.len()),
+        "{ids:?} {iterated:?}"
+    );
+    let mut one = [0u64; 1];
+    let mut after = 0;
+    let mut singly = Vec::new();
+    while mounts::listmount(ROOT_MOUNT, after, ListMountFlags::empty(), &mut one).unwrap() == 1 {
+        assert!(one[0] > after);
+        after = one[0];
+        singly.push(after);
+    }
+    assert!(singly.iter().filter(|id| iterated.contains(id)).count() + 16 > iterated.len());
+    // The last first.
+    let mut reversed = [0u64; 4096];
+    match mounts::listmount(ROOT_MOUNT, 0, ListMountFlags::REVERSE, &mut reversed) {
+        Ok(count) => {
+            let reversed = &reversed[..count];
+            assert!(reversed.windows(2).all(|pair| pair[0] > pair[1]));
+        }
+        // Linux 6.8 to 6.10.
+        Err(error) => assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}"),
+    }
+
+    // The mount of the root directory is the first of them, and its own
+    // parent's child only in name.
+    let root = mounts::mount_id(None, "/", true).unwrap();
+    assert!(ids.contains(&root), "{root} {ids:?}");
+    let mut buf = [0u8; 8192];
+    let mut compared = 0;
+    for &id in ids {
+        let mount = match mounts::statmount(id, StatMountFields::ALL, &mut buf) {
+            Ok(mount) => mount,
+            // Gone since it was listed.
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => panic!("statmount {id}: {error:?}"),
+        };
+        let basic = StatMountFields::FILESYSTEM
+            | StatMountFields::MOUNT
+            | StatMountFields::ROOT
+            | StatMountFields::POINT
+            | StatMountFields::FS_TYPE;
+        assert!(mount.fields.contains(basic), "{mount:?}");
+        assert_eq!(mount.id, id);
+        if mount.fields.contains(StatMountFields::SUPPORTED) {
+            assert!(mount.supported.contains(mount.fields), "{mount:?}");
+        }
+        let times =
+            MountAttributes::NO_ATIME | MountAttributes::STRICT_ATIME | MountAttributes::REL_ATIME;
+        assert!(mount.attributes.intersects(times), "{mount:?}");
+        assert_eq!(
+            mount.propagation == Propagation::Shared,
+            mount.peer_group != 0,
+            "{mount:?}"
+        );
+        let text = |bytes: Option<&[u8]>| String::from_utf8_lossy(bytes.unwrap()).into_owned();
+        // What the file says of the same mount.
+        let Some(line) = mountinfo_line(mount.old_id) else {
+            continue;
+        };
+        compared += 1;
+        assert_eq!(line[0], mount.old_parent_id.to_string(), "{mount:?}");
+        assert_eq!(line[1], format!("{}:{}", mount.device.0, mount.device.1));
+        assert_eq!(line[2], text(mount.root), "{mount:?}");
+        assert_eq!(line[3], text(mount.point), "{mount:?}");
+        // The file joins the type and its kind: `fuse.sshfs`.
+        let fs_type = match mount.fs_subtype {
+            Some(kind) if !kind.is_empty() => {
+                format!("{}.{}", text(mount.fs_type), text(Some(kind)))
+            }
+            _ => text(mount.fs_type),
+        };
+        assert_eq!(line[5], fs_type, "{mount:?}");
+        let settings: Vec<&str> = line[4].split(',').collect();
+        for (name, attribute) in [
+            ("ro", MountAttributes::READ_ONLY),
+            ("nosuid", MountAttributes::NO_SUID),
+            ("nodev", MountAttributes::NO_DEV),
+            ("noexec", MountAttributes::NO_EXEC),
+            ("noatime", MountAttributes::NO_ATIME),
+            ("relatime", MountAttributes::REL_ATIME),
+            ("nodiratime", MountAttributes::NO_DIR_ATIME),
+        ] {
+            let said = settings.contains(&name);
+            assert_eq!(
+                mount.attributes.contains(attribute),
+                said,
+                "{name}: {mount:?}"
+            );
+        }
+        if mount.fields.contains(StatMountFields::SOURCE) {
+            assert_eq!(line[6], text(mount.source), "{mount:?}");
+        }
+        if mount.fields.contains(StatMountFields::OPTION_LIST) {
+            // One by one, what the text has between commas.
+            let listed: Vec<String> = mount
+                .option_list
+                .map(|option| String::from_utf8_lossy(option).into_owned())
+                .collect();
+            assert_eq!(listed.len(), mount.option_list.len());
+            let options = text(mount.options);
+            if !options.contains('\\') {
+                for option in &listed {
+                    assert!(options.split(',').any(|part| part == option), "{mount:?}");
+                }
+            }
+        }
+        if id == root {
+            assert_eq!(text(mount.point), "/");
+        }
+    }
+    assert!(compared > 0);
+
+    // Only what was asked for is answered.
+    let mount = mounts::statmount(root, StatMountFields::FS_TYPE, &mut buf).unwrap();
+    assert_eq!(mount.fields, StatMountFields::FS_TYPE);
+    assert!(mount.fs_type.is_some_and(|name| !name.is_empty()));
+    assert!(mount.point.is_none() && mount.root.is_none() && mount.source.is_none());
+    assert_eq!((mount.id, mount.device, mount.magic), (0, (0, 0), 0));
+    assert_eq!(mount.option_list.len(), 0);
+    // The numbers fit in the least buffer there is, a string does not.
+    let small = &mut buf[..MountInfo::MIN_BUFFER];
+    let mount = mounts::statmount(root, StatMountFields::MOUNT, small).unwrap();
+    assert_eq!(mount.id, root);
+    let error = mounts::statmount(root, StatMountFields::FS_TYPE, small).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::BufferTooSmall, "{error:?}");
+    let error = mounts::statmount(root, StatMountFields::MOUNT, &mut small[1..]).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::BufferTooSmall, "{error:?}");
+    // No such mount.
+    let absent = u64::MAX - 1;
+    let error = mounts::statmount(absent, StatMountFields::MOUNT, &mut buf).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NotFound, "{error:?}");
+    let error = mounts::listmount(absent, 0, ListMountFlags::empty(), &mut one).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NotFound, "{error:?}");
+    // The short identifiers are not these, and a kernel that checks
+    // (measured: 6.18) says so rather than look for one.
+    let wrong = [ErrorKind::InvalidInput, ErrorKind::NotFound];
+    let error = mounts::statmount(1, StatMountFields::MOUNT, &mut buf).unwrap_err();
+    assert!(wrong.contains(&error.kind()), "{error:?}");
+    let error = mounts::listmount(1, 0, ListMountFlags::empty(), &mut one).unwrap_err();
+    assert!(wrong.contains(&error.kind()), "{error:?}");
+    let error = mounts::listmount(ROOT_MOUNT, 1, ListMountFlags::empty(), &mut one).unwrap_err();
+    assert!(wrong.contains(&error.kind()), "{error:?}");
+
+    // A path is on the mount its directory is on, and that mount is
+    // attached at the start of the path.
+    let dir = common::tmp_dir("fs_linux_listing");
+    let dir = dir.canonicalize().unwrap();
+    std::fs::write(dir.join("file"), "").unwrap();
+    let id_of = |path: std::path::PathBuf, follow| {
+        mounts::mount_id(None, path.as_os_str().as_encoded_bytes(), follow)
+    };
+    let of_dir = id_of(dir.clone(), true).unwrap();
+    assert_eq!(id_of(dir.join("file"), false).unwrap(), of_dir);
+    let opened = std::fs::File::open(dir.join("file")).unwrap();
+    let by_handle = mounts::mount_id(Some(common::handle_of(&opened)), "", true).unwrap();
+    assert_eq!(by_handle, of_dir);
+    let error = id_of(dir.join("missing"), true).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NotFound, "{error:?}");
+    let mount = mounts::statmount(of_dir, StatMountFields::POINT, &mut buf).unwrap();
+    let point =
+        std::path::PathBuf::from(String::from_utf8_lossy(mount.point.unwrap()).into_owned());
+    assert!(dir.starts_with(&point), "{dir:?} {point:?}");
+    // What is under a mount is a part of the whole list.
+    let under: Vec<u64> = mounts::mounts(root).map(|id| id.unwrap()).collect();
+    assert!(!under.contains(&root));
+    assert!(under.len() < iterated.len() + 16);
+}
+
 /// The child half of the tests that run this binary again: does what the
 /// `OSCALL_TEST_HELPER` variable says, and nothing in an ordinary run.
 #[test]
@@ -612,6 +867,7 @@ mod container {
         assert!(has(&options("moved"), "ro"));
         read_only(std::fs::write(at("moved/data/file"), "no"));
 
+        more_handles(root);
         id_mapped(root);
         for name in ["moved", "single", "copy/sub", "copy", "new/sub"] {
             mounts::unmount(&path(name), UnmountFlags::empty())
@@ -622,6 +878,232 @@ mod container {
         assert_eq!(error.kind(), ErrorKind::ResourceBusy, "{error:?}");
         drop(place);
         mounts::unmount(&path("new"), UnmountFlags::empty()).unwrap();
+    }
+
+    /// The rest of the calls on handles, on what `helper_api` mounted
+    /// under `root`: the options that are paths, a filesystem that must
+    /// be new, a copy that has its settings from the start, and what the
+    /// kernel says is mounted.
+    fn more_handles(root: &Path) {
+        use oscall::fs::{OpenOptions, linux::*};
+        use oscall::{AsHandle as _, io};
+
+        let at = |name: &str| root.join(name);
+        let path = |name: &str| at(name).into_os_string().into_string().unwrap();
+        let options = |name: &str| mount_info(&at(name)).unwrap().options;
+        let from_handle = MoveMountFlags::FROM_EMPTY_PATH;
+
+        // An option given as a path. The kernel takes the command; none
+        // of the filesystems at hand has an option that is one, `source`
+        // included, and each says so.
+        let fs = fsopen("tmpfs").unwrap();
+        let dir = fs::open(root, &OpenOptions::new().read(true).directory(true)).unwrap();
+        let new = path("new");
+        let steps = [
+            (
+                FsConfig::SetPath("source", None, new.as_bytes()),
+                "Non-string source",
+            ),
+            (
+                FsConfig::SetPath("size", None, new.as_bytes()),
+                "Bad value for 'size'",
+            ),
+            (
+                FsConfig::SetPath("oscall-none", Some(dir.as_handle()), b"new"),
+                "Unknown parameter 'oscall-none'",
+            ),
+            (
+                FsConfig::SetPathEmpty("source", dir.as_handle()),
+                "Non-string source",
+            ),
+            (
+                FsConfig::SetPathEmpty("oscall-none", dir.as_handle()),
+                "Unknown parameter 'oscall-none'",
+            ),
+        ];
+        for (step, reason) in steps {
+            let error = fsconfig(&fs, step).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput, "{step:?}: {error:?}");
+            let mut message = [0u8; 256];
+            let n = io::read(&fs, &mut message).unwrap();
+            let said = String::from_utf8_lossy(&message[..n]).into_owned();
+            assert!(
+                said.starts_with("e ") && said.contains(reason),
+                "{step:?}: {said:?}"
+            );
+        }
+        let error = fsconfig(&fs, FsConfig::SetPath("source", None, b"a\0b")).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+
+        // A filesystem that must be a new one: `tmpfs` always is.
+        match fsconfig(&fs, FsConfig::CreateExclusive) {
+            Ok(()) => {
+                for step in [FsConfig::CreateExclusive, FsConfig::Create] {
+                    let error = fsconfig(&fs, step).unwrap_err();
+                    assert_eq!(error.kind(), ErrorKind::ResourceBusy, "{step:?}: {error:?}");
+                }
+                let mount = fsmount(&fs, MountAttributes::empty()).unwrap();
+                fs::create_dir_at(&mount, "made").unwrap();
+            }
+            Err(error) if kernel_before(6, 6) => {
+                assert_eq!(error.kind(), ErrorKind::Unsupported, "{error:?}");
+                common::note("skipped: no FSCONFIG_CMD_CREATE_EXCL before Linux 6.6");
+            }
+            Err(error) => panic!("an exclusive creation: {error:?}"),
+        }
+        // And one that never is: there is one cgroup hierarchy, mounted
+        // already. (Its type may only be mounted by who has the cgroup
+        // namespace, which the root of a user namespace made for the
+        // occasion has not.)
+        if let Ok(fs) = fsopen("cgroup2") {
+            match fsconfig(&fs, FsConfig::CreateExclusive) {
+                Err(error) if error.kind() == ErrorKind::PermissionDenied => {}
+                Err(error) if kernel_before(6, 6) => {
+                    assert_eq!(error.kind(), ErrorKind::Unsupported, "{error:?}");
+                }
+                result => {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.kind(), ErrorKind::ResourceBusy, "{error:?}");
+                    // A configuration that failed to create is over
+                    // (measured: Linux 6.18).
+                    let error = fsconfig(&fs, FsConfig::Create).unwrap_err();
+                    assert_eq!(error.kind(), ErrorKind::ResourceBusy, "{error:?}");
+                    // Shared, it is there for the asking.
+                    let fs = fsopen("cgroup2").unwrap();
+                    fsconfig(&fs, FsConfig::Create).unwrap();
+                    common::note("fs: an exclusive creation of cgroup2 was refused");
+                }
+            }
+        }
+
+        // A copy that is read-only from the moment it exists.
+        std::fs::create_dir(at("attr")).unwrap();
+        let read_only = MountSetAttr::new().set(MountAttributes::READ_ONLY);
+        match open_tree_attr(None, &path("single"), OpenTreeFlags::CLONE, &read_only) {
+            Ok(tree) => {
+                assert!(has(&options("single"), "rw"));
+                move_mount_at(Some(tree.as_handle()), "", None, &path("attr"), from_handle)
+                    .unwrap();
+                drop(tree);
+                assert!(has(&options("attr"), "ro"));
+                let error = std::fs::write(at("attr/no"), "no").unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::ReadOnlyFilesystem);
+                // Without a copy, the change is made to the mount that is
+                // there, and the handle is of the place (measured: Linux
+                // 6.18).
+                let no_exec = MountSetAttr::new().set(MountAttributes::NO_EXEC);
+                let place =
+                    open_tree_attr(None, &path("attr"), OpenTreeFlags::empty(), &no_exec).unwrap();
+                let now = options("attr");
+                assert!(has(&now, "noexec") && has(&now, "ro"), "{now:?}");
+                let error = fsmount(&place, MountAttributes::empty()).unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::BadHandle, "{error:?}");
+                drop(place);
+                // A change of nothing is `open_tree`.
+                let nothing = MountSetAttr::new();
+                open_tree_attr(None, &path("attr"), OpenTreeFlags::empty(), &nothing).unwrap();
+                assert_eq!(options("attr"), now);
+                // Only a mount has settings, and two values of one
+                // setting are none.
+                let inside = path("new/data");
+                let error =
+                    open_tree_attr(None, &inside, OpenTreeFlags::empty(), &no_exec).unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+                let both = MountSetAttr::new()
+                    .set(MountAttributes::NO_ATIME | MountAttributes::STRICT_ATIME);
+                let error =
+                    open_tree_attr(None, &path("single"), OpenTreeFlags::CLONE, &both).unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+                let error = open_tree_attr(None, &path("missing"), OpenTreeFlags::CLONE, &nothing)
+                    .unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::NotFound, "{error:?}");
+                mounts::unmount(&path("attr"), UnmountFlags::empty()).unwrap();
+            }
+            Err(error) if kernel_before(6, 15) => {
+                assert_eq!(error.kind(), ErrorKind::Unsupported, "{error:?}");
+                common::note("skipped: no open_tree_attr before Linux 6.15");
+            }
+            Err(error) => panic!("open_tree_attr: {error:?}"),
+        }
+
+        // What the kernel says of these mounts, without the file.
+        let mut buf = [0u8; 4096];
+        let id = match mount_id(None, &new, true) {
+            Ok(id) => id,
+            Err(error) if kernel_before(6, 8) => {
+                assert_eq!(error.kind(), ErrorKind::Unsupported, "{error:?}");
+                common::note("skipped: no statmount before Linux 6.8");
+                return;
+            }
+            Err(error) => panic!("mount_id: {error:?}"),
+        };
+        let parent = mount_id(None, root, true).unwrap();
+        assert_ne!(id, parent);
+        let mount = statmount(id, StatMountFields::ALL, &mut buf).unwrap();
+        assert_eq!((mount.id, mount.parent_id), (id, parent), "{mount:?}");
+        assert_eq!(mount.fs_type, Some(&b"tmpfs"[..]), "{mount:?}");
+        assert_eq!(mount.magic, 0x0102_1994, "{mount:?}");
+        assert_eq!(mount.root, Some(&b"/"[..]), "{mount:?}");
+        assert_eq!(mount.point, Some(new.as_bytes()), "{mount:?}");
+        let set = MountAttributes::NO_SUID | MountAttributes::NO_DEV | MountAttributes::REL_ATIME;
+        assert!(mount.attributes.contains(set), "{mount:?}");
+        let unset = MountAttributes::READ_ONLY | MountAttributes::NO_EXEC;
+        assert!(!mount.attributes.intersects(unset), "{mount:?}");
+        assert!(!mount.id_mapped, "{mount:?}");
+        assert_eq!(
+            (mount.propagation, mount.peer_group, mount.master),
+            (Propagation::Private, 0, 0),
+            "{mount:?}"
+        );
+        assert!(mount.filesystem_flags.is_empty(), "{mount:?}");
+        if mount.fields.contains(StatMountFields::SOURCE) {
+            assert_eq!(mount.source, Some(&b"oscall-new"[..]), "{mount:?}");
+        }
+        if mount.fields.contains(StatMountFields::OPTIONS) {
+            let text = String::from_utf8_lossy(mount.options.unwrap()).into_owned();
+            assert!(
+                text.split(',').any(|option| option == "size=2048k"),
+                "{text}"
+            );
+        }
+        if mount.fields.contains(StatMountFields::OPTION_LIST) {
+            let listed: Vec<&[u8]> = mount.option_list.collect();
+            assert!(listed.contains(&&b"size=2048k"[..]), "{mount:?}");
+            assert!(listed.contains(&&b"mode=755"[..]), "{mount:?}");
+        }
+        // What is mounted under it, and nothing else.
+        let sub = mount_id(None, &path("new/sub"), true).unwrap();
+        let under: Vec<u64> = mounts(id).map(|id| id.unwrap()).collect();
+        assert_eq!(under, [sub]);
+        let whole: Vec<u64> = mounts(ROOT_MOUNT).map(|id| id.unwrap()).collect();
+        assert!(whole.contains(&id) && whole.contains(&sub) && whole.contains(&parent));
+        // The read-only copy of it: the same filesystem, another mount.
+        let moved = mount_id(None, &path("moved"), true).unwrap();
+        assert_ne!(moved, id);
+        let copy = statmount(moved, StatMountFields::ALL, &mut buf).unwrap();
+        assert!(
+            copy.attributes.contains(MountAttributes::READ_ONLY),
+            "{copy:?}"
+        );
+        assert_eq!(copy.fs_type, Some(&b"tmpfs"[..]), "{copy:?}");
+        let device = copy.device;
+        let mount = statmount(id, StatMountFields::FILESYSTEM, &mut buf).unwrap();
+        assert_eq!(mount.device, device);
+        // Shared, it has a peer group.
+        let shared = MountSetAttr::new().propagation(Propagation::Shared);
+        mount_setattr(None, &path("moved"), MountSetAttrFlags::empty(), &shared).unwrap();
+        let copy = statmount(moved, StatMountFields::MOUNT, &mut buf).unwrap();
+        assert_eq!(copy.propagation, Propagation::Shared, "{copy:?}");
+        assert_ne!(copy.peer_group, 0, "{copy:?}");
+        let private = MountSetAttr::new().propagation(Propagation::Private);
+        mount_setattr(None, &path("moved"), MountSetAttrFlags::empty(), &private).unwrap();
+        // A mount that is attached nowhere has an identifier, and is in
+        // no namespace to be found in.
+        let tree = open_tree(None, &new, OpenTreeFlags::CLONE).unwrap();
+        let detached = mount_id(Some(tree.as_handle()), "", true).unwrap();
+        assert!(detached != id && !whole.contains(&detached));
+        let error = statmount(detached, StatMountFields::MOUNT, &mut buf).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound, "{error:?}");
     }
 
     /// A process that waits, in a user namespace whose maps are `uid` and

@@ -113,19 +113,41 @@
 //! to change as a whole does it before it creates threads, or in a child
 //! it spawns, which has one.
 //!
+//! # Giving up access without privilege
+//!
+//! [`landlock`] restricts what a thread, or a child
+//! ([`ConfineExt::landlock`]), may open, which ports it may use and which
+//! processes it may signal, and needs no privilege to do it.
+//!
+//! # Tracing, and reaching into another process
+//!
+//! [`ptrace`] stops another thread at its system calls, its signals and
+//! the calls its filter hands over, and reads and changes its registers
+//! and memory; [`ConfineExt::trace_me`] starts a child that way. [`wait`]
+//! is the wait that reports such stops, and any other change of state of
+//! any child. [`read_memory`] and [`write_memory`] reach the memory of a
+//! process that is not stopped, and [`pidfd_getfd`] its handles.
+//!
 //! # Not covered
 //!
-//! Managing cgroups (they are files), Landlock, and tracing
-//! (`ptrace`, and with it `SECCOMP_RET_TRACE`):
-//! [`raw::linux`](crate::raw::linux) makes those calls. Mounting and the
-//! root directory are in [`fs::linux`](crate::fs::linux).
+//! Managing cgroups (they are files); of `ptrace`, the requests that are
+//! one architecture's (hardware breakpoints, `PTRACE_GETREGS` and its
+//! kin, which [`ptrace::get_regset`] replaces), reading the filters of a
+//! tracee, and changing a system call by `PTRACE_SET_SYSCALL_INFO`
+//! (Linux 6.16): [`raw::linux`](crate::raw::linux) makes those calls.
+//! Mounting and the root directory are in
+//! [`fs::linux`](crate::fs::linux).
 
 mod caps;
 mod filecaps;
+mod inspect;
+pub mod landlock;
+pub mod ptrace;
 pub mod seccomp;
 
 pub use caps::*;
 pub use filecaps::*;
+pub use inspect::*;
 
 use crate::{AsHandle, Result, sys};
 
@@ -516,9 +538,8 @@ pub fn no_new_privileges() -> Result<bool> {
 /// With this they go to the nearest ancestor that asked for them, which is
 /// told when they exit (`SIGCHLD`) and must wait for them, as for its own
 /// children: this is how a supervisor keeps track of every process a
-/// program left behind. oscall has no call that waits for *any* child:
-/// `waitid(P_ALL)` through [`raw::linux`](crate::raw::linux) does, and a
-/// pidfd opened for a known identifier.
+/// program left behind: [`wait`] with [`WaitFor::Any`] waits for any of
+/// them.
 ///
 /// The setting is not inherited by children.
 pub fn set_child_subreaper(on: bool) -> Result<()> {
@@ -569,6 +590,8 @@ pub(crate) struct Options<'a> {
     pub(crate) ambient: Option<CapabilitySet>,
     pub(crate) seccomp: Option<(&'a [seccomp::Instruction], seccomp::FilterFlags)>,
     pub(crate) seccomp_listener: bool,
+    pub(crate) landlock: Option<BorrowedHandle<'a>>,
+    pub(crate) trace_me: bool,
 }
 
 /// More to set on a [`Command`] on Linux.
@@ -889,6 +912,55 @@ pub trait ConfineExt<'a>: sealed::Sealed {
         program: &'a [seccomp::Instruction],
         flags: seccomp::FilterFlags,
     ) -> Self;
+
+    /// Restricts the child with the Landlock ruleset `ruleset`
+    /// ([`landlock::create_ruleset`], borrowed as for
+    /// [`cgroup`](CommandExt::cgroup)): [`landlock::restrict_self`] in
+    /// the child, among the last things it does before it runs the
+    /// program, ahead of its capabilities and of a
+    /// [`seccomp`](Self::seccomp) filter. The program, and everything it
+    /// starts, is refused the access the ruleset handles and no rule of
+    /// it allows; the caller is not restricted.
+    ///
+    /// Running the program comes after: a ruleset that handles
+    /// [`landlock::AccessFs::EXECUTE`] must allow it for the program
+    /// file, and for the interpreter and the libraries of a program that
+    /// has them, or [`spawn`](Command::spawn) fails with
+    /// [`PermissionDenied`](crate::ErrorKind::PermissionDenied).
+    ///
+    /// As for [`landlock::restrict_self`], the child needs
+    /// [`no_new_privileges`](CommandExt::no_new_privileges), which a
+    /// caller without privilege must ask for too, or `CAP_SYS_ADMIN`.
+    ///
+    /// # Errors
+    ///
+    /// [`spawn`](Command::spawn) fails as [`landlock::restrict_self`]
+    /// does.
+    fn landlock(self, ruleset: BorrowedHandle<'a>) -> Self;
+
+    /// Starts the child as a tracee of the calling **thread**:
+    /// [`ptrace::trace_me`] in the child, before it runs the program
+    /// (and before a [`seccomp`](Self::seccomp) filter is installed,
+    /// which need not allow it).
+    ///
+    /// The program is then stopped before its first instruction, with a
+    /// `SIGTRAP`: [`spawn`](Command::spawn) returns, and the first
+    /// [`wait`] for the child (with [`WaitFlags::STOPPED`]) reports
+    /// [`ptrace::Stop::Signal`]`(5)`. The caller sets its options
+    /// ([`ptrace::set_options`]) and restarts it. See [`ptrace`] for the
+    /// rest, and for why it is the thread that called
+    /// [`spawn`](Command::spawn) that must make the requests.
+    ///
+    /// A child that is traced and whose tracer never waits for it stays
+    /// stopped: [`Child::wait`](super::Child::wait) alone does not see
+    /// stops, and waits for good.
+    ///
+    /// # Errors
+    ///
+    /// [`spawn`](Command::spawn) fails with
+    /// [`Unsupported`](crate::ErrorKind::Unsupported) under an emulator
+    /// that has no `ptrace` (qemu-user).
+    fn trace_me(self) -> Self;
 }
 
 /// More to do with a [`Child`](super::Child) on Linux.
@@ -986,6 +1058,16 @@ impl<'a> ConfineExt<'a> for Command<'a> {
     ) -> Self {
         self.linux.seccomp = Some((program, flags));
         self.linux.seccomp_listener = true;
+        self
+    }
+
+    fn landlock(mut self, ruleset: BorrowedHandle<'a>) -> Self {
+        self.linux.landlock = Some(ruleset);
+        self
+    }
+
+    fn trace_me(mut self) -> Self {
+        self.linux.trace_me = true;
         self
     }
 }

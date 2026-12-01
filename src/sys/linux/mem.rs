@@ -4,6 +4,8 @@
 //! `asm-generic/mman.h` and `linux/mman.h`, which every architecture oscall
 //! supports uses unchanged.
 
+pub(crate) mod maps;
+
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::mem::linux::{Advice as LinuxAdvice, LockAll};
