@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1](https://github.com/KarpelesLab/oscall/compare/v0.1.0...v0.1.1) - 2026-12-01
+
+### Other
+
+- sync tests: a wake-up may cross a wait with nothing left to wait for
+- process tests: the hidden variables of Windows are not compared
+- a detached raw thread tells the kernel to clear nothing
+- a wait for a named pipe keeps its timeout; three tests that assumed a timing
+- more of asynchronous I/O on macOS and Windows; large pages, privileges and the right to execute on Windows
+- process, thread, net: arguments and environment, threads per system, name resolution
+- the rest of io_uring, and where each part of it ran
+- a single step is the kernel's to take, whatever the program
+- mounts listed, Landlock, ptrace, and what is mapped
+- what qemu-user does with the mount calls, and with a wait
+- POSIX asynchronous I/O on macOS, and why nothing portable is made of it
+- mounts by handles, supervised filters, file capabilities, clock offsets
+- process tests: the ambient capability test says so when its helper cannot run
+- a privileged container and virtual machines for what CI could not run
+- mounts, capabilities, seccomp, and the identity of a thread
+- ErrorKind::Canceled comes after Other
+- process tests: a process's own peak memory may read 0 on Linux too
+- completion-based I/O, per system: io_uring and overlapped I/O
+- on macOS the first group given to a child was lost; tests for what was not tested
+- the signal tests wait for their signals to have come before the default action returns
+
 ## [0.1.0](https://github.com/KarpelesLab/oscall/compare/v0.0.2...v0.1.0) - 2026-12-01
 
 The first release with every module implemented on every backend (Linux and
