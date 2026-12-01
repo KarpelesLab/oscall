@@ -166,7 +166,9 @@ everything), `mem::macos` (`MAP_JIT`, regions), `mem::windows` (regions),
 `net::windows`, `event::unix` (polling any handle), `event::windows` (waiting
 for any waitable handle), `thread::linux` and
 `thread::windows` (affinity), `process::unix` (signals, groups, limits),
-`process::windows`.
+`process::linux` (namespaces and the maps of a user namespace, process
+descriptors, starting a child in new namespaces or in a cgroup, `prctl`
+attributes), `process::windows`.
 
 ## Not there yet
 
@@ -187,6 +189,14 @@ for any waitable handle), `thread::linux` and
   a handle opened with `FILE_EXECUTE`, which `fs::OpenOptions` cannot ask
   for: such a handle has to come from elsewhere for now.
 
+- **The rest of a container on Linux.** `process::linux` creates
+  namespaces and puts a child in a cgroup, which is what the kernel offers
+  to contain a process and to limit the memory of a tree of them. Not there:
+  mounting (`mount`, `umount2`, `pivot_root`, `chroot`, the new mount API),
+  capabilities (`capset`), `seccomp` filters, the offsets of a time
+  namespace, and anything that manages cgroups (they are files: `fs` reads
+  and writes them). `raw::linux` makes those calls meanwhile.
+
 0.1.0 is cut once the API has been used from a fullrust program.
 
 ## Testing
@@ -202,4 +212,9 @@ for any waitable handle), `thread::linux` and
   riscv32.
 - Where `std` offers the same operation, tests compare oscall's result with
   `std`'s (same file contents, same metadata, same error kind).
+- What depends on the environment (user namespaces, a writable cgroup
+  hierarchy, a system call an emulator or a container's filter lacks) is
+  tested where the environment has it, and elsewhere the test says what it
+  skipped and why. `tests/process_linux_single.rs` has no test harness: it
+  must be a process with a single thread.
 - The MSRV (1.95) is checked on every push.

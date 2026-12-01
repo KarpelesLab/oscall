@@ -4,6 +4,7 @@
 //! architectures supported (`include/uapi/asm-generic/signal.h`,
 //! `siginfo.h`); what differs is said where it matters.
 
+pub(crate) mod contain;
 pub(crate) mod signal;
 
 use core::time::Duration;
@@ -227,12 +228,13 @@ pub(crate) fn session(pid: u32) -> Result<u32> {
 }
 
 #[cfg(feature = "alloc")]
-pub(crate) use spawn::{Child, spawn};
+pub(crate) use spawn::{Child, spawn, wait_pidfd};
 
 #[cfg(feature = "alloc")]
 mod spawn {
     use core::ffi::{c_char, c_void};
 
+    use super::contain::{self, CloneArgs};
     use super::{
         AT_FDCWD, DefaultAction, RUsage, SIG_SETMASK, SIGCHLD, SIGKILL, SIGSET_SIZE, SIGSTOP,
         usage_from,
@@ -251,6 +253,8 @@ mod spawn {
     const F_SETFD: usize = 2;
     const F_DUPFD_CLOEXEC: usize = 1030;
 
+    /// The bits of the flags of `clone` that are the exit signal.
+    const CSIGNAL: usize = 0xff;
     const CLONE_VM: usize = 0x100;
     const CLONE_PIDFD: usize = 0x1000;
     const CLONE_VFORK: usize = 0x4000;
@@ -289,6 +293,17 @@ mod spawn {
         session: bool,
         /// The process group to join, 0 for a new one, -1 for the parent's.
         group: i32,
+        /// The two ends of a pipe, or -1: the child closes the second and
+        /// reads a byte from the first before anything else, which the
+        /// parent writes once it has written the maps of the child's user
+        /// namespace.
+        sync: [i32; 2],
+        /// The directory of a cgroup to join by writing to its
+        /// `cgroup.procs`, where `clone3` could not put the child there;
+        /// -1 otherwise.
+        cgroup: i32,
+        /// Whether to set `PR_SET_NO_NEW_PRIVS`.
+        no_new_privileges: bool,
     }
 
     /// Creates a child process that shares the memory of the caller, runs
@@ -546,6 +561,20 @@ mod spawn {
         // the descriptors closed and replaced are the child's own copies.
         let result: Result<usize> = unsafe {
             (|| {
+                if exec.sync[0] >= 0 {
+                    // The copy of the parent's end first: the read must
+                    // end if the parent dies.
+                    let _ = syscall!(CLOSE, exec.sync[1]);
+                    let mut byte = 0u8;
+                    if syscall!(READ, exec.sync[0], &raw mut byte, 1usize)? != 1 {
+                        // The parent gave up, and does not listen.
+                        return Err(Error::from_raw_os_error(errno::ECANCELED));
+                    }
+                }
+                if exec.cgroup >= 0 {
+                    contain::join_cgroup(exec.cgroup)?;
+                }
+
                 // The dispositions are the child's own (no CLONE_SIGHAND).
                 // Defaults for all: a handler must not run in this process
                 // once signals are unblocked, and the program should not
@@ -595,6 +624,17 @@ mod spawn {
 
                 let none: u64 = 0;
                 syscall!(RT_SIGPROCMASK, SIG_SETMASK, &raw const none, 0, SIGSET_SIZE)?;
+
+                if exec.no_new_privileges {
+                    syscall!(
+                        PRCTL,
+                        contain::PR_SET_NO_NEW_PRIVS,
+                        1usize,
+                        0usize,
+                        0usize,
+                        0usize
+                    )?;
+                }
 
                 syscall!(EXECVE, exec.program, exec.argv, exec.envp)
             })()
@@ -712,6 +752,16 @@ mod spawn {
         let argv = argv.pointers()?;
         let envp = envp.pointers()?;
 
+        // Linux's own (`process::linux`). The maps of a new user namespace
+        // are written by this thread while the child waits on a pipe.
+        let namespaces = contain::clone_flags(command.linux.namespaces);
+        let maps = contain::Maps::new(&command.linux)?;
+        let sync = match maps {
+            Some(_) => Some(crate::sys::io::pipe()?),
+            None => None,
+        };
+        let cgroup = command.linux.cgroup.map(|cgroup| cgroup.as_raw());
+
         // The descriptors to install. One that sits on another standard
         // descriptor than its own would be overwritten while the child
         // installs them: it is moved out of the way here. These and the
@@ -763,7 +813,7 @@ mod spawn {
             error_write = duplicate_above_stdio(error_write.as_raw())?;
         }
 
-        let exec = Exec {
+        let mut exec = Exec {
             program: paths[0],
             argv: argv.as_ptr(),
             envp: envp.as_ptr(),
@@ -776,8 +826,13 @@ mod spawn {
             error: error_write.as_raw(),
             session: command.new_session,
             group,
+            sync: match &sync {
+                Some((read, write)) => [read.as_raw(), write.as_raw()],
+                None => [-1, -1],
+            },
+            cgroup: -1,
+            no_new_privileges: command.linux.no_new_privileges,
         };
-        let exec = (&raw const exec).cast_mut().cast::<c_void>();
 
         let stack = Stack(crate::mem::map_anonymous(
             STACK_SIZE,
@@ -803,25 +858,77 @@ mod spawn {
             )
         }?;
 
-        // The signal the parent receives when the child exits is the low
-        // byte of the flags.
-        let flags = CLONE_VM | CLONE_VFORK | SIGCHLD as usize;
+        // A child that waits for this thread cannot suspend it: without
+        // CLONE_VFORK the two run at once, and the stack and `exec` are
+        // kept until the pipe below says the child is done with them.
+        let suspend = if sync.is_some() { 0 } else { CLONE_VFORK };
         let mut pidfd: i32 = -1;
-        // SAFETY: the stack is a fresh mapping; `child` only makes system
-        // calls, on what `exec` points to, which outlives it: this thread
-        // does not run until the child has called `execve` or exited.
-        let mut cloned = check(unsafe {
-            clone_vfork(flags | CLONE_PIDFD, stack_end, &raw mut pidfd, child, exec) as usize
-        });
-        if matches!(cloned, Err(error) if error.raw_os_error() == errno::EINVAL) {
-            // An emulator that does not know CLONE_PIDFD: the pidfd is
-            // opened below.
-            pidfd = -1;
-            // SAFETY: as above.
-            cloned = check(unsafe {
-                clone_vfork(flags, stack_end, &raw mut pidfd, child, exec) as usize
+        let mut cloned = None;
+        // `clone` has no argument for a cgroup, and no bit left for the
+        // time namespace: its flag is one of the exit signal's.
+        let time = namespaces & CSIGNAL;
+        if cgroup.is_some() || time != 0 {
+            let args = CloneArgs {
+                flags: (CLONE_VM | suspend | CLONE_PIDFD | namespaces) as u64
+                    | if cgroup.is_some() {
+                        contain::CLONE_INTO_CGROUP
+                    } else {
+                        0
+                    },
+                pidfd: (&raw mut pidfd).addr() as u64,
+                exit_signal: SIGCHLD as u64,
+                stack: stack.0.addr() as u64,
+                stack_size: STACK_SIZE as u64,
+                cgroup: cgroup.unwrap_or(0) as u64,
+                ..CloneArgs::default()
+            };
+            // SAFETY: as for `clone_vfork` below.
+            let result = check(unsafe {
+                contain::clone3_vfork(
+                    &raw const args,
+                    size_of::<CloneArgs>(),
+                    child,
+                    (&raw mut exec).cast(),
+                ) as usize
             });
+            match result {
+                // No `clone3` (an emulator, a system call filter): the
+                // child joins the cgroup by itself.
+                Err(error) if error.raw_os_error() == errno::ENOSYS && time == 0 => {
+                    pidfd = -1;
+                    exec.cgroup = cgroup.unwrap_or(-1);
+                }
+                result => cloned = Some(result),
+            }
         }
+        let exec = (&raw mut exec).cast::<c_void>();
+        let cloned = match cloned {
+            Some(cloned) => cloned,
+            None => {
+                // The signal the parent receives when the child exits is
+                // the low byte of the flags.
+                let flags = CLONE_VM | suspend | namespaces | SIGCHLD as usize;
+                // SAFETY: the stack is a fresh mapping; `child` only makes
+                // system calls, on what `exec` points to, which outlives
+                // it: this thread does not run until the child has called
+                // `execve` or exited, or (without CLONE_VFORK) keeps both
+                // until the error pipe has said as much.
+                let mut cloned = check(unsafe {
+                    clone_vfork(flags | CLONE_PIDFD, stack_end, &raw mut pidfd, child, exec)
+                        as usize
+                });
+                if matches!(cloned, Err(error) if error.raw_os_error() == errno::EINVAL) {
+                    // An emulator that does not know CLONE_PIDFD: the
+                    // pidfd is opened below.
+                    pidfd = -1;
+                    // SAFETY: as above.
+                    cloned = check(unsafe {
+                        clone_vfork(flags, stack_end, &raw mut pidfd, child, exec) as usize
+                    });
+                }
+                cloned
+            }
+        };
 
         // The child, if there is one, has its own copy of the write end:
         // once ours is closed, reading returns what the child wrote, or
@@ -830,17 +937,49 @@ mod spawn {
         drop(error_write);
         let mut failure = None;
         if let Ok(pid) = cloned {
+            // A child that waits: write its maps, then let it go.
+            let released = match (&maps, &sync) {
+                (Some(maps), Some((_, write))) => maps.write(pid as u32).and_then(|()| {
+                    // SAFETY: the byte written is readable.
+                    unsafe { syscall!(WRITE, write.as_raw(), b"m".as_ptr(), 1usize) }.map(drop)
+                }),
+                _ => Ok(()),
+            };
             let mut code: i32 = 0;
-            // SAFETY: `code` is four writable bytes.
-            let read =
-                unsafe { syscall!(READ, error_read.as_raw(), &raw mut code, size_of::<i32>()) };
-            if read == Ok(size_of::<i32>()) {
-                failure = Some(Error::from_raw_os_error(code));
-                // The child has exited, or is about to: collect it.
-                // SAFETY: no memory is involved (no `siginfo` is asked for).
-                let _ = unsafe { syscall!(WAITID, P_PID, pid, 0, WEXITED, 0) };
+            let read = released.and_then(|()| {
+                // SAFETY: `code` is four writable bytes.
+                unsafe { syscall!(READ, error_read.as_raw(), &raw mut code, size_of::<i32>()) }
+            });
+            match read {
+                // The program runs.
+                Ok(0) => {}
+                Ok(n) if n == size_of::<i32>() => {
+                    failure = Some(Error::from_raw_os_error(code));
+                    // The child has exited, or is about to: collect it.
+                    // SAFETY: no memory is involved (no `siginfo` is asked
+                    // for).
+                    let _ = unsafe { syscall!(WAITID, P_PID, pid, 0, WEXITED, 0) };
+                }
+                // The child was not let go, or (which the kernel gives no
+                // reason for) nothing tells what it does: it is not left
+                // waiting, nor running on a stack about to be unmapped.
+                read if sync.is_some() => {
+                    failure = Some(match read {
+                        Err(error) => error,
+                        Ok(_) => Error::from_raw_os_error(errno::EIO),
+                    });
+                    // SAFETY: no memory is involved. The child is ours and
+                    // was not waited for: the identifier is its own.
+                    unsafe {
+                        let _ = syscall!(KILL, pid, SIGKILL);
+                        let _ = syscall!(WAITID, P_PID, pid, 0, WEXITED, 0);
+                    }
+                }
+                // Suspended until the child was done: as if it ran.
+                _ => {}
             }
         }
+        drop(sync);
 
         // SAFETY: the set is valid for the call.
         let _ = unsafe {
@@ -855,9 +994,14 @@ mod spawn {
         drop(stack);
         drop(held);
 
+        // Only of a child that exists: the kernel writes the number as
+        // soon as it has reserved it, before the last things that can fail
+        // (the cgroup refusing the process, among others), and then frees
+        // the descriptor without taking the number back. It names nothing
+        // then, or what another thread has opened since.
+        let pid = cloned?;
         // SAFETY: when set, the descriptor was just created for us.
         let pidfd = (pidfd >= 0).then(|| unsafe { OwnedHandle::from_raw(pidfd) });
-        let pid = cloned?;
         if let Some(error) = failure {
             return Err(error);
         }
@@ -917,34 +1061,7 @@ mod spawn {
             &self,
             block: bool,
         ) -> Result<Option<(ExitStatus, Option<ResourceUsage>)>> {
-            let mut info = SigInfo([0; 32]);
-            let mut usage: RUsage = [0; 18];
-            let options = if block { WEXITED } else { WEXITED | WNOHANG };
-            // SAFETY: `info` is a writable `siginfo_t`, `usage` a writable
-            // `struct rusage`.
-            unsafe {
-                syscall!(
-                    WAITID,
-                    P_PIDFD,
-                    self.pidfd.as_raw(),
-                    &raw mut info,
-                    options,
-                    &raw mut usage
-                )
-            }?;
-            let info = info.0;
-            // With WNOHANG and a child still running, nothing is written.
-            if info[SI_PID] == 0 {
-                return Ok(None);
-            }
-            let status = info[SI_STATUS];
-            let status = match info[SI_CODE] {
-                CLD_EXITED => ExitStatus::exited(status),
-                CLD_KILLED => ExitStatus::signaled(status, false),
-                CLD_DUMPED => ExitStatus::signaled(status, true),
-                _ => return Err(ErrorKind::Other.into()),
-            };
-            Ok(Some((status, Some(usage_from(&usage)))))
+            wait_pidfd(self.pidfd.as_raw(), block)
         }
 
         pub(crate) fn kill(&self) -> Result<()> {
@@ -959,9 +1076,44 @@ mod spawn {
         }
 
         pub(crate) fn send_signal(&self, signal: i32) -> Result<()> {
-            // SAFETY: no memory is involved (no `siginfo` is given).
-            unsafe { syscall!(PIDFD_SEND_SIGNAL, self.pidfd.as_raw(), signal, 0, 0) }.map(drop)
+            contain::pidfd_send_signal(self.pidfd.as_raw(), signal)
         }
+    }
+
+    /// `waitid(P_PIDFD)` for a process that has exited: its status and
+    /// what it consumed, or `None` if it still runs and `block` is false.
+    pub(crate) fn wait_pidfd(
+        pidfd: i32,
+        block: bool,
+    ) -> Result<Option<(ExitStatus, Option<ResourceUsage>)>> {
+        let mut info = SigInfo([0; 32]);
+        let mut usage: RUsage = [0; 18];
+        let options = if block { WEXITED } else { WEXITED | WNOHANG };
+        // SAFETY: `info` is a writable `siginfo_t`, `usage` a writable
+        // `struct rusage`.
+        unsafe {
+            syscall!(
+                WAITID,
+                P_PIDFD,
+                pidfd,
+                &raw mut info,
+                options,
+                &raw mut usage
+            )
+        }?;
+        let info = info.0;
+        // With WNOHANG and a child still running, nothing is written.
+        if info[SI_PID] == 0 {
+            return Ok(None);
+        }
+        let status = info[SI_STATUS];
+        let status = match info[SI_CODE] {
+            CLD_EXITED => ExitStatus::exited(status),
+            CLD_KILLED => ExitStatus::signaled(status, false),
+            CLD_DUMPED => ExitStatus::signaled(status, true),
+            _ => return Err(ErrorKind::Other.into()),
+        };
+        Ok(Some((status, Some(usage_from(&usage)))))
     }
 
     impl core::fmt::Debug for Child {

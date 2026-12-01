@@ -676,5 +676,13 @@ fn processes() {
     let _ = usage.max_resident_memory();
     let limit = ok!(process::unix::limit(process::unix::Resource::OpenFiles));
     let _ = limit;
+    // Linux's own: a descriptor of this process, and an attribute of it.
+    let me = ok!(process::linux::pidfd_open(pid));
+    ok!(process::linux::pidfd_send_signal(&me, 0));
+    ensure!(!ok!(process::linux::is_child_subreaper()));
+    ok!(process::linux::set_child_subreaper(true));
+    ensure!(ok!(process::linux::is_child_subreaper()));
+    // Whatever whoever started this chose.
+    let _ = ok!(process::linux::no_new_privileges());
     say!("ok process");
 }

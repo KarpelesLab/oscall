@@ -36,6 +36,12 @@ alloc = []
 # No dependencies, on any platform: see docs/plan.md.
 [dependencies]
 
+# A test that has to be a process with a single thread, which the test
+# harness never gives: see the file.
+[[test]]
+name = "process_linux_single"
+harness = false
+
 [lints.rust]
 # fullrust (libc-free static Rust) reports target_os = "fullrust".
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("fullrust"))'] }

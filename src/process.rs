@@ -36,6 +36,10 @@
 //! [`Child::resource_usage`] what a child did; `unix::limit` reads and
 //! sets the limits of the process.
 //!
+//! Containing a child is each system's own business. On Linux: namespaces,
+//! user maps, cgroups (which is what limits the memory of a child and of
+//! everything it starts) and process descriptors, in `linux`.
+//!
 //! [`exists`] and [`kill`] take the identifier of any process. Signals,
 //! process groups and sessions are in `unix`, console process groups in
 //! `windows`.
@@ -62,6 +66,8 @@ use core::fmt;
 #[cfg(feature = "alloc")]
 use core::marker::PhantomData;
 
+#[cfg(any(target_os = "linux", target_os = "fullrust"))]
+pub mod linux;
 mod signal;
 
 pub(crate) use signal::Wake;
@@ -445,6 +451,9 @@ pub struct Command<'a> {
     /// Windows only: `CREATE_NEW_CONSOLE`.
     #[allow(dead_code)]
     pub(crate) new_console: bool,
+    /// What `linux::CommandExt` sets.
+    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+    pub(crate) linux: linux::Options<'a>,
 }
 
 #[cfg(feature = "alloc")]
@@ -486,6 +495,8 @@ impl<'a> Command<'a> {
             process_group: None,
             new_session: false,
             new_console: false,
+            #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+            linux: linux::Options::default(),
         }
     }
 
@@ -988,6 +999,13 @@ pub mod unix {
     }
 
     /// The two limits of a resource; `None` is no limit (`RLIM_INFINITY`).
+    ///
+    /// A limit holds for one process, and each process a program starts
+    /// has the same allowance again: nothing here bounds what a child and
+    /// its descendants use together, and no resource counts the memory in
+    /// use ([`AddressSpace`](Resource::AddressSpace) counts what is
+    /// mapped, used or not). On Linux that is what a cgroup is for:
+    /// `linux::CommandExt::cgroup` starts a child in one.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct Limit {
         /// The limit that is enforced. A process may set it to anything up

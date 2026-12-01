@@ -109,6 +109,50 @@ numbers.
   into a pipe), then parsed as a byte slice by safe code; any failure means
   the system call is made instead. Symbol names and versions differ per
   architecture: take them from the kernel's `vdso.lds.S`.
+- **Creating a child** (`sys/linux/process.rs`): `clone(CLONE_VM |
+  CLONE_VFORK)` on a stack of its own, then system calls only until
+  `execve`. Three things change that, all in `process::linux`:
+  - A child whose user namespace maps the parent writes is created *without*
+    `CLONE_VFORK`: the parent must run while the child waits (on a pipe).
+    The two then share memory and run at once; the stack and what the child
+    reads are kept until the error pipe says the child has called `execve`
+    or reported, and a child that could not be released is killed and
+    waited for before they are freed.
+  - `clone3` is used when `clone` cannot say it: a cgroup
+    (`CLONE_INTO_CGROUP`) or a time namespace (whose flag is one of the
+    bits `clone` keeps for the exit signal). The default system call
+    filter of Docker answers `ENOSYS` to `clone3`, and qemu-user has none:
+    for a cgroup the child is then created with `clone` and writes itself
+    to `cgroup.procs`.
+  - qemu-user turns `clone(CLONE_VM | CLONE_VFORK)` into a `fork`, and
+    refuses the `CLONE_NEW*` flags with `EINVAL`: nothing creates a child
+    in a namespace there.
+- **A failed `clone` leaves a pidfd number behind.** With `CLONE_PIDFD` the
+  kernel writes the descriptor's number to the caller's memory as soon as it
+  has reserved it, and frees the descriptor if the call fails later (a
+  cgroup that refuses the process, a dead process namespace) without
+  touching the number. Never take the value for a descriptor unless the
+  call succeeded: closing it closes what another thread opened since.
+- **Namespaces belong to threads.** `unshare` and `setns` move the calling
+  thread, and threads created by it afterwards; a user namespace is refused
+  (`EINVAL`) to a process with more than one thread, which every test run
+  by the harness is. Such a test goes in `tests/process_linux_single.rs`
+  (`harness = false`), or is done by a child created in the namespace.
+  After `unshare(CLONE_NEWUSER)` a process has its capabilities in the new
+  namespace only: it writes its own maps by the rules of a process without
+  privilege, root included.
+- **What the test environments allow of namespaces**, as measured. A
+  developer machine: everything but a writable cgroup. GitHub's Ubuntu
+  runners (AppArmor's `unprivileged_userns` profile, enforced): a child is
+  created in new namespaces, user, PID and time included, and its maps of
+  one identifier are written, but it may not *use* a capability there
+  (`sethostname`, a later `unshare`, `/proc/self/setgroups` all fail with
+  `EPERM`). Docker's default filter (the fullrust jobs): `EPERM` for
+  `unshare`, `setns` and `clone` with a namespace flag, `ENOSYS` for
+  `clone3`, and a read-only cgroup hierarchy. qemu-user: see above; and the
+  emulator is itself a process with several threads. A cgroup can only be
+  written by root in a privileged container: nothing in CI does that, and
+  it is run by hand (`docker run --privileged --cgroupns private`).
 - A libc may be present in the process (plain Linux targets) and knows nothing
   of what oscall does. Do not touch what libc keeps state about: the program
   break, thread creation, `fork` without an immediate `exec`, signal
@@ -212,7 +256,11 @@ never lets `SIGPIPE` be raised for a socket (`MSG_NOSIGNAL`, `SO_NOSIGPIPE`).
 
 ## Landing a change
 
-1. `scripts/check.sh` passes (set nothing: it uses `./target`).
+1. `scripts/check.sh` passes (set nothing: it uses `./target`). When
+   running `cargo` by hand in one of several checkouts, give it the same
+   `CARGO_TARGET_DIR=$PWD/target`: a target directory shared between
+   checkouts (a `target-dir` in `~/.cargo/config.toml`) can link a test
+   with the library of another checkout.
 2. Commit, then `git push -f origin HEAD:refs/heads/wip/<topic>`: CI runs the
    jobs that cannot run locally (macOS, Windows, wasmtime). Read results per
    job, without waiting for the whole run:
