@@ -651,14 +651,27 @@ mod children {
         let poller = Poller::new().unwrap();
         event::unix::register(&poller, &pidfd, 7, Interest::READABLE, Mode::LEVEL).unwrap();
         let mut events = [Event::EMPTY; 4];
+        // Under qemu-user a wait is now and then interrupted where the
+        // kernel interrupts nothing, this process having no signal
+        // handler (measured: 10 runs of 240 on two processors, with qemu
+        // 10.0.13; presumably by the signal for a child of another test,
+        // which the emulator handles on behalf of the program). There the
+        // wait is made again; on a kernel, an interruption is a failure.
+        let wait = |events: &mut [Event], timeout| loop {
+            match poller.wait(events, timeout) {
+                Err(error)
+                    if error.kind() == ErrorKind::Interrupted && super::common::emulated() => {}
+                result => break result.unwrap(),
+            }
+        };
         let short = Some(Duration::from_millis(50));
-        assert_eq!(poller.wait(&mut events, short).unwrap(), 0);
+        assert_eq!(wait(&mut events, short), 0);
         assert_eq!(linux::pidfd_try_wait(&pidfd).unwrap(), None);
         linux::pidfd_send_signal(&pidfd, 0).unwrap();
 
         linux::pidfd_send_signal(&pidfd, SIGTERM).unwrap();
         let long = Some(Duration::from_secs(60));
-        assert_eq!(poller.wait(&mut events, long).unwrap(), 1);
+        assert_eq!(wait(&mut events, long), 1);
         assert_eq!(events[0].token(), 7);
         assert!(events[0].readiness().is_readable(), "{:?}", events[0]);
 
@@ -676,7 +689,7 @@ mod children {
         let error = child.try_wait().unwrap_err();
         assert_eq!(error.raw_os_error(), ECHILD, "{error:?}");
         // Level-triggered: readable for good.
-        assert_eq!(poller.wait(&mut events, short).unwrap(), 1);
+        assert_eq!(wait(&mut events, short), 1);
         event::unix::deregister(&poller, &pidfd).unwrap();
 
         // The pidfd a `Child` lends is one like another.

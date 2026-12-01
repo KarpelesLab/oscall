@@ -131,15 +131,19 @@ fn refused() {
         assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error:?}");
     }
 
-    // The calls on handles. An emulator of programs has none of them.
-    let refusal = |error: oscall::Error| {
+    // The calls on handles. An emulator of programs has some of them
+    // (measured: the qemu-user of the riscv64 job opens a tree and
+    // configures nothing, the one of the fullrust image has none), and
+    // answers for the others that there is no such call.
+    let refused_as = |error: oscall::Error, kind: ErrorKind| {
         let expected = if common::emulated() && error.kind() == ErrorKind::Unsupported {
             ErrorKind::Unsupported
         } else {
-            ErrorKind::PermissionDenied
+            kind
         };
         assert_eq!(error.kind(), expected, "{error:?}");
     };
+    let refusal = |error: oscall::Error| refused_as(error, ErrorKind::PermissionDenied);
     let error = mounts::fsopen("a\0b").unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
     let error = mounts::open_tree(None, "a\0b", OpenTreeFlags::empty()).unwrap_err();
@@ -163,7 +167,7 @@ fn refused() {
                 // path alone, nothing a call may act through), and
                 // nothing it may move.
                 let error = mounts::fsconfig(&place, FsConfig::Create).unwrap_err();
-                assert_eq!(error.kind(), ErrorKind::BadHandle, "{error:?}");
+                refused_as(error, ErrorKind::BadHandle);
                 let from = Some(oscall::AsHandle::as_handle(&place));
                 let flags = MoveMountFlags::FROM_EMPTY_PATH;
                 refusal(mounts::move_mount_at(from, "", None, dir, flags).unwrap_err());

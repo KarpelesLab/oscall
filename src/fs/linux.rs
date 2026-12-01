@@ -51,8 +51,10 @@
 //! and it goes away with its last handle if it was never attached.
 //!
 //! These calls need the same capability as the others. An emulator may
-//! lack them ([`Unsupported`](crate::ErrorKind::Unsupported), measured
-//! with qemu-user), as does a kernel older than the call.
+//! lack them, or some of them
+//! ([`Unsupported`](crate::ErrorKind::Unsupported): measured with
+//! qemu-user, of which one version opens a tree and configures nothing),
+//! as does a kernel older than the call.
 //!
 //! All of it needs `CAP_SYS_ADMIN` in the user namespace that owns the
 //! mount namespace of the caller ([`chroot`]: `CAP_SYS_CHROOT`). A process

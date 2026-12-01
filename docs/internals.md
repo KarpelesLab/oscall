@@ -151,7 +151,10 @@ numbers.
     to `cgroup.procs`.
   - qemu-user turns `clone(CLONE_VM | CLONE_VFORK)` into a `fork`, and
     refuses the `CLONE_NEW*` flags with `EINVAL`: nothing creates a child
-    in a namespace there.
+    in a namespace there. It also interrupts waits the kernel would not:
+    a `Poller::wait` of a test whose process has no signal handler came
+    back `Interrupted` in 10 runs of 240 (qemu 10.0.13, two processors,
+    the tests of `process_linux` in parallel; why was not established).
 - **A failed `clone` leaves a pidfd number behind.** With `CLONE_PIDFD` the
   kernel writes the descriptor's number to the caller's memory as soon as it
   has reserved it, and frees the descriptor if the call fails later (a
