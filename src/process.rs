@@ -1807,6 +1807,116 @@ pub mod windows {
         sys::process::signal::set_ctrl_c_ignored(ignored)
     }
 
+    /// A privilege: a right over the system as a whole (to lock memory,
+    /// to shut the machine down, to read any file for a backup), which an
+    /// account is given by the administrator and a process holds in its
+    /// access token. See [`privilege_state`] and [`set_privilege`].
+    ///
+    /// ```no_run
+    /// use oscall::process::windows::{self, Privilege, PrivilegeState};
+    ///
+    /// let lock_memory = Privilege::lookup(Privilege::LOCK_MEMORY)?;
+    /// if windows::privilege_state(lock_memory)? != PrivilegeState::Absent {
+    ///     windows::set_privilege(lock_memory, true)?;
+    ///     // Large pages can be asked for.
+    /// }
+    /// # Ok::<(), oscall::Error>(())
+    /// ```
+    ///
+    /// The value is the number the running system has for the privilege
+    /// (a `LUID`): it is looked up by name, and means nothing to another
+    /// machine.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct Privilege(u64);
+
+    impl Privilege {
+        /// The name of the privilege to keep pages in physical memory,
+        /// which mapping large pages
+        /// (`mem::windows::MapOptionsExt::large_pages`) takes. No account
+        /// has it unless the administrator gave it ("Lock pages in
+        /// memory"); the system's own account does.
+        pub const LOCK_MEMORY: &'static str = "SeLockMemoryPrivilege";
+        /// The name of the privilege to pass through directories the
+        /// account may not list, which every account has, enabled.
+        pub const CHANGE_NOTIFY: &'static str = "SeChangeNotifyPrivilege";
+        /// The name of the privilege to open any process, whoever owns
+        /// it: an administrator's.
+        pub const DEBUG: &'static str = "SeDebugPrivilege";
+        /// The name of the privilege to read any file whatever its access
+        /// list says, for a backup.
+        pub const BACKUP: &'static str = "SeBackupPrivilege";
+        /// The name of the privilege to write any file whatever its
+        /// access list says, to restore a backup.
+        pub const RESTORE: &'static str = "SeRestorePrivilege";
+        /// The name of the privilege to shut the system down.
+        pub const SHUTDOWN: &'static str = "SeShutdownPrivilege";
+        /// The name of the privilege to create symbolic links.
+        pub const CREATE_SYMBOLIC_LINK: &'static str = "SeCreateSymbolicLinkPrivilege";
+        /// The name of the privilege to give a process a larger working
+        /// set, which most accounts have.
+        pub const INCREASE_WORKING_SET: &'static str = "SeIncreaseWorkingSetPrivilege";
+
+        /// The privilege called `name`: one of the constants of this
+        /// type, or any other name the system knows.
+        ///
+        /// Fails with the code of `ERROR_NO_SUCH_PRIVILEGE` (1313) for a
+        /// name it does not know. `LookupPrivilegeValueW`.
+        pub fn lookup<P: crate::AsPath + ?Sized>(name: &P) -> Result<Self> {
+            crate::path::with_wide(name.as_path_bytes(), |name| {
+                sys::process::privilege::lookup(name).map(Self)
+            })
+        }
+    }
+
+    /// What the access token of the process has of a privilege: see
+    /// [`privilege_state`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    #[non_exhaustive]
+    pub enum PrivilegeState {
+        /// The token does not hold the privilege: nothing the process
+        /// does gives it. The account has to be given the privilege, and
+        /// to log on again.
+        Absent,
+        /// The token holds the privilege, which is not enabled: the
+        /// system refuses what takes it until [`set_privilege`] enables
+        /// it. That is how most privileges of an account start.
+        Disabled,
+        /// The token holds the privilege, and it is enabled.
+        Enabled,
+    }
+
+    /// Tells what the access token of the process has of `privilege`.
+    ///
+    /// The token is the process's, made when its user logged on and
+    /// inherited from the process that created this one: what the
+    /// administrator has given the account since is not in it. A thread
+    /// that acts for somebody else (impersonation, which nothing in
+    /// oscall does) has a token of its own, which this does not look at.
+    ///
+    /// `OpenProcessToken`, `GetTokenInformation` (`TokenPrivileges`).
+    pub fn privilege_state(privilege: Privilege) -> Result<PrivilegeState> {
+        sys::process::privilege::state(privilege.0)
+    }
+
+    /// Enables or disables `privilege` in the access token of the
+    /// process, **for every thread of it** and for the processes it
+    /// creates from then on.
+    ///
+    /// Fails with
+    /// [`ErrorKind::PermissionDenied`](crate::ErrorKind::PermissionDenied)
+    /// (`ERROR_NOT_ALL_ASSIGNED`, 1300) for a privilege the token does not
+    /// hold ([`PrivilegeState::Absent`]): enabling is not acquiring.
+    /// Enabling what is enabled, or disabling what is not, does nothing.
+    ///
+    /// A privilege is a switch of the whole process and stays as it was
+    /// set: code that enables one for a call and disables it afterwards
+    /// disables it for whoever else had enabled it.
+    ///
+    /// `OpenProcessToken`, `AdjustTokenPrivileges`.
+    pub fn set_privilege(privilege: Privilege, enabled: bool) -> Result<()> {
+        sys::process::privilege::set(privilege.0, enabled)
+    }
+
     /// More to set on a [`Command`] on Windows.
     #[cfg(feature = "alloc")]
     pub trait CommandExt<'a> {

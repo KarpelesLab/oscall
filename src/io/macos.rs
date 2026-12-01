@@ -11,6 +11,11 @@
 //!   its outcome, cancels it and hands the buffer back.
 //! - **[`wait`]**: waiting until one of several operations is over, or a
 //!   timeout passes (`aio_suspend`).
+//! - **A [`Batch`]**: several reads and writes started with one call
+//!   (`lio_listio`).
+//! - **A notice by signal** (`Operation::set_notice`), which is what an
+//!   [`event::Poller`](crate::event::Poller) can wait for: see
+//!   [below](self#being-told-by-a-signal).
 //! - **[`limits`]**: how few operations the system takes.
 //!
 //! ```no_run
@@ -65,12 +70,12 @@
 //!   seconds, in that process or in another one. macOS 26 ran the sixteen
 //!   reads of a process at once, and another process was not kept
 //!   waiting. Keep this for files, which do not wait.
-//! - **Nothing tells that an operation is over.** There is no queue of
-//!   completions: `kevent` refuses the filter made for it (`EVFILT_AIO`:
-//!   `ENOTSUP` on macOS 15, `EPERM` on macOS 26), and the only notice the
-//!   kernel accepts is a signal, which this module does not ask for. The
+//! - **Nothing queues completions.** `kevent` refuses the filter made for
+//!   it (`EVFILT_AIO`: `ENOTSUP` on macOS 15, `EPERM` on macOS 26). The
 //!   program asks (`Operation::result`) or waits ([`wait`]), for the
-//!   operations it names: an `event::Poller` cannot wait for them.
+//!   operations it names. The only notice the kernel gives is a signal,
+//!   which says that *something* is over: see
+//!   [below](self#being-told-by-a-signal).
 //! - **Only what has not begun is cancelled.** `Operation::cancel` takes
 //!   an operation no thread has started on out of the queue; one that runs,
 //!   runs to its end. A read that waits on a FIFO cannot be stopped.
@@ -81,6 +86,86 @@
 //!   later. A process that exits waits for them too on macOS 15 (it was
 //!   still there four seconds after it called `exit`), and not on macOS
 //!   26. With files neither lasts.
+//!
+//! # Being told by a signal
+//!
+//! An operation can have the kernel send a signal to the process when it
+//! is over (`Operation::set_notice`, and the notice of a [`Batch`]). With
+//! the signals of [`process`](crate::process) that makes asynchronous I/O
+//! one more thing an [`event::Poller`](crate::event::Poller) waits for:
+//!
+//! ```no_run
+//! # #[cfg(feature = "alloc")]
+//! # fn main() -> oscall::Result<()> {
+//! use oscall::event::{Event, Poller};
+//! use oscall::fs::{self, OpenOptions};
+//! use oscall::io::macos::{self, Operation};
+//! use oscall::process::unix::SignalExt;
+//! use oscall::process::{Signal, Signals};
+//!
+//! let notice = Signal::from_raw(macos::SIGIO);
+//! let signals = Signals::new(&[notice])?;
+//! let poller = Poller::new()?;
+//! poller.register_signals(&signals, 1)?;
+//!
+//! let file = fs::open("data", &OpenOptions::new().read(true))?;
+//! let mut reads = [Operation::new(), Operation::new()];
+//! for (i, read) in reads.iter_mut().enumerate() {
+//!     read.set_notice(Some(notice));
+//!     read.read(&file, Vec::with_capacity(4096), i as u64 * 4096)?;
+//! }
+//!
+//! let mut events = [Event::EMPTY; 8];
+//! let mut left = reads.len();
+//! while left > 0 {
+//!     let count = poller.wait(&mut events, None)?;
+//!     for event in &events[..count] {
+//!         if event.token() == 1 {
+//!             while signals.try_next().is_some() {}
+//!             // Something is over: every operation is asked.
+//!             for read in &mut reads {
+//!                 if let Some(buf) = read.take_buffer() {
+//!                     left -= 1;
+//!                     // ...
+//! #                   drop(buf);
+//!                 }
+//!             }
+//!         }
+//!     }
+//! }
+//! # Ok(())
+//! # }
+//! # #[cfg(not(feature = "alloc"))]
+//! # fn main() {}
+//! ```
+//!
+//! What that is, and what it is not:
+//!
+//! - **A signal carries no operation.** It says that an operation that
+//!   asked for it is over, not which: the program asks each of those it
+//!   has in flight. And signals merge: several operations that end
+//!   before the program looks are told by one signal, or by several, as
+//!   it falls. So one event of the poller stands for any number of
+//!   completions, and now and then for none (an operation that was asked
+//!   about before its signal was looked at).
+//! - **The signal is the process's**, and a
+//!   [`Signals`](crate::process::Signals) has it for the whole process:
+//!   two parts of a program cannot each have their notices by the same
+//!   signal, and a library that takes one takes it from its program.
+//! - **A signal nobody listens to does what it does by default**, also
+//!   when it comes from an operation: most end the process. [`SIGIO`] is
+//!   the one to take: the system discards it when it has no handler, so
+//!   that an operation that ends after its `Signals` is gone is harmless,
+//!   and it is the signal made to say that I/O is possible. The kernel
+//!   refuses `SIGKILL` for a notice.
+//! - **The signal comes after the outcome is there**: when the program
+//!   was told, [`result`](Operation::result) of the operation that ended
+//!   was not `None`, each time it was tried.
+//! - **A wait is interrupted by it.** The signal is delivered to a thread
+//!   of the process, whichever the kernel picks; [`wait`] ends with
+//!   [`Interrupted`](crate::ErrorKind::Interrupted) in that thread, as do
+//!   the calls of other modules that say so.
+//! - **A batch is told of once**, when the last of its operations is over.
 //!
 //! # Whose memory it is
 //!
@@ -102,6 +187,12 @@
 //!   memory is leaked instead, never freed under the kernel, and the place
 //!   is lost to the process. Its handle is still not one to close: see
 //!   above.
+//!
+//! An operation can also read into, or write from, memory the caller
+//! keeps (`Operation::read_kept`, `Operation::write_kept`): for a buffer
+//! that is part of something larger, or that is not a `Vec`. Those are
+//! `unsafe`: the caller then answers for the memory until the operation
+//! is over, and the control block is still the `Operation`'s.
 
 #[cfg(feature = "alloc")]
 use crate::ErrorKind;
@@ -140,8 +231,19 @@ pub fn limits() -> Result<Limits> {
     })
 }
 
+/// The number of `SIGIO`, the signal to have for the notice of an
+/// operation (`Operation::set_notice`): one that is discarded when nobody
+/// listens to it, where most end the process. See the
+/// [module documentation](self#being-told-by-a-signal).
+pub const SIGIO: i32 = 23;
+
+/// How many operations a `Batch` takes: the `AIO_LISTIO_MAX` of the
+/// kernel, 16, which is also how many a process has at a time unless the
+/// administrator raised that ([`limits`]).
+pub const BATCH_MAX: usize = sys::LISTIO_MAX;
+
 #[cfg(feature = "alloc")]
-pub use operation::{Operation, wait};
+pub use operation::{Batch, Operation, wait};
 
 #[cfg(feature = "alloc")]
 mod operation {
@@ -152,8 +254,9 @@ mod operation {
     use core::ptr::NonNull;
     use core::time::Duration;
 
-    use super::{ErrorKind, Result, sys};
+    use super::{BATCH_MAX, ErrorKind, Result, sys};
     use crate::AsHandle;
+    use crate::process::Signal;
     use crate::sys::aio::{Aiocb, Request};
     use crate::time::Clock;
 
@@ -193,6 +296,19 @@ mod operation {
         /// Whether `buf` is a buffer the caller gave and has not taken
         /// back.
         has_buf: bool,
+        /// The signal that tells of a completion, if one was asked for.
+        notice: Option<i32>,
+    }
+
+    /// The memory an operation reads into or writes from.
+    enum Memory {
+        /// None: a flush.
+        None,
+        /// A buffer the operation owns until it is taken back.
+        Owned(Vec<u8>),
+        /// Memory the caller keeps, by the contract of an `unsafe`
+        /// function.
+        Kept(*mut u8, usize),
     }
 
     /// The memory of one asynchronous operation at a time, and the means
@@ -229,8 +345,40 @@ mod operation {
                 request: Request::Read,
                 buf: Vec::new(),
                 has_buf: false,
+                notice: None,
             });
             Self(NonNull::from(Box::leak(inner)))
+        }
+
+        /// Asks for `signal` to be sent to the process each time an
+        /// operation this one starts from now on is over, or with `None`
+        /// for nothing to be sent, which is how an `Operation` is made.
+        ///
+        /// This is the one notice the kernel gives, and what lets a
+        /// program wait for operations along with everything else: a
+        /// [`Signals`](crate::process::Signals) that listens to the
+        /// signal is told of it, and an
+        /// [`event::Poller`](crate::event::Poller) waits for a `Signals`
+        /// ([`register_signals`](crate::event::Poller::register_signals)).
+        /// See the [module documentation](super#being-told-by-a-signal)
+        /// for what the signal says and what it does not, and for which
+        /// signal to take.
+        ///
+        /// A signal the kernel does not take for a notice (a number that
+        /// is no signal, `SIGKILL`) is refused when an operation is
+        /// started
+        /// ([`InvalidInput`](ErrorKind::InvalidInput);
+        /// [`WouldBlock`](ErrorKind::WouldBlock) before macOS 26). The
+        /// operations of a [`Batch`] are not told of one by one: the
+        /// batch has a notice of its own.
+        ///
+        /// `SIGEV_SIGNAL` in the `aio_sigevent` of the control block.
+        pub fn set_notice(&mut self, signal: Option<Signal>) {
+            let signal = signal.map(|signal| signal.0);
+            // SAFETY: only this member is touched, which the kernel knows
+            // nothing of: the block of an operation in flight is left
+            // alone.
+            unsafe { (*self.0.as_ptr()).notice = signal };
         }
 
         fn inner(&self) -> &Inner {
@@ -265,33 +413,64 @@ mod operation {
             Ok(unsafe { self.0.as_mut() })
         }
 
-        fn start(
+        /// Describes an operation in the control block, and takes its
+        /// memory, without starting it: the operation has started nothing,
+        /// and an owned buffer can be taken back.
+        fn prepare(
             &mut self,
             handle: impl AsHandle,
             request: Request,
-            buf: Option<Vec<u8>>,
+            memory: Memory,
             offset: u64,
-        ) -> Result<()> {
+        ) -> Result<&mut Inner> {
             let fd = handle.as_handle().as_raw();
             let offset = i64::try_from(offset).map_err(|_| ErrorKind::InvalidInput)?;
             let inner = self.idle()?;
             inner.state.set(State::Idle);
             inner.outcome.set(None);
-            inner.has_buf = buf.is_some();
-            inner.buf = buf.unwrap_or_default();
             inner.fd = fd;
             inner.request = request;
-            let len = match request {
-                Request::Read => inner.buf.capacity(),
-                _ => inner.buf.len(),
+            inner.has_buf = matches!(memory, Memory::Owned(_));
+            let (ptr, len) = match memory {
+                Memory::None => {
+                    inner.buf = Vec::new();
+                    (core::ptr::null_mut(), 0)
+                }
+                Memory::Owned(buf) => {
+                    inner.buf = buf;
+                    let len = match request {
+                        Request::Read => inner.buf.capacity(),
+                        _ => inner.buf.len(),
+                    };
+                    (inner.buf.as_mut_ptr(), len)
+                }
+                Memory::Kept(ptr, len) => {
+                    inner.buf = Vec::new();
+                    (ptr, len)
+                }
             };
-            let ptr = inner.buf.as_mut_ptr();
+            let notice = inner.notice;
             let cb = inner.cb.get_mut();
             cb.set(fd, ptr, len, offset);
-            // SAFETY: the block and the buffer are owned by the
+            cb.set_notice(notice);
+            cb.set_listed(request);
+            Ok(inner)
+        }
+
+        fn start(
+            &mut self,
+            handle: impl AsHandle,
+            request: Request,
+            memory: Memory,
+            offset: u64,
+        ) -> Result<()> {
+            let inner = self.prepare(handle, request, memory, offset)?;
+            // SAFETY: the block and an owned buffer belong to the
             // allocation, which lives until the outcome of the operation
-            // was taken: `Drop` sees to it.
-            unsafe { sys::submit(cb, request) }?;
+            // was taken: `Drop` sees to it. Memory the caller keeps is
+            // the caller's to keep, by the contract of the function that
+            // took it.
+            unsafe { sys::submit(inner.cb.get_mut(), request) }?;
             inner.state.set(State::InFlight);
             Ok(())
         }
@@ -323,7 +502,34 @@ mod operation {
         /// `aio_read`.
         pub fn read(&mut self, handle: impl AsHandle, mut buf: Vec<u8>, offset: u64) -> Result<()> {
             buf.clear();
-            self.start(handle, Request::Read, Some(buf), offset)
+            self.start(handle, Request::Read, Memory::Owned(buf), offset)
+        }
+
+        /// [`read`](Self::read) into memory the caller keeps: up to `len`
+        /// bytes at `ptr`. There is no buffer to take back; the outcome is
+        /// the count of bytes the kernel wrote there. A null pointer is
+        /// refused whatever the length
+        /// ([`InvalidInput`](ErrorKind::InvalidInput)).
+        ///
+        /// # Safety
+        ///
+        /// The `len` bytes at `ptr` must be writable, and nothing else may
+        /// read or write them, from this call until the operation is
+        /// over: until [`result`](Self::result) is not `None`, or
+        /// [`is_pending`](Self::is_pending) is false, or this returned an
+        /// error. Dropping the `Operation` does not end that: dropped in
+        /// flight it waits for its operation, but for a few seconds only
+        /// (see the [module documentation](super#whose-memory-it-is)),
+        /// after which the kernel may still write. Memory that can go
+        /// away is waited for with [`wait`] first.
+        pub unsafe fn read_kept(
+            &mut self,
+            handle: impl AsHandle,
+            ptr: *mut u8,
+            len: usize,
+            offset: u64,
+        ) -> Result<()> {
+            self.start(handle, Request::Read, Memory::Kept(ptr, len), offset)
         }
 
         /// Starts writing `buf` to `handle`, at `offset` bytes from the
@@ -336,7 +542,26 @@ mod operation {
         ///
         /// `aio_write`.
         pub fn write(&mut self, handle: impl AsHandle, buf: Vec<u8>, offset: u64) -> Result<()> {
-            self.start(handle, Request::Write, Some(buf), offset)
+            self.start(handle, Request::Write, Memory::Owned(buf), offset)
+        }
+
+        /// [`write`](Self::write) from memory the caller keeps: the `len`
+        /// bytes at `ptr`.
+        ///
+        /// # Safety
+        ///
+        /// The `len` bytes at `ptr` must be readable, and nothing may
+        /// write them, from this call until the operation is over, as for
+        /// [`read_kept`](Self::read_kept).
+        pub unsafe fn write_kept(
+            &mut self,
+            handle: impl AsHandle,
+            ptr: *const u8,
+            len: usize,
+            offset: u64,
+        ) -> Result<()> {
+            let memory = Memory::Kept(ptr.cast_mut(), len);
+            self.start(handle, Request::Write, memory, offset)
         }
 
         /// Starts writing what the system holds of the file to its
@@ -357,7 +582,7 @@ mod operation {
             } else {
                 Request::Sync
             };
-            self.start(handle, request, None, 0)
+            self.start(handle, request, Memory::None, 0)
         }
 
         /// The outcome of the operation: `None` while it is in flight, or
@@ -430,6 +655,247 @@ mod operation {
                 unsafe { buf.set_len(count.min(buf.capacity())) };
             }
             Some(buf)
+        }
+    }
+
+    /// Several reads and writes to start with one call: `lio_listio`.
+    ///
+    /// Each is described as it would be started, with the [`Operation`]
+    /// that is to hold it, which the batch borrows; nothing is asked of
+    /// the system until [`submit`](Self::submit) or
+    /// [`submit_and_wait`](Self::submit_and_wait). A batch that is
+    /// dropped instead has started nothing, and the buffers can be taken
+    /// back from the operations.
+    ///
+    /// ```no_run
+    /// # fn main() -> oscall::Result<()> {
+    /// use oscall::fs::{self, OpenOptions};
+    /// use oscall::io::macos::{Batch, Operation};
+    ///
+    /// let file = fs::open("data", &OpenOptions::new().read(true))?;
+    /// let mut reads = [Operation::new(), Operation::new()];
+    /// let mut batch = Batch::new();
+    /// for (i, read) in reads.iter_mut().enumerate() {
+    ///     batch.read(read, &file, Vec::with_capacity(4096), i as u64 * 4096)?;
+    /// }
+    /// batch.submit_and_wait()?;
+    /// for read in &mut reads {
+    ///     let count = read.result().expect("it is over")?;
+    ///     assert_eq!(read.take_buffer().expect("it was a read").len(), count);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// What a batch saves is system calls: its operations are queued one
+    /// by one all the same, each holds a place of the process
+    /// ([`limits`](super::limits)), and each has its own outcome. A flush
+    /// cannot be part of one.
+    pub struct Batch<'a> {
+        operations: [Option<&'a mut Operation>; BATCH_MAX],
+        count: usize,
+    }
+
+    impl<'a> Batch<'a> {
+        /// A batch of nothing.
+        pub fn new() -> Self {
+            Self {
+                operations: [const { None }; BATCH_MAX],
+                count: 0,
+            }
+        }
+
+        /// How many operations the batch has.
+        #[inline]
+        pub fn len(&self) -> usize {
+            self.count
+        }
+
+        /// Whether the batch has no operation.
+        #[inline]
+        pub fn is_empty(&self) -> bool {
+            self.count == 0
+        }
+
+        fn add(
+            &mut self,
+            operation: &'a mut Operation,
+            handle: impl AsHandle,
+            request: Request,
+            memory: Memory,
+            offset: u64,
+        ) -> Result<()> {
+            if self.count == BATCH_MAX {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            let inner = operation.prepare(handle, request, memory, offset)?;
+            // The notice of a list is the list's: none of its
+            // operations is told of by itself.
+            inner.cb.get_mut().set_notice(None);
+            self.operations[self.count] = Some(operation);
+            self.count += 1;
+            Ok(())
+        }
+
+        /// Adds a read, as [`Operation::read`] would start it, which
+        /// `operation` is to hold.
+        ///
+        /// Fails with [`InvalidInput`](ErrorKind::InvalidInput) when the
+        /// batch is full ([`BATCH_MAX`]) or for an offset the system
+        /// cannot hold, and with
+        /// [`ResourceBusy`](ErrorKind::ResourceBusy) if `operation` is in
+        /// flight. Nothing is asked of the system: what is wrong with
+        /// the handle is told when the batch is submitted.
+        pub fn read(
+            &mut self,
+            operation: &'a mut Operation,
+            handle: impl AsHandle,
+            mut buf: Vec<u8>,
+            offset: u64,
+        ) -> Result<()> {
+            buf.clear();
+            self.add(operation, handle, Request::Read, Memory::Owned(buf), offset)
+        }
+
+        /// Adds a write, as [`Operation::write`] would start it. Errors
+        /// are as for [`read`](Self::read).
+        pub fn write(
+            &mut self,
+            operation: &'a mut Operation,
+            handle: impl AsHandle,
+            buf: Vec<u8>,
+            offset: u64,
+        ) -> Result<()> {
+            self.add(
+                operation,
+                handle,
+                Request::Write,
+                Memory::Owned(buf),
+                offset,
+            )
+        }
+
+        /// Adds a read into memory the caller keeps, as
+        /// [`Operation::read_kept`] would start it.
+        ///
+        /// # Safety
+        ///
+        /// As [`Operation::read_kept`], from the moment the batch is
+        /// submitted, whatever the submission returns.
+        pub unsafe fn read_kept(
+            &mut self,
+            operation: &'a mut Operation,
+            handle: impl AsHandle,
+            ptr: *mut u8,
+            len: usize,
+            offset: u64,
+        ) -> Result<()> {
+            let memory = Memory::Kept(ptr, len);
+            self.add(operation, handle, Request::Read, memory, offset)
+        }
+
+        /// Adds a write from memory the caller keeps, as
+        /// [`Operation::write_kept`] would start it.
+        ///
+        /// # Safety
+        ///
+        /// As [`Operation::write_kept`], from the moment the batch is
+        /// submitted, whatever the submission returns.
+        pub unsafe fn write_kept(
+            &mut self,
+            operation: &'a mut Operation,
+            handle: impl AsHandle,
+            ptr: *const u8,
+            len: usize,
+            offset: u64,
+        ) -> Result<()> {
+            let memory = Memory::Kept(ptr.cast_mut(), len);
+            self.add(operation, handle, Request::Write, memory, offset)
+        }
+
+        fn submit_list(self, wait: bool, notice: Option<Signal>) -> Result<()> {
+            if self.count == 0 {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            let mut list = [core::ptr::null_mut::<Aiocb>(); BATCH_MAX];
+            for (place, operation) in list.iter_mut().zip(self.operations.iter().flatten()) {
+                *place = operation.inner().cb.get();
+            }
+            let notice = notice.map(|signal| signal.0);
+            // SAFETY: each block is the one of an `Operation`, prepared
+            // by `add`, which nothing else can have started: the batch
+            // borrows it. The blocks and the buffers live until the
+            // outcomes were taken, as for one operation.
+            let submitted = unsafe { sys::submit_list(&list[..self.count], wait, notice) };
+            // Whatever the call said, the kernel has what it has.
+            for operation in self.operations.iter().flatten() {
+                let inner = operation.inner();
+                // SAFETY: the block is allocated.
+                if unsafe { sys::submitted(inner.cb.get()) } {
+                    inner.state.set(State::InFlight);
+                }
+            }
+            submitted
+        }
+
+        /// Starts the operations of the batch, and returns once the
+        /// kernel has them. With `notice`, that signal is sent to the
+        /// process **once, when the last of them is over**, in the place
+        /// of whatever notice each [`Operation`] was
+        /// [set](Operation::set_notice) to give; with `None` nothing is
+        /// sent.
+        ///
+        /// **An error does not always mean that nothing was started**,
+        /// and each `Operation` says what became of it: one that was
+        /// started is in flight or over, as ever; one that was not has
+        /// no [`result`](Operation::result), is not
+        /// [pending](Operation::is_pending), and its buffer can be taken
+        /// back. As measured on macOS 15 and 26:
+        ///
+        /// - the kernel looks at every operation before it starts any.
+        ///   If it refuses one for what it is (the refusals of
+        ///   [`Operation::read`]: a handle that is not open for it, a
+        ///   pipe), **none is started**, and that refusal is the error;
+        /// - if the process has too few places left for all of them
+        ///   ([`WouldBlock`](ErrorKind::WouldBlock)), **the first ones
+        ///   of the batch are started**, as many as there were places.
+        ///
+        /// An empty batch fails with
+        /// [`InvalidInput`](ErrorKind::InvalidInput).
+        ///
+        /// `lio_listio` with `LIO_NOWAIT`.
+        pub fn submit(self, notice: Option<Signal>) -> Result<()> {
+            self.submit_list(false, notice)
+        }
+
+        /// Starts the operations of the batch and waits until they are
+        /// all over: when this returns `Ok`, every
+        /// [`result`](Operation::result) is there. No signal is sent.
+        ///
+        /// The outcome of an operation is its own: that one failed is
+        /// not an error here. An error is a refusal, as for
+        /// [`submit`](Self::submit), and then the operations that were
+        /// started, if any were, may still be in flight: so too when a
+        /// signal that is handled ends the wait
+        /// ([`Interrupted`](ErrorKind::Interrupted)).
+        ///
+        /// `lio_listio` with `LIO_WAIT`.
+        pub fn submit_and_wait(self) -> Result<()> {
+            self.submit_list(true, None)
+        }
+    }
+
+    impl Default for Batch<'_> {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl fmt::Debug for Batch<'_> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("Batch")
+                .field("len", &self.count)
+                .finish_non_exhaustive()
         }
     }
 

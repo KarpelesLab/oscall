@@ -37,13 +37,14 @@
 //!   entries for the operations on files, sockets, timers, futexes and
 //!   children, the multishot ones included, groups of buffers the kernel
 //!   picks from, and the raw entry for what is left.
-//! - `io::windows`: handles opened for overlapped operation, a
+//! - `io::windows`: handles opened for overlapped operation (files, with
+//!   the system's cache or without it, pipes, named pipes), a
 //!   `CompletionPort`, and an `Operation` that owns the memory of an
-//!   operation in flight.
+//!   operation in flight: on files, pipes, sockets and directories.
 //! - `io::macos`: POSIX asynchronous I/O, which is for files, and for 16
 //!   operations of a process at a time. An `Operation` that owns the
-//!   memory of a read, a write or a flush in flight, and a wait for one of
-//!   several.
+//!   memory of a read, a write or a flush in flight, several started at
+//!   once, a wait for one of several, and a signal that tells of them.
 //!
 //! What is portable is waiting until a socket can be read or written
 //! without waiting, and then doing it: [`event`](crate::event).

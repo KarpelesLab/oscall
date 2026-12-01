@@ -237,6 +237,16 @@ mod ws2 {
             received: *mut u32,
             overlapped: *mut c_void,
         ) -> i32;
+        #[cfg(feature = "alloc")]
+        pub(super) fn TransmitFile(
+            socket: usize,
+            file: *mut c_void,
+            bytes_to_write: u32,
+            bytes_per_send: u32,
+            overlapped: *mut c_void,
+            buffers: *const c_void,
+            flags: u32,
+        ) -> i32;
     });
 
     dll!("iphlpapi.dll" {
@@ -1080,15 +1090,44 @@ mod overlapped {
     /// `ok` is whether it reported success, which like "pending" means
     /// that the operation will complete, and a completion packet be queued
     /// if the socket has a port. Any other error means nothing was started.
-    fn started(ok: bool) -> Result<()> {
+    ///
+    /// `Ok(true)` is an operation that was complete when the call
+    /// returned.
+    fn started(ok: bool) -> Result<bool> {
         if ok {
-            return Ok(());
+            return Ok(true);
         }
         let error = last_error();
         if error.raw_os_error() == WSA_IO_PENDING {
-            Ok(())
+            Ok(false)
         } else {
             Err(error)
+        }
+    }
+
+    /// [`started`], for a receive. A datagram longer than the buffers is
+    /// an error to Winsock and a warning to the system, for which an
+    /// operation completes: should the call report it, rather than an
+    /// operation that is pending (which is what it was seen to do), the
+    /// status of the operation tells whether there is one.
+    ///
+    /// # Safety
+    ///
+    /// `overlapped` must point to the `OVERLAPPED` the call was given,
+    /// whose status was pending before it.
+    unsafe fn started_receive(ok: bool, overlapped: *mut c_void) -> Result<bool> {
+        match started(ok) {
+            Err(error) if error.raw_os_error() == WSAEMSGSIZE => {
+                // SAFETY: the caller's contract; the structure starts
+                // with the status.
+                let status = unsafe { overlapped.cast::<usize>().read_volatile() } as i32;
+                if status == crate::sys::io::STATUS_PENDING {
+                    Err(error)
+                } else {
+                    Ok(true)
+                }
+            }
+            started => started,
         }
     }
 
@@ -1104,25 +1143,66 @@ mod overlapped {
         len: u32,
         flags: RecvFlags,
         overlapped: *mut c_void,
-    ) -> Result<()> {
-        // The array of buffers and the flags are read by the call, not by
-        // the operation.
+    ) -> Result<bool> {
         let mut bufs = RawIoSlice::new(buf, len as usize);
+        // SAFETY: the caller's contract; the one buffer is as good as
+        // several.
+        unsafe { recv_vectored_overlapped(socket, &raw mut bufs, 1, flags, None, overlapped) }
+    }
+
+    /// `WSARecv` or, with `from`, `WSARecvFrom`, overlapped, into the
+    /// `count` buffers at `bufs`.
+    ///
+    /// # Safety
+    ///
+    /// `overlapped` must point to an `OVERLAPPED` that lives, with the
+    /// memory the buffers describe, which is written, until the operation
+    /// is complete; so must `from`, where the system writes the address
+    /// and its length when the operation completes. The array of buffers
+    /// is read by the call.
+    pub(crate) unsafe fn recv_vectored_overlapped(
+        socket: RawSocket,
+        bufs: *mut RawIoSlice,
+        count: u32,
+        flags: RecvFlags,
+        from: Option<*mut RawAddr>,
+        overlapped: *mut c_void,
+    ) -> Result<bool> {
+        // The flags are read and written by the call, not by the
+        // operation.
         let mut flags = recv_flags(flags) as u32;
         // SAFETY: the caller's contract. No count is asked for: the
         // operation reports it.
         let ret = unsafe {
-            ws2::WSARecv(
-                socket,
-                (&raw mut bufs).cast(),
-                1,
-                ptr::null_mut(),
-                &raw mut flags,
-                overlapped,
-                ptr::null(),
-            )
+            match from {
+                None => ws2::WSARecv(
+                    socket,
+                    bufs.cast(),
+                    count,
+                    ptr::null_mut(),
+                    &raw mut flags,
+                    overlapped,
+                    ptr::null(),
+                ),
+                Some(from) => {
+                    let len = from.cast::<u8>().add(RawAddr::LEN_OFFSET).cast::<i32>();
+                    len.write(RawAddr::CAPACITY as i32);
+                    ws2::WSARecvFrom(
+                        socket,
+                        bufs.cast(),
+                        count,
+                        ptr::null_mut(),
+                        &raw mut flags,
+                        from.cast(),
+                        len,
+                        overlapped,
+                        ptr::null(),
+                    )
+                }
+            }
         };
-        started(ret == 0)
+        // SAFETY: the structure is the one the call was given.
+        unsafe { started_receive(ret == 0, overlapped) }
     }
 
     /// `WSASend`, overlapped.
@@ -1136,21 +1216,73 @@ mod overlapped {
         len: u32,
         flags: SendFlags,
         overlapped: *mut c_void,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let bufs = RawIoSlice::new(buf.cast_mut(), len as usize);
         // SAFETY: the caller's contract.
+        unsafe { send_vectored_overlapped(socket, &raw const bufs, 1, flags, None, overlapped) }
+    }
+
+    /// `WSASend` or, with `to`, `WSASendTo`, overlapped, from the `count`
+    /// buffers at `bufs`.
+    ///
+    /// # Safety
+    ///
+    /// As [`recv_vectored_overlapped`]; the memory is read, and so is the
+    /// address.
+    pub(crate) unsafe fn send_vectored_overlapped(
+        socket: RawSocket,
+        bufs: *const RawIoSlice,
+        count: u32,
+        flags: SendFlags,
+        to: Option<*const RawAddr>,
+        overlapped: *mut c_void,
+    ) -> Result<bool> {
+        let flags = send_flags(flags) as u32;
+        // SAFETY: the caller's contract.
         let ret = unsafe {
-            ws2::WSASend(
-                socket,
-                (&raw const bufs).cast(),
-                1,
-                ptr::null_mut(),
-                send_flags(flags) as u32,
-                overlapped,
-                ptr::null(),
-            )
+            match to {
+                None => ws2::WSASend(
+                    socket,
+                    bufs.cast(),
+                    count,
+                    ptr::null_mut(),
+                    flags,
+                    overlapped,
+                    ptr::null(),
+                ),
+                Some(to) => ws2::WSASendTo(
+                    socket,
+                    bufs.cast(),
+                    count,
+                    ptr::null_mut(),
+                    flags,
+                    (*to).as_ptr(),
+                    (*to).len() as i32,
+                    overlapped,
+                    ptr::null(),
+                ),
+            }
         };
         started(ret == 0)
+    }
+
+    /// `TransmitFile`: sends `len` bytes of `file`, or with 0 the rest of
+    /// it, from the offset the `OVERLAPPED` says.
+    ///
+    /// # Safety
+    ///
+    /// `overlapped` must point to an `OVERLAPPED` that lives until the
+    /// operation is complete.
+    pub(crate) unsafe fn transmit_file(
+        socket: RawSocket,
+        file: *mut c_void,
+        len: u32,
+        overlapped: *mut c_void,
+    ) -> Result<bool> {
+        // SAFETY: the caller's contract. The system chooses the size of
+        // each send, and nothing is sent before or after the file.
+        let ok = unsafe { ws2::TransmitFile(socket, file, len, 0, overlapped, ptr::null(), 0) };
+        started(ok != 0)
     }
 
     /// `AcceptEx`: accepts a connection of `listener` on `socket`, which
@@ -1166,7 +1298,7 @@ mod overlapped {
         socket: RawSocket,
         output: *mut u8,
         overlapped: *mut c_void,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut received = 0;
         // SAFETY: the caller's contract. No data is waited for.
         let ok = unsafe {
@@ -1231,7 +1363,7 @@ mod overlapped {
         socket: RawSocket,
         addr: &RawAddr,
         overlapped: *mut c_void,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let connect_ex = connect_ex(socket)?;
         // SAFETY: the address is read by the call; the rest is the
         // caller's contract. Nothing is sent with the connection.

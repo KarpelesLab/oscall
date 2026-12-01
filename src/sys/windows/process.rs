@@ -3,6 +3,7 @@
 use core::ffi::c_void;
 
 pub(crate) mod job;
+pub(crate) mod privilege;
 pub(crate) mod signal;
 
 use core::time::Duration;

@@ -122,6 +122,7 @@ pub(crate) const ERRORS: &[(i32, ErrorKind)] = {
         (67, NotFound),              // ERROR_BAD_NET_NAME
         (5, PermissionDenied),       // ERROR_ACCESS_DENIED
         (1314, PermissionDenied),    // ERROR_PRIVILEGE_NOT_HELD
+        (1300, PermissionDenied),    // ERROR_NOT_ALL_ASSIGNED
         (10013, PermissionDenied),   // WSAEACCES
         (183, AlreadyExists),        // ERROR_ALREADY_EXISTS
         (80, AlreadyExists),         // ERROR_FILE_EXISTS
@@ -174,6 +175,7 @@ pub(crate) const ERRORS: &[(i32, ErrorKind)] = {
         (170, ResourceBusy),         // ERROR_BUSY
         (32, ResourceBusy),          // ERROR_SHARING_VIOLATION
         (33, ResourceBusy),          // ERROR_LOCK_VIOLATION
+        (231, ResourceBusy),         // ERROR_PIPE_BUSY
         (1131, Deadlock),            // ERROR_POSSIBLE_DEADLOCK
         (132, NotSeekable),          // ERROR_SEEK_ON_DEVICE
         (10061, ConnectionRefused),  // WSAECONNREFUSED

@@ -219,7 +219,8 @@ that run on every tested target.
 What only one family of systems has is in extension modules named after it:
 `mem::linux` (remap, huge pages, populating, more advice, locking
 everything; what is mapped, as a list and at an address, and which pages
-are in memory), `mem::macos` (`MAP_JIT`, regions), `mem::windows` (regions),
+are in memory), `mem::macos` (`MAP_JIT`, regions), `mem::windows` (regions,
+large pages),
 `mem::unix` (access patterns), `io::linux` (io_uring: the ring and its two
 queues, also with a kernel thread that submits, with entries of twice the
 size, started disabled and restricted; typed entries for reads, writes,
@@ -231,11 +232,19 @@ picks from, provided by entries or in a ring that owns them; the raw entry
 for the rest; registered buffers, files, tables of files that are updated,
 event descriptors, the workers and the ring's own descriptor),
 `io::windows` (handles and pipes
-opened for overlapped operation, a completion port, and an operation that
-owns the memory the system writes to), `io::macos` (POSIX asynchronous I/O
-for files: an operation that owns the memory of a read, a write or a flush,
-waiting for one of several, cancelling, and the limits of the system),
-`fs::unix` (owners, FIFOs, extended attributes),
+opened for overlapped operation, files opened without the system's cache,
+named pipes and their servers, a completion port and what a handle tells
+it, and an operation that owns the memory the system writes to, or is
+given memory the caller keeps: reads and writes, into one buffer or into
+pages, receives and sends with several buffers and with addresses,
+accepting and connecting, sending a file on a socket, waiting for the
+client of a pipe, and for changes in a directory), `io::macos` (POSIX
+asynchronous I/O for files: an operation that owns the memory of a read, a
+write or a flush, or is given memory the caller keeps, several started
+with one call, waiting for one of several, being told by a signal that a
+poller waits for, cancelling, and the limits of the system),
+`fs::unix` (owners, FIFOs, extended attributes), `fs::windows` (file
+attributes, the right to execute a file that is opened),
 `fs::linux` (mounting by type, bind mounts, remounting, propagation, moving
 and unmounting, `pivot_root`, `chroot`; and the same on handles: a
 filesystem configured in steps and mounted nowhere, a tree opened or
@@ -269,7 +278,9 @@ reports stops, for one child or any; the memory and the handles of
 another process; the user and groups of the calling thread; `uname`),
 `process::windows` (console groups and events, job objects: limits
 on memory, processor time and the number of processes, accounting,
-terminating a whole tree, also when the parent ends).
+terminating a whole tree, also when the parent ends; the privileges of
+the process's access token: looking one up, whether it is held, enabling
+and disabling it).
 
 ## Not there yet
 
@@ -316,11 +327,17 @@ terminating a whole tree, also when the parent ends).
     for overlapped operation as `fs::open` opens files, a write of 256 MB
     took 0.7 to 1 s *to start*, and was complete when the start returned;
     so with a write that extends the file and one that does not, with a
-    read (66 ms), on x86_64 and on aarch64: no operation on a file was
-    ever pending. (By Microsoft's documentation they are for a file opened
-    without the system's cache, `FILE_FLAG_NO_BUFFERING`, which is
-    `O_DIRECT` and its alignment again; not tried.) And flushing has no
-    overlapped form: `FlushFileBuffers` waits.
+    read (66 ms) of what the cache held, on x86_64 and on aarch64. A read
+    of what the cache does not hold is pending, and nothing tells a
+    program which it will be. Without the cache
+    (`FILE_FLAG_NO_BUFFERING`, `io::windows::open_unbuffered`) reads and
+    writes do complete later (32 MiB: 0.3 to 6 ms to start, 5 to 528 ms
+    to complete), but a write that extends the file is done in the call
+    all the same (all of its 7.6 to 119 ms), and the offsets, the lengths and the
+    addresses of the memory must be multiples of a sector, which is
+    `O_DIRECT` and its alignment again: not a rule a portable function
+    could hide. And flushing has no overlapped form: `FlushFileBuffers`
+    waits.
   - **macOS runs them in the background, sixteen at a time.** A process
     has 16 operations (`kern.aioprocmax`), everything in it that uses
     asynchronous I/O together and counting those that are over and were
@@ -342,14 +359,27 @@ terminating a whole tree, also when the parent ends).
   then doing the operation, which is `event::Poller`. A program that wants
   completions takes the extension of its system, and falls back on the
   poller where io_uring is refused.
-- **More of asynchronous I/O on macOS**: starting several operations with
-  one call (`lio_listio`, which takes 16), being told of a completion by a
-  signal (`SIGEV_SIGNAL`, the one notice the kernel accepts), and
-  operations on memory the caller keeps. libdispatch's `dispatch_io` is
-  the other thing the system has, and is not there either: it is given
-  blocks, which it calls on threads of its own, a different shape from
-  everything in this crate (the functions are in `libSystem`; nothing was
-  tried with them).
+- **libdispatch's I/O on macOS** (`dispatch_io`, `dispatch_read`,
+  `dispatch_write`): looked at, and left out. What the system declares of
+  it takes blocks. Variants that take a function and a context are in
+  `libSystem` too (`dispatch_read_f`, `dispatch_io_read_f` and the others:
+  found on macOS 15 and 26) and are private to libdispatch (its sources
+  declare them in a private header; that the SDK has none for them was
+  not checked on the runners): nothing to build on. A block can be made without a
+  compiler that knows them (one made by hand in a test was called by
+  `dispatch_read`, with its data), so the public functions could be
+  called. What cannot be had is the shape of the rest of this crate: the
+  outcome goes to code that libdispatch runs on a thread of its pool, as
+  an object of the library's to copy out of and release. The program's
+  code would run there, which no module of oscall does to it, or oscall
+  would keep a queue of outcomes and something for a poller to wait on:
+  state of the process and threads behind a call. What libdispatch does
+  on those threads is `read` and `pread`, which a program with threads
+  does with `io`; what the kernel does itself is `io::macos`.
+- **Asynchronous I/O on macOS without allocating**: an `Operation` keeps
+  its control block on the heap, which is what lets it be moved and
+  forgotten while the kernel knows the block by its address. A form on a
+  block the caller pins would be `unsafe` from end to end.
 - **More of io_uring.** What `io::linux` leaves to `Sqe::from_raw`, or
   out:
   - *Direct descriptors* (an accept, an open or a socket whose file goes
@@ -400,11 +430,15 @@ terminating a whole tree, also when the parent ends).
     registered file as a descriptor, receiving without a copy) and
     registrations (personalities, NAPI, clocks, cloned buffers, memory
     regions).
-- **More of overlapped I/O**: operations on memory the caller keeps
-  (an `Operation` owns its buffer, a `Vec<u8>`), vectored and datagram
-  operations with addresses (`WSARecvFrom`, `WSASendTo`), sending files,
-  `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`, and named pipes that wait for a
-  client to connect.
+- **More of overlapped I/O**: control data with a datagram (`WSARecvMsg`,
+  `WSASendMsg`: `net` has no control data on Windows to give them a
+  meaning); several buffers the caller keeps (the forms on kept memory
+  take one, or pages); what `TransmitFile` can send before and after the
+  file, and `TransmitPackets`; registered buffers (`RIO`); the access list
+  of a named pipe, and acting as its client (the pipes of `pipe_server`
+  have the default one, and a client lets itself be identified, no more);
+  the extended records of a watched directory
+  (`ReadDirectoryChangesExW`); and `Operation`s that do not allocate.
 - **More of name resolution.** `net::resolve` asks the system's resolver
   on macOS and Windows, and on Linux, where the kernel has none and the C
   library's is out of reach, a resolver of oscall's own: `/etc/hosts`,
@@ -469,8 +503,6 @@ terminating a whole tree, also when the parent ends).
     want of that.
 
   A program that asks is one that knows which system it is on.
-- **Large pages on Windows**: they need a privilege
-  (`SeLockMemoryPrivilege`) no test can be given.
 - **A child that ends with its parent, on macOS.** Linux has the parent
   death signal and Windows a job that is closed with its last handle; macOS
   has nothing the parent can set on a child, which has to watch for its
@@ -479,10 +511,6 @@ terminating a whole tree, also when the parent ends).
   on Linux and macOS and job limits on Windows, which do not count the
   same things; a tree of processes is only held together by a Windows job
   (and by Linux cgroups).
-- **Opening a file for execution on Windows.** Mapping a file as code needs
-  a handle opened with `FILE_EXECUTE`, which `fs::OpenOptions` cannot ask
-  for: such a handle has to come from elsewhere for now.
-
 - **What is left of a container on Linux.** `process::linux` and
   `fs::linux` have the namespaces, the cgroup of a child, capabilities,
   system call filters with their supervisors and their tracers, Landlock,

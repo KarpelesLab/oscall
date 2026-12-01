@@ -750,10 +750,60 @@ a `Result`.
     read at once (64 MB of a sparse file in 40 to 180 ms). And the tests
     of `tests/io_macos.rs` take a lock each: the 16 places are the
     process's, and the harness runs the tests of a file in one process.
-  - *The rest of what the system has.* `lio_listio` works, for 16 blocks
-    at most; `preadv` and `pwritev` are in `libSystem`; `F_NOCACHE` is
-    accepted and asks no alignment of a read. `dispatch_io_create` and
-    `dispatch_io_read` are there too and take blocks: not tried.
+  - *A null buffer is refused whatever the length* (`EINVAL`, or the
+    `EAGAIN` of macOS 15): a read of nothing wants an address all the
+    same, which a `Vec` that holds nothing has.
+  - *`lio_listio`* takes 16 blocks (`AIO_LISTIO_MAX`), reads and writes
+    only. **It looks at every block before it queues any**: with one
+    block the kernel refuses (a write on a descriptor open for reading)
+    between two it would take, none was queued, whether the call was to
+    wait or not, and the call returned that refusal (`EBADF`; `EAGAIN` on
+    macOS 15). **Short of places it queues what fits**: of four blocks
+    with two places left in the process, the first two were queued and
+    the call returned `EAGAIN`. Which of the two happened is told by
+    `aio_error` on each block, which knows a block the kernel has and
+    answers `EINVAL` for one it has not: `Batch` asks it. An operation
+    that fails by itself (a read of a directory) is no failure of the
+    call, which with `LIO_WAIT` returned 0 once both were over.
+  - *The notice by signal.* The signal comes when the outcome is there:
+    `aio_error` was never `EINPROGRESS` once the signal was told. Signals
+    merge: 8 writes of a file that ask for one each were told by 1 to 3
+    deliveries. The notice of `lio_listio` is sent once, when the last
+    operation of the list is over: with 2 of 3 over nothing came in
+    150 ms, and one signal came with the third. (`Batch` clears the
+    notice of each block before it submits: whether the kernel would
+    send those as well was not measured.) A number that is no signal (0,
+    -1, 1000) and `SIGKILL` are refused when the operation is submitted;
+    `SIGSTOP` was not tried. An operation whose notice is `SIGIO`, ended
+    with no handler for it, left the process alone: the system discards
+    that signal by default, which is why it is the one `io::macos`
+    names.
+  - *The rest of what the system has.* `preadv` and `pwritev` are in
+    `libSystem`; `F_NOCACHE` is accepted and asks no alignment of a
+    read.
+  - *libdispatch* (`dispatch_io_create`, `dispatch_io_read`,
+    `dispatch_read`...) is the other asynchronous I/O of the system, and
+    oscall makes nothing of it. What its headers declare takes blocks.
+    `libSystem` also exports a variant of each that takes a function and
+    a context (`dispatch_read_f`, `dispatch_write_f`,
+    `dispatch_io_create_f`, `dispatch_io_read_f`, `dispatch_io_write_f`,
+    `dispatch_io_barrier_f`, `dispatch_data_create_f`: `dlsym` finds
+    them all on macOS 15 and 26), which the sources of libdispatch
+    declare in a private header (`io_private.h`; the SDK of the runners
+    was not searched for them): no interface to build on. A
+    block can be had without a compiler that knows them, as a structure
+    whose layout the block ABI fixes: one made by hand in a test, with
+    nothing captured (`_NSConcreteGlobalBlock`), was called by
+    `dispatch_read` with the 4096 bytes asked for, on a thread of
+    libdispatch's pool (not the caller's; the one `dispatch_async_f` had
+    just run its work on, or another).
+    That thread is the point: the outcome is handed to code that runs
+    there, as an object of the library's that has to be copied out of
+    and released. For oscall to hand it on in its own shape it would
+    need a queue of its own and something for a poller to wait on, kept
+    by the process for good: a runtime, where every other module is a
+    call. And what libdispatch does on those threads is `read` and
+    `pread`: a program that wants that has threads of its own, and `io`.
 
 - **The arguments, the environment, threads and names.** `_NSGetArgv` and
   `_NSGetEnviron` give what the C runtime has, the second being the
@@ -863,6 +913,96 @@ the same on every system, and the whole resolver of Linux.
     for want of `FILE_WRITE_ATTRIBUTES`, which `CreateNamedPipeW` does not
     ask for the inbound end of a pipe and `CreatePipe` does; the cause was
     not measured.) The write end can.
+  - *A cached read of what the cache does not hold is pending.* The
+    measurements above were of data the test had just written. Of 32 MiB
+    written without the cache and read through it, the start took 2 to
+    4 ms and the read was complete after 15 to 340 ms; read again, the
+    start took 3.6 to 5.6 ms and the read was complete when it returned,
+    *and the call had said pending all the same*: what `NtReadFile`
+    returns for a file does not tell whether the work is done.
+  - *Without the cache* (`FILE_FLAG_NO_BUFFERING`,
+    `io::windows::open_unbuffered`) operations go to the storage and the
+    call that starts one returns first. 32 MiB on the runners, whose
+    disks are virtual and differ from one run to the next (two runs of
+    each of the three targets): a write over what the file has started
+    in 0.3 to 0.8 ms and was complete after 5 to 120 ms, a read in 2.6 to
+    5.9 ms and 8 to 528 ms. **A write that extends the file is done
+    before the call returns** (7.6 to 119 ms to start, and no more in
+    all, six times of six), and is reported as pending all the same,
+    with its completion queued. An address, a length or an offset that is no multiple of a
+    sector (512 bytes there) is `ERROR_INVALID_PARAMETER` at the start,
+    each of the three; so is `NtReadFileScatter` on a file that goes
+    through the cache. A file that ends within a sector is read short.
+  - *What completes at once with a warning is reported as pending.*
+    `NtReadFile` of a message of a pipe longer than the buffer, and
+    `WSARecvFrom` of a datagram longer than the buffer, both with the
+    data there before the call: the call says pending, the status of the
+    operation is `STATUS_BUFFER_OVERFLOW` (`0x80000005`) with the count
+    of what fitted, and a packet is queued, also on a handle that has
+    `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`. Winsock was never seen to
+    return `WSAEMSGSIZE` from an overlapped call; should it, the status
+    block tells whether an operation stands behind it
+    (`started_receive`). A watch of a directory with changes waiting is
+    reported as pending as well.
+  - *`NtReadFile` on a file open for overlapped operation answers
+    "pending"*, for 4096 bytes through the cache as for 32 MiB without
+    it, and so does `NtWriteFile` without the cache. A write of 4096
+    bytes through the cache answered success on x86_64 (and in the
+    32-bit build there) and "pending" on aarch64. So
+    `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` saves next to nothing on a
+    file, nearly every operation of which queues its packet.
+  - *`FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`* does what it says for a call
+    that returns success: no packet (waited for 150 ms), the status and
+    the count written before the call returns, the event of the
+    operation set. Hence `Operation::completed_at_start`, which is what
+    the call returned and not what the operation is later: a pending
+    operation that is over an instant after has its packet. The modes
+    cannot be cleared (setting none succeeds and changes nothing), and a
+    handle that is not overlapped is `ERROR_INVALID_PARAMETER`.
+  - *`FILE_SKIP_SET_EVENT_ON_HANDLE`* takes away the signal
+    `sys::io::completed` waits on for the synchronous calls, which then
+    find their operation complete by looking (`wait_completion` polls
+    when the signal does not help): a read that waited 100 ms for its
+    data returned 0.2 to 27 ms after it.
+  - *A named pipe instance*: new, it takes a client before
+    `ConnectNamedPipe` is called, which then answers
+    `ERROR_PIPE_CONNECTED` (as it does for an instance that has its
+    client); once its client has gone, `ERROR_NO_DATA` until
+    `DisconnectNamedPipe`; disconnected, it takes no client
+    (`ERROR_PIPE_BUSY` to `CreateFileW`) until `ConnectNamedPipe` is
+    called again. A write to a pipe the server disconnected is
+    `ERROR_PIPE_NOT_CONNECTED`. One more instance than the pipe was
+    created to have is `ERROR_PIPE_BUSY`, a second "first" instance
+    `ERROR_ACCESS_DENIED`, a client that asks to read a pipe the server
+    reads `ERROR_ACCESS_DENIED`, and message mode on a pipe of bytes
+    `ERROR_INVALID_PARAMETER` (from `SetNamedPipeHandleState`, once the
+    client is connected: the instance has then had its client).
+  - *`TransmitFile`* reads from the offset of the `OVERLAPPED`, and moves
+    the position of a file handle that has one to the end of what it
+    sent. **It reads through the handle for as long as it runs**: with
+    the file handle closed as soon as the call had returned, the
+    operation completed with `ERROR_INVALID_HANDLE` (and a test that
+    waited for the bytes waited for ever), and on x86_64, 64 and 32 bits,
+    the next `TransmitFile` on that connection was started and completed
+    with the code 22 (`ERROR_BAD_COMMAND`), where on aarch64 it stayed
+    in flight like one on a connection nothing had failed on. A file
+    handle open for
+    overlapped operation is taken as well as one that is not. On a
+    socket that is not connected it fails at the start (`WSAENOTCONN`),
+    as it does for a file handle that is none (`ERROR_INVALID_HANDLE`);
+    from the end of the file it sends nothing and completes with 0.
+  - *`WSARecvFrom` writes the address and its length when the operation
+    completes*, not when the call returns: both are in the `Operation`'s
+    allocation (`RawAddr`, whose length is at `LEN_OFFSET`), as is the
+    array of pages of a scattered read. The array of `WSABUF`s and the
+    flags are read by the call.
+  - *`ReadDirectoryChangesW`* is `NtNotifyChangeDirectoryFile`, which is
+    called directly: the Win32 function returns success for a pending
+    operation and for a complete one alike. The buffer must be aligned as
+    a `DWORD` (the `Operation` allocates `u32`s). More changes than the
+    buffer holds complete the watch with success and a count of 0
+    (`STATUS_NOTIFY_ENUM_DIR`). A file, and an empty filter, are
+    `ERROR_INVALID_PARAMETER`.
   - A completion port is not a target for a wait completion packet
     (`ERROR_INVALID_PARAMETER`): it cannot be an event source of the
     poller.
@@ -879,6 +1019,43 @@ the same on every system, and the whole resolver of Linux.
   (`WSAHOST_NOT_FOUND`...), and need `WSAStartup` like any Winsock call
   (`sys::net::startup`). The codes are in `ERRORS`, after every entry that
   is the first of its kind.
+- **Privileges and large pages** (`process::windows`, `mem::windows`), as
+  measured on the runners of GitHub (x86_64 and aarch64), whose account
+  is the built-in administrator, elevated:
+  - The token of the tests holds `SeDebugPrivilege` enabled, and
+    `SeBackupPrivilege`, `SeRestorePrivilege`, `SeShutdownPrivilege`,
+    `SeCreateSymbolicLinkPrivilege` and `SeIncreaseWorkingSetPrivilege`
+    disabled; `SeChangeNotifyPrivilege` enabled, as every token has it;
+    and no `SeLockMemoryPrivilege`. What oscall reads is what
+    `whoami /priv` prints, before and after each switch.
+  - `AdjustTokenPrivileges` succeeds for a privilege the token does not
+    hold, enabling or disabling, and leaves `ERROR_NOT_ALL_ASSIGNED` in
+    the last error: `set_privilege` returns that. Names are looked up in
+    any case of letters.
+  - `VirtualAlloc` with `MEM_LARGE_PAGES` and no privilege is
+    `ERROR_PRIVILEGE_NOT_HELD`; with a length that is no multiple of
+    `GetLargePageMinimum` (2 MiB on both architectures) it is
+    `ERROR_INVALID_PARAMETER`, which comes first.
+  - *The privilege is a matter of logons.* `LsaAddAccountRights` gave the
+    account the right (it succeeds for an administrator), and the token
+    of the process that asked still had none of it, nor had a process it
+    then created. A scheduled task of the same account, logged on anew
+    by the system without a password (`schtasks /RU <account> /NP`), had
+    the privilege, disabled; enabled, it mapped two large pages, wrote
+    to them and released them. A task of the system's own account
+    (`/RU SYSTEM`) has the privilege enabled from the start, and mapped
+    them too. `tests/mem_windows.rs` does both where it is allowed to
+    change the machine (`GITHUB_ACTIONS`, or
+    `OSCALL_TEST_GRANT_PRIVILEGES`), by running a part of itself as such
+    a task; it reports what it found and fails only if a process that
+    has the privilege enabled is refused large pages for another reason
+    than the want of memory in one piece (`ERROR_NO_SYSTEM_RESOURCES`,
+    which was not met).
+- **A file is mapped as code only if it was opened with `FILE_EXECUTE`**
+  (`fs::windows::OpenOptionsExt::execute`): `CreateFileMappingW` with an
+  executable protection is `ERROR_ACCESS_DENIED` on a handle opened for
+  reading alone. The right is asked for by `CreateFileW` and by
+  `NtCreateFile` (the calls relative to a directory) alike.
 - **A child is put in a job at creation** with
   `PROC_THREAD_ATTRIBUTE_JOB_LIST` (Windows 10), in the same attribute list
   as the handles to inherit; a list is initialised for the number of

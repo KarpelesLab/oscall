@@ -1268,8 +1268,65 @@ pub mod macos {
 /// What only Windows offers.
 #[cfg(windows)]
 pub mod windows {
-    use super::Protection;
+    use super::{MapOptions, Protection};
     use crate::{Result, sys};
+
+    mod sealed {
+        pub trait Sealed {}
+        impl Sealed for crate::mem::MapOptions {}
+    }
+
+    /// The size in bytes of a large page, or `None` if the processor or
+    /// the system has none (`GetLargePageMinimum`): 2 MiB on x86_64 and
+    /// on aarch64. What [`MapOptionsExt::large_pages`] maps is a multiple
+    /// of it.
+    pub fn large_page_size() -> Option<usize> {
+        Some(sys::mem::large_page_size()).filter(|&size| size != 0)
+    }
+
+    /// The options of a mapping that only Windows has.
+    ///
+    /// It is implemented for [`MapOptions`] and for nothing else: methods
+    /// may be added to it.
+    pub trait MapOptionsExt: sealed::Sealed + Sized {
+        /// Maps memory in large pages (`MEM_LARGE_PAGES`), which cost the
+        /// processor fewer entries of its translation cache.
+        ///
+        /// For [anonymous mappings](MapOptions::map_anonymous), anywhere
+        /// or [at an address](MapOptions::at); a reservation, a
+        /// placeholder, a mapping inside one and a mapping of a file fail
+        /// with [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput).
+        ///
+        /// - **The process must hold the privilege to lock memory, and
+        ///   have it enabled** (`SeLockMemoryPrivilege`:
+        ///   `process::windows::set_privilege`), or the call fails with
+        ///   [`ErrorKind::PermissionDenied`](crate::ErrorKind::PermissionDenied)
+        ///   (`ERROR_PRIVILEGE_NOT_HELD`). No account has it by default
+        ///   but the system's own: an administrator gives it ("Lock pages
+        ///   in memory"), and the account logs on again, the token of a
+        ///   process that runs, and of those it creates, being what it
+        ///   was (measured).
+        /// - The length must be a multiple of [`large_page_size`], or the
+        ///   call fails with
+        ///   [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput).
+        /// - The memory is physical memory from the start, all of it, and
+        ///   stays so: it is never paged out, and
+        ///   [`decommit`](super::decommit) does not apply to it. It must
+        ///   be found in one piece per page: by Microsoft's
+        ///   documentation, on a system that has run for a while the call
+        ///   fails for want of contiguous memory
+        ///   (`ERROR_NO_SYSTEM_RESOURCES`, 1450), however much is free.
+        ///
+        /// [`unmap`](super::unmap) releases it like any mapping.
+        fn large_pages(self, large_pages: bool) -> Self;
+    }
+
+    impl MapOptionsExt for MapOptions {
+        #[inline]
+        fn large_pages(self, large_pages: bool) -> Self {
+            self.with_extra(sys::mem::EXTRA_LARGE_PAGES, large_pages)
+        }
+    }
 
     /// What the pages of a [`Region`] are.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

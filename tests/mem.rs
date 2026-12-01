@@ -1333,17 +1333,19 @@ fn file_executable() {
     std::fs::write(&path, &code).unwrap();
     // Windows wants the right to execute asked for when the file is opened.
     #[cfg(windows)]
-    let file = {
-        use std::os::windows::fs::OpenOptionsExt;
-        const GENERIC_READ: u32 = 0x8000_0000;
-        const GENERIC_EXECUTE: u32 = 0x2000_0000;
-        OpenOptions::new()
-            .access_mode(GENERIC_READ | GENERIC_EXECUTE)
-            .open(&path)
-            .unwrap()
+    let handle = {
+        use oscall::fs::windows::OpenOptionsExt;
+        let options = oscall::fs::OpenOptions::new().read(true).execute(true);
+        // The option taken back is no option.
+        assert_eq!(
+            options.execute(false),
+            oscall::fs::OpenOptions::new().read(true)
+        );
+        oscall::fs::open(path.to_str().unwrap(), &options).unwrap()
     };
     #[cfg(not(windows))]
     let file = File::open(&path).unwrap();
+    #[cfg(not(windows))]
     let handle = common::handle_of(&file);
 
     for sharing in [Sharing::Private, Sharing::Shared] {
@@ -1370,6 +1372,37 @@ fn file_executable() {
             let err = mem::map_file(&handle, 0, code.len(), Protection::READ_EXECUTE, sharing)
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        }
+        // The right is asked for relative to a directory too, and with
+        // the right to write: a shared mapping that is written and run.
+        use oscall::fs::windows::OpenOptionsExt;
+        let options = oscall::fs::OpenOptions::new().read(true).execute(true);
+        let directory = oscall::fs::open(
+            dir.to_str().unwrap(),
+            &oscall::fs::OpenOptions::new().read(true).directory(true),
+        )
+        .unwrap();
+        let relative = oscall::fs::open_at(&directory, "code", &options).unwrap();
+        let ptr = mem::map_file(
+            &relative,
+            0,
+            code.len(),
+            Protection::READ_EXECUTE,
+            Sharing::Shared,
+        )
+        .unwrap();
+        // SAFETY: as above.
+        unsafe {
+            mem::flush_instruction_cache(ptr, code.len()).unwrap();
+            assert_eq!(call(ptr), 42);
+            mem::unmap(ptr, code.len()).unwrap();
+        }
+        let writable = oscall::fs::open(path.to_str().unwrap(), &options.write(true)).unwrap();
+        let all = Protection::READ_WRITE | Protection::EXECUTE;
+        match mem::map_file(&writable, 0, code.len(), all, Sharing::Shared) {
+            // SAFETY: the mapping is this test's.
+            Ok(ptr) => unsafe { mem::unmap(ptr, code.len()).unwrap() },
+            Err(error) => panic!("a file open to write and to execute is not mapped: {error:?}"),
         }
     }
 }

@@ -8,7 +8,11 @@
 //! - **Handles for it.** A handle is overlapped or not from its creation.
 //!   Those oscall makes elsewhere are not ([`fs::open`](crate::fs::open),
 //!   [`io::pipe`](crate::io::pipe)): [`open`] and [`pipe`] make ones that
-//!   are. Every socket of [`net`](crate::net) is.
+//!   are, as do [`open_unbuffered`], for
+//!   [files without the cache](self#files-without-the-cache), and
+//!   [`pipe_server`] and [`pipe_client`], for
+//!   [pipes that have a name](self#named-pipes). Every socket of
+//!   [`net`](crate::net) is.
 //! - **A [`CompletionPort`]**: a queue of the system's, which a handle is
 //!   [associated](CompletionPort::associate) with once, for good. Each
 //!   operation that completes on the handle queues a [`Completion`] there,
@@ -16,7 +20,12 @@
 //! - **An [`Operation`]** (with the `alloc` feature): the memory the system
 //!   writes to while an operation runs — the `OVERLAPPED` structure and
 //!   the buffer — owned by one object, which starts operations, tells
-//!   their outcome and hands the buffer back.
+//!   their outcome and hands the buffer back. What it starts: reads and
+//!   writes of files and pipes, into one buffer or into pages; receives
+//!   and sends on sockets, with one buffer or several, with or without
+//!   an address; accepting and making connections; sending a file on a
+//!   socket; waiting for the client of a named pipe; and waiting for
+//!   changes in a directory.
 //!
 //! ```no_run
 //! # #[cfg(feature = "alloc")]
@@ -72,6 +81,14 @@
 //! before its packet has been seen; one with an event can, as soon as the
 //! status says so.
 //!
+//! An operation can also be given memory the caller keeps, in the place
+//! of a buffer to own (`Operation::read_kept` and the like): a part of
+//! something larger, whole pages, memory that is not a `Vec`. Those are
+//! `unsafe`: the caller answers for the memory until the operation is
+//! complete, which dropping the `Operation` does not promise once its
+//! patience is out. The `OVERLAPPED`, and what else the system writes
+//! (the address a datagram came from), stay the `Operation`'s own.
+//!
 //! A [`Completion`] is two numbers and a status, copied out of the port:
 //! taking one touches no memory of an operation, so it does not matter to
 //! soundness what a port is handed, by whom. The price is that a
@@ -85,9 +102,11 @@
 //! # What a port tells, and what it does not
 //!
 //! - A completion is queued for every operation that was started, also one
-//!   that was complete by the time the call that started it returned. None
-//!   is queued when the start itself fails: [`Operation::read`] and the
-//!   others then return the error.
+//!   that was complete by the time the call that started it returned,
+//!   unless the handle was told otherwise: see
+//!   [below](self#operations-that-are-over-at-once). None is queued when
+//!   the start itself fails: [`Operation::read`] and the others then
+//!   return the error.
 //! - A handle has one port, for as long as it lives; associating it again
 //!   fails with [`InvalidInput`](ErrorKind::InvalidInput), as does a
 //!   handle that is not overlapped.
@@ -106,6 +125,122 @@
 //!   its handle. A program waits on one or on the other, or wakes one from
 //!   a thread that waits on the other.
 //!
+//! # Operations that are over at once
+//!
+//! Much of what is started is complete when the call that starts it
+//! returns: a read of a pipe that has data, a receive of a datagram that
+//! waits, a send the system had room for. The system queues a completion
+//! for those too, which a program that already has the outcome then takes
+//! from the port for nothing. [`set_completion_modes`] with
+//! [`SKIP_PORT_ON_SUCCESS`](CompletionModes::SKIP_PORT_ON_SUCCESS) tells
+//! the system not to, for one handle, for good; and then
+//! [`Operation::completed_at_start`] is what tells the two kinds of
+//! operation apart:
+//!
+//! - `true`: the call that started the operation returned with it
+//!   complete. Its outcome is there, and **no completion is queued** for
+//!   it on a handle that skips its port (one is on any other).
+//! - `false`: the call returned with the operation pending. Its
+//!   completion is queued, on every handle, also if the operation was
+//!   over an instant later.
+//!
+//! It is what the call returned that decides, not what the operation is
+//! by the time anybody looks, which is why an `Operation` remembers it.
+//! Four things were measured that are not what one would guess (on
+//! x86_64, aarch64 and 32-bit x86):
+//!
+//! - **A read of a file is reported as pending**, through the cache or
+//!   without it, 4096 bytes or 32 MiB, also when the work was done before
+//!   the call returned; so is a write without the cache. A write of 4096
+//!   bytes through the cache was reported complete on x86_64 and pending
+//!   on aarch64. A file queues a completion for nearly every operation,
+//!   whatever its modes: what the mode saves, it saves on pipes and
+//!   sockets.
+//! - **What completes at once with a warning is reported as pending**,
+//!   and has its completion queued, also on a handle that skips its port:
+//!   the start of a message of a pipe that is longer than the buffer, and
+//!   the start of a datagram that is. Both complete with the status
+//!   `0x80000005`, which is not a failure: the outcome is the count.
+//! - A write that extends a file opened without the cache is done in
+//!   the call that starts it, and reported as pending like the others:
+//!   see [below](self#files-without-the-cache).
+//! - A watch of a directory that has changes waiting is reported as
+//!   pending too, and completes at once.
+//!
+//! An operation whose start fails has started nothing, here as
+//! everywhere. The other mode,
+//! [`SKIP_EVENT_ON_HANDLE`](CompletionModes::SKIP_EVENT_ON_HANDLE),
+//! changes nothing to an `Operation`, which waits on an event of its own.
+//!
+//! # Files without the cache
+//!
+//! On a file opened by [`open`], which goes through the system's cache,
+//! the system does what it can in the call that starts an operation: a
+//! write is copied to the cache there and then (256 MB took 0.7 to 1 s
+//! *to start*, and were written when the start returned), and so is a
+//! read of what the cache holds. A read of what it does not hold is
+//! pending while the storage is read (32 MiB: 2 to 4 ms to start, 15 to
+//! 340 ms to complete).
+//!
+//! On a file opened by [`open_unbuffered`] an operation goes to the
+//! storage, and the call that starts it returns before it is done. As
+//! measured with 32 MiB on the runners of GitHub, whose disks are
+//! virtual and differ from one run to the next (two runs each of x86_64,
+//! aarch64 and 32-bit x86):
+//!
+//! | | the start took | complete after |
+//! |---|---|---|
+//! | a write over what the file has | 0.3 to 0.8 ms | 5 to 120 ms |
+//! | a read | 2.6 to 5.9 ms | 8 to 528 ms |
+//! | **a write that extends the file** | 7.6 to 119 ms | the same |
+//!
+//! The last line is the one exception: the file system does a write past
+//! the end of a file before it returns, whatever the handle, each of the
+//! six times. Every one of these calls returned with the operation
+//! pending, that one included, and queued its completion.
+//!
+//! The rules of such a file are those of the storage, and what breaks
+//! one is refused when the operation is started
+//! ([`InvalidInput`](ErrorKind::InvalidInput), as measured for each):
+//! the offset, the length and the address of the memory are multiples of
+//! the size of a sector ([`sector_size`]: 512 bytes on those runners). A
+//! `Vec<u8>` promises no such address, so that these operations are the
+//! ones on memory the caller keeps: `Operation::read_kept` and
+//! `Operation::write_kept` with whole pages, or
+//! `Operation::read_scatter` and `Operation::write_gather`, which take
+//! the pages one by one, in any order, and which the system has for
+//! these files alone. A file is read short at its end.
+//!
+//! # Named pipes
+//!
+//! [`pipe`] is a pipe both ends of which one process holds. A pipe with a
+//! name is how two processes that share nothing find each other: a
+//! server creates an *instance* of it ([`pipe_server`]), a client opens
+//! the name ([`pipe_client`]) and has the other end of that instance.
+//! Each instance serves one client at a time, and goes through these
+//! states, as measured:
+//!
+//! - **New**, it takes a client at once, also before the server waits
+//!   for one: `Operation::connect_pipe` then answers `Ok(false)`, a
+//!   client is there, and starts nothing.
+//! - **Waiting** (`Operation::connect_pipe` answered `Ok(true)`): the
+//!   operation completes when a client opens the pipe.
+//! - **Connected**: read and written like any pipe, by operations or by
+//!   the functions of [`io`](crate::io). Another client finds the pipe
+//!   busy ([`ResourceBusy`](ErrorKind::ResourceBusy); [`wait_pipe`]
+//!   waits for an instance), and waiting for a client again answers
+//!   `Ok(false)`.
+//! - **Left by its client**: reads tell the end of the stream, and
+//!   waiting for another client fails
+//!   ([`BrokenPipe`](ErrorKind::BrokenPipe)) until the server has ended
+//!   the connection on its side: [`disconnect_pipe`].
+//! - **Disconnected**: it takes no client (the pipe is busy to them)
+//!   until the server waits for one again. A client that still has the
+//!   other end finds it not connected.
+//!
+//! A server that talks to several clients at once keeps one instance
+//! waiting, and creates another when that one gets its client.
+//!
 //! # The synchronous functions on these handles
 //!
 //! [`io::read_at`](crate::io::read_at), [`io::write_at`](crate::io::write_at)
@@ -123,6 +258,7 @@ use core::fmt;
 use core::time::Duration;
 
 use crate::fs::OpenOptions;
+use crate::macros::flags;
 use crate::net::AsSocket;
 use crate::sys::io::OverlappedEntry;
 use crate::sys::overlapped as sys;
@@ -353,6 +489,470 @@ impl fmt::Debug for CompletionPort {
     }
 }
 
+/// Opens a file as [`open`] does, for overlapped operation **without the
+/// system's cache** (`FILE_FLAG_NO_BUFFERING`): the one kind of file whose
+/// reads and writes the system really does later. See the
+/// [module documentation](self#files-without-the-cache) for what was
+/// measured of that.
+///
+/// The price is in what an operation may ask:
+///
+/// - its offset and its length are multiples of the size of a sector of
+///   the volume ([`sector_size`]: 512 or 4096 bytes on the disks of
+///   today). A read may come back short at the end of the file; a file
+///   whose length is not such a multiple is written whole sectors and
+///   then cut ([`fs::set_len`](crate::fs::set_len));
+/// - its memory starts at an address that is a multiple of that size too,
+///   which a `Vec<u8>` does not promise: whole pages do
+///   ([`mem::map_anonymous`](crate::mem::map_anonymous)), given to
+///   `Operation::read_kept`, `Operation::write_kept`,
+///   `Operation::read_scatter` or `Operation::write_gather`.
+///
+/// What breaks a rule is refused when the operation is started
+/// ([`InvalidInput`](ErrorKind::InvalidInput)). The synchronous functions
+/// of [`io`](crate::io) work on the handle under the same rules.
+pub fn open_unbuffered<P: AsPath + ?Sized>(path: &P, options: &OpenOptions) -> Result<OwnedHandle> {
+    options.check()?;
+    crate::sys::fs::open_with(
+        path.as_path_bytes(),
+        options,
+        crate::sys::fs::FILE_FLAG_OVERLAPPED | crate::sys::fs::FILE_FLAG_NO_BUFFERING,
+    )
+}
+
+/// The size in bytes of a sector of the volume the file of `handle` is
+/// on: what the offsets, the lengths and the addresses of the operations
+/// on a file opened by [`open_unbuffered`] are multiples of.
+///
+/// `NtQueryVolumeInformationFile`, as `GetDiskFreeSpaceW` does.
+pub fn sector_size(handle: impl AsHandle) -> Result<usize> {
+    crate::sys::fs::sector_size(handle.as_handle()).map(|size| size as usize)
+}
+
+flags! {
+    /// What the system leaves out when an operation completes on a
+    /// handle: see [`set_completion_modes`].
+    pub struct CompletionModes: u32 {
+        /// An operation that is complete when the call that starts it
+        /// returns queues no completion to the port of the handle
+        /// (`FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`): its outcome is
+        /// there at once, and `Operation::completed_at_start` says so.
+        const SKIP_PORT_ON_SUCCESS = 1;
+        /// The handle itself is not signalled when an operation
+        /// completes on it (`FILE_SKIP_SET_EVENT_ON_HANDLE`), which
+        /// saves the system a little for every operation. An
+        /// `Operation` has an event of its own and loses nothing.
+        const SKIP_EVENT_ON_HANDLE = 2;
+    }
+}
+
+/// Sets what the system leaves out when an operation completes on
+/// `handle`, **for as long as the handle lives**: a mode that was set
+/// cannot be cleared, and setting others adds to it.
+///
+/// With [`SKIP_PORT_ON_SUCCESS`](CompletionModes::SKIP_PORT_ON_SUCCESS) a
+/// program that waits on a port must look at every operation it starts:
+/// one that completed at once is told by nothing but
+/// `Operation::completed_at_start`, and its outcome is there to take. See
+/// the [module documentation](self#operations-that-are-over-at-once).
+///
+/// With [`SKIP_EVENT_ON_HANDLE`](CompletionModes::SKIP_EVENT_ON_HANDLE)
+/// the synchronous functions of [`io`](crate::io) still work on the
+/// handle, and learn that an operation of theirs that had to wait is over
+/// by looking at intervals, of a millisecond to twenty, rather than by
+/// being told: a read that waited 100 ms for its data returned 0.2 to
+/// 27 ms after it (measured).
+///
+/// Fails with [`InvalidInput`](ErrorKind::InvalidInput) for a handle that
+/// is not open for overlapped operation.
+///
+/// `SetFileCompletionNotificationModes`.
+pub fn set_completion_modes(handle: impl AsHandle, modes: CompletionModes) -> Result<()> {
+    sys::set_completion_modes(handle.as_handle().as_raw(), modes.bits() as u8)
+}
+
+/// [`set_completion_modes`] for a socket.
+pub fn set_socket_completion_modes(socket: impl AsSocket, modes: CompletionModes) -> Result<()> {
+    let socket = socket.as_socket().as_raw();
+    sys::set_completion_modes(socket as *mut _, modes.bits() as u8)
+}
+
+/// How a named pipe is created or opened: see [`pipe_server`] and
+/// [`pipe_client`].
+///
+/// ```
+/// use oscall::io::windows::PipeOptions;
+///
+/// // Both ways, in whole messages, and the first of its name.
+/// const OPTIONS: PipeOptions = PipeOptions::new()
+///     .read(true)
+///     .write(true)
+///     .message(true)
+///     .first_instance(true);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PipeOptions {
+    read: bool,
+    write: bool,
+    message: bool,
+    first: bool,
+    remote: bool,
+    instances: u8,
+    buffer: u32,
+}
+
+impl PipeOptions {
+    /// Options that open nothing yet: at least one of
+    /// [`read`](Self::read) and [`write`](Self::write) must be set.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            read: false,
+            write: false,
+            message: false,
+            first: false,
+            remote: false,
+            instances: 0,
+            buffer: 64 * 1024,
+        }
+    }
+
+    /// Whether this end reads from the pipe. For a server that is the
+    /// direction of every instance of the pipe (`PIPE_ACCESS_INBOUND`):
+    /// a client opens the other one, or both for a pipe that goes both
+    /// ways.
+    #[inline]
+    pub const fn read(mut self, read: bool) -> Self {
+        self.read = read;
+        self
+    }
+
+    /// Whether this end writes to the pipe (`PIPE_ACCESS_OUTBOUND` for a
+    /// server).
+    #[inline]
+    pub const fn write(mut self, write: bool) -> Self {
+        self.write = write;
+        self
+    }
+
+    /// Whether the pipe carries messages rather than a stream of bytes:
+    /// each write is one message, and a read takes one message, or the
+    /// start of it if the buffer is shorter, the rest being for the next
+    /// read. Without it a pipe is a stream, like any other.
+    ///
+    /// For a server, `PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE`, which
+    /// every instance of the pipe must agree on. A client that reads
+    /// sets its own end to read whole messages
+    /// (`SetNamedPipeHandleState`), which the pipe must have been created
+    /// to carry ([`InvalidInput`](ErrorKind::InvalidInput) otherwise).
+    #[inline]
+    pub const fn message(mut self, message: bool) -> Self {
+        self.message = message;
+        self
+    }
+
+    /// For a server: fail with
+    /// [`PermissionDenied`](ErrorKind::PermissionDenied) if the pipe
+    /// exists already (`FILE_FLAG_FIRST_PIPE_INSTANCE`). A server that
+    /// creates its pipe asks for this, so as not to become one more
+    /// instance of a pipe somebody else made under its name.
+    #[inline]
+    pub const fn first_instance(mut self, first: bool) -> Self {
+        self.first = first;
+        self
+    }
+
+    /// For a server: how many instances the pipe may have at a time, from
+    /// 1 to 254, or 0 for as many as the system has room for, which is
+    /// the default. Every instance must say the same. Creating one more
+    /// fails with [`ResourceBusy`](ErrorKind::ResourceBusy)
+    /// (`ERROR_PIPE_BUSY`).
+    #[inline]
+    pub const fn instances(mut self, instances: u8) -> Self {
+        self.instances = instances;
+        self
+    }
+
+    /// For a server: whether clients on other machines may connect.
+    /// Unless this is set they are refused
+    /// (`PIPE_REJECT_REMOTE_CLIENTS`).
+    #[inline]
+    pub const fn accept_remote(mut self, remote: bool) -> Self {
+        self.remote = remote;
+        self
+    }
+
+    /// For a server: the size in bytes the system is asked to give the
+    /// buffers of the instance, in each direction; 64 KiB by default. A
+    /// write of more than fits waits for the reader.
+    #[inline]
+    pub const fn buffer_size(mut self, bytes: u32) -> Self {
+        self.buffer = bytes;
+        self
+    }
+
+    fn settings(&self) -> Result<sys::PipeSettings> {
+        if !(self.read || self.write) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        Ok(sys::PipeSettings {
+            read: self.read,
+            write: self.write,
+            message: self.message,
+            first: self.first,
+            remote: self.remote,
+            instances: self.instances,
+            buffer: self.buffer,
+        })
+    }
+}
+
+impl Default for PipeOptions {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Creates an instance of the named pipe `name`, the first or one more,
+/// and returns the server's end of it, open for overlapped operation and
+/// private to the process.
+///
+/// `name` is the whole name, `\\.\pipe\` and what the program chose: up
+/// to 256 characters in all, without a backslash after the prefix. Pipes
+/// live in a namespace of their own, not in a directory, and a pipe is
+/// gone when the last handle of its last instance is closed.
+///
+/// An instance serves one client at a time: it waits for one
+/// (`Operation::connect_pipe`), is read and written like any pipe, and is
+/// made ready for the next ([`disconnect_pipe`]) or closed. A server that
+/// talks to several clients at once creates an instance for each.
+///
+/// The pipe has the access list the system gives by default: by
+/// Microsoft's documentation, its creator, the administrators and the
+/// system may do everything, and everyone may read from it.
+///
+/// Fails with [`InvalidInput`](ErrorKind::InvalidInput) for options that
+/// neither read nor write. `CreateNamedPipeW`.
+pub fn pipe_server<P: AsPath + ?Sized>(name: &P, options: &PipeOptions) -> Result<OwnedHandle> {
+    let settings = options.settings()?;
+    crate::path::with_wide(name.as_path_bytes(), |name| {
+        sys::pipe_server(name, settings)
+    })
+}
+
+/// Opens the client's end of the named pipe `name`, for overlapped
+/// operation and private to the process: it is connected when this
+/// returns.
+///
+/// Fails with [`NotFound`](ErrorKind::NotFound) if there is no such pipe,
+/// and with [`ResourceBusy`](ErrorKind::ResourceBusy) (`ERROR_PIPE_BUSY`)
+/// if every instance of it has a client, or is not waiting for one:
+/// [`wait_pipe`] waits until one is.
+///
+/// The server may learn who the client is and may not act in its name
+/// (`SECURITY_IDENTIFICATION`), which is not what `CreateFileW` gives a
+/// client by default.
+///
+/// `CreateFileW`.
+pub fn pipe_client<P: AsPath + ?Sized>(name: &P, options: &PipeOptions) -> Result<OwnedHandle> {
+    let settings = options.settings()?;
+    crate::path::with_wide(name.as_path_bytes(), |name| {
+        sys::pipe_client(name, settings)
+    })
+}
+
+/// Waits until an instance of the named pipe `name` waits for a client,
+/// or `timeout` passes: whether one does. `None` waits for as long as it
+/// takes.
+///
+/// It is a hint: another client may take the instance before
+/// [`pipe_client`] is called, which then fails as before. Fails with
+/// [`NotFound`](ErrorKind::NotFound) if there is no such pipe.
+///
+/// This blocks the calling thread, and counts in milliseconds: a timeout
+/// of less than one is one. `WaitNamedPipeW`.
+pub fn wait_pipe<P: AsPath + ?Sized>(name: &P, timeout: Option<Duration>) -> Result<bool> {
+    crate::path::with_wide(name.as_path_bytes(), |name| sys::wait_pipe(name, timeout))
+}
+
+/// Ends the connection of the server's end `server` of a named pipe: its
+/// client, if it still has the pipe open, finds it not connected
+/// ([`NotConnected`](ErrorKind::NotConnected)), and what was written and
+/// not read is lost.
+///
+/// The instance then takes no client, to whom the pipe is busy, until the
+/// server waits for one again (`Operation::connect_pipe`): see the
+/// [module documentation](self#named-pipes).
+///
+/// `DisconnectNamedPipe`.
+pub fn disconnect_pipe(server: impl AsHandle) -> Result<()> {
+    sys::disconnect_pipe(server.as_handle().as_raw())
+}
+
+flags! {
+    /// Which changes a watch of a directory is told of: see
+    /// `Operation::watch`.
+    pub struct Watch: u32 {
+        /// Files that are created, removed or renamed
+        /// (`FILE_NOTIFY_CHANGE_FILE_NAME`).
+        const FILE_NAMES = 0x1;
+        /// Directories that are created, removed or renamed
+        /// (`FILE_NOTIFY_CHANGE_DIR_NAME`).
+        const DIR_NAMES = 0x2;
+        /// Attributes that change (`FILE_NOTIFY_CHANGE_ATTRIBUTES`).
+        const ATTRIBUTES = 0x4;
+        /// Sizes that change, as the system comes to write them
+        /// (`FILE_NOTIFY_CHANGE_SIZE`).
+        const SIZE = 0x8;
+        /// Times of last write that change
+        /// (`FILE_NOTIFY_CHANGE_LAST_WRITE`).
+        const LAST_WRITE = 0x10;
+        /// Times of last access that change
+        /// (`FILE_NOTIFY_CHANGE_LAST_ACCESS`).
+        const LAST_ACCESS = 0x20;
+        /// Times of creation that change
+        /// (`FILE_NOTIFY_CHANGE_CREATION`).
+        const CREATION = 0x40;
+        /// Owners and access lists that change
+        /// (`FILE_NOTIFY_CHANGE_SECURITY`).
+        const SECURITY = 0x100;
+    }
+}
+
+/// What happened to a file or a directory in a watched directory: see
+/// [`Change`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ChangeKind {
+    /// It was created, or moved into the directory.
+    Added,
+    /// It was removed, or moved out of the directory.
+    Removed,
+    /// Its data, its attributes or its times changed.
+    Modified,
+    /// It was renamed: this is the name it had. The name it has now
+    /// follows.
+    RenamedFrom,
+    /// It was renamed: this is the name it has now.
+    RenamedTo,
+}
+
+/// One change in a watched directory: see `Operation::changes`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Change<'a> {
+    kind: ChangeKind,
+    name: &'a [u16],
+}
+
+impl<'a> Change<'a> {
+    /// What happened.
+    #[inline]
+    pub fn kind(&self) -> ChangeKind {
+        self.kind
+    }
+
+    /// The name of what changed, relative to the watched directory, in
+    /// the UTF-16 of the system and without a NUL: a path with
+    /// backslashes for what is in a directory below.
+    ///
+    /// It may be the short name of a file (`LONGFI~1.TXT`) when the
+    /// program that changed it used that.
+    #[inline]
+    pub fn name_wide(&self) -> &'a [u16] {
+        self.name
+    }
+
+    /// [`name_wide`](Self::name_wide) as a path oscall takes: UTF-8, or
+    /// WTF-8 for a name that is not valid UTF-16.
+    #[cfg(feature = "alloc")]
+    pub fn name(&self) -> alloc::vec::Vec<u8> {
+        let mut name = alloc::vec![0; self.name.len() * 3];
+        let len = crate::path::wide_to_wtf8(self.name, &mut name).unwrap_or(0);
+        name.truncate(len);
+        name
+    }
+}
+
+impl fmt::Debug for Change<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = f.debug_struct("Change");
+        debug.field("kind", &self.kind);
+        struct Name<'a>(&'a [u16]);
+        impl fmt::Debug for Name<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("\"")?;
+                for unit in char::decode_utf16(self.0.iter().copied()) {
+                    let unit = unit.unwrap_or(char::REPLACEMENT_CHARACTER);
+                    fmt::Display::fmt(&unit.escape_debug(), f)?;
+                }
+                f.write_str("\"")
+            }
+        }
+        debug.field("name", &Name(self.name)).finish()
+    }
+}
+
+/// The changes a watch of a directory was told of: an iterator of
+/// [`Change`]s, in the order they happened. See `Operation::changes`.
+#[derive(Clone, Debug)]
+pub struct Changes<'a> {
+    /// The records the system wrote, which are aligned as `u32`s.
+    records: &'a [u32],
+    /// Where the next record starts, in bytes; past the end when there is
+    /// none.
+    next: usize,
+}
+
+/// The fixed part of `FILE_NOTIFY_INFORMATION`: the offset of the next
+/// record, the action and the length of the name in bytes.
+const NOTIFY_HEADER: usize = 12;
+
+impl<'a> Iterator for Changes<'a> {
+    type Item = Change<'a>;
+
+    fn next(&mut self) -> Option<Change<'a>> {
+        loop {
+            let bytes = self.records.len() * 4;
+            let start = self.next;
+            if !start.is_multiple_of(4) || start.checked_add(NOTIFY_HEADER)? > bytes {
+                return None;
+            }
+            let [next, action, name_len] = self.records[start / 4..start / 4 + 3] else {
+                return None;
+            };
+            let name_len = name_len as usize;
+            let name_start = start + NOTIFY_HEADER;
+            if !name_len.is_multiple_of(2) || name_start.checked_add(name_len)? > bytes {
+                return None;
+            }
+            // The last record says so with an offset of zero.
+            self.next = match next as usize {
+                0 => usize::MAX,
+                next => start.saturating_add(next),
+            };
+            // SAFETY: the range is within the records, as just checked,
+            // and starts at a multiple of four bytes of memory that is
+            // aligned as `u32`s: it is aligned for `u16`s, which have no
+            // invalid value.
+            let name = unsafe {
+                let name = self.records.as_ptr().cast::<u8>().add(name_start);
+                core::slice::from_raw_parts(name.cast::<u16>(), name_len / 2)
+            };
+            let kind = match action {
+                1 => ChangeKind::Added,
+                2 => ChangeKind::Removed,
+                3 => ChangeKind::Modified,
+                4 => ChangeKind::RenamedFrom,
+                5 => ChangeKind::RenamedTo,
+                // What this version does not know of is passed over.
+                _ => continue,
+            };
+            return Some(Change { kind, name });
+        }
+    }
+}
+
 #[cfg(feature = "alloc")]
 pub use operation::Operation;
 
@@ -362,12 +962,13 @@ mod operation {
     use alloc::vec::Vec;
     use core::ffi::c_void;
     use core::fmt;
+    use core::num::NonZeroU32;
     use core::ptr::{self, NonNull};
     use core::time::Duration;
 
-    use super::{outcome, sys};
+    use super::{Changes, Watch, outcome, sys};
     use crate::net::{Address, AsSocket, OwnedSocket, RawAddr, RecvFlags, SendFlags, UnixAddr};
-    use crate::sys::io::{Overlapped, STATUS_PENDING};
+    use crate::sys::io::{Overlapped, RawIoSlice, STATUS_PENDING};
     use crate::sys::net::{self as sys_net, ACCEPT_ADDR};
     use crate::{AsHandle, Error, ErrorKind, OwnedHandle, Result};
 
@@ -381,11 +982,21 @@ mod operation {
     enum Kind {
         /// Nothing was started.
         Idle,
-        /// The buffer is written by the system: its length is the count.
-        Read,
-        Write,
+        /// Bytes that went one way or the other, or nothing at all:
+        /// nothing is left to do.
+        Transfer,
         Accept,
         Connect,
+        /// The records of the changes in a directory are to be read.
+        Watch,
+    }
+
+    /// The memory an operation is given to keep.
+    enum Memory {
+        /// None: the operation has none, or the caller keeps it.
+        None,
+        One(Vec<u8>),
+        Many(Vec<Vec<u8>>),
     }
 
     /// What the system refers to while an operation runs. It lives on the
@@ -399,6 +1010,9 @@ mod operation {
         /// has written the status.
         event: OwnedHandle,
         kind: Kind,
+        /// Whether the call that started the operation returned with the
+        /// operation complete.
+        at_start: bool,
         /// Whether `finish` has run for the operation that completed.
         finished: bool,
         /// Whether `finish_connect` has told the outcome.
@@ -410,12 +1024,31 @@ mod operation {
         /// Whether `buf` is a buffer the caller gave and has not taken
         /// back.
         has_buf: bool,
+        /// The buffers of a vectored operation.
+        bufs: Vec<Vec<u8>>,
+        /// Whether `bufs` are buffers the caller gave and has not taken
+        /// back.
+        has_bufs: bool,
+        /// Whether the system writes the buffers: their length is then
+        /// the count.
+        fills: bool,
         /// The socket a connection is accepted on.
         socket: Option<OwnedSocket>,
         /// What finishing an accept or a connect failed with.
         finish_error: Option<Error>,
         /// Where `AcceptEx` writes the two addresses.
         addresses: [u8; 2 * ACCEPT_ADDR],
+        /// The address a datagram goes to, or where the system writes the
+        /// one it came from, and its length, when the operation
+        /// completes.
+        addr: RawAddr,
+        /// Whether `addr` is for the system to write.
+        has_source: bool,
+        /// The pages of a scattered read or a gathered write, and a zero.
+        segments: Vec<u64>,
+        /// Where the system writes the changes in a directory: records
+        /// that are aligned as `u32`s.
+        records: Vec<u32>,
     }
 
     /// The memory of one overlapped operation at a time, and the means to
@@ -442,7 +1075,7 @@ mod operation {
     // thread started an operation or looks at it.
     unsafe impl Send for Operation {}
     // SAFETY: what `&self` gives is reads of a status the system writes
-    // once, and a request to cancel.
+    // once and of what it wrote before that, and a request to cancel.
     unsafe impl Sync for Operation {}
 
     impl Operation {
@@ -462,14 +1095,22 @@ mod operation {
                 },
                 event,
                 kind: Kind::Idle,
+                at_start: false,
                 finished: false,
                 connect_taken: false,
                 target: ptr::null_mut(),
                 buf: Vec::new(),
                 has_buf: false,
+                bufs: Vec::new(),
+                has_bufs: false,
+                fills: false,
                 socket: None,
                 finish_error: None,
                 addresses: [0; 2 * ACCEPT_ADDR],
+                addr: RawAddr::new(),
+                has_source: false,
+                segments: Vec::new(),
+                records: Vec::new(),
             });
             Ok(Self(NonNull::from(Box::leak(inner))))
         }
@@ -509,6 +1150,27 @@ mod operation {
             self.kind() != Kind::Idle && self.status() == STATUS_PENDING
         }
 
+        /// Whether the operation was complete when the call that started
+        /// it returned: `false` for one that had to wait, and when
+        /// nothing was started.
+        ///
+        /// It matters for a handle that was told to skip its port for
+        /// such operations
+        /// ([`SKIP_PORT_ON_SUCCESS`](super::CompletionModes::SKIP_PORT_ON_SUCCESS)):
+        /// no completion is queued for them, and whoever started the
+        /// operation deals with its outcome there and then. On any other
+        /// handle the completion comes whatever this says. Unlike
+        /// [`is_pending`](Self::is_pending) it does not change while the
+        /// operation runs: an operation that was pending when the call
+        /// returned, and is over an instant later, has its completion
+        /// queued.
+        #[inline]
+        pub fn completed_at_start(&self) -> bool {
+            // SAFETY: the allocation lives, and the system knows nothing
+            // of these members.
+            self.kind() != Kind::Idle && unsafe { (*self.0.as_ptr()).at_start }
+        }
+
         /// What the system does not touch, for an operation that is not
         /// in flight.
         fn idle(&mut self) -> Result<&mut Inner> {
@@ -520,17 +1182,35 @@ mod operation {
             Ok(unsafe { self.0.as_mut() })
         }
 
-        /// Gets ready to start an operation on `target`, with the buffer
-        /// `buf` if it has one.
-        fn prepare(&mut self, target: *mut c_void, buf: Option<Vec<u8>>) -> Result<&mut Inner> {
+        /// Gets ready to start an operation on `target`, with the memory
+        /// it is given to keep.
+        fn prepare(&mut self, target: *mut c_void, memory: Memory) -> Result<&mut Inner> {
             let inner = self.idle()?;
             inner.kind = Kind::Idle;
+            inner.at_start = false;
             inner.finished = false;
             inner.connect_taken = false;
             inner.finish_error = None;
             inner.socket = None;
-            inner.has_buf = buf.is_some();
-            inner.buf = buf.unwrap_or_default();
+            inner.fills = false;
+            inner.has_source = false;
+            (inner.has_buf, inner.has_bufs) = match memory {
+                Memory::None => {
+                    inner.buf = Vec::new();
+                    inner.bufs = Vec::new();
+                    (false, false)
+                }
+                Memory::One(buf) => {
+                    inner.buf = buf;
+                    inner.bufs = Vec::new();
+                    (true, false)
+                }
+                Memory::Many(bufs) => {
+                    inner.buf = Vec::new();
+                    inner.bufs = bufs;
+                    (false, true)
+                }
+            };
             inner.target = target;
             inner.overlapped.internal = STATUS_PENDING as usize;
             inner.overlapped.internal_high = 0;
@@ -539,19 +1219,33 @@ mod operation {
             Ok(inner)
         }
 
-        /// Records that the operation of `kind` was started, or was not.
-        fn started(&mut self, kind: Kind, started: Result<()>) -> Result<()> {
-            // SAFETY: only this member is touched, which the system knows
-            // nothing of.
-            unsafe { (*self.0.as_ptr()).kind = if started.is_ok() { kind } else { Kind::Idle } };
-            started
+        /// Records that the operation of `kind` was started, complete
+        /// already or not, or that it was not started.
+        fn started(&mut self, kind: Kind, started: Result<bool>) -> Result<()> {
+            let inner = self.0.as_ptr();
+            // SAFETY: only these members are touched, which the system
+            // knows nothing of.
+            unsafe {
+                match started {
+                    Ok(at_start) => {
+                        (*inner).at_start = at_start;
+                        (*inner).kind = kind;
+                        Ok(())
+                    }
+                    Err(error) => {
+                        (*inner).kind = Kind::Idle;
+                        (*inner).fills = false;
+                        Err(error)
+                    }
+                }
+            }
         }
 
         fn started_status(&mut self, kind: Kind, status: i32) -> Result<()> {
             let started = if sys::failed_to_start(status) {
                 Err(sys::status_error(status))
             } else {
-                Ok(())
+                Ok(status != STATUS_PENDING)
             };
             self.started(kind, started)
         }
@@ -589,12 +1283,46 @@ mod operation {
             let handle = handle.as_handle().as_raw();
             let offset = file_offset(offset)?;
             buf.clear();
-            let inner = self.prepare(handle, Some(buf))?;
+            let inner = self.prepare(handle, Memory::One(buf))?;
+            inner.fills = true;
             let (ptr, len) = (inner.buf.as_mut_ptr(), len32(inner.buf.capacity()));
             // SAFETY: the structure and the buffer are owned by the
             // allocation, which lives until the operation is complete.
             let status = unsafe { sys::read(handle, self.overlapped(), ptr, len, offset) };
-            self.started_status(Kind::Read, status)
+            self.started_status(Kind::Transfer, status)
+        }
+
+        /// [`read`](Self::read) into memory the caller keeps: up to `len`
+        /// bytes at `ptr` (at most `u32::MAX` of them at once). There is
+        /// no buffer to take back; the outcome is the count of bytes the
+        /// system wrote there.
+        ///
+        /// # Safety
+        ///
+        /// The `len` bytes at `ptr` must be writable, and nothing else may
+        /// read or write them, from this call until the operation is
+        /// complete: until [`is_pending`](Self::is_pending) is false, or
+        /// this returned an error. Dropping the `Operation` does not end
+        /// that: dropped in flight it cancels its operation and waits for
+        /// it, but for a few seconds only (see the
+        /// [module documentation](super#whose-memory-it-is)), after which
+        /// the system may still write. Memory that can go away is waited
+        /// for with [`wait`](Self::wait) first.
+        pub unsafe fn read_kept(
+            &mut self,
+            handle: impl AsHandle,
+            ptr: *mut u8,
+            len: usize,
+            offset: Option<u64>,
+        ) -> Result<()> {
+            let handle = handle.as_handle().as_raw();
+            let offset = file_offset(offset)?;
+            self.prepare(handle, Memory::None)?;
+            // SAFETY: the structure is owned by the allocation, which
+            // lives until the operation is complete; the memory is the
+            // caller's to keep until then.
+            let status = unsafe { sys::read(handle, self.overlapped(), ptr, len32(len), offset) };
+            self.started_status(Kind::Transfer, status)
         }
 
         /// Starts writing `buf` to `handle`, at `offset` in a file (the
@@ -613,17 +1341,135 @@ mod operation {
         ) -> Result<()> {
             let handle = handle.as_handle().as_raw();
             let offset = file_offset(offset)?;
-            let inner = self.prepare(handle, Some(buf))?;
+            let inner = self.prepare(handle, Memory::One(buf))?;
             let (ptr, len) = (inner.buf.as_ptr(), len32(inner.buf.len()));
             // SAFETY: as in `read`.
             let status = unsafe { sys::write(handle, self.overlapped(), ptr, len, offset) };
-            self.started_status(Kind::Write, status)
+            self.started_status(Kind::Transfer, status)
+        }
+
+        /// [`write`](Self::write) from memory the caller keeps: the `len`
+        /// bytes at `ptr`.
+        ///
+        /// # Safety
+        ///
+        /// The `len` bytes at `ptr` must be readable, and nothing may
+        /// write them, from this call until the operation is complete, as
+        /// for [`read_kept`](Self::read_kept).
+        pub unsafe fn write_kept(
+            &mut self,
+            handle: impl AsHandle,
+            ptr: *const u8,
+            len: usize,
+            offset: Option<u64>,
+        ) -> Result<()> {
+            let handle = handle.as_handle().as_raw();
+            let offset = file_offset(offset)?;
+            self.prepare(handle, Memory::None)?;
+            // SAFETY: as in `read_kept`.
+            let status = unsafe { sys::write(handle, self.overlapped(), ptr, len32(len), offset) };
+            self.started_status(Kind::Transfer, status)
+        }
+
+        /// The addresses of `pages` as the system takes them, ended by a
+        /// zero, in memory that lives as long as the operation; and how
+        /// many bytes they are.
+        fn segments(
+            &mut self,
+            handle: *mut c_void,
+            pages: impl ExactSizeIterator<Item = usize>,
+        ) -> Result<(*const u64, u32)> {
+            let count = pages.len();
+            let len = count
+                .checked_mul(crate::mem::page_size())
+                .and_then(|len| u32::try_from(len).ok())
+                .filter(|&len| len != 0)
+                .ok_or(ErrorKind::InvalidInput)?;
+            let inner = self.prepare(handle, Memory::None)?;
+            inner.segments.clear();
+            inner
+                .segments
+                .try_reserve(count + 1)
+                .map_err(|_| ErrorKind::OutOfMemory)?;
+            // An address is a number to the system, which is given it as
+            // one, zero-extended.
+            inner.segments.extend(pages.map(|page| page as u64));
+            inner.segments.push(0);
+            Ok((inner.segments.as_ptr(), len))
+        }
+
+        /// Starts reading from the file of `handle`, at `offset`, into
+        /// the pages at `pages`, one after the other: as many whole pages
+        /// ([`mem::page_size`](crate::mem::page_size)) as there are
+        /// addresses, each of which is the start of a page. The outcome
+        /// is the count of bytes read.
+        ///
+        /// **The file must have been opened without the system's cache**
+        /// ([`open_unbuffered`](super::open_unbuffered)), whose rules
+        /// apply: an offset that is a multiple of the size of a sector.
+        /// On any other handle, and for no page or more than `u32::MAX`
+        /// bytes of them, this fails with
+        /// [`InvalidInput`](ErrorKind::InvalidInput).
+        ///
+        /// `ReadFileScatter` (`NtReadFileScatter`).
+        ///
+        /// # Safety
+        ///
+        /// Every address of `pages` must be the start of a page that is
+        /// writable, and that nothing else reads or writes, from this
+        /// call until the operation is complete, as for
+        /// [`read_kept`](Self::read_kept).
+        pub unsafe fn read_scatter(
+            &mut self,
+            handle: impl AsHandle,
+            pages: &[*mut u8],
+            offset: u64,
+        ) -> Result<()> {
+            let handle = handle.as_handle().as_raw();
+            let offset = i64::try_from(offset).map_err(|_| ErrorKind::InvalidInput)?;
+            let pages = pages.iter().map(|page| page.expose_provenance());
+            let (segments, len) = self.segments(handle, pages)?;
+            // SAFETY: the structure and the array of pages are owned by
+            // the allocation, which lives until the operation is
+            // complete; the pages are the caller's to keep until then.
+            let status =
+                unsafe { sys::read_scatter(handle, self.overlapped(), segments, len, offset) };
+            self.started_status(Kind::Transfer, status)
+        }
+
+        /// Starts writing the pages at `pages`, one after the other, to
+        /// the file of `handle` at `offset`: the counterpart of
+        /// [`read_scatter`](Self::read_scatter), with the same demands.
+        ///
+        /// `WriteFileGather` (`NtWriteFileGather`).
+        ///
+        /// # Safety
+        ///
+        /// Every address of `pages` must be the start of a page that is
+        /// readable, and that nothing writes, from this call until the
+        /// operation is complete, as for
+        /// [`read_kept`](Self::read_kept).
+        pub unsafe fn write_gather(
+            &mut self,
+            handle: impl AsHandle,
+            pages: &[*const u8],
+            offset: u64,
+        ) -> Result<()> {
+            let handle = handle.as_handle().as_raw();
+            let offset = i64::try_from(offset).map_err(|_| ErrorKind::InvalidInput)?;
+            let pages = pages.iter().map(|page| page.expose_provenance());
+            let (segments, len) = self.segments(handle, pages)?;
+            // SAFETY: as in `read_scatter`.
+            let status =
+                unsafe { sys::write_gather(handle, self.overlapped(), segments, len, offset) };
+            self.started_status(Kind::Transfer, status)
         }
 
         /// Starts receiving from `socket` into `buf`, as
         /// [`net::recv`](crate::net::recv) does: up to its capacity,
         /// replacing what it holds. The outcome is the count, 0 when the
-        /// peer has closed a stream.
+        /// peer has closed a stream. Of a datagram longer than the
+        /// buffer, the start is received and the rest is lost.
         ///
         /// `WSARecv`.
         pub fn recv(
@@ -634,13 +1480,170 @@ mod operation {
         ) -> Result<()> {
             let socket = socket.as_socket().as_raw();
             buf.clear();
-            let inner = self.prepare(socket as *mut c_void, Some(buf))?;
+            let inner = self.prepare(socket as *mut c_void, Memory::One(buf))?;
+            inner.fills = true;
             let (ptr, len) = (inner.buf.as_mut_ptr(), len32(inner.buf.capacity()));
             // SAFETY: as in `read`.
             let started = unsafe {
                 sys_net::recv_overlapped(socket, ptr, len, flags, self.overlapped().cast())
             };
-            self.started(Kind::Read, started)
+            self.started(Kind::Transfer, started)
+        }
+
+        /// [`recv`](Self::recv) into memory the caller keeps: up to `len`
+        /// bytes at `ptr`.
+        ///
+        /// # Safety
+        ///
+        /// As [`read_kept`](Self::read_kept).
+        pub unsafe fn recv_kept(
+            &mut self,
+            socket: impl AsSocket,
+            ptr: *mut u8,
+            len: usize,
+            flags: RecvFlags,
+        ) -> Result<()> {
+            let socket = socket.as_socket().as_raw();
+            self.prepare(socket as *mut c_void, Memory::None)?;
+            // SAFETY: as in `read_kept`.
+            let started = unsafe {
+                sys_net::recv_overlapped(socket, ptr, len32(len), flags, self.overlapped().cast())
+            };
+            self.started(Kind::Transfer, started)
+        }
+
+        /// The buffers of a vectored operation, as the system takes them:
+        /// an array that only the call that starts the operation reads.
+        fn slices(bufs: &mut [Vec<u8>], fill: bool) -> Result<Vec<RawIoSlice>> {
+            let mut slices = Vec::new();
+            slices
+                .try_reserve_exact(bufs.len().max(1))
+                .map_err(|_| ErrorKind::OutOfMemory)?;
+            for buf in bufs {
+                let len = if fill { buf.capacity() } else { buf.len() };
+                slices.push(RawIoSlice::new(buf.as_mut_ptr(), len));
+            }
+            if slices.is_empty() {
+                // No buffer at all is an empty one, as in `net`.
+                slices.push(RawIoSlice::new(ptr::null_mut(), 0));
+            }
+            Ok(slices)
+        }
+
+        /// Starts receiving from `socket` into `bufs`, each filled up to
+        /// its capacity before the next is used, as
+        /// [`net::recv_vectored`](crate::net::recv_vectored) does. The
+        /// outcome is the count of bytes;
+        /// [`take_buffers`](Self::take_buffers) hands the buffers back,
+        /// with the lengths that count gives them.
+        ///
+        /// `WSARecv`, with several buffers.
+        pub fn recv_vectored(
+            &mut self,
+            socket: impl AsSocket,
+            bufs: Vec<Vec<u8>>,
+            flags: RecvFlags,
+        ) -> Result<()> {
+            self.receive_vectored(socket, bufs, flags, false)
+        }
+
+        fn receive_vectored(
+            &mut self,
+            socket: impl AsSocket,
+            mut bufs: Vec<Vec<u8>>,
+            flags: RecvFlags,
+            source: bool,
+        ) -> Result<()> {
+            let socket = socket.as_socket().as_raw();
+            bufs.iter_mut().for_each(Vec::clear);
+            let inner = self.prepare(socket as *mut c_void, Memory::Many(bufs))?;
+            inner.fills = true;
+            inner.has_source = source;
+            inner.addr = RawAddr::new();
+            let mut slices = Self::slices(&mut inner.bufs, true)?;
+            let from = source.then_some(&raw mut inner.addr);
+            // SAFETY: the structure, the buffers and the address are owned
+            // by the allocation, which lives until the operation is
+            // complete; the array of buffers is read by the call.
+            let started = unsafe {
+                sys_net::recv_vectored_overlapped(
+                    socket,
+                    slices.as_mut_ptr(),
+                    len32(slices.len()),
+                    flags,
+                    from,
+                    self.overlapped().cast(),
+                )
+            };
+            self.started(Kind::Transfer, started)
+        }
+
+        /// Starts receiving a datagram from `socket` into `buf`, as
+        /// [`net::recv_from`](crate::net::recv_from) does: the outcome is
+        /// the count, and [`source`](Self::source) the address it came
+        /// from.
+        ///
+        /// `WSARecvFrom`.
+        pub fn recv_from(
+            &mut self,
+            socket: impl AsSocket,
+            mut buf: Vec<u8>,
+            flags: RecvFlags,
+        ) -> Result<()> {
+            let socket = socket.as_socket().as_raw();
+            buf.clear();
+            let inner = self.prepare(socket as *mut c_void, Memory::One(buf))?;
+            inner.fills = true;
+            inner.has_source = true;
+            inner.addr = RawAddr::new();
+            let mut slice = RawIoSlice::new(inner.buf.as_mut_ptr(), inner.buf.capacity());
+            let from = Some(&raw mut inner.addr);
+            // SAFETY: as in `receive_vectored`.
+            let started = unsafe {
+                sys_net::recv_vectored_overlapped(
+                    socket,
+                    &raw mut slice,
+                    1,
+                    flags,
+                    from,
+                    self.overlapped().cast(),
+                )
+            };
+            self.started(Kind::Transfer, started)
+        }
+
+        /// [`recv_vectored`](Self::recv_vectored) for a datagram, with
+        /// the address it came from as for
+        /// [`recv_from`](Self::recv_from).
+        ///
+        /// `WSARecvFrom`, with several buffers.
+        pub fn recv_from_vectored(
+            &mut self,
+            socket: impl AsSocket,
+            bufs: Vec<Vec<u8>>,
+            flags: RecvFlags,
+        ) -> Result<()> {
+            self.receive_vectored(socket, bufs, flags, true)
+        }
+
+        /// The address the datagram of a [`recv_from`](Self::recv_from)
+        /// or a [`recv_from_vectored`](Self::recv_from_vectored) came
+        /// from: `None` while the operation is in flight, if it failed or
+        /// was another kind of operation, and for a socket that is
+        /// connected, whose datagrams the system gives no address.
+        pub fn source(&self) -> Option<Address> {
+            self.result()?.ok()?;
+            let inner = self.0.as_ptr();
+            // SAFETY: the allocation lives, and the operation is
+            // complete: the system has written the address and its
+            // length, and writes nothing any more.
+            unsafe {
+                if !(*inner).has_source {
+                    return None;
+                }
+                let addr: &RawAddr = &(*inner).addr;
+                addr.decode()
+            }
         }
 
         /// Starts sending `buf` on `socket`, as
@@ -656,13 +1659,166 @@ mod operation {
             flags: SendFlags,
         ) -> Result<()> {
             let socket = socket.as_socket().as_raw();
-            let inner = self.prepare(socket as *mut c_void, Some(buf))?;
+            let inner = self.prepare(socket as *mut c_void, Memory::One(buf))?;
             let (ptr, len) = (inner.buf.as_ptr(), len32(inner.buf.len()));
             // SAFETY: as in `read`.
             let started = unsafe {
                 sys_net::send_overlapped(socket, ptr, len, flags, self.overlapped().cast())
             };
-            self.started(Kind::Write, started)
+            self.started(Kind::Transfer, started)
+        }
+
+        /// [`send`](Self::send) from memory the caller keeps: the `len`
+        /// bytes at `ptr`.
+        ///
+        /// # Safety
+        ///
+        /// As [`write_kept`](Self::write_kept).
+        pub unsafe fn send_kept(
+            &mut self,
+            socket: impl AsSocket,
+            ptr: *const u8,
+            len: usize,
+            flags: SendFlags,
+        ) -> Result<()> {
+            let socket = socket.as_socket().as_raw();
+            self.prepare(socket as *mut c_void, Memory::None)?;
+            // SAFETY: as in `read_kept`.
+            let started = unsafe {
+                sys_net::send_overlapped(socket, ptr, len32(len), flags, self.overlapped().cast())
+            };
+            self.started(Kind::Transfer, started)
+        }
+
+        fn transmit_vectored(
+            &mut self,
+            socket: impl AsSocket,
+            bufs: Vec<Vec<u8>>,
+            addr: Option<&Address>,
+            flags: SendFlags,
+        ) -> Result<()> {
+            let socket = socket.as_socket().as_raw();
+            let addr = addr.map(RawAddr::encode).transpose()?;
+            let inner = self.prepare(socket as *mut c_void, Memory::Many(bufs))?;
+            let slices = Self::slices(&mut inner.bufs, false)?;
+            let to = addr.map(|addr| {
+                inner.addr = addr;
+                &raw const inner.addr
+            });
+            // SAFETY: as in `receive_vectored`.
+            let started = unsafe {
+                sys_net::send_vectored_overlapped(
+                    socket,
+                    slices.as_ptr(),
+                    len32(slices.len()),
+                    flags,
+                    to,
+                    self.overlapped().cast(),
+                )
+            };
+            self.started(Kind::Transfer, started)
+        }
+
+        /// Starts sending the content of `bufs`, one after the other, on
+        /// `socket`, as [`net::send_vectored`](crate::net::send_vectored)
+        /// does: as one datagram, on a socket of datagrams.
+        /// [`take_buffers`](Self::take_buffers) hands the buffers back.
+        ///
+        /// `WSASend`, with several buffers.
+        pub fn send_vectored(
+            &mut self,
+            socket: impl AsSocket,
+            bufs: Vec<Vec<u8>>,
+            flags: SendFlags,
+        ) -> Result<()> {
+            self.transmit_vectored(socket, bufs, None, flags)
+        }
+
+        /// Starts sending `buf` as one datagram to `addr`, as
+        /// [`net::send_to`](crate::net::send_to) does.
+        ///
+        /// `WSASendTo`.
+        pub fn send_to(
+            &mut self,
+            socket: impl AsSocket,
+            buf: Vec<u8>,
+            addr: &Address,
+            flags: SendFlags,
+        ) -> Result<()> {
+            let socket = socket.as_socket().as_raw();
+            let addr = RawAddr::encode(addr)?;
+            let inner = self.prepare(socket as *mut c_void, Memory::One(buf))?;
+            inner.addr = addr;
+            let slice = RawIoSlice::new(inner.buf.as_mut_ptr(), inner.buf.len());
+            let to = Some(&raw const inner.addr);
+            // SAFETY: as in `receive_vectored`.
+            let started = unsafe {
+                sys_net::send_vectored_overlapped(
+                    socket,
+                    &raw const slice,
+                    1,
+                    flags,
+                    to,
+                    self.overlapped().cast(),
+                )
+            };
+            self.started(Kind::Transfer, started)
+        }
+
+        /// Starts sending the content of `bufs` as one datagram to
+        /// `addr`, as
+        /// [`net::send_to_vectored`](crate::net::send_to_vectored) does.
+        ///
+        /// `WSASendTo`, with several buffers.
+        pub fn send_to_vectored(
+            &mut self,
+            socket: impl AsSocket,
+            bufs: Vec<Vec<u8>>,
+            addr: &Address,
+            flags: SendFlags,
+        ) -> Result<()> {
+            self.transmit_vectored(socket, bufs, Some(addr), flags)
+        }
+
+        /// Starts sending what the file of `file` holds on `socket`, a
+        /// connected stream: `len` bytes from `offset`, or with `None`
+        /// everything from `offset` to the end of the file. The outcome
+        /// is the count of bytes sent. The system reads the file itself,
+        /// through its cache: nothing passes through the program.
+        ///
+        /// `file` is open for reading, overlapped or not, and **stays
+        /// open until the operation is complete**: closed as soon as
+        /// this had returned, the operation failed
+        /// ([`BadHandle`](ErrorKind::BadHandle)), and on x86_64 the
+        /// connection took no other file afterwards (measured). The
+        /// position of a handle that has one is not where the file is
+        /// read from, and is moved all the same, to the end of what was
+        /// sent. From the end of the file nothing is sent, and the
+        /// outcome is 0.
+        /// By Microsoft's documentation, one call sends at most
+        /// 2<sup>31</sup> - 2 bytes, a longer file being sent in parts,
+        /// and a system that is not a server runs two of these at a time
+        /// and queues the others.
+        ///
+        /// `TransmitFile`.
+        pub fn send_file(
+            &mut self,
+            socket: impl AsSocket,
+            file: impl AsHandle,
+            offset: u64,
+            len: Option<NonZeroU32>,
+        ) -> Result<()> {
+            let socket = socket.as_socket().as_raw();
+            let file = file.as_handle().as_raw();
+            let inner = self.prepare(socket as *mut c_void, Memory::None)?;
+            inner.overlapped.offset = offset as u32;
+            inner.overlapped.offset_high = (offset >> 32) as u32;
+            let len = len.map_or(0, NonZeroU32::get);
+            // SAFETY: the structure is owned by the allocation, which
+            // lives until the operation is complete.
+            let started =
+                unsafe { sys_net::transmit_file(socket, file, len, self.overlapped().cast()) };
+            self.started(Kind::Transfer, started)
         }
 
         /// Starts accepting a connection on `listener`. The connection is
@@ -677,7 +1833,7 @@ mod operation {
         /// `AcceptEx`.
         pub fn accept(&mut self, listener: impl AsSocket, socket: OwnedSocket) -> Result<()> {
             let listener = listener.as_socket().as_raw();
-            let inner = self.prepare(listener as *mut c_void, None)?;
+            let inner = self.prepare(listener as *mut c_void, Memory::None)?;
             let accepting = socket.as_raw();
             inner.socket = Some(socket);
             let output = inner.addresses.as_mut_ptr();
@@ -707,13 +1863,134 @@ mod operation {
         pub fn connect(&mut self, socket: impl AsSocket, addr: &Address) -> Result<()> {
             let socket = socket.as_socket().as_raw();
             let addr = RawAddr::encode(addr)?;
-            self.prepare(socket as *mut c_void, None)?;
+            self.prepare(socket as *mut c_void, Memory::None)?;
             // SAFETY: the structure is owned by the allocation, which
             // lives until the operation is complete; the address is read
             // by the call.
             let started =
                 unsafe { sys_net::connect_overlapped(socket, &addr, self.overlapped().cast()) };
             self.started(Kind::Connect, started)
+        }
+
+        /// Starts waiting for a client to connect to `server`, an
+        /// instance of a named pipe
+        /// ([`pipe_server`](super::pipe_server)). The outcome is 0, or
+        /// the error.
+        ///
+        /// `Ok(false)` means that **a client is connected already**:
+        /// one that opened the pipe between the creation of the instance
+        /// and this call, or the one the instance has had all along.
+        /// Nothing was started, no completion will come, and the pipe is
+        /// ready to be read and written. `Ok(true)` means the operation
+        /// was started, as everywhere else.
+        ///
+        /// Fails with [`BrokenPipe`](ErrorKind::BrokenPipe)
+        /// (`ERROR_NO_DATA`) when a client has connected and gone since:
+        /// the instance wants [`disconnect_pipe`](super::disconnect_pipe)
+        /// before it waits for another.
+        ///
+        /// `ConnectNamedPipe`.
+        pub fn connect_pipe(&mut self, server: impl AsHandle) -> Result<bool> {
+            let server = server.as_handle().as_raw();
+            self.prepare(server, Memory::None)?;
+            // SAFETY: the structure is owned by the allocation, which
+            // lives until the operation is complete.
+            let (started, waits) = match unsafe { sys::connect_pipe(server, self.overlapped()) } {
+                Ok(sys::PipeConnect::Complete) => (Ok(true), true),
+                Ok(sys::PipeConnect::Pending) => (Ok(false), true),
+                Ok(sys::PipeConnect::Connected) => (Ok(false), false),
+                Err(error) => (Err(error), false),
+            };
+            let kind = if waits { Kind::Transfer } else { Kind::Idle };
+            self.started(kind, started).map(|()| waits)
+        }
+
+        /// Starts watching the directory of `directory` for changes: the
+        /// operation completes when something that `filter` names has
+        /// happened to an entry of the directory, or with `subtree` of
+        /// any directory below it. [`changes`](Self::changes) then tells
+        /// what, from records the system wrote in a buffer of `capacity`
+        /// bytes that the operation makes and keeps.
+        ///
+        /// `directory` is a directory open for overlapped operation:
+        /// [`open`](super::open) with
+        /// [`OpenOptions::directory`](crate::fs::OpenOptions::directory).
+        /// The system notes what happens to it from the first watch on,
+        /// in a buffer of the size of that first watch, for as long as
+        /// the handle is open: **what changes between one watch and the
+        /// next is told by the next**, which is then complete as soon as
+        /// it is started (and was started as pending all the same: its
+        /// completion is queued). `filter` and `subtree` are the first
+        /// watch's too.
+        ///
+        /// Changes come in the order they happened, several to a watch
+        /// when they came together, and one thing a program does is
+        /// often several of them: a file written in a directory below
+        /// was told as added, then modified, and on x86_64, not on
+        /// aarch64, the directory itself as modified before that.
+        ///
+        /// **The outcome is the count of bytes of the records, and 0
+        /// means that changes were lost**: more happened than the buffer
+        /// holds, and the program has to list the directory to know its
+        /// state. A record is twelve bytes and the name; a few kilobytes
+        /// hold a burst. On a directory of another machine the system
+        /// takes at most 64 KiB (by Microsoft's documentation).
+        ///
+        /// `ReadDirectoryChangesW` (`NtNotifyChangeDirectoryFile`).
+        pub fn watch(
+            &mut self,
+            directory: impl AsHandle,
+            capacity: usize,
+            filter: Watch,
+            subtree: bool,
+        ) -> Result<()> {
+            let directory = directory.as_handle().as_raw();
+            let words = capacity.div_ceil(4);
+            let len = words
+                .checked_mul(4)
+                .and_then(|len| u32::try_from(len).ok())
+                .ok_or(ErrorKind::InvalidInput)?;
+            let inner = self.prepare(directory, Memory::None)?;
+            inner.records.clear();
+            inner
+                .records
+                .try_reserve_exact(words)
+                .map_err(|_| ErrorKind::OutOfMemory)?;
+            inner.records.resize(words, 0);
+            let records = inner.records.as_mut_ptr();
+            // SAFETY: the structure and the buffer are owned by the
+            // allocation, which lives until the operation is complete.
+            let status = unsafe {
+                sys::watch(
+                    directory,
+                    self.overlapped(),
+                    records,
+                    len,
+                    filter.bits(),
+                    subtree,
+                )
+            };
+            self.started_status(Kind::Watch, status)
+        }
+
+        /// The changes a [`watch`](Self::watch) was told of: `None` while
+        /// it is in flight, if it failed, and for another kind of
+        /// operation. An iterator of nothing when changes were lost (the
+        /// outcome is then 0).
+        pub fn changes(&self) -> Option<Changes<'_>> {
+            if self.kind() != Kind::Watch {
+                return None;
+            }
+            let bytes = self.result()?.ok()?;
+            // SAFETY: the allocation lives, and the operation is
+            // complete: the system writes nothing any more, and nothing
+            // else does while `self` is borrowed. The system wrote no
+            // more than the buffer holds.
+            let records = unsafe {
+                let records: &Vec<u32> = &(*self.0.as_ptr()).records;
+                &records[..bytes.div_ceil(4).min(records.len())]
+            };
+            Some(Changes { records, next: 0 })
         }
 
         /// What is left to do once an accept or a connect has completed,
@@ -807,13 +2084,13 @@ mod operation {
         }
 
         /// The buffer of the operation, once it is not in flight: `None`
-        /// until then, and once taken.
+        /// until then, once taken, and for an operation that was given
+        /// none, or several ([`take_buffers`](Self::take_buffers)).
         ///
         /// After a read or a receive its length is the count of bytes
         /// transferred (0 if the operation failed); after a write or a
         /// send it is as it was given.
         pub fn take_buffer(&mut self) -> Option<Vec<u8>> {
-            let read = self.kind() == Kind::Read;
             let bytes = self.result().and_then(Result::ok).unwrap_or(0);
             let inner = self.idle().ok()?;
             if !inner.has_buf {
@@ -821,12 +2098,39 @@ mod operation {
             }
             inner.has_buf = false;
             let mut buf = core::mem::take(&mut inner.buf);
-            if read {
+            if inner.fills {
                 // SAFETY: the system wrote that many bytes at the start of
                 // the buffer, and never more than its capacity.
                 unsafe { buf.set_len(bytes.min(buf.capacity())) };
             }
             Some(buf)
+        }
+
+        /// The buffers of a vectored operation, once it is not in flight:
+        /// `None` until then, once taken, and for another kind of
+        /// operation.
+        ///
+        /// After a receive the count of bytes is shared out among them in
+        /// order, each full before the next has anything; after a send
+        /// they are as they were given.
+        pub fn take_buffers(&mut self) -> Option<Vec<Vec<u8>>> {
+            let mut bytes = self.result().and_then(Result::ok).unwrap_or(0);
+            let inner = self.idle().ok()?;
+            if !inner.has_bufs {
+                return None;
+            }
+            inner.has_bufs = false;
+            let mut bufs = core::mem::take(&mut inner.bufs);
+            if inner.fills {
+                for buf in &mut bufs {
+                    let len = bytes.min(buf.capacity());
+                    // SAFETY: the system filled the buffers in order, and
+                    // wrote that many bytes at the start of this one.
+                    unsafe { buf.set_len(len) };
+                    bytes -= len;
+                }
+            }
+            Some(bufs)
         }
 
         /// The socket of an [accept](Self::accept) that has completed, and

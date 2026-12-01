@@ -79,6 +79,7 @@ struct MemoryRangeEntry {
 
 dll!("kernel32.dll" {
     fn GetSystemInfo(info: *mut SystemInfo);
+    fn GetLargePageMinimum() -> usize;
     fn GetCurrentProcess() -> RawHandle;
     fn VirtualAlloc(addr: *mut c_void, size: usize, kind: u32, protect: u32) -> *mut c_void;
     fn VirtualFree(addr: *mut c_void, size: usize, kind: u32) -> i32;
@@ -131,6 +132,16 @@ const MEM_FREE: u32 = 0x1_0000;
 const MEM_MAPPED: u32 = 0x4_0000;
 const MEM_RESET: u32 = 0x8_0000;
 const MEM_IMAGE: u32 = 0x100_0000;
+const MEM_LARGE_PAGES: u32 = 0x2000_0000;
+
+/// The flag of `MapOptions::extra` that asks for large pages.
+pub(crate) const EXTRA_LARGE_PAGES: u32 = 1;
+
+/// The size of a large page, 0 where the processor has none.
+pub(crate) fn large_page_size() -> usize {
+    // SAFETY: takes nothing and cannot fail.
+    unsafe { GetLargePageMinimum() }
+}
 
 // Placeholders: `VirtualAlloc2`, `MapViewOfFile3` and `VirtualFree`.
 const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
@@ -376,14 +387,20 @@ unsafe fn in_placeholder(
 
 pub(crate) fn map_anonymous(len: usize, options: &MapOptions) -> Result<*mut u8> {
     let protect = page(options.protection);
+    let large = options.extra & EXTRA_LARGE_PAGES != 0;
     match options.place {
         Place::Anywhere | Place::At(_) => {
+            // Large pages are reserved and committed at once, which is
+            // what is done here anyway.
+            let kind = MEM_RESERVE | MEM_COMMIT | if large { MEM_LARGE_PAGES } else { 0 };
             // SAFETY: a new allocation, wherever the system likes or at an
             // address that must be free.
             placed(cvt_ptr(unsafe {
-                VirtualAlloc(base(options.place), len, MEM_RESERVE | MEM_COMMIT, protect)
+                VirtualAlloc(base(options.place), len, kind, protect)
             }))
         }
+        // A placeholder is replaced by pages of the usual size.
+        Place::In(_) if large => Err(ErrorKind::InvalidInput.into()),
         Place::In(addr) => {
             let alloc = virtual_alloc2()?;
             // SAFETY: the caller of `MapOptions::in_placeholder` owns the
@@ -414,6 +431,10 @@ pub(crate) fn map_file(
     options: &MapOptions,
 ) -> Result<*mut u8> {
     let protection = options.protection;
+    if options.extra & EXTRA_LARGE_PAGES != 0 {
+        // Large pages are memory, not a file's.
+        return Err(ErrorKind::InvalidInput.into());
+    }
     let file = file.as_raw();
     if file == INVALID_HANDLE_VALUE {
         // CreateFileMappingW takes it to mean the paging file.
@@ -617,6 +638,10 @@ pub(crate) fn query_region(ptr: *const u8) -> Result<Region> {
 }
 
 pub(crate) fn reserve(len: usize, options: &MapOptions, placeholder: bool) -> Result<*mut u8> {
+    if options.extra & EXTRA_LARGE_PAGES != 0 {
+        // Large pages cannot be reserved without being committed.
+        return Err(ErrorKind::InvalidInput.into());
+    }
     let base = base(options.place);
     if placeholder {
         let alloc = virtual_alloc2()?;

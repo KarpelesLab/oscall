@@ -55,7 +55,10 @@ fn limits() {
 mod operation {
     use std::time::{Duration, Instant};
 
-    use oscall::io::macos::{self, Operation};
+    use oscall::event::{Event, Poller};
+    use oscall::io::macos::{self, Batch, Operation};
+    use oscall::process::unix::SignalExt;
+    use oscall::process::{Signal, Signals};
     use oscall::{ErrorKind, fs, io};
 
     use super::{common, serial};
@@ -625,6 +628,508 @@ mod operation {
         assert_eq!(refused.kind(), ErrorKind::WouldBlock);
         assert_eq!(reads.len(), limit);
         release(fifo, &reads);
+    }
+
+    #[test]
+    fn kept_memory() {
+        let _serial = serial();
+        let dir = common::tmp_dir("io_macos_kept");
+        let path = dir.join("data");
+        let file = open(&path, &read_write());
+        let mut operation = Operation::new();
+
+        // Written from memory that is not a `Vec`, and read into the
+        // middle of an array.
+        static DATA: [u8; 12] = *b"kept memory!";
+        // SAFETY: a static lives, and nothing writes it.
+        unsafe { operation.write_kept(&file, DATA.as_ptr(), DATA.len(), 3) }.unwrap();
+        assert_eq!(finish(&operation), Ok(12));
+        // There is no buffer to hand back.
+        assert_eq!(operation.take_buffer(), None);
+        assert_eq!(std::fs::read(&path).unwrap(), b"\0\0\0kept memory!");
+
+        let mut array = [b'.'; 16];
+        // SAFETY: the array outlives the operation, which is waited for
+        // before the array is looked at.
+        unsafe { operation.read_kept(&file, array[2..].as_mut_ptr(), 8, 3) }.unwrap();
+        assert_eq!(finish(&operation), Ok(8));
+        assert_eq!(operation.take_buffer(), None);
+        assert_eq!(&array, b"..kept mem......");
+        // The end of the file is a short count, and nothing past it is
+        // touched.
+        // SAFETY: as above.
+        unsafe { operation.read_kept(&file, array.as_mut_ptr(), 16, 11) }.unwrap();
+        assert_eq!(finish(&operation), Ok(4));
+        assert_eq!(&array, b"ory!pt mem......");
+        // No byte of it.
+        // SAFETY: nothing is read or written.
+        unsafe { operation.read_kept(&file, array.as_mut_ptr(), 0, 0) }.unwrap();
+        assert_eq!(finish(&operation), Ok(0));
+        assert_eq!(&array, b"ory!pt mem......");
+        // And no memory at all, which the kernel refuses whatever the
+        // length.
+        // SAFETY: nothing is read or written.
+        let err = unsafe { operation.read_kept(&file, std::ptr::null_mut(), 0, 0) }.unwrap_err();
+        note!("io::macos: a read into no memory at all: {err:?}");
+        assert_refused(err, ErrorKind::InvalidInput);
+        assert_eq!(operation.result(), None);
+
+        // Refused, nothing is kept.
+        let read_only = open(&path, &fs::OpenOptions::new().read(true));
+        // SAFETY: a static.
+        let err = unsafe { operation.write_kept(&read_only, DATA.as_ptr(), 12, 0) }.unwrap_err();
+        assert_refused(err, ErrorKind::BadHandle);
+        assert_eq!(operation.result(), None);
+
+        // In flight, the kernel writes when it comes to it: the memory
+        // has to be there until then.
+        let fifo = Fifo::new("io_macos_kept_fifo");
+        let fifo = &fifo.0;
+        let mut late = Box::new([0u8; 4]);
+        // SAFETY: the box is kept until the operation is over.
+        unsafe { operation.read_kept(fifo, late.as_mut_ptr(), 4, 0) }.unwrap();
+        assert!(operation.is_pending());
+        // SAFETY: a static; nothing is started.
+        let err = unsafe { operation.write_kept(&file, DATA.as_ptr(), 12, 0) }.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ResourceBusy);
+        io::write(fifo, b"late").unwrap();
+        assert_eq!(finish(&operation), Ok(4));
+        assert_eq!(&*late, b"late");
+    }
+
+    #[test]
+    fn batch() {
+        let _serial = serial();
+        let dir = common::tmp_dir("io_macos_batch");
+        let path = dir.join("data");
+        let file = open(&path, &read_write());
+        assert_eq!(macos::BATCH_MAX, 16);
+
+        // Nothing to submit.
+        let batch = Batch::new();
+        assert!(batch.is_empty());
+        assert!(format!("{batch:?}").starts_with("Batch"));
+        let err = batch.submit(None).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let err = Batch::default().submit_and_wait().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+
+        // Four writes, started and waited for by one call.
+        const PART: usize = 100_000;
+        let data: Vec<u8> = (0..4 * PART).map(|i| (i / 7) as u8).collect();
+        let mut writes: Vec<Operation> = (0..4).map(|_| Operation::new()).collect();
+        let mut batch = Batch::new();
+        for (i, write) in writes.iter_mut().enumerate() {
+            let chunk = data[i * PART..(i + 1) * PART].to_vec();
+            batch.write(write, &file, chunk, (i * PART) as u64).unwrap();
+        }
+        assert_eq!(batch.len(), 4);
+        batch.submit_and_wait().unwrap();
+        for write in &mut writes {
+            // Over: nothing is asked of the kernel but the outcome.
+            assert_eq!(write.result(), Some(Ok(PART)));
+            assert_eq!(write.take_buffer().unwrap().len(), PART);
+        }
+        assert!(std::fs::read(&path).unwrap() == data);
+
+        // Four reads, started by one call and waited for one by one;
+        // two of them into memory that is kept.
+        let mut reads: Vec<Operation> = (0..4).map(|_| Operation::new()).collect();
+        let mut kept = vec![0u8; 2 * PART];
+        let mut batch = Batch::new();
+        for (i, read) in reads.iter_mut().enumerate() {
+            let offset = (i * PART) as u64;
+            if i < 2 {
+                batch
+                    .read(read, &file, Vec::with_capacity(PART), offset)
+                    .unwrap();
+            } else {
+                // SAFETY: `kept` outlives the operations, which are
+                // waited for before it is looked at.
+                unsafe {
+                    let ptr = kept.as_mut_ptr().add((i - 2) * PART);
+                    batch.read_kept(read, &file, ptr, PART, offset).unwrap();
+                }
+            }
+        }
+        batch.submit(None).unwrap();
+        for (i, read) in reads.iter_mut().enumerate() {
+            assert_eq!(finish(read), Ok(PART));
+            if i < 2 {
+                assert!(read.take_buffer().unwrap() == data[i * PART..(i + 1) * PART]);
+            } else {
+                assert_eq!(read.take_buffer(), None);
+            }
+        }
+        assert!(kept == data[2 * PART..]);
+        // And a write from memory that is kept.
+        let mut batch = Batch::new();
+        // SAFETY: `kept` outlives the operation.
+        unsafe { batch.write_kept(&mut reads[0], &file, kept.as_ptr(), 10, 0) }.unwrap();
+        batch.submit_and_wait().unwrap();
+        assert_eq!(reads[0].result(), Some(Ok(10)));
+        assert_eq!(&std::fs::read(&path).unwrap()[..10], &kept[..10]);
+
+        // A batch that is dropped has started nothing, and the buffers
+        // are there to take back.
+        let mut batch = Batch::new();
+        let [first, second, ..] = &mut writes[..] else {
+            unreachable!()
+        };
+        batch
+            .write(first, &file, b"never written".to_vec(), 0)
+            .unwrap();
+        // What cannot be added: an offset the system cannot hold.
+        let err = batch.read(second, &file, Vec::new(), u64::MAX).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(writes[0].result(), None);
+        assert!(!writes[0].is_pending());
+        assert_eq!(
+            writes[0].take_buffer().as_deref(),
+            Some(&b"never written"[..])
+        );
+        assert_eq!(&std::fs::read(&path).unwrap()[..10], &kept[..10]);
+
+        // No more than sixteen, and none that is in flight.
+        let mut many: Vec<Operation> = (0..17).map(|_| Operation::new()).collect();
+        let (last, many) = many.split_last_mut().unwrap();
+        let mut batch = Batch::new();
+        for operation in many.iter_mut() {
+            batch
+                .read(operation, &file, Vec::with_capacity(8), 0)
+                .unwrap();
+        }
+        let err = batch
+            .read(last, &file, Vec::with_capacity(8), 0)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(batch.len(), 16);
+        // All sixteen at once is what a process has.
+        batch.submit_and_wait().unwrap();
+        for operation in many.iter_mut() {
+            assert_eq!(operation.result(), Some(Ok(8)));
+        }
+        let fifo = Fifo::new("io_macos_batch_fifo");
+        let fifo = &fifo.0;
+        let mut busy = Operation::new();
+        busy.read(fifo, Vec::with_capacity(1), 0).unwrap();
+        let mut batch = Batch::new();
+        let err = batch.read(&mut busy, &file, Vec::new(), 0).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ResourceBusy);
+        io::write(fifo, b"b").unwrap();
+        assert_eq!(finish(&busy), Ok(1));
+    }
+
+    /// Which of `operations` the kernel has, or had: those that were
+    /// started. One that was not has nothing to tell, and is not in
+    /// flight.
+    fn started(operations: &[Operation]) -> Vec<usize> {
+        (0..operations.len())
+            .filter(|&i| operations[i].result().is_some() || operations[i].is_pending())
+            .collect()
+    }
+
+    /// What becomes of a batch the kernel refuses a part of.
+    #[test]
+    fn batch_refused_in_part() {
+        let _serial = serial();
+        let limit = macos::limits().unwrap().process as usize;
+        let dir = common::tmp_dir("io_macos_batch_refused");
+        let path = dir.join("data");
+        std::fs::write(&path, b"0123456789").unwrap();
+        let file = open(&path, &read_write());
+        let read_only = open(&path, &fs::OpenOptions::new().read(true));
+
+        // One operation the kernel refuses, between two it would take:
+        // whether the call returns at once or waits.
+        for wait in [false, true] {
+            let mut operations: Vec<Operation> = (0..3).map(|_| Operation::new()).collect();
+            let [first, second, third] = &mut operations[..] else {
+                unreachable!()
+            };
+            let mut batch = Batch::new();
+            batch.read(first, &file, Vec::with_capacity(4), 0).unwrap();
+            batch
+                .write(second, &read_only, b"refused".to_vec(), 0)
+                .unwrap();
+            batch.read(third, &file, Vec::with_capacity(4), 6).unwrap();
+            let refusal = if wait {
+                batch.submit_and_wait()
+            } else {
+                batch.submit(None)
+            };
+            let started = started(&operations);
+            note!(
+                "io::macos: a batch with a write to a handle open for reading, waited for: \
+                 {wait}: {refusal:?}, and started: {started:?}"
+            );
+            assert_refused(refusal.unwrap_err(), ErrorKind::BadHandle);
+            // The one that was refused has started nothing, and its
+            // buffer is there to take back.
+            assert!(!started.contains(&1));
+            assert_eq!(
+                operations[1].take_buffer().as_deref(),
+                Some(&b"refused"[..])
+            );
+            // Nor have the others: the kernel looks at the whole batch
+            // before it starts any of it.
+            assert_eq!(started, []);
+            for i in [0, 2] {
+                assert!(operations[i].take_buffer().unwrap().is_empty());
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), b"0123456789");
+        }
+
+        // An operation that fails by itself is not a refusal: the batch
+        // was started, and waited for.
+        let mut operations: Vec<Operation> = (0..2).map(|_| Operation::new()).collect();
+        let directory = open(&dir, &fs::OpenOptions::new().read(true));
+        let [first, second] = &mut operations[..] else {
+            unreachable!()
+        };
+        let mut batch = Batch::new();
+        batch.read(first, &file, Vec::with_capacity(4), 2).unwrap();
+        batch
+            .read(second, &directory, Vec::with_capacity(4), 0)
+            .unwrap();
+        let waited = batch.submit_and_wait();
+        note!(
+            "io::macos: a batch one read of which fails, waited for: {waited:?}, \
+             and started: {:?}",
+            started(&operations)
+        );
+        waited.unwrap();
+        assert_eq!(operations[0].result(), Some(Ok(4)));
+        let err = operations[1].result().expect("it is over").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::IsADirectory);
+
+        // More than the process has places left: the first ones of the
+        // batch are started, as many as there are places, and the call
+        // says that not all of it was.
+        let fifo = Fifo::new("io_macos_batch_limit");
+        let fifo = &fifo.0;
+        let mut held = Vec::new();
+        for _ in 0..limit - 2 {
+            let mut read = Operation::new();
+            read.read(fifo, Vec::with_capacity(1), 0).unwrap();
+            held.push(read);
+        }
+        let mut four: Vec<Operation> = (0..4).map(|_| Operation::new()).collect();
+        let mut batch = Batch::new();
+        for (i, operation) in four.iter_mut().enumerate() {
+            batch
+                .read(operation, &file, Vec::with_capacity(2), 2 * i as u64)
+                .unwrap();
+        }
+        let refusal = batch.submit(None);
+        let over_limit = started(&four);
+        note!(
+            "io::macos: a batch of 4 with 2 places left: {refusal:?}, and started: {over_limit:?}"
+        );
+        // The reads of the file wait their turn behind those of the
+        // FIFO, on a system that runs few at a time.
+        release(fifo, &held);
+        drop(held);
+        for &i in &over_limit {
+            assert_eq!(finish(&four[i]), Ok(2));
+        }
+        assert_eq!(refusal.unwrap_err().kind(), ErrorKind::WouldBlock);
+        assert_eq!(over_limit, [0, 1]);
+        for (i, operation) in four.iter_mut().enumerate() {
+            if !over_limit.contains(&i) {
+                assert!(operation.take_buffer().unwrap().is_empty());
+            }
+        }
+        // With room for all of it, the same batch is taken whole.
+        let mut batch = Batch::new();
+        for (i, operation) in four.iter_mut().enumerate() {
+            batch
+                .read(operation, &file, Vec::with_capacity(2), 2 * i as u64)
+                .unwrap();
+        }
+        batch.submit(None).unwrap();
+        assert_eq!(started(&four), [0, 1, 2, 3]);
+        for operation in &four {
+            assert_eq!(finish(operation), Ok(2));
+        }
+    }
+
+    /// The signal of the notices, as a `Signal`.
+    fn sigio() -> Signal {
+        Signal::from_raw(macos::SIGIO)
+    }
+
+    /// Waits for events of the poller, through the signals that
+    /// interrupt the wait: the one a notice sends may land in this
+    /// thread.
+    fn poll(poller: &Poller, timeout: Duration) -> Vec<usize> {
+        let mut events = [Event::EMPTY; 8];
+        loop {
+            match poller.wait(&mut events, Some(timeout)) {
+                Ok(count) => return events[..count].iter().map(Event::token).collect(),
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => panic!("{error:?}"),
+            }
+        }
+    }
+
+    /// As [`finish`], through the signals that interrupt the wait.
+    fn finish_through_signals(operation: &Operation) -> oscall::Result<usize> {
+        loop {
+            match macos::wait(&[operation], Some(LONG)) {
+                Ok(over) => {
+                    assert_eq!(over, Some(0));
+                    return operation.result().expect("the operation is over");
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => panic!("{error:?}"),
+            }
+        }
+    }
+
+    /// Takes what the subscription has: how many signals.
+    fn drain(signals: &Signals) -> usize {
+        let mut count = 0;
+        while let Some(signal) = signals.try_next() {
+            assert_eq!(signal, sigio());
+            count += 1;
+        }
+        count
+    }
+
+    #[test]
+    fn notice_by_signal() {
+        let _serial = serial();
+        let dir = common::tmp_dir("io_macos_notice");
+        let path = dir.join("data");
+        let file = open(&path, &read_write());
+        let fifo = Fifo::new("io_macos_notice_fifo");
+        let fifo = &fifo.0;
+        let signals = Signals::new(&[sigio()]).unwrap();
+        let poller = Poller::new().unwrap();
+        poller.register_signals(&signals, 7).unwrap();
+        const QUIET: Duration = Duration::from_millis(150);
+
+        // An operation in flight tells nothing; over, it is told of by
+        // the signal, which the poller waits for.
+        let mut read = Operation::new();
+        read.set_notice(Some(sigio()));
+        read.read(fifo, Vec::with_capacity(4), 0).unwrap();
+        assert_eq!(poll(&poller, QUIET), []);
+        assert_eq!(signals.try_next(), None);
+        io::write(fifo, b"told").unwrap();
+        assert_eq!(poll(&poller, LONG), [7]);
+        // The outcome is there when the signal is.
+        let over = read.result();
+        note!("io::macos: when the signal of a notice is told, the outcome is {over:?}");
+        assert_eq!(over, Some(Ok(4)));
+        assert_eq!(drain(&signals), 1);
+        assert_eq!(read.take_buffer().unwrap(), b"told");
+        assert_eq!(poll(&poller, QUIET), []);
+
+        // The notice is the operation's: it tells of the next one too,
+        // until it is taken away.
+        read.read(&file, Vec::with_capacity(4), 0).unwrap();
+        assert_eq!(poll(&poller, LONG), [7]);
+        assert_eq!(drain(&signals), 1);
+        assert_eq!(finish_through_signals(&read), Ok(0));
+        read.set_notice(None);
+        read.write(&file, b"quiet".to_vec(), 0).unwrap();
+        assert_eq!(finish_through_signals(&read), Ok(5));
+        assert_eq!(poll(&poller, QUIET), []);
+        assert_eq!(signals.try_next(), None);
+
+        // Several that end together: one signal or more, and every
+        // outcome is there once the last was told.
+        let mut writes: Vec<Operation> = (0..8).map(|_| Operation::new()).collect();
+        for (i, write) in writes.iter_mut().enumerate() {
+            write.set_notice(Some(sigio()));
+            write
+                .write(&file, vec![i as u8; 1000], i as u64 * 1000)
+                .unwrap();
+        }
+        let (mut events, mut told) = (0, 0);
+        let deadline = Instant::now() + LONG;
+        while writes.iter().any(|write| write.result().is_none()) {
+            events += poll(&poller, Duration::from_millis(100)).len();
+            told += drain(&signals);
+            assert!(Instant::now() < deadline);
+        }
+        // Those that were still on their way.
+        std::thread::sleep(QUIET);
+        events += poll(&poller, Duration::ZERO).len();
+        told += drain(&signals);
+        note!(
+            "io::macos: 8 writes with a notice: {events} events of the poller, \
+             {told} signals taken"
+        );
+        assert!((1..=8).contains(&told), "{told} signals for 8 operations");
+        for write in &writes {
+            assert_eq!(write.result(), Some(Ok(1000)));
+        }
+
+        // A batch is told of once, when the last of it is over, whatever
+        // its operations were set to do.
+        let mut reads: Vec<Operation> = (0..3).map(|_| Operation::new()).collect();
+        let mut batch = Batch::new();
+        for read in reads.iter_mut() {
+            read.set_notice(Some(sigio()));
+            batch.read(read, fifo, Vec::with_capacity(1), 0).unwrap();
+        }
+        batch.submit(Some(sigio())).unwrap();
+        assert_eq!(poll(&poller, QUIET), []);
+        io::write(fifo, b"12").unwrap();
+        let deadline = Instant::now() + LONG;
+        while reads.iter().filter(|read| read.result().is_some()).count() < 2 {
+            std::thread::sleep(Duration::from_millis(5));
+            assert!(Instant::now() < deadline);
+        }
+        let early = poll(&poller, QUIET);
+        note!("io::macos: with 2 of the 3 reads of a batch over, the poller has {early:?}");
+        assert_eq!(early, []);
+        assert_eq!(signals.try_next(), None);
+        io::write(fifo, b"3").unwrap();
+        assert_eq!(poll(&poller, LONG), [7]);
+        assert_eq!(drain(&signals), 1);
+        for read in &reads {
+            assert_eq!(read.result(), Some(Ok(1)));
+        }
+        // And without a notice, of nothing.
+        let mut batch = Batch::new();
+        for read in reads.iter_mut() {
+            batch.read(read, &file, Vec::with_capacity(1), 0).unwrap();
+        }
+        batch.submit(None).unwrap();
+        for read in &reads {
+            assert_eq!(finish_through_signals(read), Ok(1));
+        }
+        assert_eq!(poll(&poller, QUIET), []);
+        assert_eq!(signals.try_next(), None);
+
+        // What is no signal for a notice is refused with the operation.
+        for number in [0, -1, 1000, oscall::process::unix::SIGKILL] {
+            let mut refused = Operation::new();
+            refused.set_notice(Some(Signal::from_raw(number)));
+            match refused.read(&file, Vec::with_capacity(1), 0) {
+                Err(error) => {
+                    note!("io::macos: a notice by the signal {number} is refused: {error:?}");
+                    assert_refused(error, ErrorKind::InvalidInput);
+                }
+                Ok(()) => panic!("a notice by the signal {number} was taken"),
+            }
+            assert_eq!(refused.result(), None);
+        }
+
+        // With nobody listening any more, the signal of a notice is
+        // discarded: the process goes on.
+        poller.deregister_signals(&signals).unwrap();
+        drop(signals);
+        let mut last = Operation::new();
+        last.set_notice(Some(sigio()));
+        last.write(&file, b"nobody listens".to_vec(), 0).unwrap();
+        assert_eq!(finish_through_signals(&last), Ok(14));
+        std::thread::sleep(QUIET);
     }
 
     /// The name of the variable that makes this program the helper of

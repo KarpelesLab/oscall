@@ -83,6 +83,9 @@ pub struct OpenOptions {
     pub(crate) no_follow: bool,
     pub(crate) directory: bool,
     pub(crate) mode: u32,
+    /// Set by `windows::OpenOptionsExt`.
+    #[cfg(windows)]
+    pub(crate) execute: bool,
 }
 
 impl OpenOptions {
@@ -100,6 +103,8 @@ impl OpenOptions {
             no_follow: false,
             directory: false,
             mode: 0o666,
+            #[cfg(windows)]
+            execute: false,
         }
     }
 
@@ -1344,6 +1349,44 @@ pub(crate) struct RawDirEntry {
 /// What only Windows has.
 #[cfg(windows)]
 pub mod windows {
+    mod sealed {
+        pub trait Sealed {}
+        impl Sealed for crate::fs::OpenOptions {}
+    }
+
+    /// The options of [`open`](super::open) that only Windows has.
+    ///
+    /// It is implemented for [`OpenOptions`](super::OpenOptions) and for
+    /// nothing else: methods may be added to it.
+    pub trait OpenOptionsExt: sealed::Sealed + Sized {
+        /// Asks for the right to execute what the file holds
+        /// (`FILE_EXECUTE`), with the access the other options ask for:
+        /// what a file must have been opened with to be mapped as code,
+        /// [`mem::map_file`](crate::mem::map_file) with
+        /// [`Protection::EXECUTE`](crate::mem::Protection::EXECUTE).
+        /// Without it that mapping fails with
+        /// [`ErrorKind::PermissionDenied`](crate::ErrorKind::PermissionDenied).
+        ///
+        /// The right is one more that the file must grant its opener: a
+        /// file whose access list denies execution is not opened
+        /// ([`ErrorKind::PermissionDenied`](crate::ErrorKind::PermissionDenied)).
+        /// It is not an access by itself: reading, writing or appending
+        /// must still be asked for.
+        ///
+        /// Linux and macOS have no such right to ask for when a file is
+        /// opened: there, a file opened for reading is mapped as code if
+        /// its filesystem allows programs at all.
+        fn execute(self, execute: bool) -> Self;
+    }
+
+    impl OpenOptionsExt for super::OpenOptions {
+        #[inline]
+        fn execute(mut self, execute: bool) -> Self {
+            self.execute = execute;
+            self
+        }
+    }
+
     /// Windows-specific metadata.
     pub trait MetadataExt {
         /// The file attributes (`FILE_ATTRIBUTE_*`), as the system returned

@@ -539,6 +539,14 @@ pub(crate) fn open(path: &[u8], options: &OpenOptions) -> Result<OwnedHandle> {
 /// later.
 pub(crate) const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 
+/// `FILE_FLAG_NO_BUFFERING`: the file is read and written without the
+/// system's cache, in whole sectors.
+pub(crate) const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+
+/// The right to run what a file holds, which a section mapped as code
+/// wants of its file.
+const FILE_EXECUTE: u32 = 0x20;
+
 /// [`open`], with more `FILE_FLAG_*` of `CreateFileW`.
 pub(crate) fn open_with(path: &[u8], options: &OpenOptions, extra: u32) -> Result<OwnedHandle> {
     // As `std`: appending is the right to write less the right to write
@@ -551,6 +559,9 @@ pub(crate) fn open_with(path: &[u8], options: &OpenOptions, extra: u32) -> Resul
         access |= FILE_GENERIC_WRITE & !FILE_WRITE_DATA;
     } else if options.write {
         access |= GENERIC_WRITE;
+    }
+    if options.execute {
+        access |= FILE_EXECUTE;
     }
     let truncate_existing = options.create && options.truncate && !options.create_new;
     let creation = if options.create_new {
@@ -765,6 +776,31 @@ pub(crate) fn allocate(handle: BorrowedHandle<'_>, len: u64) -> Result<()> {
         set_len(handle, len as u64)?;
     }
     Ok(())
+}
+
+/// The size of a sector of the volume `handle` is on: what the offsets and
+/// the lengths of operations on a file opened without the system's cache
+/// are multiples of.
+pub(crate) fn sector_size(handle: BorrowedHandle<'_>) -> Result<u32> {
+    let mut info = FileFsFullSizeInformation::default();
+    let mut status_block = IoStatusBlock {
+        status: 0,
+        information: 0,
+    };
+    // SAFETY: `info` is the structure of this class, of the size given.
+    let status = unsafe {
+        NtQueryVolumeInformationFile(
+            handle.as_raw(),
+            &raw mut status_block,
+            (&raw mut info).cast(),
+            size_of::<FileFsFullSizeInformation>() as u32,
+            FILE_FS_FULL_SIZE_INFORMATION,
+        )
+    };
+    if status < 0 {
+        return Err(nt_error(status));
+    }
+    Ok(info.bytes_per_sector)
 }
 
 pub(crate) fn handle_space(handle: BorrowedHandle<'_>) -> Result<Space> {
@@ -1561,6 +1597,9 @@ pub(crate) fn open_at(
         access |= FILE_GENERIC_WRITE & !FILE_WRITE_DATA;
     } else if options.write {
         access |= GENERIC_WRITE;
+    }
+    if options.execute {
+        access |= FILE_EXECUTE;
     }
     let creates = options.create || options.create_new;
     let truncate_existing = options.create && options.truncate && !options.create_new;

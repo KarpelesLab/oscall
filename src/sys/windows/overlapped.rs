@@ -62,6 +62,56 @@ dll!("kernel32.dll" {
         security: *const c_void,
     ) -> *mut c_void;
     fn GetCurrentProcessId() -> u32;
+    fn SetFileCompletionNotificationModes(handle: *mut c_void, flags: u8) -> i32;
+    fn ConnectNamedPipe(pipe: *mut c_void, overlapped: *mut Overlapped) -> i32;
+    fn DisconnectNamedPipe(pipe: *mut c_void) -> i32;
+    fn WaitNamedPipeW(name: *const u16, milliseconds: u32) -> i32;
+    fn SetNamedPipeHandleState(
+        handle: *mut c_void,
+        mode: *const u32,
+        max_collection: *const u32,
+        collect_timeout: *const u32,
+    ) -> i32;
+});
+
+dll!("ntdll.dll" {
+    // As `NtReadFile` and `NtWriteFile`, with an array of pages
+    // (`FILE_SEGMENT_ELEMENT`, eight bytes each) in the place of the buffer.
+    fn NtReadFileScatter(
+        handle: *mut c_void,
+        event: *mut c_void,
+        apc_routine: *const c_void,
+        apc_context: *const c_void,
+        status: *mut IoStatusBlock,
+        segments: *const u64,
+        len: u32,
+        offset: *const i64,
+        key: *const u32,
+    ) -> i32;
+    fn NtWriteFileGather(
+        handle: *mut c_void,
+        event: *mut c_void,
+        apc_routine: *const c_void,
+        apc_context: *const c_void,
+        status: *mut IoStatusBlock,
+        segments: *const u64,
+        len: u32,
+        offset: *const i64,
+        key: *const u32,
+    ) -> i32;
+    // What `ReadDirectoryChangesW` is made of, which does not tell an
+    // operation that is pending from one that is complete.
+    fn NtNotifyChangeDirectoryFile(
+        handle: *mut c_void,
+        event: *mut c_void,
+        apc_routine: *const c_void,
+        apc_context: *const c_void,
+        status: *mut IoStatusBlock,
+        buf: *mut c_void,
+        len: u32,
+        filter: u32,
+        subtree: u8,
+    ) -> i32;
 });
 
 const INVALID_HANDLE_VALUE: *mut c_void = usize::MAX as *mut c_void;
@@ -71,10 +121,23 @@ const WAIT_TIMEOUT: u32 = 258;
 const UNITS_PER_MS: u64 = 10_000;
 
 const ERROR_ACCESS_DENIED: i32 = 5;
+const ERROR_SEM_TIMEOUT: i32 = 121;
 const ERROR_PIPE_BUSY: i32 = 231;
+const ERROR_PIPE_CONNECTED: i32 = 535;
+const ERROR_IO_PENDING: i32 = 997;
 const ERROR_NOT_FOUND: i32 = 1168;
 
 const PIPE_ACCESS_INBOUND: u32 = 1;
+const PIPE_ACCESS_OUTBOUND: u32 = 2;
+const PIPE_TYPE_MESSAGE: u32 = 4;
+const PIPE_READMODE_MESSAGE: u32 = 2;
+const PIPE_UNLIMITED_INSTANCES: u32 = 255;
+const GENERIC_READ: u32 = 0x8000_0000;
+const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+/// The server of the pipe may learn who the client is, and not act as it.
+const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
+const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
+const NMPWAIT_WAIT_FOREVER: u32 = u32::MAX;
 const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
 const PIPE_REJECT_REMOTE_CLIENTS: u32 = 8;
 const GENERIC_WRITE: u32 = 0x4000_0000;
@@ -312,6 +375,251 @@ pub(crate) unsafe fn wait_status(
             // SAFETY: Sleep has no requirement; the wait is not alertable.
             unsafe { Sleep(1) };
         }
+    }
+}
+
+/// Starts a read into whole pages (`NtReadFileScatter`): as [`read`].
+///
+/// # Safety
+///
+/// As [`read`]; `segments` must be an array of addresses of pages, ended
+/// by a zero, that lives as long as the pages, which are written.
+pub(crate) unsafe fn read_scatter(
+    handle: RawHandle,
+    overlapped: *mut Overlapped,
+    segments: *const u64,
+    len: u32,
+    offset: i64,
+) -> i32 {
+    // SAFETY: as in `read`.
+    unsafe {
+        NtReadFileScatter(
+            handle,
+            (*overlapped).event,
+            ptr::null(),
+            overlapped.cast(),
+            overlapped.cast::<IoStatusBlock>(),
+            segments,
+            len,
+            &raw const offset,
+            ptr::null(),
+        )
+    }
+}
+
+/// Starts a write from whole pages (`NtWriteFileGather`): as
+/// [`read_scatter`].
+///
+/// # Safety
+///
+/// As [`read_scatter`]; the pages are read.
+pub(crate) unsafe fn write_gather(
+    handle: RawHandle,
+    overlapped: *mut Overlapped,
+    segments: *const u64,
+    len: u32,
+    offset: i64,
+) -> i32 {
+    // SAFETY: as in `read`.
+    unsafe {
+        NtWriteFileGather(
+            handle,
+            (*overlapped).event,
+            ptr::null(),
+            overlapped.cast(),
+            overlapped.cast::<IoStatusBlock>(),
+            segments,
+            len,
+            &raw const offset,
+            ptr::null(),
+        )
+    }
+}
+
+/// Starts waiting for changes in a directory
+/// (`NtNotifyChangeDirectoryFile`, which `ReadDirectoryChangesW` is made
+/// of): as [`read`]. The records are written to `buf`.
+///
+/// # Safety
+///
+/// As [`read`]; `buf` must be aligned as a `u32`.
+pub(crate) unsafe fn watch(
+    handle: RawHandle,
+    overlapped: *mut Overlapped,
+    buf: *mut u32,
+    len: u32,
+    filter: u32,
+    subtree: bool,
+) -> i32 {
+    // SAFETY: as in `read`.
+    unsafe {
+        NtNotifyChangeDirectoryFile(
+            handle,
+            (*overlapped).event,
+            ptr::null(),
+            overlapped.cast(),
+            overlapped.cast::<IoStatusBlock>(),
+            buf.cast(),
+            len,
+            filter,
+            subtree.into(),
+        )
+    }
+}
+
+/// `SetFileCompletionNotificationModes`.
+pub(crate) fn set_completion_modes(handle: RawHandle, flags: u8) -> Result<()> {
+    // SAFETY: no memory is involved.
+    cvt(unsafe { SetFileCompletionNotificationModes(handle, flags) })
+}
+
+/// What starting to wait for a client of a pipe came to.
+pub(crate) enum PipeConnect {
+    /// The operation was started and is complete.
+    Complete,
+    /// The operation was started.
+    Pending,
+    /// A client is connected already: nothing was started.
+    Connected,
+}
+
+/// Starts waiting for a client to connect to the instance of a pipe
+/// (`ConnectNamedPipe`).
+///
+/// # Safety
+///
+/// `overlapped` must point to an `OVERLAPPED` whose status is pending and
+/// whose event is an event, and that lives until the operation is complete.
+pub(crate) unsafe fn connect_pipe(
+    pipe: RawHandle,
+    overlapped: *mut Overlapped,
+) -> Result<PipeConnect> {
+    // SAFETY: the caller's contract.
+    if unsafe { ConnectNamedPipe(pipe, overlapped) } != 0 {
+        return Ok(PipeConnect::Complete);
+    }
+    let error = last_error();
+    match error.raw_os_error() {
+        ERROR_IO_PENDING => Ok(PipeConnect::Pending),
+        ERROR_PIPE_CONNECTED => Ok(PipeConnect::Connected),
+        _ => Err(error),
+    }
+}
+
+/// `DisconnectNamedPipe`.
+pub(crate) fn disconnect_pipe(pipe: RawHandle) -> Result<()> {
+    // SAFETY: no memory is involved.
+    cvt(unsafe { DisconnectNamedPipe(pipe) })
+}
+
+/// What a named pipe is opened with, on either side.
+#[derive(Clone, Copy)]
+pub(crate) struct PipeSettings {
+    pub(crate) read: bool,
+    pub(crate) write: bool,
+    pub(crate) message: bool,
+    pub(crate) first: bool,
+    pub(crate) remote: bool,
+    /// How many instances the pipe may have, 0 for no limit.
+    pub(crate) instances: u8,
+    pub(crate) buffer: u32,
+}
+
+/// `CreateNamedPipeW`: an instance of the pipe `name`, open for overlapped
+/// operation and not inheritable.
+pub(crate) fn pipe_server(name: &[u16], settings: PipeSettings) -> Result<OwnedHandle> {
+    let mut open_mode = crate::sys::fs::FILE_FLAG_OVERLAPPED;
+    if settings.read {
+        open_mode |= PIPE_ACCESS_INBOUND;
+    }
+    if settings.write {
+        open_mode |= PIPE_ACCESS_OUTBOUND;
+    }
+    if settings.first {
+        open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+    }
+    let mut pipe_mode = 0;
+    if settings.message {
+        pipe_mode |= PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE;
+    }
+    if !settings.remote {
+        pipe_mode |= PIPE_REJECT_REMOTE_CLIENTS;
+    }
+    let instances = match settings.instances {
+        0 | 255 => PIPE_UNLIMITED_INSTANCES,
+        instances => instances.into(),
+    };
+    // SAFETY: the name is NUL-terminated. Without security attributes the
+    // handle is not inheritable.
+    let pipe = unsafe {
+        CreateNamedPipeW(
+            name.as_ptr(),
+            open_mode,
+            pipe_mode,
+            instances,
+            settings.buffer,
+            settings.buffer,
+            0,
+            ptr::null(),
+        )
+    };
+    if pipe == INVALID_HANDLE_VALUE {
+        return Err(last_error());
+    }
+    // SAFETY: the handle was just created.
+    Ok(unsafe { OwnedHandle::from_raw(pipe) })
+}
+
+/// Opens the client end of the pipe `name`, for overlapped operation.
+pub(crate) fn pipe_client(name: &[u16], settings: PipeSettings) -> Result<OwnedHandle> {
+    // The state of a pipe is asked through an end that cannot read it
+    // otherwise, and its mode set through one that cannot write to it.
+    let mut access = if settings.read {
+        GENERIC_READ
+    } else {
+        FILE_READ_ATTRIBUTES
+    };
+    if settings.write {
+        access |= GENERIC_WRITE;
+    } else if settings.message {
+        access |= FILE_WRITE_ATTRIBUTES;
+    }
+    let pipe = crate::sys::fs::create_file(
+        name,
+        access,
+        OPEN_EXISTING,
+        crate::sys::fs::FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+    )?;
+    if settings.message && settings.read {
+        let mode = PIPE_READMODE_MESSAGE;
+        // SAFETY: the call reads the mode.
+        cvt(unsafe {
+            SetNamedPipeHandleState(pipe.as_raw(), &raw const mode, ptr::null(), ptr::null())
+        })?;
+    }
+    Ok(pipe)
+}
+
+/// Waits until an instance of the pipe `name` waits for a client
+/// (`WaitNamedPipeW`): whether one does before `timeout` passes.
+pub(crate) fn wait_pipe(name: &[u16], timeout: Option<Duration>) -> Result<bool> {
+    let milliseconds = match timeout {
+        None => NMPWAIT_WAIT_FOREVER,
+        // Zero means the default of the pipe to this call, and the largest
+        // value no limit.
+        Some(timeout) => u32::try_from(timeout.as_nanos().div_ceil(1_000_000))
+            .unwrap_or(NMPWAIT_WAIT_FOREVER)
+            .clamp(1, NMPWAIT_WAIT_FOREVER - 1),
+    };
+    // SAFETY: the name is NUL-terminated.
+    if unsafe { WaitNamedPipeW(name.as_ptr(), milliseconds) } != 0 {
+        return Ok(true);
+    }
+    let error = last_error();
+    if error.raw_os_error() == ERROR_SEM_TIMEOUT {
+        Ok(false)
+    } else {
+        Err(error)
     }
 }
 

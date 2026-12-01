@@ -16,8 +16,9 @@ use core::time::Duration;
 use crate::sys::{cvt, errno, last_error};
 use crate::{Error, ErrorKind, Result};
 
-/// `struct sigevent`: how the completion of an operation is told. Only
-/// "not at all" (`SIGEV_NONE`, zero) is used.
+/// `struct sigevent`: how the completion of an operation is told: not at
+/// all (`SIGEV_NONE`, zero) or by a signal (`SIGEV_SIGNAL`), which is all
+/// the kernel accepts.
 #[repr(C)]
 pub(crate) struct Sigevent {
     notify: c_int,
@@ -59,13 +60,7 @@ impl Aiocb {
             buf: core::ptr::null_mut(),
             nbytes: 0,
             reqprio: 0,
-            sigevent: Sigevent {
-                notify: SIGEV_NONE,
-                signo: 0,
-                value: core::ptr::null_mut(),
-                notify_function: core::ptr::null_mut(),
-                notify_attributes: core::ptr::null_mut(),
-            },
+            sigevent: Sigevent::new(None),
             lio_opcode: 0,
         }
     }
@@ -80,12 +75,59 @@ impl Aiocb {
         // a longer buffer is used in part, which is a short read or write.
         self.nbytes = len.min(MAX_LEN);
     }
+
+    /// Says how the completion of the operation is told: by `signal`, or
+    /// not at all.
+    pub(crate) fn set_notice(&mut self, signal: Option<c_int>) {
+        self.sigevent = Sigevent::new(signal);
+    }
+
+    /// Says what the block asks for when it is one of a list
+    /// (`lio_listio`): a read or a write. A flush cannot be listed.
+    pub(crate) fn set_listed(&mut self, request: Request) {
+        self.lio_opcode = match request {
+            Request::Read => LIO_READ,
+            Request::Write => LIO_WRITE,
+            Request::Sync | Request::SyncData => LIO_NOP,
+        };
+    }
+}
+
+impl Sigevent {
+    const fn new(signal: Option<c_int>) -> Self {
+        let (notify, signo) = match signal {
+            Some(signal) => (SIGEV_SIGNAL, signal),
+            None => (SIGEV_NONE, 0),
+        };
+        Self {
+            notify,
+            signo,
+            value: core::ptr::null_mut(),
+            notify_function: core::ptr::null_mut(),
+            notify_attributes: core::ptr::null_mut(),
+        }
+    }
 }
 
 /// The kernel refuses to read or write more than `INT_MAX` bytes at once.
 const MAX_LEN: usize = c_int::MAX as usize;
 
 const SIGEV_NONE: c_int = 0;
+const SIGEV_SIGNAL: c_int = 1;
+
+/// What a block of a list asks for (`aio_lio_opcode`).
+const LIO_NOP: c_int = 0;
+const LIO_READ: c_int = 1;
+const LIO_WRITE: c_int = 2;
+
+/// Whether `lio_listio` returns once the operations are queued, or once
+/// they are over.
+const LIO_NOWAIT: c_int = 1;
+const LIO_WAIT: c_int = 2;
+
+/// `AIO_LISTIO_MAX`: how many blocks `lio_listio` takes. A constant of the
+/// kernel, which no `sysctl` changes.
+pub(crate) const LISTIO_MAX: usize = 16;
 
 /// What `aio_cancel` answers.
 const AIO_CANCELED: c_int = 2;
@@ -111,6 +153,12 @@ unsafe extern "C" {
     fn aio_return(cb: *mut Aiocb) -> isize;
     fn aio_cancel(fd: c_int, cb: *mut Aiocb) -> c_int;
     fn aio_suspend(list: *const *const Aiocb, count: c_int, timeout: *const Timespec) -> c_int;
+    fn lio_listio(
+        mode: c_int,
+        list: *const *mut Aiocb,
+        count: c_int,
+        notice: *mut Sigevent,
+    ) -> c_int;
     fn sysctlbyname(
         name: *const c_char,
         old: *mut c_void,
@@ -147,6 +195,49 @@ pub(crate) unsafe fn submit(cb: *mut Aiocb, request: Request) -> Result<()> {
         }
     })?;
     Ok(())
+}
+
+/// Submits the operations the blocks of `list` describe, each of which
+/// [`Aiocb::set_listed`] gave its request, with one call. With `wait` the
+/// call returns when they are all over. `notice` is the signal sent when
+/// the last of them is over, which replaces the notice of each block; it
+/// is not used with `wait`.
+///
+/// An error does not say that nothing was submitted: [`submitted`] tells
+/// of each block.
+///
+/// # Safety
+///
+/// As [`submit`], for every block of `list`, whatever this returns.
+pub(crate) unsafe fn submit_list(
+    list: &[*mut Aiocb],
+    wait: bool,
+    notice: Option<c_int>,
+) -> Result<()> {
+    let count = c_int::try_from(list.len()).map_err(|_| Error::from(ErrorKind::InvalidInput))?;
+    let mut notice = notice
+        .filter(|_| !wait)
+        .map(|signal| Sigevent::new(Some(signal)));
+    let notice = notice
+        .as_mut()
+        .map_or(core::ptr::null_mut(), |notice| notice as *mut _);
+    let mode = if wait { LIO_WAIT } else { LIO_NOWAIT };
+    // SAFETY: the list and the notice are read by the call; the rest is
+    // the caller's contract.
+    cvt(unsafe { lio_listio(mode, list.as_ptr(), count, notice) })?;
+    Ok(())
+}
+
+/// Whether the kernel has an operation submitted with `cb` whose outcome
+/// was not taken: what tells, after a list was refused in part, which of
+/// its blocks were queued.
+///
+/// # Safety
+///
+/// `cb` must point to a block that is still allocated.
+pub(crate) unsafe fn submitted(cb: *const Aiocb) -> bool {
+    // SAFETY: the kernel looks the address up, and reads nothing there.
+    unsafe { aio_error(cb) != -1 }
 }
 
 /// The outcome of the operation submitted with `cb`, which the kernel then

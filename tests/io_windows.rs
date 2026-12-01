@@ -791,3 +791,1259 @@ mod operations {
         assert_empty(&port);
     }
 }
+
+/// Memory the caller keeps, vectored and datagram operations, files that
+/// are sent, completion modes, named pipes, directories that are watched
+/// and files without the cache.
+#[cfg(feature = "alloc")]
+mod more {
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::num::NonZeroU32;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use oscall::io::windows::{
+        ChangeKind, CompletionModes, Operation, PipeOptions, Watch, disconnect_pipe, pipe_client,
+        pipe_server, wait_pipe,
+    };
+    use oscall::mem::{self, Protection};
+    use oscall::net::{self, Address, Family, OwnedSocket, Protocol, RecvFlags, SendFlags, Type};
+
+    use super::*;
+
+    /// A while in which something that is not to happen does not.
+    const QUIET: Duration = Duration::from_millis(150);
+
+    fn v4(port: u16) -> Address {
+        SocketAddr::from((Ipv4Addr::LOCALHOST, port)).into()
+    }
+
+    /// Two stream sockets connected to each other.
+    fn tcp_pair() -> (OwnedSocket, OwnedSocket) {
+        let listener = net::socket(Family::Ipv4, Type::Stream, Protocol::Default).unwrap();
+        net::bind(&listener, &v4(0)).unwrap();
+        net::listen(&listener, 1).unwrap();
+        let client = net::socket(Family::Ipv4, Type::Stream, Protocol::Default).unwrap();
+        net::connect(&client, &net::local_addr(&listener).unwrap()).unwrap();
+        let (server, _) = net::accept(&listener).unwrap();
+        (client, server)
+    }
+
+    /// A datagram socket, and its address.
+    fn udp() -> (OwnedSocket, Address) {
+        let socket = net::socket(Family::Ipv4, Type::Datagram, Protocol::Default).unwrap();
+        net::bind(&socket, &v4(0)).unwrap();
+        let addr = net::local_addr(&socket).unwrap();
+        (socket, addr)
+    }
+
+    /// Waits for the operation, which has to complete.
+    fn finish(operation: &Operation) -> oscall::Result<usize> {
+        operation.wait(Some(LONG)).expect("the operation completes")
+    }
+
+    /// Whole pages of memory, at an address that is a multiple of the
+    /// size of a page.
+    struct Pages(*mut u8, usize);
+
+    impl Pages {
+        fn new(len: usize) -> Self {
+            Self(
+                mem::map_anonymous(len, Protection::READ_WRITE).unwrap(),
+                len,
+            )
+        }
+
+        fn slice(&mut self) -> &mut [u8] {
+            // SAFETY: the mapping is this object's, readable and writable.
+            unsafe { std::slice::from_raw_parts_mut(self.0, self.1) }
+        }
+    }
+
+    impl Drop for Pages {
+        fn drop(&mut self) {
+            // SAFETY: the mapping is this object's, and nothing uses it
+            // any more: every test waits for its operations.
+            unsafe { mem::unmap(self.0, self.1) }.unwrap();
+        }
+    }
+
+    #[test]
+    fn kept_memory() {
+        let dir = common::tmp_dir("io_windows_kept");
+        let path = dir.join("data");
+        let file = windows::open(
+            path.to_str().unwrap(),
+            &OpenOptions::new().read(true).write(true).create_new(true),
+        )
+        .unwrap();
+        let port = CompletionPort::new().unwrap();
+        port.associate(&file, 1).unwrap();
+        let mut operation = Operation::new().unwrap();
+
+        // Written from memory that is not a `Vec`, read into the middle
+        // of an array.
+        static DATA: [u8; 12] = *b"kept memory!";
+        // SAFETY: a static lives, and nothing writes it.
+        unsafe { operation.write_kept(&file, DATA.as_ptr(), DATA.len(), Some(3)) }.unwrap();
+        let done = collect(&port, 1);
+        assert_eq!(done[0].id(), operation.id());
+        assert_eq!(operation.result().unwrap().unwrap(), 12);
+        // There is no buffer to hand back.
+        assert!(operation.take_buffer().is_none());
+        assert!(operation.take_buffers().is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), b"\0\0\0kept memory!");
+
+        let mut array = [b'.'; 16];
+        // SAFETY: the array outlives the operation, which is waited for
+        // before the array is looked at.
+        unsafe { operation.read_kept(&file, array[2..].as_mut_ptr(), 8, Some(3)) }.unwrap();
+        assert_eq!(finish(&operation).unwrap(), 8);
+        collect(&port, 1);
+        assert_eq!(&array, b"..kept mem......");
+        // The end of the file is a short count.
+        // SAFETY: as above.
+        unsafe { operation.read_kept(&file, array.as_mut_ptr(), 16, Some(11)) }.unwrap();
+        assert_eq!(finish(&operation).unwrap(), 4);
+        collect(&port, 1);
+        assert_eq!(&array, b"ory!pt mem......");
+        // An offset the system cannot count: nothing is started.
+        // SAFETY: nothing is started.
+        let err = unsafe { operation.read_kept(&file, array.as_mut_ptr(), 16, Some(u64::MAX)) }
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_empty(&port);
+
+        // In flight, the system writes when it comes to it: the memory
+        // has to be there until then.
+        let (read, write) = windows::pipe().unwrap();
+        let mut late = Box::new([0u8; 8]);
+        // SAFETY: the box is kept until the operation is over.
+        unsafe { operation.read_kept(&read, late.as_mut_ptr(), 8, None) }.unwrap();
+        assert!(operation.is_pending());
+        assert!(!operation.completed_at_start());
+        // SAFETY: a static; nothing is started.
+        let err = unsafe { operation.write_kept(&file, DATA.as_ptr(), 12, Some(0)) }.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ResourceBusy);
+        assert_eq!(io::write(&write, b"late").unwrap(), 4);
+        assert_eq!(finish(&operation).unwrap(), 4);
+        assert_eq!(&late[..4], b"late");
+
+        // Dropped in flight, it is cancelled and waited for as any other:
+        // the memory was not written, and may go afterwards.
+        let mut dropped = Operation::new().unwrap();
+        // SAFETY: the box outlives the operation, which its drop ends.
+        unsafe { dropped.read_kept(&read, late.as_mut_ptr(), 8, None) }.unwrap();
+        assert!(dropped.is_pending());
+        let start = Instant::now();
+        drop(dropped);
+        assert!(start.elapsed() < Duration::from_secs(4));
+        assert_eq!(io::write(&write, b"kept").unwrap(), 4);
+        assert_eq!(&late[..4], b"late");
+        let mut buf = [0u8; 8];
+        assert_eq!(io::read(&read, &mut buf).unwrap(), 4);
+
+        // Sockets.
+        let (client, server) = tcp_pair();
+        let mut received = [0u8; 32];
+        let mut recv = Operation::new().unwrap();
+        // SAFETY: the array outlives the operation, which is waited for.
+        unsafe { recv.recv_kept(&server, received.as_mut_ptr(), 32, RecvFlags::empty()) }.unwrap();
+        assert!(recv.is_pending());
+        // SAFETY: a static.
+        unsafe { operation.send_kept(&client, DATA.as_ptr(), 12, SendFlags::empty()) }.unwrap();
+        assert_eq!(finish(&operation).unwrap(), 12);
+        assert_eq!(finish(&recv).unwrap(), 12);
+        assert!(recv.take_buffer().is_none());
+        assert_eq!(&received[..12], &DATA);
+    }
+
+    #[test]
+    fn vectored() {
+        let (client, server) = tcp_pair();
+        let port = CompletionPort::new().unwrap();
+        port.associate_socket(&server, 1).unwrap();
+        let mut send = Operation::new().unwrap();
+        let mut recv = Operation::new().unwrap();
+
+        // Several buffers sent as one, and received into several, each
+        // full before the next has anything.
+        let parts = vec![b"scatter".to_vec(), Vec::new(), b"ed and gathered".to_vec()];
+        send.send_vectored(&client, parts.clone(), SendFlags::empty())
+            .unwrap();
+        assert_eq!(finish(&send).unwrap(), 22);
+        assert!(send.take_buffer().is_none());
+        assert_eq!(send.take_buffers().unwrap(), parts);
+        assert!(send.take_buffers().is_none());
+        let mut first = Vec::with_capacity(4);
+        first.extend_from_slice(b"old");
+        let bufs = vec![first, Vec::with_capacity(6), Vec::with_capacity(64)];
+        let capacities: Vec<usize> = bufs.iter().map(Vec::capacity).collect();
+        std::thread::sleep(QUIET);
+        recv.recv_vectored(&server, bufs, RecvFlags::empty())
+            .unwrap();
+        // With all of it there, or not: the stream gives what it has.
+        let count = finish(&recv).unwrap();
+        collect(&port, 1);
+        let bufs = recv.take_buffers().unwrap();
+        assert!(recv.take_buffers().is_none());
+        let all: Vec<u8> = bufs.concat();
+        assert_eq!(all.len(), count);
+        assert!(b"scattered and gathered".starts_with(&all));
+        assert!(count >= 1);
+        let mut left = count;
+        for (buf, capacity) in bufs.iter().zip(&capacities) {
+            assert_eq!(buf.len(), left.min(*capacity));
+            left -= buf.len();
+        }
+        // The rest, if the receive was short of it.
+        let mut rest = vec![0u8; 22 - count];
+        let mut got = 0;
+        while got < rest.len() {
+            got += net::recv(&server, &mut rest[got..], RecvFlags::empty()).unwrap();
+        }
+        assert_eq!([all, rest].concat(), b"scattered and gathered");
+
+        // No buffer at all is an empty one; in flight, the buffers are
+        // not to be had, and the operation is cancelled as any other.
+        send.send_vectored(&client, Vec::new(), SendFlags::empty())
+            .unwrap();
+        assert_eq!(finish(&send).unwrap(), 0);
+        assert_eq!(send.take_buffers().unwrap().len(), 0);
+        recv.recv_vectored(
+            &server,
+            vec![Vec::with_capacity(8), Vec::with_capacity(8)],
+            RecvFlags::empty(),
+        )
+        .unwrap();
+        assert!(recv.is_pending());
+        assert!(recv.take_buffers().is_none());
+        assert!(recv.cancel().unwrap());
+        assert_eq!(
+            collect(&port, 1)[0].result().unwrap_err().kind(),
+            ErrorKind::Canceled
+        );
+        let bufs = recv.take_buffers().unwrap();
+        assert!(bufs.iter().all(Vec::is_empty) && bufs.len() == 2);
+        // Dropped in flight.
+        let mut dropped = Operation::new().unwrap();
+        dropped
+            .recv_vectored(
+                &server,
+                vec![Vec::with_capacity(8), Vec::with_capacity(8)],
+                RecvFlags::empty(),
+            )
+            .unwrap();
+        drop(dropped);
+        collect(&port, 1);
+        assert_eq!(net::send(&client, b"after", SendFlags::empty()).unwrap(), 5);
+        recv.recv_vectored(
+            &server,
+            vec![Vec::with_capacity(2), Vec::with_capacity(8)],
+            RecvFlags::empty(),
+        )
+        .unwrap();
+        assert_eq!(finish(&recv).unwrap(), 5);
+        assert_eq!(
+            recv.take_buffers().unwrap(),
+            [b"af".to_vec(), b"ter".to_vec()]
+        );
+    }
+
+    #[test]
+    fn datagrams() {
+        let (receiver, to) = udp();
+        let (sender, from) = udp();
+        let port = CompletionPort::new().unwrap();
+        port.associate_socket(&receiver, 1).unwrap();
+        let mut recv = Operation::new().unwrap();
+        let mut send = Operation::new().unwrap();
+        assert!(recv.source().is_none());
+
+        // A receive in flight, and the datagram that completes it: the
+        // address it came from is the sender's.
+        recv.recv_from(&receiver, Vec::with_capacity(64), RecvFlags::empty())
+            .unwrap();
+        assert!(recv.is_pending());
+        assert!(recv.source().is_none());
+        send.send_to(&sender, b"to an address".to_vec(), &to, SendFlags::empty())
+            .unwrap();
+        assert_eq!(finish(&send).unwrap(), 13);
+        assert_eq!(send.take_buffer().unwrap(), b"to an address");
+        assert!(send.source().is_none());
+        let done = collect(&port, 1);
+        assert_eq!(done[0].id(), recv.id());
+        assert_eq!(done[0].result().unwrap(), 13);
+        assert_eq!(recv.source(), Some(from));
+        assert_eq!(recv.take_buffer().unwrap(), b"to an address");
+        // The address stays until the next operation.
+        assert_eq!(recv.source(), Some(from));
+
+        // Several buffers, both ways.
+        let parts = vec![b"one ".to_vec(), b"datagram".to_vec()];
+        send.send_to_vectored(&sender, parts.clone(), &to, SendFlags::empty())
+            .unwrap();
+        assert_eq!(finish(&send).unwrap(), 12);
+        assert_eq!(send.take_buffers().unwrap(), parts);
+        recv.recv_from_vectored(
+            &receiver,
+            vec![Vec::with_capacity(3), Vec::with_capacity(32)],
+            RecvFlags::empty(),
+        )
+        .unwrap();
+        assert_eq!(collect(&port, 1)[0].result().unwrap(), 12);
+        assert_eq!(recv.source(), Some(from));
+        assert_eq!(
+            recv.take_buffers().unwrap(),
+            [b"one".to_vec(), b" datagram".to_vec()]
+        );
+        // A plain receive has no address to tell.
+        send.send_to(&sender, b"plain".to_vec(), &to, SendFlags::empty())
+            .unwrap();
+        finish(&send).unwrap();
+        recv.recv(&receiver, Vec::with_capacity(32), RecvFlags::empty())
+            .unwrap();
+        assert_eq!(collect(&port, 1)[0].result().unwrap(), 5);
+        assert!(recv.source().is_none());
+
+        // A datagram longer than the buffer: its start, as with the
+        // synchronous calls, whether it was there already or not.
+        for waiting in [true, false] {
+            if !waiting {
+                recv.recv_from(&receiver, Vec::with_capacity(4), RecvFlags::empty())
+                    .unwrap();
+                assert!(recv.is_pending());
+            }
+            send.send_to(&sender, b"too long".to_vec(), &to, SendFlags::empty())
+                .unwrap();
+            finish(&send).unwrap();
+            if waiting {
+                std::thread::sleep(QUIET);
+                recv.recv_from(&receiver, Vec::with_capacity(4), RecvFlags::empty())
+                    .unwrap();
+                note!(
+                    "a datagram longer than the buffer, there already: complete at start: {}, \
+                     pending: {}",
+                    recv.completed_at_start(),
+                    recv.is_pending()
+                );
+            }
+            let mut batch = [Completion::EMPTY; 4];
+            let taken = port.wait(&mut batch, Some(Duration::from_secs(5))).unwrap();
+            note!(
+                "a datagram longer than the buffer: {taken} completions, with the status {:#x}",
+                batch[0].status()
+            );
+            assert_eq!(taken, 1);
+            assert_eq!(batch[0].id(), recv.id());
+            assert_eq!(batch[0].result().unwrap(), 4);
+            assert_eq!(recv.result().unwrap().unwrap(), 4);
+            assert_eq!(recv.source(), Some(from));
+            assert_eq!(recv.take_buffer().unwrap(), b"too ");
+        }
+        assert_empty(&port);
+
+        // Cancelled, and dropped in flight: the address the system was to
+        // write is the operation's own memory.
+        recv.recv_from(&receiver, Vec::with_capacity(64), RecvFlags::empty())
+            .unwrap();
+        assert!(recv.cancel().unwrap());
+        assert_eq!(
+            collect(&port, 1)[0].result().unwrap_err().kind(),
+            ErrorKind::Canceled
+        );
+        assert!(recv.source().is_none());
+        for _ in 0..20 {
+            let mut dropped = Operation::new().unwrap();
+            dropped
+                .recv_from(&receiver, Vec::with_capacity(64), RecvFlags::empty())
+                .unwrap();
+            drop(dropped);
+            collect(&port, 1);
+        }
+        // Nothing of it took the next datagram.
+        send.send_to(&sender, b"kept".to_vec(), &to, SendFlags::empty())
+            .unwrap();
+        finish(&send).unwrap();
+        recv.recv_from(&receiver, Vec::with_capacity(64), RecvFlags::empty())
+            .unwrap();
+        assert_eq!(collect(&port, 1)[0].result().unwrap(), 4);
+        assert_eq!(recv.take_buffer().unwrap(), b"kept");
+
+        // An address of another family is refused when the send starts.
+        let v6: Address = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 9)).into();
+        let err = send
+            .send_to(&sender, b"nowhere".to_vec(), &v6, SendFlags::empty())
+            .unwrap_err();
+        note!("a datagram to an address of another family: {err:?}");
+        assert!(send.result().is_none());
+        assert_eq!(send.take_buffer().unwrap(), b"nowhere");
+    }
+
+    #[test]
+    fn send_file() {
+        let dir = common::tmp_dir("io_windows_send_file");
+        let path = dir.join("data");
+        let content: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &content).unwrap();
+        let path = path.to_str().unwrap();
+        let (client, server) = tcp_pair();
+        // A receive that is never answered ends, and the test with it.
+        net::set_recv_timeout(&server, Some(Duration::from_secs(20))).unwrap();
+        let port = CompletionPort::new().unwrap();
+        port.associate_socket(&client, 5).unwrap();
+        let mut send = Operation::new().unwrap();
+
+        // Reads `len` bytes from the other end.
+        let receive = |len: usize| {
+            let mut received = vec![0u8; len];
+            let mut got = 0;
+            while got < len {
+                let count = net::recv(&server, &mut received[got..], RecvFlags::empty())
+                    .unwrap_or_else(|error| panic!("after {got} of {len} bytes: {error:?}"));
+                assert!(count > 0, "the stream ended after {got} of {len} bytes");
+                got += count;
+            }
+            received
+        };
+
+        // A part of the file, from a handle that is not overlapped.
+        let file = fs::open(path, &OpenOptions::new().read(true)).unwrap();
+        send.send_file(&client, &file, 1000, NonZeroU32::new(5000))
+            .unwrap();
+        assert!(receive(5000) == content[1000..6000]);
+        let done = collect(&port, 1);
+        assert_eq!(done[0].id(), send.id());
+        assert_eq!(done[0].key(), 5);
+        assert_eq!(done[0].result().unwrap(), 5000);
+        assert_eq!(send.result().unwrap().unwrap(), 5000);
+        assert!(send.take_buffer().is_none());
+        // The position of a handle that has one is not where the file
+        // is read from, and is moved all the same: to the end of what
+        // was sent.
+        assert_eq!(io::seek(&file, io::SeekFrom::Current(0)).unwrap(), 6000);
+        // The rest of it.
+        send.send_file(&client, &file, 100_000, None).unwrap();
+        assert!(receive(200_000) == content[100_000..]);
+        assert_eq!(collect(&port, 1)[0].result().unwrap(), 200_000);
+
+        // From a handle that is overlapped.
+        let overlapped = windows::open(path, &OpenOptions::new().read(true)).unwrap();
+        match send.send_file(&client, &overlapped, 100_000, NonZeroU32::new(50_000)) {
+            Err(error) => note!("a file open for overlapped operation is not sent: {error:?}"),
+            Ok(()) => {
+                let outcome = send.wait(Some(Duration::from_secs(20)));
+                note!("a file open for overlapped operation, sent: {outcome:?}");
+                match outcome {
+                    Some(Ok(count)) => {
+                        assert_eq!(count, 50_000);
+                        assert!(receive(count) == content[100_000..150_000]);
+                    }
+                    Some(Err(_)) => {}
+                    None => assert!(send.cancel().is_ok()),
+                }
+                collect(&port, 1);
+            }
+        }
+        drop(overlapped);
+
+        // From the end of the file: nothing.
+        send.send_file(&client, &file, 300_000, None).unwrap();
+        assert_eq!(collect(&port, 1)[0].result().unwrap(), 0);
+
+        // What is not a file to send, and what is not a socket to send
+        // on: nothing is started.
+        // SAFETY: the number is only given to calls that fail on it.
+        let no_handle = unsafe { oscall::BorrowedHandle::borrow_raw(0x7fff_fffc_usize as _) };
+        let err = send.send_file(&client, no_handle, 0, None).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::BadHandle, "{err:?}");
+        assert!(send.result().is_none());
+        let unconnected = net::socket(Family::Ipv4, Type::Stream, Protocol::Default).unwrap();
+        let err = send.send_file(&unconnected, &file, 0, None).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotConnected, "{err:?}");
+        assert_empty(&port);
+
+        // In flight for as long as nobody reads: a file larger than the
+        // buffers of a connection. Dropped, it is cancelled.
+        let big = dir.join("big");
+        let big_file = std::fs::File::create(&big).unwrap();
+        big_file.set_len(64 << 20).unwrap();
+        drop(big_file);
+        let big = fs::open(big.to_str().unwrap(), &OpenOptions::new().read(true)).unwrap();
+        let (unread, _unread_server) = tcp_pair();
+        port.associate_socket(&unread, 6).unwrap();
+        let mut dropped = Operation::new().unwrap();
+        dropped.send_file(&unread, &big, 0, None).unwrap();
+        std::thread::sleep(QUIET);
+        assert!(dropped.is_pending());
+        assert!(!dropped.completed_at_start());
+        let start = Instant::now();
+        drop(dropped);
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(4), "the drop took {took:?}");
+        let done = collect(&port, 1);
+        assert_eq!(done[0].key(), 6);
+        assert_eq!(done[0].result().unwrap_err().kind(), ErrorKind::Canceled);
+
+        // The file is read through its handle for as long as the
+        // operation runs: closed under it, the operation fails, or was
+        // quick enough. Last, because of what it leaves of the
+        // connection: on x86_64 the next file sent on it failed with the
+        // code 22, having started; on aarch64 it did not.
+        let closed = fs::open(path, &OpenOptions::new().read(true)).unwrap();
+        send.send_file(&client, &closed, 0, NonZeroU32::new(250_000))
+            .unwrap();
+        drop(closed);
+        let outcome = send.wait(Some(LONG)).expect("it completes");
+        note!("a file whose handle is closed once the send is started: {outcome:?}");
+        match outcome {
+            Ok(count) => assert_eq!(count, 250_000),
+            Err(error) => assert_eq!(error.kind(), ErrorKind::BadHandle),
+        }
+        collect(&port, 1);
+        if let Ok(()) = send.send_file(&client, &file, 0, NonZeroU32::new(1000)) {
+            let after = send.wait(Some(LONG)).expect("it completes");
+            note!("and the next file sent on that connection: {after:?}");
+            collect(&port, 1);
+        }
+    }
+
+    #[test]
+    fn completion_modes() {
+        let port = CompletionPort::new().unwrap();
+        let (read, write) = windows::pipe().unwrap();
+        port.associate(&read, 1).unwrap();
+        let mut operation = Operation::new().unwrap();
+        assert!(!operation.completed_at_start());
+        assert!(format!("{:?}", CompletionModes::SKIP_PORT_ON_SUCCESS).contains("SKIP_PORT"));
+
+        // Without the mode, an operation that is over at once has its
+        // completion queued all the same.
+        assert_eq!(io::write(&write, b"there").unwrap(), 5);
+        operation.read(&read, Vec::with_capacity(8), None).unwrap();
+        assert!(operation.completed_at_start());
+        assert_eq!(operation.result().unwrap().unwrap(), 5);
+        assert_eq!(collect(&port, 1)[0].id(), operation.id());
+
+        // With it, such an operation is told by nothing but itself.
+        windows::set_completion_modes(&read, CompletionModes::SKIP_PORT_ON_SUCCESS).unwrap();
+        assert_eq!(io::write(&write, b"at once").unwrap(), 7);
+        operation.read(&read, Vec::with_capacity(8), None).unwrap();
+        assert!(operation.completed_at_start());
+        assert!(!operation.is_pending());
+        assert_eq!(operation.result().unwrap().unwrap(), 7);
+        let mut batch = [Completion::EMPTY; 4];
+        assert_eq!(port.wait(&mut batch, Some(QUIET)).unwrap(), 0);
+        assert_eq!(operation.take_buffer().unwrap(), b"at once");
+        // One that has to wait is told by the port, as ever.
+        operation.read(&read, Vec::with_capacity(8), None).unwrap();
+        assert!(!operation.completed_at_start());
+        assert!(operation.is_pending());
+        assert_eq!(io::write(&write, b"later").unwrap(), 5);
+        let done = collect(&port, 1);
+        assert_eq!(done[0].id(), operation.id());
+        // It was not complete at the start, whatever it is now.
+        assert!(!operation.completed_at_start());
+        assert_eq!(operation.take_buffer().unwrap(), b"later");
+        // Nothing started: nothing was complete.
+        drop(write);
+        match operation.read(&read, Vec::with_capacity(8), None) {
+            Err(_) => assert!(!operation.completed_at_start()),
+            Ok(()) => {
+                // The end of the pipe, as the outcome of an operation.
+                let at_start = operation.completed_at_start();
+                let taken = port.wait(&mut batch, Some(QUIET)).unwrap();
+                note!(
+                    "the end of a pipe that skips its port: complete at start {at_start}, \
+                     {taken} completions"
+                );
+                assert!(finish(&operation).is_err());
+            }
+        }
+        // The mode is the handle's for good: setting none takes nothing
+        // away.
+        let (read, write) = windows::pipe().unwrap();
+        port.associate(&read, 2).unwrap();
+        windows::set_completion_modes(&read, CompletionModes::SKIP_PORT_ON_SUCCESS).unwrap();
+        windows::set_completion_modes(&read, CompletionModes::empty()).unwrap();
+        assert_eq!(io::write(&write, b"still").unwrap(), 5);
+        operation.read(&read, Vec::with_capacity(8), None).unwrap();
+        assert!(operation.completed_at_start());
+        assert_eq!(port.wait(&mut batch, Some(QUIET)).unwrap(), 0);
+
+        // A handle that is not overlapped has no such modes.
+        let (plain, _plain_write) = io::pipe().unwrap();
+        let refused = windows::set_completion_modes(&plain, CompletionModes::SKIP_PORT_ON_SUCCESS);
+        note!("completion modes of a handle that is not overlapped: {refused:?}");
+        assert_eq!(refused.unwrap_err().kind(), ErrorKind::InvalidInput);
+
+        // The synchronous calls on a handle that is not signalled any
+        // more: they wait all the same, by looking.
+        let (read, write) = windows::pipe().unwrap();
+        windows::set_completion_modes(
+            &read,
+            CompletionModes::SKIP_EVENT_ON_HANDLE | CompletionModes::SKIP_PORT_ON_SUCCESS,
+        )
+        .unwrap();
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let mut buf = [0u8; 8];
+                let start = Instant::now();
+                let count = io::read(&read, &mut buf).unwrap();
+                (buf[..count].to_vec(), start.elapsed())
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(io::write(&write, b"looked").unwrap(), 6);
+            let (data, took) = reader.join().unwrap();
+            note!("a synchronous read of a handle that is not signalled took {took:?}");
+            assert_eq!(data, b"looked");
+            assert!(took >= Duration::from_millis(100) && took < Duration::from_secs(5));
+        });
+        // And an `Operation`, which has its own event, loses nothing.
+        operation.read(&read, Vec::with_capacity(8), None).unwrap();
+        assert!(operation.is_pending());
+        assert_eq!(io::write(&write, b"own").unwrap(), 3);
+        assert_eq!(finish(&operation).unwrap(), 3);
+
+        // Sockets: a datagram that waits is received at once.
+        let (receiver, to) = udp();
+        let (sender, _) = udp();
+        port.associate_socket(&receiver, 3).unwrap();
+        windows::set_socket_completion_modes(&receiver, CompletionModes::SKIP_PORT_ON_SUCCESS)
+            .unwrap();
+        assert_eq!(
+            net::send_to(&sender, b"datagram", &to, SendFlags::empty()).unwrap(),
+            8
+        );
+        std::thread::sleep(QUIET);
+        operation
+            .recv_from(&receiver, Vec::with_capacity(64), RecvFlags::empty())
+            .unwrap();
+        assert!(operation.completed_at_start());
+        assert_eq!(operation.result().unwrap().unwrap(), 8);
+        assert_eq!(port.wait(&mut batch, Some(QUIET)).unwrap(), 0);
+        // One that is cut short is a warning to the system, not a
+        // success: what the port is told of it.
+        assert_eq!(
+            net::send_to(&sender, b"datagram", &to, SendFlags::empty()).unwrap(),
+            8
+        );
+        std::thread::sleep(QUIET);
+        operation
+            .recv_from(&receiver, Vec::with_capacity(4), RecvFlags::empty())
+            .unwrap();
+        let at_start = operation.completed_at_start();
+        let outcome = operation.result();
+        let taken = port.wait(&mut batch, Some(QUIET)).unwrap();
+        note!(
+            "a datagram cut short on a socket that skips its port: complete at start \
+             {at_start}, outcome {outcome:?}, {taken} completions"
+        );
+        assert_eq!(finish(&operation).unwrap(), 4);
+    }
+
+    /// A name for a pipe that no other test, and no other run, has.
+    fn pipe_name(what: &str) -> String {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        format!(
+            r"\\.\pipe\oscall-test-{}-{}-{what}",
+            std::process::id(),
+            COUNT.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    #[test]
+    fn named_pipes() {
+        let name = pipe_name("stream");
+        let name = name.as_str();
+        let both = PipeOptions::new().read(true).write(true);
+        assert_eq!(PipeOptions::default(), PipeOptions::new());
+        let port = CompletionPort::new().unwrap();
+
+        // Neither end can do nothing; and there is no pipe yet.
+        for options in [PipeOptions::new(), PipeOptions::new().message(true)] {
+            assert_eq!(
+                pipe_server(name, &options).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                pipe_client(name, &options).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+        }
+        assert_eq!(
+            pipe_client(name, &both).unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            wait_pipe(name, Some(Duration::ZERO)).unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+
+        let server = pipe_server(name, &both.first_instance(true).instances(2)).unwrap();
+        assert!(!io::is_inheritable(&server).unwrap());
+        port.associate(&server, 1).unwrap();
+        // The first of its name is the first once.
+        let err = pipe_server(name, &both.first_instance(true).instances(2)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied, "{err:?}");
+
+        // Waiting for a client: in flight until one opens the pipe.
+        let mut connect = Operation::new().unwrap();
+        assert!(connect.connect_pipe(&server).unwrap());
+        assert!(connect.is_pending());
+        assert_empty(&port);
+        assert!(wait_pipe(name, Some(LONG)).unwrap());
+        let client = pipe_client(name, &both).unwrap();
+        assert!(!io::is_inheritable(&client).unwrap());
+        let done = collect(&port, 1);
+        assert_eq!(done[0].id(), connect.id());
+        assert_eq!(done[0].key(), 1);
+        assert_eq!(done[0].result().unwrap(), 0);
+        assert_eq!(connect.result().unwrap().unwrap(), 0);
+
+        // Both ways, by operations and by the synchronous calls.
+        let mut operation = Operation::new().unwrap();
+        operation
+            .read(&server, Vec::with_capacity(16), None)
+            .unwrap();
+        assert!(operation.is_pending());
+        assert_eq!(io::write(&client, b"to the server").unwrap(), 13);
+        assert_eq!(collect(&port, 1)[0].result().unwrap(), 13);
+        assert_eq!(operation.take_buffer().unwrap(), b"to the server");
+        operation
+            .write(&server, b"to the client".to_vec(), None)
+            .unwrap();
+        collect(&port, 1);
+        let mut buf = [0u8; 32];
+        assert_eq!(io::read(&client, &mut buf).unwrap(), 13);
+        assert_eq!(&buf[..13], b"to the client");
+
+        // The instance has its client: no other gets in, and waiting for
+        // an instance that waits times out.
+        let err = pipe_client(name, &both).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ResourceBusy, "{err:?}");
+        let start = Instant::now();
+        assert!(!wait_pipe(name, Some(Duration::from_millis(60))).unwrap());
+        assert!(start.elapsed() >= Duration::from_millis(50));
+        // Nor is the instance waited on again while it has one.
+        let again = connect.connect_pipe(&server);
+        note!("waiting for a client on an instance that has one: {again:?}");
+        assert!(!again.unwrap());
+        assert!(connect.result().is_none());
+        assert!(!connect.is_pending());
+        assert_empty(&port);
+
+        // Disconnected, the client finds the pipe broken, and the
+        // instance waits for the next.
+        disconnect_pipe(&server).unwrap();
+        let err = io::write(&client, b"too late").unwrap_err();
+        note!("writing to a pipe the server disconnected: {err:?}");
+        drop(client);
+        assert!(connect.connect_pipe(&server).unwrap());
+        assert!(connect.is_pending());
+        // A client that comes and goes before it is seen.
+        drop(pipe_client(name, &both).unwrap());
+        assert_eq!(collect(&port, 1)[0].result().unwrap(), 0);
+        let gone = connect.connect_pipe(&server);
+        note!("waiting for a client on an instance whose client has gone: {gone:?}");
+        assert_eq!(gone.unwrap_err().kind(), ErrorKind::BrokenPipe);
+        assert!(connect.result().is_none());
+        disconnect_pipe(&server).unwrap();
+
+        // Disconnected, an instance takes no client until it waits for
+        // one again: only a new instance has a client before that.
+        let err = pipe_client(name, &both).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ResourceBusy, "{err:?}");
+        assert_empty(&port);
+
+        // A wait that is cancelled, and one that is dropped.
+        assert!(connect.connect_pipe(&server).unwrap());
+        assert!(connect.cancel().unwrap());
+        let done = collect(&port, 1);
+        assert_eq!(done[0].result().unwrap_err().kind(), ErrorKind::Canceled);
+        let mut dropped = Operation::new().unwrap();
+        assert!(dropped.connect_pipe(&server).unwrap());
+        let start = Instant::now();
+        drop(dropped);
+        assert!(start.elapsed() < Duration::from_secs(4));
+        collect(&port, 1);
+        // The instance still takes a client.
+        assert!(connect.connect_pipe(&server).unwrap());
+        let client = pipe_client(name, &both).unwrap();
+        assert_eq!(collect(&port, 1)[0].result().unwrap(), 0);
+
+        // A second instance, for a second client at the same time; and no
+        // third.
+        let second = pipe_server(name, &both.instances(2)).unwrap();
+        let err = pipe_server(name, &both.instances(2)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ResourceBusy, "{err:?}");
+        // A client that is there before the server waits for it.
+        let other = pipe_client(name, &both).unwrap();
+        assert!(!connect.connect_pipe(&second).unwrap());
+        assert!(!connect.is_pending());
+        assert!(connect.result().is_none());
+        assert_empty(&port);
+        assert_eq!(io::write(&other, b"second").unwrap(), 6);
+        assert_eq!(io::write(&client, b"first").unwrap(), 5);
+        assert_eq!(io::read(&second, &mut buf).unwrap(), 6);
+        assert_eq!(io::read(&server, &mut buf).unwrap(), 5);
+        // The end of a client is the end of the stream.
+        drop(other);
+        assert_eq!(io::read(&second, &mut buf).unwrap(), 0);
+        // What is not a pipe does not wait for a client.
+        let dir = common::tmp_dir("io_windows_named_pipes");
+        let file = windows::open(
+            dir.join("file").to_str().unwrap(),
+            &OpenOptions::new().write(true).create_new(true),
+        )
+        .unwrap();
+        assert!(connect.connect_pipe(&file).is_err());
+        assert!(disconnect_pipe(&file).is_err());
+    }
+
+    #[test]
+    fn named_pipes_of_messages() {
+        let name = pipe_name("messages");
+        let name = name.as_str();
+        let port = CompletionPort::new().unwrap();
+        let options = PipeOptions::new().read(true).write(true).message(true);
+        let server = pipe_server(name, &options.first_instance(true)).unwrap();
+        port.associate(&server, 1).unwrap();
+        let client = pipe_client(name, &options).unwrap();
+        let mut operation = Operation::new().unwrap();
+        assert!(!operation.connect_pipe(&server).unwrap());
+
+        // Each write is a message, and a read takes one, however large
+        // its buffer.
+        assert_eq!(io::write(&client, b"hello").unwrap(), 5);
+        assert_eq!(io::write(&client, b"world!").unwrap(), 6);
+        for expected in [&b"hello"[..], b"world!"] {
+            operation
+                .read(&server, Vec::with_capacity(64), None)
+                .unwrap();
+            assert_eq!(collect(&port, 1)[0].result().unwrap(), expected.len());
+            assert_eq!(operation.take_buffer().unwrap(), expected);
+        }
+        // A buffer shorter than the message takes its start, and the
+        // next read the rest.
+        assert_eq!(io::write(&client, b"in two parts").unwrap(), 12);
+        operation
+            .read(&server, Vec::with_capacity(6), None)
+            .unwrap();
+        let done = collect(&port, 1);
+        note!(
+            "the start of a message completes with the status {:#x}, complete at start: {}",
+            done[0].status(),
+            operation.completed_at_start()
+        );
+        let capacity = done[0].result().unwrap();
+        let start = operation.take_buffer().unwrap();
+        assert_eq!(start.len(), capacity);
+        assert!((6..12).contains(&capacity));
+        operation
+            .read(&server, Vec::with_capacity(64), None)
+            .unwrap();
+        collect(&port, 1);
+        let rest = operation.take_buffer().unwrap();
+        assert_eq!([start, rest].concat(), b"in two parts");
+        // The other way: the client reads whole messages too.
+        operation.write(&server, b"reply".to_vec(), None).unwrap();
+        collect(&port, 1);
+        operation.write(&server, b"again".to_vec(), None).unwrap();
+        collect(&port, 1);
+        let mut buf = [0u8; 64];
+        assert_eq!(io::read(&client, &mut buf).unwrap(), 5);
+        assert_eq!(&buf[..5], b"reply");
+        assert_eq!(io::read(&client, &mut buf).unwrap(), 5);
+        assert_eq!(&buf[..5], b"again");
+
+        // The start of a message that is there, on a handle that skips
+        // its port for what completes at once: a warning to the system.
+        windows::set_completion_modes(&server, CompletionModes::SKIP_PORT_ON_SUCCESS).unwrap();
+        assert_eq!(io::write(&client, b"a warning").unwrap(), 9);
+        operation
+            .read(&server, Vec::with_capacity(4), None)
+            .unwrap();
+        let at_start = operation.completed_at_start();
+        let outcome = operation.result();
+        let mut batch = [Completion::EMPTY; 4];
+        let taken = port.wait(&mut batch, Some(QUIET)).unwrap();
+        note!(
+            "the start of a message on a pipe that skips its port: complete at start \
+             {at_start}, outcome {outcome:?}, {taken} completions"
+        );
+        finish(&operation).unwrap();
+
+        // One way only: a server that reads, a client that writes; and a
+        // pipe of bytes is not opened for messages.
+        let name = pipe_name("inbound");
+        let name = name.as_str();
+        let server = pipe_server(name, &PipeOptions::new().read(true)).unwrap();
+        let client = pipe_client(name, &PipeOptions::new().write(true)).unwrap();
+        assert_eq!(io::write(&client, b"one way").unwrap(), 7);
+        assert_eq!(io::read(&server, &mut buf).unwrap(), 7);
+        assert!(io::write(&server, b"no").is_err());
+        drop(client);
+        disconnect_pipe(&server).unwrap();
+        let err = pipe_client(name, &PipeOptions::new().read(true)).unwrap_err();
+        note!("a pipe the server reads, opened to read: {err:?}");
+        let name = pipe_name("outbound");
+        let name = name.as_str();
+        let server = pipe_server(name, &PipeOptions::new().write(true)).unwrap();
+        let err = pipe_client(name, &PipeOptions::new().read(true).message(true)).unwrap_err();
+        note!("a pipe of bytes opened to read messages: {err:?}");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err:?}");
+        disconnect_pipe(&server).unwrap();
+        assert!(operation.connect_pipe(&server).unwrap());
+        let client = pipe_client(name, &PipeOptions::new().read(true)).unwrap();
+        assert_eq!(finish(&operation).unwrap(), 0);
+        assert_eq!(io::write(&server, b"out").unwrap(), 3);
+        assert_eq!(io::read(&client, &mut buf).unwrap(), 3);
+    }
+
+    /// The changes of an operation, as text.
+    fn changes(operation: &Operation) -> Vec<(ChangeKind, String)> {
+        operation
+            .changes()
+            .expect("the watch is complete")
+            .map(|change| {
+                assert_eq!(
+                    String::from_utf16(change.name_wide()).unwrap().as_bytes(),
+                    change.name()
+                );
+                (change.kind(), String::from_utf8(change.name()).unwrap())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn watch() {
+        let dir = common::tmp_dir("io_windows_watch");
+        let path = dir.to_str().unwrap();
+        let directory =
+            windows::open(path, &OpenOptions::new().read(true).directory(true)).unwrap();
+        let port = CompletionPort::new().unwrap();
+        port.associate(&directory, 1).unwrap();
+        let names = Watch::FILE_NAMES | Watch::DIR_NAMES;
+        let mut operation = Operation::new().unwrap();
+        assert!(operation.changes().is_none());
+
+        // Nothing changes: the watch is in flight.
+        operation.watch(&directory, 4096, names, false).unwrap();
+        assert!(operation.is_pending());
+        assert!(operation.changes().is_none());
+        assert_empty(&port);
+        std::fs::write(dir.join("created.txt"), b"x").unwrap();
+        let done = collect(&port, 1);
+        assert_eq!(done[0].id(), operation.id());
+        assert!(done[0].result().unwrap() > 0);
+        let told = changes(&operation);
+        assert_eq!(told, [(ChangeKind::Added, "created.txt".to_owned())]);
+        assert!(format!("{:?}", operation.changes().unwrap().next().unwrap()).contains("created"));
+        assert!(operation.take_buffer().is_none());
+
+        // What happens between two watches is told by the second.
+        std::fs::rename(dir.join("created.txt"), dir.join("renamed.txt")).unwrap();
+        std::fs::create_dir(dir.join("below")).unwrap();
+        std::fs::remove_file(dir.join("renamed.txt")).unwrap();
+        // Not watched: the directory below, and what is written.
+        std::fs::write(dir.join("below").join("deep.txt"), b"x").unwrap();
+        operation.watch(&directory, 4096, names, false).unwrap();
+        note!(
+            "a watch with changes waiting: complete at start: {}",
+            operation.completed_at_start()
+        );
+        collect(&port, 1);
+        let told = changes(&operation);
+        assert_eq!(
+            told,
+            [
+                (ChangeKind::RenamedFrom, "created.txt".to_owned()),
+                (ChangeKind::RenamedTo, "renamed.txt".to_owned()),
+                (ChangeKind::Added, "below".to_owned()),
+                (ChangeKind::Removed, "renamed.txt".to_owned()),
+            ]
+        );
+
+        // More than the buffer holds: the changes are lost, and the watch
+        // says so with a count of zero.
+        for i in 0..200 {
+            std::fs::write(dir.join(format!("a file with a long enough name {i}")), b"").unwrap();
+        }
+        operation.watch(&directory, 4096, names, false).unwrap();
+        let lost = collect(&port, 1)[0].result();
+        note!("a watch that more happened to than its buffer holds: {lost:?}");
+        assert_eq!(lost.unwrap(), 0);
+        assert_eq!(operation.changes().unwrap().count(), 0);
+
+        // Cancelled, and dropped in flight.
+        operation.watch(&directory, 4096, names, false).unwrap();
+        assert!(operation.is_pending());
+        assert!(operation.cancel().unwrap());
+        assert_eq!(
+            collect(&port, 1)[0].result().unwrap_err().kind(),
+            ErrorKind::Canceled
+        );
+        assert!(operation.changes().is_none());
+        for _ in 0..20 {
+            let mut dropped = Operation::new().unwrap();
+            dropped.watch(&directory, 4096, names, false).unwrap();
+            let start = Instant::now();
+            drop(dropped);
+            assert!(start.elapsed() < Duration::from_secs(4));
+            collect(&port, 1);
+        }
+
+        // The directories below, and what is written to a file, with a
+        // handle of its own: the first watch of a handle says what all of
+        // them are told.
+        let tree = windows::open(path, &OpenOptions::new().read(true).directory(true)).unwrap();
+        let everything = names | Watch::SIZE | Watch::LAST_WRITE | Watch::ATTRIBUTES;
+        operation.watch(&tree, 1 << 16, everything, true).unwrap();
+        assert!(operation.is_pending());
+        std::fs::write(dir.join("below").join("deeper.txt"), b"some data").unwrap();
+        let mut told = Vec::new();
+        let deadline = Instant::now() + LONG;
+        while !told.contains(&(ChangeKind::Modified, r"below\deeper.txt".to_owned())) {
+            assert!(finish(&operation).unwrap() > 0);
+            told.extend(changes(&operation));
+            assert!(Instant::now() < deadline, "{told:?}");
+            operation.watch(&tree, 1 << 16, everything, true).unwrap();
+        }
+        note!("a file written in a directory below: {told:?}");
+        assert!(told.contains(&(ChangeKind::Added, r"below\deeper.txt".to_owned())));
+        drop(operation);
+
+        // What is not a directory is not watched.
+        let mut operation = Operation::new().unwrap();
+        let file = windows::open(
+            dir.join("file").to_str().unwrap(),
+            &OpenOptions::new().read(true).write(true).create(true),
+        )
+        .unwrap();
+        let err = operation.watch(&file, 4096, names, false).unwrap_err();
+        note!("a watch of a file: {err:?}");
+        assert!(operation.result().is_none());
+        // Nor is nothing watched for.
+        let err = operation.watch(&tree, 4096, Watch::empty(), false);
+        note!("a watch for nothing: {err:?}");
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn unbuffered() {
+        let dir = common::tmp_dir("io_windows_unbuffered");
+        let path = dir.join("data");
+        let path = path.to_str().unwrap();
+        let options = OpenOptions::new().read(true).write(true).create(true);
+        let file = windows::open_unbuffered(path, &options).unwrap();
+        let sector = windows::sector_size(&file).unwrap();
+        let page = mem::page_size();
+        note!("a sector of the volume of the tests is {sector} bytes, a page {page}");
+        assert!(sector.is_power_of_two() && sector >= 512);
+        assert!(page.is_multiple_of(sector));
+        assert_eq!(
+            windows::open_unbuffered(path, &OpenOptions::new())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        let port = CompletionPort::new().unwrap();
+        port.associate(&file, 1).unwrap();
+        let mut operation = Operation::new().unwrap();
+
+        // Whole pages, written and read back: whether the system does it
+        // later, and how long the call that starts it takes.
+        const LEN: usize = 32 << 20;
+        let mut pages = Pages::new(LEN);
+        for (i, chunk) in pages.slice().chunks_mut(4096).enumerate() {
+            chunk.fill(i as u8);
+        }
+        for what in [
+            "a write that extends the file",
+            "a write over what is there",
+        ] {
+            let start = Instant::now();
+            // SAFETY: the pages outlive the operation, which is waited
+            // for, and nothing writes them meanwhile.
+            unsafe { operation.write_kept(&file, pages.0, LEN, Some(0)) }.unwrap();
+            let started = start.elapsed();
+            let at_start = operation.completed_at_start();
+            assert_eq!(finish(&operation).unwrap(), LEN);
+            note!(
+                "without the cache, {what} of {LEN} bytes: the start took {started:?}, \
+                 complete at start: {at_start}, complete after {:?}",
+                start.elapsed()
+            );
+            // Done in the call that starts it or after it, the system
+            // says it will tell, and tells.
+            assert!(!at_start);
+            collect(&port, 1);
+        }
+        let mut back = Pages::new(LEN);
+        let start = Instant::now();
+        // SAFETY: as above; the pages are not looked at before the
+        // operation is over.
+        unsafe { operation.read_kept(&file, back.0, LEN, Some(0)) }.unwrap();
+        let started = start.elapsed();
+        let at_start = operation.completed_at_start();
+        assert_eq!(finish(&operation).unwrap(), LEN);
+        note!(
+            "without the cache, a read of {LEN} bytes: the start took {started:?}, \
+             complete at start: {at_start}, complete after {:?}",
+            start.elapsed()
+        );
+        assert!(!at_start);
+        collect(&port, 1);
+        assert!(back.slice() == pages.slice());
+        // The same file through the cache, for the comparison.
+        let cached = windows::open(path, &options).unwrap();
+        let mut plain = Operation::new().unwrap();
+        let start = Instant::now();
+        plain
+            .read(&cached, Vec::with_capacity(LEN), Some(0))
+            .unwrap();
+        let started = start.elapsed();
+        let at_start = plain.completed_at_start();
+        assert_eq!(finish(&plain).unwrap(), LEN);
+        note!(
+            "through the cache, a first read of {LEN} bytes: the start took {started:?}, \
+             complete at start: {at_start}, complete after {:?}",
+            start.elapsed()
+        );
+        // And again, now that the cache has it.
+        let start = Instant::now();
+        let buf = plain.take_buffer().unwrap();
+        plain.read(&cached, buf, Some(0)).unwrap();
+        let started = start.elapsed();
+        let at_start = plain.completed_at_start();
+        assert_eq!(finish(&plain).unwrap(), LEN);
+        note!(
+            "through the cache, a second read of {LEN} bytes: the start took {started:?}, \
+             complete at start: {at_start}, complete after {:?}",
+            start.elapsed()
+        );
+        // And a little of it, read and written.
+        plain
+            .read(&cached, Vec::with_capacity(4096), Some(0))
+            .unwrap();
+        let read_at_start = plain.completed_at_start();
+        assert_eq!(finish(&plain).unwrap(), 4096);
+        let buf = plain.take_buffer().unwrap();
+        plain.write(&cached, buf, Some(0)).unwrap();
+        note!(
+            "through the cache, 4096 bytes: a read is complete at start: {read_at_start}, \
+             a write: {}",
+            plain.completed_at_start()
+        );
+        assert_eq!(finish(&plain).unwrap(), 4096);
+        drop(plain);
+
+        // Dropped as soon as it is started, in flight or not: the memory
+        // is there for as long as the drop takes.
+        for _ in 0..8 {
+            let mut dropped = Operation::new().unwrap();
+            // SAFETY: the pages outlive the operation, which its drop
+            // waits for.
+            unsafe { dropped.read_kept(&file, back.0, LEN, Some(0)) }.unwrap();
+            let start = Instant::now();
+            drop(dropped);
+            assert!(start.elapsed() < Duration::from_secs(4));
+            collect(&port, 1);
+        }
+
+        // What breaks the rules is refused when the operation starts: an
+        // address, a length or an offset that is no multiple of a sector.
+        // SAFETY: the pages outlive the operations; nothing is started.
+        unsafe {
+            for (what, ptr, len, offset) in [
+                ("address", back.0.add(1), sector, 0),
+                ("length", back.0, sector + 1, 0),
+                ("offset", back.0, sector, 1),
+            ] {
+                let refused = operation.read_kept(&file, ptr, len, Some(offset));
+                note!(
+                    "without the cache, a read whose {what} is no multiple of a sector: {refused:?}"
+                );
+                match refused {
+                    Err(error) => assert_eq!(error.kind(), ErrorKind::InvalidInput),
+                    Ok(()) => {
+                        let outcome = finish(&operation);
+                        collect(&port, 1);
+                        // The address is the device's to mind, and not
+                        // every one does.
+                        assert_eq!(
+                            what, "address",
+                            "a read whose {what} is no multiple was started: {outcome:?}"
+                        );
+                        note!("it was started, and completed with {outcome:?}");
+                    }
+                }
+            }
+        }
+        assert_empty(&port);
+
+        // A file that ends within a sector is read short, in whole
+        // sectors asked for.
+        let short = dir.join("short");
+        let short = short.to_str().unwrap();
+        let short = windows::open_unbuffered(short, &options).unwrap();
+        pages.slice()[..2 * sector].fill(b's');
+        // SAFETY: as above.
+        unsafe { operation.write_kept(&short, pages.0, 2 * sector, Some(0)) }.unwrap();
+        assert_eq!(finish(&operation).unwrap(), 2 * sector);
+        fs::set_len(&short, sector as u64 + 100).unwrap();
+        // SAFETY: as above.
+        unsafe { operation.read_kept(&short, back.0, 2 * sector, Some(0)) }.unwrap();
+        assert_eq!(finish(&operation).unwrap(), sector + 100);
+        assert!(
+            back.slice()[..sector + 100]
+                .iter()
+                .all(|&byte| byte == b's')
+        );
+        // The synchronous calls follow the same rules.
+        assert_eq!(
+            io::read_at(&short, &mut back.slice()[..sector], 0).unwrap(),
+            sector
+        );
+
+        // Pages one by one, in any order: gathered into the file, and
+        // scattered out of it.
+        let mut gathered = Pages::new(4 * page);
+        for (i, chunk) in gathered.slice().chunks_mut(page).enumerate() {
+            chunk.fill(b'a' + i as u8);
+        }
+        // SAFETY: the pages are within the mapping, which outlives the
+        // operations.
+        unsafe {
+            let order = [3, 1, 0, 2].map(|i| gathered.0.add(i * page).cast_const());
+            operation
+                .write_gather(&file, &order, 8 * page as u64)
+                .unwrap();
+            assert_eq!(finish(&operation).unwrap(), 4 * page);
+            collect(&port, 1);
+            let mut scattered = Pages::new(4 * page);
+            let order = [2, 0, 3, 1].map(|i| scattered.0.add(i * page));
+            operation
+                .read_scatter(&file, &order, 8 * page as u64)
+                .unwrap();
+            assert_eq!(finish(&operation).unwrap(), 4 * page);
+            collect(&port, 1);
+            // The file has the pages d, b, a, c, which went to the
+            // places 2, 0, 3, 1.
+            let firsts: Vec<u8> = scattered.slice().chunks(page).map(|c| c[0]).collect();
+            assert_eq!(firsts, b"bcda");
+            for chunk in scattered.slice().chunks(page) {
+                assert!(chunk.iter().all(|&byte| byte == chunk[0]));
+            }
+            // No page, and a file that goes through the cache.
+            let err = operation.read_scatter(&file, &[], 0).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            let err = operation.write_gather(&file, &[], 0).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            let refused = operation.read_scatter(&cached, &order, 0);
+            note!("pages scattered out of a file that goes through the cache: {refused:?}");
+            assert_eq!(refused.unwrap_err().kind(), ErrorKind::InvalidInput);
+        }
+        assert_empty(&port);
+    }
+}
