@@ -1052,14 +1052,16 @@ mod children {
         fn someone(command: Command<'_>) -> Command<'_> {
             command.uid(4321).gid(1234).groups(&[])
         }
-        let inside = Report::new("process_linux_ambient")
-            .run(Place::Here, |command| {
-                someone(command)
-                    .capabilities(Capabilities::all_three(set))
-                    .ambient_capabilities(set)
-            })
-            .unwrap()
-            .unwrap();
+        // Nothing when the helper cannot be executed (root in a container
+        // under qemu-user): it said so.
+        let Some(inside) = Report::new("process_linux_ambient").run(Place::Here, |command| {
+            someone(command)
+                .capabilities(Capabilities::all_three(set))
+                .ambient_capabilities(set)
+        }) else {
+            return;
+        };
+        let inside = inside.unwrap();
         assert_eq!(
             (inside["uid"].as_str(), inside["gid"].as_str()),
             ("4321", "1234")
