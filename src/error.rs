@@ -171,10 +171,12 @@ pub enum ErrorKind {
     MessageTooLong,
     /// The process does not exist.
     NoSuchProcess,
-    /// The operation was cancelled before it completed.
-    Canceled,
     /// An error with no portable classification.
     Other,
+    // New kinds go below, at the end: the values of the ones above are
+    // part of the API (`kind as u32`), which a release must not change.
+    /// The operation was cancelled before it completed.
+    Canceled,
 }
 
 impl ErrorKind {
