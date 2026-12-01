@@ -17,8 +17,9 @@ src/sys/mod.rs        selects the backend and re-exports it as `crate::sys`
 src/sys/<backend>/mod.rs        the backend's core
 src/sys/<backend>/<module>.rs   the module's implementation on that backend
 tests/<module>.rs     integration tests of the module, run on every platform
-tests/common/mod.rs   test helpers (tmp_dir)
+tests/common/mod.rs   test helpers (tmp_dir, skip)
 tests/freestanding/   a package of its own: oscall with no libc and no std
+tests/vm_init.rs      not a test: process 1 of the machines of scripts/vm.sh
 ```
 
 Backends: `linux` (Linux and fullrust), `apple` (macOS), `windows`, `wasi`
@@ -119,8 +120,13 @@ numbers.
     the parent's `PR_GET_DUMPABLE` was 0: no core dump, no ptrace,
     `/proc/self` owned by root). Restoring the flag afterwards would race
     with other threads that spawn. The child runs the same code, on a copy.
-    Anything added to the child that changes credentials or capabilities
-    needs the same.
+    Anything added to the child that changes its identity, or that could
+    add to its permitted capabilities, needs the same. Giving capabilities
+    up does not: the kernel also sets the flag when the new permitted set
+    is not within the old one, and `capset`, `PR_CAPBSET_DROP` and the
+    ambient set never make it so (measured: the parent of a child that
+    drops its bounding set while sharing memory stays dumpable; a test
+    checks it).
   - A child whose user namespace maps the parent writes is created *without*
     `CLONE_VFORK`: the parent must run while the child waits (on a pipe).
     The two then share memory and run at once; the stack and what the child
@@ -157,11 +163,67 @@ numbers.
   one identifier are written, but it may not *use* a capability there
   (`sethostname`, a later `unshare`, `/proc/self/setgroups` all fail with
   `EPERM`). Docker's default filter (the fullrust jobs): `EPERM` for
-  `unshare`, `setns` and `clone` with a namespace flag, `ENOSYS` for
-  `clone3`, and a read-only cgroup hierarchy. qemu-user: see above; and the
-  emulator is itself a process with several threads. A cgroup can only be
-  written by root in a privileged container: nothing in CI does that, and
-  it is run by hand (`docker run --privileged --cgroupns private`).
+  `unshare`, `setns`, `mount` and `clone` with a namespace flag, `ENOSYS`
+  for `clone3`, and a read-only cgroup hierarchy; `seccomp` itself is
+  allowed, and the process already has a filter (strict mode is then
+  refused, `EINVAL`). qemu-user: see above; it has no `seccomp` either
+  (`ENOSYS`, and `EINVAL` for `PR_GET_SECCOMP`), and the emulator is
+  itself a process with several threads. On GitHub's runners AppArmor
+  also denies mounting to the root of a user namespace. A cgroup can only
+  be written by root in a privileged container
+  (`docker run --privileged --cgroupns private`): `scripts/privileged.sh`
+  runs the tests there, and `scripts/vm.sh` in virtual machines, with
+  `OSCALL_REQUIRE_PRIVILEGED=1`.
+- **Skipping.** A test that the environment keeps from testing says so
+  with `common::skip` (`skip!`), which fails when
+  `OSCALL_REQUIRE_PRIVILEGED` is set: in the runs that exist to cover such
+  things, a skip is a failure. What is not a matter of privilege (root may
+  write any map, the kernel of this architecture has no time namespaces)
+  is said with `note!` and passes everywhere. A program run as process 1
+  of a container has no parent and takes no signal it does not handle:
+  `scripts/privileged.sh` runs the tests under `docker run --init`.
+- **`capget` is filtered by security modules, `/proc` is not.** Under
+  AppArmor's `unprivileged_userns` profile (GitHub's runners), the root
+  of a user namespace has every capability in `/proc/<pid>/status` and
+  none according to `capget` (measured), and the kernel's own checks
+  disagree: `PR_CAPBSET_DROP` asks the module and is refused, while
+  `PR_SET_SECUREBITS` looks at the credentials and succeeds. A test that
+  expects a refusal from the sets `capget` returned must first check that
+  they are what `/proc` says.
+- **Credentials and filters belong to threads too.** `capset`, `prctl`
+  (the bounding and ambient sets, the secure bits, `PR_SET_NO_NEW_PRIVS`),
+  `setresuid`, `setresgid`, `setgroups` and `seccomp` change the calling
+  thread, and the threads it creates afterwards. libc's `setuid` family
+  interrupts every thread to make it a process-wide change; oscall does
+  not, says so in each function, and tests it (a thread that existed
+  before keeps what it had). A test that changes any of it does so in a
+  helper process, never in the harness: a filter or a dropped capability
+  cannot be taken back.
+- **A filter built for one architecture ends programs of another.** The
+  programs `seccomp::build` writes start by checking the architecture of
+  the call and end the process when it is not the one they were built
+  for, as the numbers would mean other calls. A 32-bit process that
+  installs one and then runs a 64-bit program (measured: the i686 tests
+  running the x86_64 `/bin/sh` of a container) gets that program killed
+  at its first system call. A filter that must hold across architectures
+  is written by hand, as the test of the cgroup fallback does for
+  `clone3`, whose number is the same everywhere.
+- **`pivot_root` cannot leave the initial file system of the kernel**
+  (rootfs, what an initramfs is unpacked into): `EINVAL`. `tests/vm_init.rs`
+  first moves to a tmpfs mounted over `/` (`MS_MOVE`, `chroot`), as
+  `switch_root` does. Mounting `proc` from a user namespace needs a process
+  namespace owned by it and a `/proc` of which nothing is hidden: in a
+  container that masks parts of `/proc` it is `EPERM`.
+- **32-bit kernels of arm and riscv have no time namespaces** (Linux
+  6.18: `CONFIG_TIME_NS` needs a vDSO with clocks, which they lack); a
+  32-bit program on a 64-bit kernel has them. And musl on arm makes the
+  32-bit time system calls first for values that fit: a kernel built
+  without `CONFIG_COMPAT_32BIT_TIME` answers `ENOSYS` to `nanosleep`.
+- **The peak resident size of a small process can read 0** (`ru_maxrss`:
+  the pages are counted per processor and added up in batches that grow
+  with the number of processors). Measured for a libc-free test program
+  started by a small parent on a machine with 192 processors; when the
+  parent is large it does not show, because the value survives `execve`.
 - **io_uring** (`io::linux`; the system calls and the layouts are in
   `sys/linux/uring.rs`).
   - The structures shared with the kernel (`io_uring_sqe`, `io_uring_cqe`,
@@ -212,7 +274,14 @@ numbers.
   before the identity (raising a hard limit needs the privilege about to be
   given up), groups before group before user, and `PR_SET_PDEATHSIG` after
   them all, because the kernel clears it whenever the effective user or
-  group changes. The identity calls are the kernel's, which act on one
+  group changes. Capabilities and the system call filter
+  (`process/cred.rs`) go around that: `PR_SET_KEEPCAPS` and the bounding
+  set *before* the identity (dropping from the bounding set takes
+  `CAP_SETPCAP`, which a change of user gives up, and the permitted set
+  must survive that change for what follows), then, last before `execve`,
+  `capset`, the ambient set and the filter: under a filter nothing but
+  `execve`, and `write` and `exit_group` if it fails, may be assumed
+  allowed. The identity calls are the kernel's, which act on one
   thread (libc's versions tell every thread; the child has one), and on x86
   and arm they are the `32` variants: the plain ones take 16-bit ids.
 - **The parent death signal is about a thread**: it is sent when the thread
@@ -378,11 +447,23 @@ riscv32 Linux has no prebuilt `std`. With a nightly toolchain that has
 package (`#![no_std]`, `#![no_main]`, its own `_start`): add to it when a
 module gains something whose system calls differ on 32-bit targets.
 
+`scripts/privileged.sh` runs the tests of what a container is made of
+(`process`, `process_linux*`, `fs_linux`) as root in a privileged
+container, for the targets the machine runs natively; `scripts/check.sh`
+calls it when there is docker. `scripts/vm.sh` runs the ones that need no
+other program (all but `process`) on riscv64, riscv32 and arm kernels in
+virtual machines (qemu-system, in a docker image it builds, with a kernel it
+builds from kernel.org's sources): it is not part of `scripts/check.sh`.
+Both set `OSCALL_REQUIRE_PRIVILEGED=1`. A test of `process::linux` or
+`fs::linux` must not run a shell or any program but the test binary itself
+(a helper mode): the virtual machines have nothing else.
+
 macOS and Windows only run in CI. CI runs on `master`, on pull requests and
 on branches named `wip/**`: push work in progress to `wip/<topic>` to have
 it tested on macOS, Windows and wasmtime (the jobs `scripts/check.sh` covers
-locally are skipped on those branches) (`gh run list --branch wip/<topic>`,
-`gh run view <id> --log-failed`).
+locally are skipped on those branches; the privileged container, which also
+runs on arm64, and the virtual machines are not) (`gh run list --branch
+wip/<topic>`, `gh run view <id> --log-failed`).
 
 ## Handles are private to the process
 
@@ -412,7 +493,9 @@ never lets `SIGPIPE` be raised for a socket (`MSG_NOSIGNAL`, `SO_NOSIGPIPE`).
    changed code the change uses, then `git push origin HEAD:master`. Never
    force-push master; if the push is rejected, fetch, rebase, push again.
 4. Look at master's full CI run (it adds riscv64 and armv7 musl under qemu,
-   fullrust and the MSRV) and fix what it finds before starting anything else.
+   armv7 natively on arm64, fullrust and the MSRV) and fix what it finds
+   before starting anything else. The `Virtual machine` and `riscv32` jobs
+   do not block, and must be read all the same.
 
 Never `git add` anything under `.claude/`. A Windows function imported with
 `dll!` in two files must have the same signature and the same structure types

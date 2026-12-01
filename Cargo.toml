@@ -42,6 +42,12 @@ alloc = []
 name = "process_linux_single"
 harness = false
 
+# Not a test: the first process of the virtual machine scripts/vm.sh runs
+# tests in, built with them. It does nothing anywhere else: see the file.
+[[test]]
+name = "vm_init"
+harness = false
+
 [lints.rust]
 # fullrust (libc-free static Rust) reports target_os = "fullrust".
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("fullrust"))'] }

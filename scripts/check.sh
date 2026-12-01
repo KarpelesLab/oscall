@@ -8,8 +8,13 @@
 #
 # Tests run natively, as 32-bit x86, on WASI (under Node) and, when docker is
 # available, as fullrust binaries for its four targets (aarch64 and armv7
-# under the image's qemu-user). Extra arguments after `test` go to the test
-# binaries' cargo invocation, e.g. `scripts/check.sh test --test fs`.
+# under the image's qemu-user), and once more in a privileged container for
+# what needs root (scripts/privileged.sh). Extra arguments after `test` go to
+# the test binaries' cargo invocation, e.g. `scripts/check.sh test --test fs`
+# (the privileged run is then left out).
+#
+# scripts/vm.sh, which runs the containment tests on riscv64, riscv32 and
+# arm kernels in virtual machines, is not part of this: it builds kernels.
 #
 # riscv32 Linux has no prebuilt standard library: it is linted, and the
 # libc-free program of tests/freestanding is built for it, when a nightly
@@ -168,8 +173,14 @@ tests() {
                 -e FULLRUST_NO_ECOSYSTEM=1 \
                 "$FULLRUST_IMAGE" test -q --lib --tests --all-features "$@"
         done
+        if [ $# -eq 0 ]; then
+            # What needs root, namespaces and a cgroup hierarchy to write.
+            scripts/privileged.sh
+        else
+            echo "== privileged tests not run with a selection of tests"
+        fi
     else
-        echo "== docker not found: fullrust tests skipped"
+        echo "== docker not found: fullrust and privileged tests skipped"
     fi
 }
 

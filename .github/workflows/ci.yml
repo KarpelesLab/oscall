@@ -82,7 +82,7 @@ jobs:
     # The architectures the runners don't have natively. Linux tests are
     # static musl binaries linked with rust-lld (no cross toolchain needed);
     # foreign ones run under qemu-user through binfmt_misc.
-    name: Test (${{ matrix.target }})
+    name: Test (${{ matrix.name || matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -92,8 +92,16 @@ jobs:
           # 32-bit x86 runs natively on x86_64.
           - { os: ubuntu-latest, target: i686-unknown-linux-musl }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
-          # The arm64 runners can't execute 32-bit ARM code: emulate it.
+          # 32-bit ARM twice. Under qemu-user, which is what most people
+          # who run such a program on another machine have; and natively
+          # on the arm64 runner, whose processor and kernel run 32-bit
+          # programs (measured: Neoverse-N2, CONFIG_COMPAT): there the
+          # system calls are the kernel's own, `clone3` included, which
+          # qemu-user does not have.
           - { os: ubuntu-latest, target: armv7-unknown-linux-musleabihf, qemu: arm }
+          - os: ubuntu-24.04-arm
+            target: armv7-unknown-linux-musleabihf
+            name: armv7-unknown-linux-musleabihf, on an aarch64 kernel
           - { os: ubuntu-latest, target: riscv64gc-unknown-linux-musl, qemu: riscv64 }
     steps:
       - uses: actions/checkout@v7
@@ -171,6 +179,85 @@ jobs:
           target: ${{ matrix.target }}
           no-ecosystem: true
           args: --lib --tests --no-default-features
+
+  privileged:
+    if: ${{ !startsWith(github.head_ref, 'release-plz-') }}
+    # What the other jobs cannot do for want of privilege, in a container
+    # that has it all (root with every capability, namespaces, a cgroup
+    # hierarchy to write, no system call filter): a child created in a
+    # cgroup, with `clone3` and without, what root alone may do with
+    # namespaces, identities, capabilities and mounts. There, a test that
+    # skips fails. x86_64 and i686 (musl and fullrust) on one runner,
+    # aarch64 and armv7 on the other. scripts/check.sh runs the same
+    # script, but not on aarch64: the job is not skipped on wip/** branches.
+    name: Privileged container (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            targets: x86_64-unknown-linux-musl, i686-unknown-linux-musl
+          - os: ubuntu-24.04-arm
+            targets: aarch64-unknown-linux-musl, armv7-unknown-linux-musleabihf
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.targets }}
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: privileged-${{ matrix.os }}
+
+      - name: Test in a privileged container
+        run: scripts/privileged.sh
+
+  vm:
+    if: ${{ !startsWith(github.head_ref, 'release-plz-') }}
+    # The same tests on a kernel of the architecture itself, in a virtual
+    # machine (qemu-system): the only place where riscv64 and riscv32 have
+    # `clone3`, namespaces, cgroups and system call filters, which
+    # qemu-user does not emulate; and 32-bit ARM on a 32-bit kernel. The
+    # job builds a kernel (kept in a cache) and depends on kernel.org, on
+    # Debian's qemu and, for riscv32, on nightly: it reports, and does not
+    # block.
+    name: Virtual machine (${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: riscv64, toolchain: stable, target: riscv64gc-unknown-linux-musl }
+          - { arch: arm, toolchain: stable, target: armv7-unknown-linux-musleabihf }
+          # Tier 3: a nightly toolchain builds `std` (scripts/riscv32.sh).
+          - { arch: riscv32, toolchain: nightly, components: rust-src }
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          targets: ${{ matrix.target }}
+          components: ${{ matrix.components }}
+
+      - name: Cache the kernel
+        uses: actions/cache@v6
+        with:
+          path: |
+            target/vm/kernel-${{ matrix.arch }}
+            target/vm/kernel-${{ matrix.arch }}.stamp
+          key: vm-kernel-${{ matrix.arch }}-${{ hashFiles('scripts/vm.sh') }}
+
+      - name: Test in a virtual machine
+        env:
+          OSCALL_NIGHTLY: ${{ matrix.toolchain == 'nightly' && 'nightly' || '' }}
+        run: scripts/vm.sh ${{ matrix.arch }}
 
   windows-x86:
     if: ${{ !startsWith(github.head_ref, 'release-plz-') }}

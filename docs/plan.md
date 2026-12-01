@@ -131,6 +131,14 @@ and everything that needs a system fails with `Unsupported`.
    test-suite as static musl binaries, all under qemu-user
    (`scripts/riscv32.sh`; musl 1.2.6 or later, qemu 10). Its
    vDSO has no clock: reading one is a system call there.
+
+"qemu" is qemu-user, which emulates a program and answers its system calls
+itself: it has no `clone3` (checked up to the sources of qemu 11.2), creates
+no process in a new namespace and has no `seccomp`. What it cannot run is run
+elsewhere, on a kernel of the architecture: arm natively on GitHub's arm64
+runners, whose processor and kernel run 32-bit programs, and riscv64,
+riscv32 and arm in virtual machines (`scripts/vm.sh`, a CI job that reports
+without blocking). See [Testing](#testing).
 2. fullrust has no RISC-V target yet. Since the Linux backend is the same,
    supporting it will only need the CI entry.
 3. 32-bit ARM Windows is tier 3 in Rust and no longer shipped by Microsoft.
@@ -169,7 +177,9 @@ queues, typed entries for reads, writes, sockets, timeouts, cancelling,
 polling, opening and closing, the raw entry for the rest, registered
 buffers, files and event descriptors), `io::windows` (handles and pipes
 opened for overlapped operation, a completion port, and an operation that
-owns the memory the system writes to), `fs::unix` (owners, FIFOs), `net::unix`
+owns the memory the system writes to), `fs::unix` (owners, FIFOs),
+`fs::linux` (mounting by type, bind mounts, remounting, propagation, moving
+and unmounting, `pivot_root`, `chroot`), `net::unix`
 (socket pairs, handle passing, peer credentials), `net::linux`,
 `net::windows`, `event::unix` (polling any handle), `event::windows` (waiting
 for any waitable handle), `thread::linux` and
@@ -178,7 +188,11 @@ limits of the process and of a child, the user, groups and file creation
 mask of a child, `fork`), `process::linux` (namespaces and the maps of a
 user namespace, process descriptors, starting a child in new namespaces or
 in a cgroup, `prctl` attributes, a signal for the child whose parent goes
-away), `process::windows` (console groups and events, job objects: limits
+away; capabilities: the sets of a thread, the bounding and ambient sets,
+the secure bits, and what a child keeps of them; `seccomp`: filters and
+strict mode for a thread, a filter for a child, and a writer of allow and
+deny lists; the user and groups of the calling thread; `uname`),
+`process::windows` (console groups and events, job objects: limits
 on memory, processor time and the number of processes, accounting,
 terminating a whole tree, also when the parent ends).
 
@@ -255,13 +269,26 @@ terminating a whole tree, also when the parent ends).
   a handle opened with `FILE_EXECUTE`, which `fs::OpenOptions` cannot ask
   for: such a handle has to come from elsewhere for now.
 
-- **The rest of a container on Linux.** `process::linux` creates
-  namespaces and puts a child in a cgroup, which is what the kernel offers
-  to contain a process and to limit the memory of a tree of them. Not there:
-  mounting (`mount`, `umount2`, `pivot_root`, `chroot`, the new mount API),
-  capabilities (`capset`), `seccomp` filters, the offsets of a time
-  namespace, and anything that manages cgroups (they are files: `fs` reads
-  and writes them). `raw::linux` makes those calls meanwhile.
+- **What is left of a container on Linux.** `process::linux` and
+  `fs::linux` have the namespaces, the cgroup of a child, capabilities,
+  system call filters and mounts a container is made of. Not there: the
+  mount API of Linux 5.2 (`fsopen`, `fsmount`, `open_tree`, `move_mount`,
+  `mount_setattr`, and with it recursive read-only and mounts whose
+  identifiers are mapped) and listing what is mounted; the offsets of a
+  time namespace; anything that manages cgroups (they are files: `fs` reads
+  and writes them); the notification of a supervisor by a filter
+  (`SECCOMP_RET_USER_NOTIF`); file capabilities; Landlock.
+  `raw::linux` makes those calls meanwhile.
+- **A root directory as an option of `Command`.** Building a root is a
+  sequence of mounts that depends on what is built and can fail half-way,
+  where the child of `spawn` makes a fixed list of system calls. The way is
+  a helper program that sets itself up and runs what it contains:
+  `fs::linux` says how.
+- **An identity for the whole process on Linux.** `process::linux` changes
+  the user, the groups and the capabilities of the calling *thread*, which
+  is what the kernel does; a C library tells every thread, with a signal
+  it reserves. oscall cannot do that behind the runtime's back, and offers
+  what is safe: a child, which has one thread.
 
 0.1.0 is the first release with every module on every backend. The API may
 still change between 0.x releases, as what uses it shows what is missing.
@@ -287,4 +314,25 @@ still change between 0.x releases, as what uses it shows what is missing.
   its tests skip where there is none, and CI makes that a failure on the
   runners that do have it (`OSCALL_REQUIRE_IO_URING`), so that they cannot
   all skip unnoticed.
+- Two kinds of runs exist to have that environment, and in them a test that
+  would skip for want of it fails (`OSCALL_REQUIRE_PRIVILEGED`):
+  - **A privileged container** (`scripts/privileged.sh`, part of
+    `scripts/check.sh`, and a CI job on the x86_64 and arm64 runners): root
+    with every capability, a cgroup hierarchy to write, no system call
+    filter. x86_64 and i686 as musl and fullrust binaries, aarch64 and
+    armv7 as musl binaries, all natively.
+  - **A virtual machine** (`scripts/vm.sh`, a CI job that reports without
+    blocking): a kernel built for the purpose and nothing in user space
+    but the tests, for riscv64, riscv32 and arm.
+- **Where the `clone3` path of `spawn` has run**, which is assembly per
+  architecture: x86_64, i686 and aarch64 in the ordinary jobs (a time
+  namespace) and in the privileged container (a cgroup); arm natively on
+  the arm64 runners, in both; riscv64 in its virtual machine (a time
+  namespace and a cgroup); riscv32 and arm in theirs (a cgroup: their
+  32-bit kernels have no time namespaces). The other way into a cgroup,
+  for where there is no `clone3`, runs in the same places, in a helper
+  whose own system call filter takes `clone3` away.
+- The tests of `process::linux` and `fs::linux` run no program but
+  themselves (a helper mode of the test binary): they also run where there
+  is no shell.
 - The MSRV (1.95) is checked on every push.
