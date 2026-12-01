@@ -267,7 +267,7 @@ fn cvt(ret: i32) -> Result<()> {
 
 /// Starts Winsock, once per process. It is never stopped: sockets may
 /// outlive any point where that could be done.
-fn startup() -> Result<()> {
+pub(crate) fn startup() -> Result<()> {
     static STARTED: AtomicBool = AtomicBool::new(false);
     if STARTED.load(Ordering::Acquire) {
         return Ok(());

@@ -558,7 +558,42 @@ fn threads() {
     let mut mask = [0usize; 1024 / usize::BITS as usize];
     ok!(thread::linux::affinity(&mut mask));
     ensure!(mask.iter().any(|word| *word != 0));
-    say!("ok thread: {cpus} processors");
+    let nice = ok!(thread::linux::nice());
+    ensure!((-20..=19).contains(&nice));
+
+    // Threads made with `clone`: here nothing has a runtime, and they are
+    // threads like the first one.
+    static SEEN: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+    fn work(arg: usize) {
+        // Formatting with `core`, a system call, and a wake-up.
+        let mut text = Text::<32>::new();
+        let _ = write!(text, "{}", thread::id());
+        let id = text
+            .as_bytes()
+            .iter()
+            .fold(0u32, |id, digit| id * 10 + u32::from(digit - b'0'));
+        SEEN[arg].store(id, core::sync::atomic::Ordering::Release);
+        sync::wake_all(&SEEN[arg]);
+    }
+    let mut ids = [0u32; 3];
+    for (arg, id) in ids.iter_mut().enumerate() {
+        // SAFETY: `work` runs `core` and oscall only, and what it writes
+        // to is static.
+        let thread = ok!(unsafe { thread::linux::spawn_raw(64 * 1024, work, arg) });
+        *id = thread.id();
+        if arg == 2 {
+            // Detached: it unmaps its own stack as it leaves.
+            drop(thread);
+            while SEEN[arg].load(core::sync::atomic::Ordering::Acquire) == 0 {
+                let _ = ok!(sync::wait(&SEEN[arg], 0, Some(Duration::from_millis(10))));
+            }
+        } else {
+            ok!(thread.join());
+        }
+        ensure!(SEEN[arg].load(core::sync::atomic::Ordering::Acquire) == *id);
+        ensure!(u64::from(*id) != thread::id());
+    }
+    say!("ok thread: {cpus} processors, threads {ids:?}");
 }
 
 fn waiting() {
@@ -658,6 +693,25 @@ fn sockets() {
 }
 
 fn processes() {
+    // What the kernel kept of how the program was started: its name, and
+    // the directory it may have been given.
+    let mut buf = [0u8; 4096];
+    let mut args = ok!(process::args(&mut buf));
+    ensure!(
+        args.next()
+            .is_some_and(|name| name.ends_with(b"oscall-freestanding"))
+    );
+    ensure!(args.count() <= 1);
+    let mut buf = [0u8; 4096];
+    match process::vars(&mut buf) {
+        Ok(vars) => {
+            for (name, _) in vars {
+                ensure!(!name.is_empty() && !name[1..].contains(&b'='));
+            }
+        }
+        // More of an environment than this program has room for.
+        Err(error) => ensure!(error.kind() == ErrorKind::BufferTooSmall),
+    }
     let pid = process::id();
     ensure!(ok!(process::exists(pid)));
     ensure!(process::parent_id() != pid);

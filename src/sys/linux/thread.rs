@@ -16,6 +16,26 @@ pub(crate) const NAME_MAX: usize = COMM_LEN - 1;
 /// The most processors a kernel can be built for (`CONFIG_NR_CPUS`).
 const MAX_CPUS: usize = 8192;
 
+pub(crate) mod spawn;
+
+// include/uapi/linux/resource.h
+const PRIO_PROCESS: usize = 0;
+
+pub(crate) fn nice() -> Result<i32> {
+    // The system call answers 20 less the value, so that no answer is
+    // negative. `PRIO_PROCESS` with 0 is the calling thread: the kernel
+    // keeps the value per thread, whatever POSIX says of processes.
+    // SAFETY: getpriority takes two integers.
+    let raw = unsafe { syscall!(GETPRIORITY, PRIO_PROCESS, 0) }?;
+    Ok(20 - raw as i32)
+}
+
+pub(crate) fn set_nice(nice: i32) -> Result<()> {
+    // SAFETY: setpriority takes three integers.
+    unsafe { syscall!(SETPRIORITY, PRIO_PROCESS, 0, nice) }?;
+    Ok(())
+}
+
 pub(crate) fn id() -> u64 {
     // SAFETY: gettid takes nothing and cannot fail.
     unsafe { syscall!(GETTID) }.unwrap_or(0) as u64

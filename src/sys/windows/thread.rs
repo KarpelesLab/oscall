@@ -30,7 +30,88 @@ dll!("kernel32.dll" {
     fn GetModuleHandleW(name: *const u16) -> *mut c_void;
     fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
     fn LocalFree(memory: *mut c_void) -> *mut c_void;
+    fn CreateThread(
+        security: *const c_void,
+        stack_size: usize,
+        start: unsafe extern "system" fn(*mut c_void) -> u32,
+        parameter: *mut c_void,
+        flags: u32,
+        id: *mut u32,
+    ) -> *mut c_void;
+    fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+    fn GetThreadPriority(thread: *mut c_void) -> i32;
+    fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32;
+    fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize);
 });
+
+const STACK_SIZE_PARAM_IS_A_RESERVATION: u32 = 0x0001_0000;
+const INFINITE: u32 = u32::MAX;
+const WAIT_OBJECT_0: u32 = 0;
+const THREAD_PRIORITY_ERROR_RETURN: i32 = i32::MAX;
+
+/// A thread, by its handle: closing it lets the thread go on alone.
+#[derive(Debug)]
+pub(crate) struct Thread(crate::OwnedHandle);
+
+unsafe extern "system" fn start(data: *mut c_void) -> u32 {
+    // SAFETY: `spawn` was given this pointer for this call.
+    unsafe { crate::thread::spawn::thread_main(data) };
+    0
+}
+
+/// # Safety
+///
+/// `data` is what `thread::spawn::thread_main` wants.
+pub(crate) unsafe fn spawn(stack_size: usize, data: *mut c_void) -> Result<Thread> {
+    // SAFETY: no security attributes, which makes a handle that is not
+    // inherited; the size is that of the reservation, as it is elsewhere;
+    // the caller answers for `data`.
+    let handle = unsafe {
+        CreateThread(
+            core::ptr::null(),
+            stack_size,
+            start,
+            data,
+            STACK_SIZE_PARAM_IS_A_RESERVATION,
+            core::ptr::null_mut(),
+        )
+    };
+    if handle.is_null() {
+        return Err(last_error());
+    }
+    // SAFETY: the handle was just created and is owned by nothing else.
+    Ok(Thread(unsafe { crate::OwnedHandle::from_raw(handle) }))
+}
+
+impl Thread {
+    pub(crate) fn join(self) -> Result<()> {
+        // SAFETY: the handle is open, and the wait has no timeout.
+        match unsafe { WaitForSingleObject(self.0.as_raw(), INFINITE) } {
+            WAIT_OBJECT_0 => Ok(()),
+            _ => Err(last_error()),
+        }
+    }
+}
+
+pub(crate) fn stack_bounds() -> core::ops::Range<usize> {
+    let (mut low, mut high) = (0, 0);
+    // SAFETY: the function writes two addresses, and cannot fail.
+    unsafe { GetCurrentThreadStackLimits(&raw mut low, &raw mut high) };
+    low..high
+}
+
+pub(crate) fn priority() -> Result<i32> {
+    // SAFETY: the pseudo-handle of the calling thread is always valid.
+    match unsafe { GetThreadPriority(GetCurrentThread()) } {
+        THREAD_PRIORITY_ERROR_RETURN => Err(last_error()),
+        priority => Ok(priority),
+    }
+}
+
+pub(crate) fn set_priority(priority: i32) -> Result<()> {
+    // SAFETY: the pseudo-handle of the calling thread is always valid.
+    cvt(unsafe { SetThreadPriority(GetCurrentThread(), priority) })
+}
 
 type SetThreadDescription = unsafe extern "system" fn(thread: *mut c_void, name: *const u16) -> i32;
 type GetThreadDescription =

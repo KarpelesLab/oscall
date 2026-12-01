@@ -12,6 +12,7 @@
 )))]
 compile_error!("oscall does not support this architecture on Windows");
 
+pub(crate) mod env;
 pub(crate) mod event;
 pub(crate) mod fs;
 pub(crate) mod io;
@@ -20,6 +21,7 @@ pub(crate) mod net;
 pub(crate) mod overlapped;
 pub(crate) mod process;
 pub(crate) mod rand;
+pub(crate) mod resolve;
 pub(crate) mod sync;
 pub(crate) mod thread;
 pub(crate) mod time;
@@ -194,6 +196,11 @@ pub(crate) const ERRORS: &[(i32, ErrorKind)] = {
         (234, MessageTooLong),       // ERROR_MORE_DATA
         (995, Canceled),             // ERROR_OPERATION_ABORTED
         (1223, Canceled),            // ERROR_CANCELLED
+        // What the resolver says (`GetAddrInfoW`), after every code that
+        // is the first of its kind.
+        (11001, NotFound), // WSAHOST_NOT_FOUND
+        (11004, NotFound), // WSANO_DATA
+        (11002, TimedOut), // WSATRY_AGAIN
     ]
 };
 

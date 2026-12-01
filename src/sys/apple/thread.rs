@@ -28,6 +28,131 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
+/// `pthread_attr_t`: a signature and 56 opaque bytes, on both
+/// architectures (`__PTHREAD_ATTR_SIZE__`).
+#[repr(C)]
+struct Attr {
+    signature: core::ffi::c_long,
+    opaque: [u8; 56],
+}
+
+/// `PTHREAD_STACK_MIN`, the larger of the two architectures' (arm64).
+const STACK_MIN: usize = 16384;
+
+unsafe extern "C" {
+    fn pthread_attr_init(attr: *mut Attr) -> c_int;
+    fn pthread_attr_destroy(attr: *mut Attr) -> c_int;
+    fn pthread_attr_setstacksize(attr: *mut Attr, size: usize) -> c_int;
+    fn pthread_create(
+        thread: *mut *mut c_void,
+        attr: *const Attr,
+        start: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+        arg: *mut c_void,
+    ) -> c_int;
+    fn pthread_join(thread: *mut c_void, value: *mut *mut c_void) -> c_int;
+    fn pthread_detach(thread: *mut c_void) -> c_int;
+    fn pthread_get_stackaddr_np(thread: *mut c_void) -> *mut c_void;
+    fn pthread_get_stacksize_np(thread: *mut c_void) -> usize;
+    fn pthread_set_qos_class_self_np(class: core::ffi::c_uint, relative: c_int) -> c_int;
+    fn qos_class_self() -> core::ffi::c_uint;
+}
+
+/// The `pthread` functions return the error number.
+fn check(code: c_int) -> Result<()> {
+    match code {
+        0 => Ok(()),
+        code => Err(Error::from_raw_os_error(code)),
+    }
+}
+
+/// A thread that was neither joined nor detached yet.
+#[derive(Debug)]
+pub(crate) struct Thread(*mut c_void);
+
+// SAFETY: a `pthread_t` names a thread for any thread of the process.
+unsafe impl Send for Thread {}
+// SAFETY: as above; nothing is done through a shared reference.
+unsafe impl Sync for Thread {}
+
+unsafe extern "C" fn start(data: *mut c_void) -> *mut c_void {
+    // SAFETY: `spawn` was given this pointer for this call.
+    unsafe { crate::thread::spawn::thread_main(data) };
+    core::ptr::null_mut()
+}
+
+/// # Safety
+///
+/// `data` is what `thread::spawn::thread_main` wants.
+pub(crate) unsafe fn spawn(stack_size: usize, data: *mut c_void) -> Result<Thread> {
+    let page = crate::sys::mem::page_size();
+    let stack_size = stack_size
+        .max(STACK_MIN)
+        .checked_next_multiple_of(page)
+        .ok_or(ErrorKind::InvalidInput)?;
+    let mut attr = Attr {
+        signature: 0,
+        opaque: [0; 56],
+    };
+    let mut thread = core::ptr::null_mut();
+    // SAFETY: the attributes are initialised before they are used and
+    // destroyed after; the function writes the thread to `thread`, and
+    // the caller answers for `data`.
+    unsafe {
+        check(pthread_attr_init(&raw mut attr))?;
+        let result = check(pthread_attr_setstacksize(&raw mut attr, stack_size)).and_then(|()| {
+            check(pthread_create(
+                &raw mut thread,
+                &raw const attr,
+                start,
+                data,
+            ))
+        });
+        pthread_attr_destroy(&raw mut attr);
+        result?;
+    }
+    Ok(Thread(thread))
+}
+
+impl Thread {
+    pub(crate) fn join(self) -> Result<()> {
+        let thread = self.0;
+        core::mem::forget(self);
+        // SAFETY: the thread was neither joined nor detached, and is not
+        // named again.
+        check(unsafe { pthread_join(thread, core::ptr::null_mut()) })
+    }
+}
+
+impl Drop for Thread {
+    fn drop(&mut self) {
+        // SAFETY: the thread was neither joined nor detached, and is not
+        // named again.
+        unsafe { pthread_detach(self.0) };
+    }
+}
+
+pub(crate) fn stack_bounds() -> core::ops::Range<usize> {
+    // SAFETY: both functions read the structure of the calling thread.
+    let (top, size) = unsafe {
+        let thread = pthread_self();
+        (
+            pthread_get_stackaddr_np(thread) as usize,
+            pthread_get_stacksize_np(thread),
+        )
+    };
+    top.saturating_sub(size)..top
+}
+
+pub(crate) fn qos() -> u32 {
+    // SAFETY: takes nothing and cannot fail.
+    unsafe { qos_class_self() }
+}
+
+pub(crate) fn set_qos(class: u32) -> Result<()> {
+    // SAFETY: takes two integers.
+    check(unsafe { pthread_set_qos_class_self_np(class, 0) })
+}
+
 pub(crate) fn id() -> u64 {
     let mut id = 0;
     // SAFETY: the function writes one `u64`; it cannot fail for the calling

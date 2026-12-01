@@ -26,6 +26,85 @@ fn ids() {
     }
 }
 
+/// The arguments of this process, which are the test harness's: the same
+/// as `std` has.
+#[test]
+fn arguments() {
+    use oscall::ErrorKind;
+
+    let expected: Vec<Vec<u8>> = std::env::args_os()
+        .map(|arg| arg.as_encoded_bytes().to_vec())
+        .collect();
+    assert!(!expected.is_empty());
+    let mut buf = vec![0u8; 1 << 16];
+    let args: Vec<Vec<u8>> = process::args(&mut buf)
+        .unwrap()
+        .map(<[u8]>::to_vec)
+        .collect();
+    assert_eq!(args, expected);
+    #[cfg(feature = "alloc")]
+    assert_eq!(process::args_vec().unwrap(), expected);
+
+    // A buffer that cannot hold them, and one that holds them exactly
+    // (four more bytes each on WASI, for the pointers the host writes, and
+    // up to three for their alignment).
+    let size: usize = expected.iter().map(|arg| arg.len() + 1).sum();
+    for small in [0, 1, size - 1] {
+        let error = process::args(&mut buf[..small]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::BufferTooSmall, "{small}");
+    }
+    let size = if cfg!(target_os = "wasi") {
+        size + 4 * expected.len() + 3
+    } else {
+        size
+    };
+    let exact: Vec<&[u8]> = process::args(&mut buf[..size]).unwrap().collect();
+    assert_eq!(exact, expected);
+}
+
+/// The environment of this process: the same as `std` has, since nothing
+/// in these tests changes it.
+#[test]
+fn environment() {
+    use oscall::ErrorKind;
+
+    let mut expected: Vec<(Vec<u8>, Vec<u8>)> = std::env::vars_os()
+        .map(|(name, value)| {
+            (
+                name.as_encoded_bytes().to_vec(),
+                value.as_encoded_bytes().to_vec(),
+            )
+        })
+        .collect();
+    expected.sort();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut vars: Vec<(Vec<u8>, Vec<u8>)> = process::vars(&mut buf)
+        .unwrap()
+        .map(|(name, value)| (name.to_vec(), value.to_vec()))
+        .collect();
+    vars.sort();
+    assert_eq!(vars, expected);
+    #[cfg(feature = "alloc")]
+    {
+        let mut vars = process::vars_vec().unwrap();
+        vars.sort();
+        assert_eq!(vars, expected);
+    }
+    if !expected.is_empty() {
+        let error = process::vars(&mut buf[..1]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::BufferTooSmall);
+    }
+    // CI gives the WASI host one variable to hand over: its environment
+    // is empty otherwise, and would test nothing.
+    if let Some(value) = std::env::var_os("OSCALL_TEST_ENV") {
+        assert!(
+            vars.iter().any(
+                |(name, found)| name == b"OSCALL_TEST_ENV" && found == value.as_encoded_bytes()
+            )
+        );
+    }
+}
+
 /// There are no processes on WebAssembly.
 #[test]
 #[cfg(all(feature = "alloc", target_family = "wasm"))]
@@ -393,6 +472,31 @@ fn helper_child_process() {
         for arg in std::env::args_os().skip_while(|arg| arg != "--").skip(1) {
             out.extend_from_slice(arg.as_encoded_bytes());
             out.push(0);
+        }
+        std::fs::write(file, out).unwrap();
+        process::exit(0);
+    } else if let Some(file) = mode.strip_prefix("oscall-args:") {
+        // The same, as oscall reads them, and then the variables of the
+        // environment whose names start with `OSCALL_T_`.
+        let mut buf = vec![0u8; 1 << 16];
+        let mut out = Vec::new();
+        for arg in process::args(&mut buf)
+            .unwrap()
+            .skip_while(|arg| *arg != b"--")
+            .skip(1)
+        {
+            out.extend_from_slice(arg);
+            out.push(0);
+        }
+        out.push(0xff);
+        let mut buf = vec![0u8; 1 << 20];
+        for (name, value) in process::vars(&mut buf).unwrap() {
+            if name.starts_with(b"OSCALL_T_") {
+                out.extend_from_slice(name);
+                out.push(0);
+                out.extend_from_slice(value);
+                out.push(0);
+            }
         }
         std::fs::write(file, out).unwrap();
         process::exit(0);
@@ -785,6 +889,90 @@ mod children {
             expected.push(0);
         }
         assert_eq!(std::fs::read(&file).unwrap(), expected);
+    }
+
+    /// A child reads with oscall the arguments and the environment it was
+    /// given: on Windows that is oscall splitting the line oscall quoted.
+    #[test]
+    fn arguments_and_environment_of_a_child() {
+        let dir = tmp_dir("process_arguments_and_environment_of_a_child");
+        let file = std::path::absolute(dir.join("args")).unwrap();
+        let args: Vec<Vec<u8>> = [
+            "plain",
+            "two words",
+            "",
+            "tab\there",
+            r#"quote"inside"#,
+            r#""quoted""#,
+            r"trailing\",
+            r"trailing space\ ",
+            r#"both\"of them\\"#,
+            r#"\\"\\\"#,
+            "%PATH% ^ & |",
+            "h\u{e9}llo \u{4e16}\u{754c} \u{1f600}",
+            "",
+        ]
+        .iter()
+        .map(|arg| arg.as_bytes().to_vec())
+        .collect();
+        let vars = [
+            ("OSCALL_T_PLAIN", "value"),
+            ("OSCALL_T_EMPTY", ""),
+            ("OSCALL_T_EQUALS", "a=b=c"),
+            ("OSCALL_T_UNICODE", "h\u{e9}llo \u{1f600}"),
+            ("OSCALL_T_SPACES", " a  b "),
+        ];
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(_) => return,
+        };
+        let mut env = helper_env(&format!("oscall-args:{}", file.display()));
+        env.retain(|var| !var.starts_with(b"OSCALL_T_"));
+        for (name, value) in vars {
+            env.push(format!("{name}={value}").into_bytes());
+        }
+        let mut all: Vec<Vec<u8>> = ["--exact", "--nocapture", "helper_child_process", "--"]
+            .iter()
+            .map(|arg| arg.as_bytes().to_vec())
+            .collect();
+        all.extend_from_slice(&args);
+        let spawned = Command::new(bytes(&exe))
+            .args(&all)
+            .env(&env)
+            .stdin(Stdio::Null)
+            .stdout(Stdio::Null)
+            .stderr(Stdio::Null)
+            .spawn();
+        let status = match spawned {
+            Ok(mut child) => wait(&mut child),
+            Err(error) if is_exec_format(error) => {
+                eprintln!("skipped: the system cannot execute {}", exe.display());
+                return;
+            }
+            Err(error) => panic!("cannot run {}: {error}", exe.display()),
+        };
+        assert!(status.success(), "{status}");
+        let mut expected = Vec::new();
+        for arg in &args {
+            expected.extend_from_slice(arg);
+            expected.push(0);
+        }
+        expected.push(0xff);
+        let written = std::fs::read(&file).unwrap();
+        let (got_args, got_vars) = written.split_at(expected.len().min(written.len()));
+        assert_eq!(got_args, expected);
+        // The order of an environment is the system's business: Windows
+        // sorts the block it is given.
+        let mut got: Vec<&[u8]> = got_vars.split(|&b| b == 0).collect();
+        assert_eq!(got.pop(), Some(&b""[..]));
+        let mut got: Vec<(&[u8], &[u8])> = got.chunks(2).map(|pair| (pair[0], pair[1])).collect();
+        got.sort();
+        let mut want: Vec<(&[u8], &[u8])> = vars
+            .iter()
+            .map(|(name, value)| (name.as_bytes(), value.as_bytes()))
+            .collect();
+        want.sort();
+        assert_eq!(got, want);
     }
 
     /// The whole command line, for the programs with their own rules.

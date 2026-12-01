@@ -29,10 +29,10 @@ It is `no_std`; the default `std` feature only adds conversions to and from
 | `io` | read/write on any handle, positional and vectored, pipes, standard handles; per system, I/O that completes later: io_uring, with its multishot operations, provided buffers and zero-copy sends (`io::linux`), overlapped I/O and completion ports (`io::windows`), POSIX asynchronous I/O for files (`io::macos`) |
 | `fs` | files, metadata, directories, links, locks, copy, directory-relative operations |
 | `time`, `rand` | clocks, sleep, the system random generator |
-| `sync`, `thread` | wait/wake on an address; the current thread |
-| `net` | sockets: IPv4, IPv6, Unix-domain; options; interfaces |
+| `sync`, `thread` | wait/wake on an address; the current thread; creating threads, per system |
+| `net` | sockets: IPv4, IPv6, Unix-domain; options; interfaces; name resolution, with a DNS client of its own where the system has none |
 | `event` | `poll`, and a `Poller` over epoll, kqueue or an I/O completion port: sockets, timers, signals, child processes |
-| `process` | spawning children, wait, kill, termination requests; per system: limits and identity of a child, `fork`, Linux namespaces, cgroups, capabilities and system call filters, Windows job objects |
+| `process` | arguments and environment; spawning children, wait, kill, termination requests; per system: limits and identity of a child, `fork`, Linux namespaces, cgroups, capabilities and system call filters, Windows job objects |
 
 Every function behaves the same on every system; what one system alone has is
 in an extension module named after it (`fs::unix`, `net::linux`, ...). On

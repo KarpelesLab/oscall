@@ -14,6 +14,7 @@ compile_error!("oscall does not support this architecture on macOS");
 pub mod errno;
 
 pub(crate) mod aio;
+pub(crate) mod env;
 pub(crate) mod event;
 pub(crate) mod fs;
 pub(crate) mod io;
@@ -21,6 +22,7 @@ pub(crate) mod mem;
 pub(crate) mod net;
 pub(crate) mod process;
 pub(crate) mod rand;
+pub(crate) mod resolve;
 pub(crate) mod sync;
 pub(crate) mod thread;
 pub(crate) mod time;

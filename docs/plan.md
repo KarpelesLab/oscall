@@ -100,20 +100,67 @@ they are in the OS.
 
 On `wasm32-wasip1` (and `wasm32-wasip2`, through its preview 1 adapter) oscall
 declares the `wasi_snapshot_preview1` imports itself. Files, clocks, random
-numbers and polling work; the rest fails with `Unsupported`.
+numbers, polling, the arguments and the environment work, as do the sockets
+the host opened for the module (accepting, sending, receiving, shutting
+down). The rest fails with `Unsupported`, because preview 1 has no call for
+it: memory mapping, creating, binding or connecting a socket and its
+addresses and options, name resolution, processes and signals, threads,
+pipes, duplicating a handle, locks, permissions, the space of a filesystem,
+a current directory and canonical paths, the boot-time clock. Every call of preview 1 was gone
+through: `sys/wasi/mod.rs` lists each with what uses it, and the five that
+nothing uses (`fd_advise`, `fd_renumber`, `fd_tell`, `fd_fdstat_set_rights`,
+`proc_raise`) with the reason.
 
 On `wasm32-unknown-unknown` there is no system interface: the crate compiles,
 and everything that needs a system fails with `Unsupported`.
 
 ## Non-goals
 
-- **Creating threads.** A thread made behind the back of the runtime (libc's,
-  or fullrust's `std`) has no thread-local storage that runtime knows about,
-  and Rust code cannot run on it soundly. `std::thread` owns thread creation;
-  oscall covers what the current thread can do (identity, yielding,
-  affinity) and the wait/wake primitive locks are built from.
-- **Environment and arguments.** They belong to the runtime that received
-  them at startup; `std::env` is the interface.
+- **A portable function that creates a thread.** Threads are created per
+  system: `thread::macos::spawn` and `thread::windows::spawn` are safe and
+  their threads are whole, `thread::linux::spawn_raw` is `unsafe` and its
+  thread may only run code that needs no runtime. The reason is what a
+  thread is on Linux, as read in the sources of each runtime:
+  - The kernel's `clone` gives a thread a stack and a value for the
+    thread-pointer register, and nothing else. What that register points
+    to (thread-local storage, and what a runtime keeps there) is the
+    runtime's to build. glibc and musl build it in `pthread_create` and
+    offer no way to build it for a thread made otherwise. The `std` of
+    fullrust builds it in its own `clone` wrapper, which is a hidden
+    symbol: it exports nothing a thread could be created or adopted
+    with, and its allocator finds the heap of the thread through that
+    block on every call, so that a thread which has the block of its
+    creator shares a heap that takes no lock, and one with no block
+    faults at its first allocation.
+  - So a thread oscall makes on Linux cannot allocate (fullrust; with
+    glibc the allocator's per-thread cache is the same hazard), cannot
+    call `std`, cannot have a `thread_local!`, cannot panic. That is the
+    contract of `spawn_raw`, which holds on the six architectures and
+    under fullrust, and which no safe function can ask of its caller.
+  - Importing `pthread_create` where the target has a C library
+    (`target_env = "gnu"` or `"musl"`) would make whole threads there. It
+    was weighed and left out: fullrust has no such function, so the
+    result would still not be portable; a program that links oscall
+    without a C library (`tests/freestanding`, which is how riscv32 is
+    reached) would no longer link; and "no libc on Linux" is the property
+    the rest of the crate is built on.
+  - macOS and Windows have no such split: `pthread_create` and
+    `CreateThread` are the system's, the thread they make has everything,
+    and `std` adopts a thread it did not create when the thread first
+    asks it something.
+
+  A portable function would have to hold to the weakest of the three
+  contracts, and be `spawn_raw` under another name. A program that wants
+  threads everywhere has `std::thread`, the runtime's own way in.
+- **Setting an environment variable, or changing the arguments.** Reading
+  them is there (`process::args`, `process::vars`). The environment a
+  running program changes is a structure of its runtime: the C library's
+  `environ`, which `setenv` reallocates under readers that take no lock
+  (why `std::env::set_var` is `unsafe`), or the private map of fullrust's
+  `std`. Nothing outside the runtime can change it soundly, and on Linux
+  oscall cannot even find it: what it reads there is what the kernel
+  kept, the environment the process was *started* with. A child is given
+  its environment by `Command::env`.
 
 ## Targets
 
@@ -163,10 +210,10 @@ that run on every tested target.
 | `oscall::time` | wall clock, monotonic, boot-time and CPU clocks (through the vDSO on Linux), sleep |
 | `oscall::rand` | the system random generator |
 | `oscall::sync` | wait/wake on an address (futex, `os_sync_wait_on_address`, `WaitOnAddress`) |
-| `oscall::thread` | the current thread: id, yield, parallelism, name |
-| `oscall::net` | sockets (IPv4, IPv6, Unix-domain), addresses, options, vectored I/O, interfaces |
+| `oscall::thread` | the current thread: id, yield, parallelism, name; creating threads is per system, in the extensions |
+| `oscall::net` | sockets (IPv4, IPv6, Unix-domain), addresses, options, vectored I/O, interfaces; name resolution by the system's resolver (`resolve`, `reverse`), and a DNS client of oscall's own (`net::dns`) |
 | `oscall::event` | stateless `poll`, and a `Poller` (epoll, kqueue, I/O completion port with AFD) that waits for sockets, timers (one-shot and periodic), signals, child processes that exit, and wake-ups from other threads |
-| `oscall::process` | ids, exit, spawning children, wait, kill, resource usage, termination requests (signals, console events); setting a child up and containing it is per system, in the extensions |
+| `oscall::process` | ids, exit, the arguments and the environment the process was started with, spawning children, wait, kill, resource usage, termination requests (signals, console events); setting a child up and containing it is per system, in the extensions |
 | `oscall::raw` | the escape hatch, per system: `raw::linux` (`syscall0`..`syscall6`, `syscall!`, `check`, the system call numbers `nr`, `errno`), `raw::apple` (`errno`, `last_error`, `cvt`), `raw::windows` (`last_error`, `cvt`, `nt_error`, `with_wide`, `wide_to_wtf8`, `dll!`), `raw::wasi` (`errno`, `cvt`), and `raw::with_cstr` |
 
 What only one family of systems has is in extension modules named after it:
@@ -197,8 +244,13 @@ and mounts that map the owners of files; what is mounted, by the calls
 that list mounts and describe one), `net::unix`
 (socket pairs, handle passing, peer credentials), `net::linux`,
 `net::windows`, `event::unix` (polling any handle), `event::windows` (waiting
-for any waitable handle), `thread::linux` and
-`thread::windows` (affinity), `process::unix` (signals, groups and sessions,
+for any waitable handle), `thread::linux` (affinity, the nice value of a
+thread, and `spawn_raw`: a thread made with `clone` on a stack with a
+guard page, joined or detached, for code that needs no runtime),
+`thread::macos` and `thread::windows` (creating threads, from a closure or
+from a function and a number without allocating, with a name and a stack
+size, joined or detached; where the stack is; a quality of service class
+on macOS, a priority and affinity on Windows), `process::unix` (signals, groups and sessions,
 limits of the process and of a child, the user, groups and file creation
 mask of a child, `fork`), `process::linux` (namespaces, the maps of a
 user namespace and the clock offsets of a time namespace, process
@@ -353,7 +405,34 @@ terminating a whole tree, also when the parent ends).
   operations with addresses (`WSARecvFrom`, `WSASendTo`), sending files,
   `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`, and named pipes that wait for a
   client to connect.
-- **Name resolution.** Not an operating system service on Linux; out of scope.
+- **More of name resolution.** `net::resolve` asks the system's resolver
+  on macOS and Windows, and on Linux, where the kernel has none and the C
+  library's is out of reach, a resolver of oscall's own: `/etc/hosts`,
+  then the servers of `/etc/resolv.conf` over UDP, and TCP when an answer
+  is cut. Not there on Linux: `/etc/nsswitch.conf` and the sources it can
+  name besides files and DNS (multicast DNS, LDAP, `systemd-machined`),
+  talking to `systemd-resolved` otherwise than as the name server
+  `resolv.conf` says it is (D-Bus, varlink), a cache, the options of
+  `resolv.conf` beyond `ndots`, `timeout` and `attempts`, and the sorting
+  of addresses by RFC 6724 (IPv6 comes first, and what the machine has no
+  route to last). Not there anywhere: names in other scripts (IDNA: the
+  caller converts), DNSSEC validation, EDNS, DNS over TLS or HTTPS,
+  records other than addresses and pointers (`SRV`, `MX`, `TXT`), services
+  by name, and a lookup that does not block: the system resolvers of macOS
+  and Windows have asynchronous forms (`GetAddrInfoExW`,
+  `getaddrinfo_async_start`) that share no shape, and the DNS client
+  waits on one socket at a time.
+- **Where the stack of a thread is, on Linux.** macOS and Windows record
+  it (`thread::macos::stack_bounds`, `thread::windows::stack_bounds`). The
+  Linux kernel does not: a C library remembers what it allocated, and for
+  the first thread reads `/proc/self/maps`. `mem::linux::query` on the
+  address of a local variable answers the same question the same way: it
+  gives the mapping the stack is in, which is not the stack when the
+  kernel has merged it with a neighbour.
+- **A portable priority for a thread.** A nice value (Linux, per thread
+  there), a quality of service class (macOS) and a priority within a
+  priority class (Windows) are three scales with no meaning in common:
+  each is in its extension.
 - **Mapping over an arbitrary mapping** (`MAP_FIXED` proper) and **address
   hints**: Windows has neither. `MapOptions::at` fails when the address is
   taken, and `MapOptions::in_placeholder` replaces part of a placeholder,
@@ -535,4 +614,15 @@ still change between 0.x releases, as what uses it shows what is missing.
     the `ioctl` on the kernels that have it (6.11), the 32-bit ones of
     the virtual machines among them. A unit test asks both ways and
     compares.
+- **Name resolution never leaves the machine**: the DNS client is tested
+  against a name server the test runs on a loopback address (UDP and TCP,
+  answers that are cut, noise, silence, failures, several servers), on
+  every target that has sockets; the reader of messages is given malformed
+  and random ones in unit tests; and the system's resolver is asked for
+  `localhost` and for addresses only.
+- **Where `thread::linux::spawn_raw` has run**, which is assembly per
+  architecture: x86_64 and i686 natively, aarch64, arm and riscv64 under
+  qemu-user and natively where CI has the processor, the four fullrust
+  targets, and riscv32 in `tests/freestanding`, a program with no runtime
+  at all.
 - The MSRV (1.95) is checked on every push.

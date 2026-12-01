@@ -283,13 +283,14 @@ jobs:
 
   wasm:
     if: ${{ !startsWith(github.head_ref, 'release-plz-') }}
-    # WASI preview 1 runs under wasmtime, with the crate directory preopened.
+    # WASI preview 1 runs under wasmtime, with the crate directory preopened
+    # and a variable in its environment, which is otherwise empty there.
     # The other WebAssembly targets are type-checked and linted only:
     # wasm32-unknown-unknown has no system interface to test.
     name: WebAssembly
     runs-on: ubuntu-latest
     env:
-      CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime run --dir=.
+      CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime run --dir=. --env OSCALL_TEST_ENV=wasi
     steps:
       - uses: actions/checkout@v7
 

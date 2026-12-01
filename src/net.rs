@@ -71,6 +71,15 @@
 //! - Readiness polling: see [`event`](crate::event), which builds on
 //!   [`set_nonblocking`], [`take_error`] and the raw socket.
 //!
+//! # Names
+//!
+//! [`resolve`] finds the addresses of a host name and [`reverse`] the name
+//! of an address, by asking the resolver of the system; what that resolver
+//! consults is the one thing the systems do not share, and [`resolve`]
+//! says what each does. Linux has no resolver of its own: oscall's is
+//! there, built on [`dns`], a DNS client that is the same on every system
+//! and can be given its servers by the program.
+//!
 //! # WebAssembly
 //!
 //! WASI preview 1 cannot create, bind or connect a socket: a program only
@@ -715,6 +724,158 @@ impl RawAddr {
         } else {
             None
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Names
+// ---------------------------------------------------------------------------
+
+pub mod dns;
+
+/// Which addresses of a name are wanted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum IpVersion {
+    /// Those of IPv6 and those of IPv4.
+    #[default]
+    Any,
+    /// Those of IPv4 only.
+    V4,
+    /// Those of IPv6 only.
+    V6,
+}
+
+/// Finds the addresses of `host` the way the system is set up to, writes
+/// them to `addrs` with `port`, and returns how many were written.
+/// Addresses that do not fit in `addrs` are left out: the first ones are
+/// the ones to try first.
+///
+/// The call blocks, for as long as the system's resolver takes: seconds
+/// when servers do not answer.
+///
+/// # What is the same everywhere
+///
+/// - A `host` that is an address already (`192.0.2.1`, `2001:db8::1`; no
+///   interface after a `%`) is returned as it is, and nothing is asked.
+/// - Otherwise `host` must be a name in ASCII: labels of letters, digits,
+///   `-` and `_`, 63 characters at most each, with dots between them and
+///   maybe one at the end, 253 characters in all. Anything else fails with
+///   [`InvalidInput`](ErrorKind::InvalidInput) before the system is
+///   asked: a name in another script is to be converted to its `xn--`
+///   form by the caller, since the systems differ in doing it.
+/// - `localhost` is this machine.
+/// - A name that does not exist, or has no address of the kind asked for,
+///   fails with [`NotFound`](ErrorKind::NotFound). When the resolver could
+///   not find out, because nothing answered in time, it fails with
+///   [`TimedOut`](ErrorKind::TimedOut).
+/// - Each address comes once, whatever kinds of socket it could serve.
+///
+/// # What differs and could not be hidden
+///
+/// The resolver is the system's, and *what it consults* is the system's
+/// business:
+///
+/// - **macOS**: `getaddrinfo`. The system's resolver knows `/etc/hosts`,
+///   the name servers of each network interface and of each VPN,
+///   multicast DNS (`.local`), and keeps a cache.
+/// - **Windows**: `GetAddrInfoW`. The DNS client service knows the
+///   `hosts` file, the name servers of each interface, its cache, and
+///   falls back on multicast DNS, LLMNR and NetBIOS for short names.
+/// - **Linux**: there is no resolver in the system, only in its C
+///   library, which oscall does not use. oscall's own does what a C
+///   library does by default: `/etc/hosts`, then the name servers of
+///   `/etc/resolv.conf` ([`dns::Config`], which says exactly what is
+///   done with them), asked every time. It does not read
+///   `/etc/nsswitch.conf` and so knows none of the other sources that
+///   file can name (multicast DNS, LDAP, the machines of
+///   `systemd-machined`...), and it does not talk to `systemd-resolved`
+///   over D-Bus or varlink; where that service runs, `/etc/resolv.conf`
+///   names its local server, and names resolve through it as for any
+///   program that reads the file. `localhost` and the names under it are
+///   this machine also when `/etc/hosts` does not say so.
+///
+/// *The order* of the addresses is the system's on macOS and Windows,
+/// which sort them by what the machine can reach and prefers (RFC 6724).
+/// On Linux those of IPv6 come first, then those of IPv4, each in the
+/// order found, and behind them all those the machine has no route to
+/// (a host with no IPv6 connectivity gets the IPv4 addresses first).
+///
+/// When the resolver could not find out for another reason than time, the
+/// error is the system's: see [`dns`] for Linux.
+///
+/// Fails with [`Unsupported`](ErrorKind::Unsupported) on WebAssembly for
+/// anything but an address.
+pub fn resolve(
+    host: &str,
+    port: u16,
+    version: IpVersion,
+    addrs: &mut [SocketAddr],
+) -> Result<usize> {
+    if let Some(count) = dns::literal(host, port, version, addrs)? {
+        return Ok(count);
+    }
+    if !dns::is_name(host) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    sys::resolve::resolve(host, port, version, addrs)
+}
+
+/// As [`resolve`], returning every address in a `Vec`.
+#[cfg(feature = "alloc")]
+pub fn resolve_vec(
+    host: &str,
+    port: u16,
+    version: IpVersion,
+) -> Result<alloc::vec::Vec<SocketAddr>> {
+    /// More addresses than any name has.
+    const MAX: usize = 4096;
+
+    let mut addrs = alloc::vec::Vec::new();
+    let mut size = 32;
+    loop {
+        addrs
+            .try_reserve_exact(size - addrs.len())
+            .map_err(|_| ErrorKind::OutOfMemory)?;
+        addrs.resize(size, SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+        let count = resolve(host, port, version, &mut addrs)?;
+        // A list that was filled may have been cut: ask again, with room.
+        if count < size || size >= MAX {
+            addrs.truncate(count);
+            return Ok(addrs);
+        }
+        size *= 4;
+    }
+}
+
+/// Finds the name of the machine at `addr` the way the system is set up
+/// to, writes it to `buf` without a last dot, and returns it.
+///
+/// The name is what whoever is in charge of the address says it is:
+/// nothing guarantees that it leads back to the address
+/// ([`resolve`] it to check).
+///
+/// The same everywhere: an address with no name fails with
+/// [`NotFound`](ErrorKind::NotFound), as does one whose name is not a
+/// host name as [`resolve`] takes them; a `buf` too small for the name
+/// fails with [`BufferTooSmall`](ErrorKind::BufferTooSmall), and 253
+/// bytes hold any.
+///
+/// What differs is what [`resolve`] says: who is asked. macOS:
+/// `getnameinfo`. Windows: `GetNameInfoW`. Linux: `/etc/hosts`, where the
+/// name is the first of the address's line, and then the name servers
+/// ([`dns::Config::reverse`]). For this machine's own addresses the
+/// systems do not agree either: `127.0.0.1` is `localhost` where
+/// `/etc/hosts` says so, and the name of the computer on Windows.
+///
+/// Fails with [`Unsupported`](ErrorKind::Unsupported) on WebAssembly.
+pub fn reverse(addr: IpAddr, buf: &mut [u8]) -> Result<&str> {
+    let len = sys::resolve::reverse(addr, buf)?;
+    let name = buf.get(..len).ok_or(ErrorKind::Other)?;
+    let name = name.strip_suffix(b".").unwrap_or(name);
+    match core::str::from_utf8(name) {
+        Ok(name) if dns::is_name(name) => Ok(name),
+        _ => Err(ErrorKind::NotFound.into()),
     }
 }
 
@@ -2046,6 +2207,17 @@ pub mod linux {
     /// The value set by [`set_fastopen`].
     pub fn fastopen<S: AsSocket + ?Sized>(socket: &S) -> Result<u32> {
         Ok(get(socket, sys::net::ExtOpt::FastOpen)?.max(0) as u32)
+    }
+
+    /// The name servers and the search list of the system, as
+    /// `/etc/resolv.conf` has them: what [`resolve`] asks
+    /// when `/etc/hosts` does not know. A file that is missing, or names
+    /// no server, gives the server of the machine itself (`127.0.0.1`),
+    /// as it does to a C library.
+    ///
+    /// Fails if the file is there and cannot be read.
+    pub fn dns_config() -> Result<super::dns::Config> {
+        sys::resolve::config()
     }
 
     /// The abstract name of `addr`, if it is an abstract address.

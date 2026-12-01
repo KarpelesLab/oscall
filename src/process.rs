@@ -1,7 +1,7 @@
 //! Processes: the current one, and child processes.
 //!
 //! [`id`], [`parent_id`], [`exit`] and [`abort`] concern the current
-//! process. A [`Command`] describes a program to run and [`Command::spawn`]
+//! process, [`args`] and [`vars`] what it was started with. A [`Command`] describes a program to run and [`Command::spawn`]
 //! starts it as a [`Child`], which is waited for with [`Child::wait`] and
 //! gives an [`ExitStatus`]. [`Signals`] receives the requests to stop that
 //! the system or the user send the process: Unix signals, Windows console
@@ -64,7 +64,10 @@
 //! # Not covered
 //!
 //! Scheduling priorities: a Unix `nice` value and a Windows priority class
-//! have no meaning in common.
+//! have no meaning in common. What a thread can set for itself is in the
+//! extensions of [`thread`](crate::thread).
+//!
+//! Setting a variable of the environment: see [`vars`].
 //!
 //! Asking another process to stop has no portable form either: a signal
 //! reaches any process (`unix::send_signal`), a console control event only
@@ -76,16 +79,22 @@
 //!
 //! There are no processes: [`id`] and [`parent_id`] are `0`,
 //! [`Command::spawn`] fails with [`ErrorKind::Unsupported`](crate::ErrorKind).
-//! [`exit`] works on WASI; without WASI, [`exit`] and [`abort`] trap.
+//! [`exit`], [`args`] and [`vars`] work on WASI; without WASI, [`exit`] and
+//! [`abort`] trap and the other two fail.
 
 #[cfg(feature = "alloc")]
 use core::fmt;
 #[cfg(feature = "alloc")]
 use core::marker::PhantomData;
 
+pub(crate) mod env;
 #[cfg(any(target_os = "linux", target_os = "fullrust"))]
 pub mod linux;
 mod signal;
+
+pub use env::{Args, Vars, args, vars};
+#[cfg(feature = "alloc")]
+pub use env::{Var, args_vec, vars_vec};
 
 pub(crate) use signal::Wake;
 pub use signal::{Signal, Signals};

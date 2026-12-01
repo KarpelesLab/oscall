@@ -528,10 +528,76 @@ numbers.
     later, and that of a read of 1 MB of a file with its completion
     already there to collect (measured on x86_64, natively and under
     Docker's filter).
+- **The arguments and the environment** (`sys/linux/env.rs`) are read
+  from `/proc/self/cmdline` and `/proc/self/environ`, for the reason the
+  auxiliary vector is read from `/proc`: they sit above the initial stack,
+  and nothing in a process without libc has a pointer to them. (The `std`
+  of fullrust keeps them in private statics and exports no symbol; a C
+  library has `environ`, which oscall does not link.) What that means, as
+  measured:
+  - They are the values the process was *started* with. `setenv` and
+    `std::env::set_var` change a copy the runtime keeps, and fullrust's a
+    private map: neither shows.
+  - A process that made itself not dumpable (`PR_SET_DUMPABLE` 0) and is
+    not root still reads `cmdline`, and is refused `environ` and `auxv`
+    (`EACCES`: the files then belong to root, and those two are mode 400).
+  - qemu-user answers `/proc/self/cmdline` with the arguments of the
+    program it runs, not its own, and `environ` is the emulator's, which
+    is the program's (the tests compare both with `std` there).
+  - Both are read whole into the caller's buffer, with one read more to
+    tell a buffer that is exactly full from one that is too small.
+- **A thread made with `clone`** (`thread::linux::spawn_raw`,
+  `sys/linux/thread/spawn.rs`).
+  - *What it is not.* It has the thread pointer of its creator (no
+    `CLONE_SETTLS`): what reads thread-local storage reads the creator's,
+    while the creator does. Under fullrust that includes the allocator,
+    which finds the heap of the thread through that block on every call
+    (read in fullrust's `std`: `tls::heap()`, in the patch of
+    `sys/pal/fullrust`); fullrust builds the block in its own wrapper of
+    `clone`, a hidden symbol, and exports nothing to build one with. So
+    the code of such a thread runs `core` and oscall, and the tests of it
+    do not even assert: they store what they saw in statics.
+  - *The flags* are exactly `CLONE_VM | CLONE_FS | CLONE_FILES |
+    CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM | CLONE_CHILD_CLEARTID`.
+    They are the flags a C library gives, and qemu-user, which answers
+    `clone` itself, makes a thread of them (measured on aarch64, arm,
+    riscv64 and riscv32 under qemu 10; what it does with another set was
+    not tried).
+  - *Joining* waits on the word the kernel clears and wakes when the
+    thread is gone. That wake-up is not a private one (`FUTEX_WAKE`
+    without `FUTEX_PRIVATE_FLAG`, as `kernel/fork.c` reads), and a
+    private wait is on another queue: `sync::wait` cannot be used for
+    it. The wait in `spawn.rs` is the plain `FUTEX_WAIT`.
+  - *A detached thread unmaps its own stack*, which it is standing on:
+    `munmap` and `exit` are made from registers by one block of assembly
+    with nothing between them. The kernel then finds no word to clear,
+    which it ignores. Who unmaps is settled by one atomic, swapped by the
+    thread when its function returns and by the handle when it is
+    dropped.
+  - *Signals* are all blocked in the thread (the mask is set around
+    `clone` and inherited): a handler of the program's would otherwise
+    run on a thread its runtime does not know.
+  - *The assembly* is one naked function per architecture, after
+    `clone_vfork` of `process.rs`, with the address of the word as the
+    fifth argument of `clone` everywhere but on x86_64, where it is the
+    fourth (`CONFIG_CLONE_BACKWARDS`, which 32-bit x86, arm, aarch64 and
+    riscv select). The stack is aligned
+    to 16 bytes at the call of the thread's function on every
+    architecture (8 on arm, which wants no more).
+- **Name resolution** (`net::resolve`, `sys/linux/resolve.rs`): the kernel
+  has none, and the C library's is out of reach, so the Linux backend is
+  `/etc/hosts`, then `net::dns` with the servers of `/etc/resolv.conf`.
+  Both files are read a line at a time through a buffer on the stack. The
+  addresses are then ordered by connecting a datagram socket to each,
+  which sends nothing and fails when the machine has no route (how a
+  machine without IPv6 gets `127.0.0.1` before `::1`); it is only done
+  when there are addresses of both kinds.
 - A libc may be present in the process (plain Linux targets) and knows nothing
   of what oscall does. Do not touch what libc keeps state about: the program
   break, thread creation, `fork` without an immediate `exec`, signal
-  dispositions libc reserves.
+  dispositions libc reserves. (`thread::linux::spawn_raw` creates a thread
+  libc does not know of, and its contract is that the thread stays out of
+  libc's way: see above.)
 
 - **What a child sets about itself** (`process::unix`) is prepared by the
   parent as plain data (`process/setup.rs`) and applied by the child with
@@ -689,6 +755,45 @@ a `Result`.
     accepted and asks no alignment of a read. `dispatch_io_create` and
     `dispatch_io_read` are there too and take blocks: not tried.
 
+- **The arguments, the environment, threads and names.** `_NSGetArgv` and
+  `_NSGetEnviron` give what the C runtime has, the second being the
+  environment as it is *now*; reading it is what `getenv` does, with no
+  lock (see `process::vars`). A function declared in two files must have
+  the same signature in both, to the mutability of the pointers
+  (`clashing_extern_declarations`). `pthread_create` wants a stack of
+  whole pages and of 16 KiB at least, or answers `EINVAL`: the backend
+  rounds. `getaddrinfo` and `getnameinfo` return numbers of their own
+  (`EAI_*`), which mean other things as `errno` values: the backend turns
+  each into the system error that says the same, so that an `Error` stays
+  a system error. `struct addrinfo` has its members in another order than
+  on Linux (`ai_canonname` before `ai_addr`).
+
+## The DNS client
+
+`net::dns` is portable code on the sockets of the crate, not a backend:
+the same on every system, and the whole resolver of Linux.
+
+- **The reader of messages** (`net/dns/message.rs`) takes bytes from the
+  network. It never indexes with a number the message gave (`get`
+  everywhere), every loop is bounded by something the message cannot
+  change (the length of a name, a count of jumps, a count of aliases, the
+  message's own length), and a message that lies is `None`, which its
+  callers treat as a server that failed. Add a unit test with the
+  malformed case for anything it learns to read; `noise` there runs
+  20 000 generated messages through it.
+- **What makes an answer the answer**: the datagram socket is connected,
+  so the kernel drops what comes from elsewhere; the identifier is random
+  and the port the system's choice; and the question in the response
+  must be the one asked. Anything else on the socket is skipped, not an
+  error.
+- **Nothing is allocated**, and a `Config` is plain data of a fixed size.
+  The one place memory can be wanted is a response over TCP longer than
+  4 KiB.
+- **Tests run a name server of their own** (`tests/dns.rs`: UDP and TCP
+  on one loopback port, answering by the name asked) and never ask for a
+  name outside the machine: a test that needs the Internet fails where
+  there is none, and is slow where a resolver times out.
+
 ## Windows
 
 `dll!("kernel32.dll" { fn Name(args) -> ret; })` imports functions.
@@ -765,6 +870,15 @@ a `Result`.
     (`SIO_GET_EXTENSION_FUNCTION_POINTER`), wants a bound socket, and like
     `AcceptEx` leaves a socket that is only like the others after
     `SO_UPDATE_CONNECT_CONTEXT` or `SO_UPDATE_ACCEPT_CONTEXT`.
+- **The command line is split by oscall** (`process/env.rs`), by the
+  rules of Microsoft's C runtime since 2008, which `std` applies too: the
+  inverse of what `Command` quotes. The splitter is portable code with
+  unit tests that run everywhere; it writes WTF-8 as it goes, a leading
+  surrogate waiting for the unit after it.
+- **`GetAddrInfoW` and `GetNameInfoW` return their error**, a Winsock code
+  (`WSAHOST_NOT_FOUND`...), and need `WSAStartup` like any Winsock call
+  (`sys::net::startup`). The codes are in `ERRORS`, after every entry that
+  is the first of its kind.
 - **A child is put in a job at creation** with
   `PROC_THREAD_ATTRIBUTE_JOB_LIST` (Windows 10), in the same attribute list
   as the handles to inherit; a list is initialised for the number of
@@ -775,7 +889,12 @@ a `Result`.
 
 - `wasi`: declare `wasi_snapshot_preview1` imports (see `sys/wasi/mod.rs`);
   `sys::cvt` turns the returned `errno` into a `Result`. Paths are relative
-  to preopened directories.
+  to preopened directories. `sys/wasi/mod.rs` has the table of every call
+  of preview 1 and what uses it: keep it when a call gains a user.
+  `args_get` and `environ_get` write an array of pointers besides the
+  strings, which oscall has no use for: it goes in the caller's buffer
+  after the strings, which is why that buffer needs four bytes more per
+  string there.
 - `unsupported`: same items as the other backends, failing with
   `ErrorKind::Unsupported`, except what needs no system.
 

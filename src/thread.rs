@@ -1,17 +1,56 @@
 //! The calling thread: its identity, its name, yielding the processor, and
 //! how many processors there are to share.
 //!
-//! oscall does not create threads: a thread made behind the back of the
-//! runtime has no thread-local storage that runtime knows of.
-//! `std::thread` owns that, and everything here acts on the thread that
-//! calls it.
+//! Everything portable here acts on the thread that calls it. What the
+//! systems do differently is in the extension modules `linux`, `macos` and
+//! `windows`, each present on its own system only: processor affinity
+//! (Linux and Windows, in different shapes; macOS has none), how urgent a
+//! thread is (a nice value, a quality of service class, a priority: three
+//! scales with no meaning in common), where the stack of the thread is
+//! (macOS and Windows; Linux keeps no such record), and creating threads.
 //!
-//! Processor affinity exists on Linux and Windows in different shapes, and
-//! not on macOS: it lives in the extension modules `linux` and `windows` of
-//! this module, each present on its own system only.
+//! The processor time a thread has used is a clock:
+//! [`Clock::ThreadCpu`](crate::time::Clock::ThreadCpu).
+//!
+//! # Creating threads
+//!
+//! There is no portable function for it, and the reason is Linux.
+//!
+//! A thread needs more than a stack: the *runtime* of the program keeps a
+//! block of memory per thread (thread-local storage, and what it hangs
+//! there: its allocator's caches, the identity of the thread, the state of
+//! a panic), found through a register the thread is created with.
+//!
+//! - On **macOS** and **Windows** the runtime is the system's.
+//!   `pthread_create` and `CreateThread` make threads that are complete,
+//!   whoever calls them, and `std` adopts a thread it did not create the
+//!   first time one asks it something. `macos::spawn` and `windows::spawn`
+//!   are safe, and their threads may do anything.
+//! - On **Linux** the kernel knows nothing of that block: `clone` makes a
+//!   thread with a stack and no more, and the block is made by whatever
+//!   runtime the program has: glibc, musl, or the `std` of fullrust, none
+//!   of which offers to make one for a thread it did not create (fullrust
+//!   exports nothing of the kind; a C library offers `pthread_create`
+//!   itself). oscall calls no library on Linux: that is what lets it work
+//!   under fullrust and in a program with no runtime at all, and a
+//!   function that imported `pthread_create` where there is a C library
+//!   would not exist where there is none, which is not a portable function
+//!   either. What oscall can make there is `linux::spawn_raw`, an
+//!   `unsafe` function whose thread may only run code that needs no
+//!   runtime: no `std`, no allocation, no thread-local variable, no panic.
+//!
+//! A portable `spawn` would have to hold to the contract of the weakest of
+//! the three, and would then be `linux::spawn_raw` under another name:
+//! safe code could not call it and its thread could not allocate. A
+//! program that wants threads everywhere uses `std::thread`, which is the
+//! runtime's own way in; the functions here are for programs that have no
+//! `std`, or that want what `std` does not offer.
 
 use crate::sys;
 use crate::{ErrorKind, Result};
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) mod spawn;
 
 /// The identifier the system gives the calling thread.
 ///
@@ -148,6 +187,199 @@ pub mod linux {
     pub fn set_affinity(mask: &[usize]) -> Result<()> {
         sys::thread::set_affinity(mask)
     }
+
+    /// The nice value of the calling thread: from -20, which the scheduler
+    /// favours most, to 19; 0 unless something changed it
+    /// (`getpriority(PRIO_PROCESS, 0)`).
+    ///
+    /// Linux keeps the value per thread, where POSIX has one for the whole
+    /// process: this is the calling thread's, which a thread it creates
+    /// inherits.
+    pub fn nice() -> Result<i32> {
+        sys::thread::nice()
+    }
+
+    /// Sets the nice value of the calling thread
+    /// (`setpriority(PRIO_PROCESS, 0, nice)`). A value outside -20 to 19
+    /// is brought to the nearest end.
+    ///
+    /// Any thread may raise its value. Lowering it, even back to what it
+    /// was, takes `CAP_SYS_NICE` or a limit that allows it
+    /// (`RLIMIT_NICE`); otherwise the call fails with
+    /// [`PermissionDenied`](crate::ErrorKind::PermissionDenied).
+    pub fn set_nice(nice: i32) -> Result<()> {
+        sys::thread::set_nice(nice)
+    }
+
+    /// A thread created by [`spawn_raw`].
+    ///
+    /// Dropping it detaches the thread: it runs to its end on its own, and
+    /// unmaps its stack as it leaves.
+    pub struct RawThread(sys::thread::spawn::RawThread);
+
+    impl RawThread {
+        /// The identifier of the thread: what [`id`](crate::thread::id)
+        /// returns in it, and what `clone` returned.
+        #[inline]
+        #[must_use]
+        pub fn id(&self) -> u32 {
+            self.0.id()
+        }
+
+        /// Whether the thread has ended, and no longer uses its stack: the
+        /// kernel has cleared the word it was asked to clear
+        /// (`CLONE_CHILD_CLEARTID`).
+        #[inline]
+        #[must_use]
+        pub fn is_finished(&self) -> bool {
+            self.0.is_finished()
+        }
+
+        /// Waits until the thread has ended (a `futex` wait on that word),
+        /// and unmaps its stack.
+        pub fn join(self) -> Result<()> {
+            self.0.join()
+        }
+
+        /// Lets the thread run on its own, which dropping the value does
+        /// too.
+        #[inline]
+        pub fn detach(self) {}
+    }
+
+    impl core::fmt::Debug for RawThread {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("RawThread").field("id", &self.id()).finish()
+        }
+    }
+
+    /// Creates a thread with `clone`, on a stack of its own, that calls
+    /// `f(arg)` and ends when `f` returns.
+    ///
+    /// The stack is a mapping of `stack_size` bytes rounded up to whole
+    /// pages, with a page below it that nothing may touch: a stack that
+    /// overflows ends the process with `SIGSEGV`. The thread shares
+    /// everything with its creator, as any thread does (`CLONE_VM | CLONE_FS
+    /// | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM`), and
+    /// starts with every signal blocked.
+    ///
+    /// **No runtime knows this thread** (see [the module](crate::thread)).
+    /// It has no thread-local storage of its own: the register that points
+    /// to it has the value it had in the creator, so that what reads
+    /// thread-local storage finds the *creator's*, at the same time as the
+    /// creator. The thread is not in the C library's list either: what a
+    /// library does to every thread (`setuid`, which tells each of them;
+    /// cancellation) does not reach it.
+    ///
+    /// # Safety
+    ///
+    /// From the call of `f` to its return, the thread must run nothing
+    /// that depends on the runtime of the program. That is:
+    ///
+    /// - nothing of `std`, which keeps the current thread, the state of
+    ///   panics and its output capture in thread-local storage;
+    /// - no thread-local variable (`thread_local!`, `#[thread_local]`,
+    ///   C's `errno`), and no function of a C library;
+    /// - no use of the global allocator, unless the program has given
+    ///   itself one that keeps nothing per thread: the system's keep
+    ///   caches there, and the `std` of fullrust a whole heap;
+    /// - no panic, and so nothing that unwinds out of `f`.
+    ///
+    /// What it may run: `core`, atomics, and the Linux backend of oscall,
+    /// which makes system calls and keeps nothing per thread. `arg` is the
+    /// function's business; if it is the address of something, that thing
+    /// must stay valid for as long as the thread uses it, and be safe to
+    /// use from another thread.
+    pub unsafe fn spawn_raw(stack_size: usize, f: fn(usize), arg: usize) -> Result<RawThread> {
+        // SAFETY: the caller's contract.
+        unsafe { sys::thread::spawn::spawn_raw(stack_size, f, arg) }.map(RawThread)
+    }
+}
+
+/// What macOS alone offers for threads.
+#[cfg(target_os = "macos")]
+pub mod macos {
+    use core::ops::Range;
+
+    use crate::sys;
+    use crate::{ErrorKind, Result};
+
+    pub use super::spawn::{Builder, Thread, spawn_fn};
+    #[cfg(feature = "alloc")]
+    pub use super::spawn::{JoinHandle, spawn};
+
+    /// The memory the calling thread's stack is in: from its lowest
+    /// address to one past its highest, where it starts
+    /// (`pthread_get_stackaddr_np`, `pthread_get_stacksize_np`).
+    ///
+    /// For the first thread of a process the size is the limit the stack
+    /// may grow to, not what is mapped.
+    #[must_use]
+    pub fn stack_bounds() -> Range<usize> {
+        sys::thread::stack_bounds()
+    }
+
+    /// A quality of service class: how the system weighs the work of a
+    /// thread against the rest, in processor time, in which cores run it,
+    /// in timer accuracy and in I/O priority. From the most urgent to the
+    /// least.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    #[non_exhaustive]
+    pub enum Qos {
+        /// Work the user is waiting for at this instant: drawing, input
+        /// (`QOS_CLASS_USER_INTERACTIVE`).
+        UserInteractive,
+        /// Work the user asked for and waits to see done
+        /// (`QOS_CLASS_USER_INITIATED`).
+        UserInitiated,
+        /// What a thread has when nothing was said (`QOS_CLASS_DEFAULT`).
+        Default,
+        /// Work the user does not follow closely: a long computation, a
+        /// download (`QOS_CLASS_UTILITY`).
+        Utility,
+        /// Work the user does not see: indexing, backups
+        /// (`QOS_CLASS_BACKGROUND`). On Apple silicon it runs on the
+        /// efficiency cores only.
+        Background,
+    }
+
+    // sys/qos.h
+    const CLASSES: [(Qos, u32); 5] = [
+        (Qos::UserInteractive, 0x21),
+        (Qos::UserInitiated, 0x19),
+        (Qos::Default, 0x15),
+        (Qos::Utility, 0x11),
+        (Qos::Background, 0x09),
+    ];
+
+    /// The quality of service class of the calling thread
+    /// (`qos_class_self`), or `None` when it has none: a thread created
+    /// without one that never chose, or one whose scheduling was set by
+    /// other means.
+    #[must_use]
+    pub fn qos() -> Option<Qos> {
+        let raw = sys::thread::qos();
+        CLASSES
+            .iter()
+            .find(|(_, value)| *value == raw)
+            .map(|(class, _)| *class)
+    }
+
+    /// Sets the quality of service class of the calling thread
+    /// (`pthread_set_qos_class_self_np`).
+    ///
+    /// Fails with [`PermissionDenied`](ErrorKind::PermissionDenied) for a
+    /// thread whose scheduling policy or priority was set through the
+    /// `pthread` scheduling functions, which takes it out of the classes
+    /// for good.
+    pub fn set_qos(class: Qos) -> Result<()> {
+        let raw = CLASSES
+            .iter()
+            .find(|(candidate, _)| *candidate == class)
+            .map(|(_, value)| *value)
+            .ok_or(ErrorKind::InvalidInput)?;
+        sys::thread::set_qos(raw)
+    }
 }
 
 /// What Windows alone offers for threads.
@@ -174,5 +406,36 @@ pub mod windows {
     /// mask is empty or has a processor that the process may not use.
     pub fn set_affinity(mask: usize) -> Result<()> {
         sys::thread::set_affinity(mask)
+    }
+
+    pub use super::spawn::{Builder, Thread, spawn_fn};
+    #[cfg(feature = "alloc")]
+    pub use super::spawn::{JoinHandle, spawn};
+
+    /// The memory reserved for the calling thread's stack: from its lowest
+    /// address to one past its highest, where it starts
+    /// (`GetCurrentThreadStackLimits`). Only the upper part of it is
+    /// committed, and the system commits more as the stack grows.
+    #[must_use]
+    pub fn stack_bounds() -> core::ops::Range<usize> {
+        sys::thread::stack_bounds()
+    }
+
+    /// The priority of the calling thread within the priority class of its
+    /// process (`GetThreadPriority`): 0 is normal, and the values the
+    /// system has names for are -2 (lowest), -1, 1, 2 (highest), -15
+    /// (idle) and 15 (time critical).
+    pub fn priority() -> Result<i32> {
+        sys::thread::priority()
+    }
+
+    /// Sets the priority of the calling thread within the priority class
+    /// of its process (`SetThreadPriority`), to one of the values
+    /// [`priority`] lists. Any thread may set any of them for itself.
+    ///
+    /// Fails with [`InvalidInput`](crate::ErrorKind::InvalidInput) for
+    /// another value.
+    pub fn set_priority(priority: i32) -> Result<()> {
+        sys::thread::set_priority(priority)
     }
 }
