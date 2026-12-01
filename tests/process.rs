@@ -393,6 +393,17 @@ fn helper_child_process() {
         std::fs::write(file, out).unwrap();
         process::exit(0);
     }
+    #[cfg(all(
+        feature = "alloc",
+        any(target_os = "linux", target_os = "fullrust", windows)
+    ))]
+    if let Some(kind) = mode.strip_prefix("orphan:") {
+        children::orphan_helper(kind == "tied");
+    }
+    #[cfg(all(feature = "alloc", not(windows)))]
+    if mode == "fork" {
+        children::fork_helper();
+    }
     panic!("unknown helper mode {mode}");
 }
 
@@ -1368,6 +1379,672 @@ mod children {
         assert_eq!(unix::process_group(child.id()), Ok(child.id()));
         child.kill().unwrap();
         child.wait().unwrap();
+    }
+
+    /// Runs a shell command set up by `configure`, with no input, and
+    /// collects what it writes.
+    #[cfg(not(windows))]
+    fn run_configured<'a>(
+        script: &'a str,
+        configure: impl FnOnce(Command<'a>) -> Command<'a>,
+    ) -> Result<Output, Error> {
+        const SHELL: &str = "/bin/sh";
+        let (out_read, out_write) = io::pipe().unwrap();
+        let (err_read, err_write) = io::pipe().unwrap();
+        let args = [RUN, script];
+        // The command borrows for as long as what the caller gives it
+        // lives; what is made here does not live that long.
+        let command = configure(Command::new(SHELL));
+        let mut child = command
+            .args(&args)
+            .stdin(Stdio::Null)
+            .stdout(Stdio::Handle(out_write.as_handle()))
+            .stderr(Stdio::Handle(err_write.as_handle()))
+            .spawn()?;
+        drop((out_write, err_write));
+        let stdout = read_text(&out_read);
+        let stderr = read_text(&err_read);
+        Ok(Output {
+            status: wait(&mut child),
+            stdout,
+            stderr,
+        })
+    }
+
+    /// The limits given to a child are its own: the caller's stay.
+    #[test]
+    #[cfg(not(windows))]
+    fn child_limits() {
+        use oscall::process::unix::{self, CommandExt, Limit, Resource};
+
+        // (The size of a core dump is what another test changes for this
+        // process meanwhile: the child's is set here, the caller's is not
+        // looked at.)
+        let files = unix::limit(Resource::OpenFiles).unwrap();
+        // Lower than what anything runs with, and enough for a shell.
+        let limits = [
+            (
+                Resource::OpenFiles,
+                Limit {
+                    soft: Some(57),
+                    hard: files.hard,
+                },
+            ),
+            (
+                Resource::CoreSize,
+                Limit {
+                    soft: Some(0),
+                    hard: Some(0),
+                },
+            ),
+        ];
+        let output = run_configured("ulimit -n; ulimit -c; ulimit -H -c", |command| {
+            command.limits(&limits)
+        })
+        .unwrap();
+        assert_eq!(output.stdout, "57\n0\n0\n", "{}", output.stderr);
+        assert!(output.status.success());
+        // Without them, the caller's; which the above did not change.
+        let output = run_configured("ulimit -n", |command| command.limits(&[])).unwrap();
+        let inherited = files.soft.map_or("unlimited".to_owned(), |n| n.to_string());
+        assert_eq!(output.stdout.trim(), inherited);
+        assert_eq!(unix::limit(Resource::OpenFiles), Ok(files));
+
+        // A limit that cannot be set: no child. A value the system takes
+        // for "no limit" is found before there is one, a soft limit above
+        // the hard one by the child.
+        for limit in [
+            Limit {
+                soft: Some(u64::MAX),
+                hard: None,
+            },
+            Limit {
+                soft: Some(2),
+                hard: Some(1),
+            },
+        ] {
+            let limits = [(Resource::CoreSize, limit)];
+            let error = run_configured("exit 0", |command| command.limits(&limits))
+                .err()
+                .unwrap();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+        }
+        // Raising a hard limit needs a privilege.
+        if let Some(hard) = files.hard
+            && !is_root()
+        {
+            let limits = [(
+                Resource::OpenFiles,
+                Limit {
+                    soft: files.soft,
+                    hard: Some(hard + 1),
+                },
+            )];
+            let error = run_configured("exit 0", |command| command.limits(&limits))
+                .err()
+                .unwrap();
+            assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error:?}");
+        }
+    }
+
+    /// The user and the group of this process, as `id` reports them.
+    #[cfg(not(windows))]
+    fn own_ids() -> (u32, u32) {
+        let output = run("id -u; id -g");
+        let mut ids = output.stdout.lines().map(|id| id.parse().unwrap());
+        (ids.next().unwrap(), ids.next().unwrap())
+    }
+
+    #[cfg(not(windows))]
+    fn is_root() -> bool {
+        own_ids().0 == 0
+    }
+
+    /// The file creation mask of a child, alone and with everything else
+    /// a command can set: on macOS these children are made another way.
+    #[test]
+    #[cfg(not(windows))]
+    fn child_umask() {
+        use oscall::process::unix::{self, CommandExt};
+
+        for mask in [0o027, 0o777, 0] {
+            let output = run_configured("umask", |command| command.umask(mask)).unwrap();
+            assert_eq!(output.stdout, format!("{mask:04o}\n"), "{}", output.stderr);
+            assert!(output.status.success());
+        }
+        // What the files of the child get.
+        let dir = tmp_dir("process_child_umask");
+        let dir = std::path::absolute(&dir).unwrap();
+        let output = run_configured(
+            "umask; pwd; echo text > file; echo error >&2; exit 7",
+            |c| c.umask(0o026).current_dir(bytes(&dir)).arg0("custom"),
+        )
+        .unwrap();
+        let mut lines = output.stdout.lines();
+        assert_eq!(lines.next(), Some("0026"));
+        let here = PathBuf::from(lines.next().unwrap());
+        assert_eq!(
+            here.canonicalize().unwrap(),
+            dir.canonicalize().unwrap(),
+            "{here:?}"
+        );
+        assert_eq!(output.stderr, "error\n");
+        assert_eq!(output.status.code(), Some(7));
+        let metadata = oscall::fs::metadata(bytes(&dir.join("file"))).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o640);
+
+        // Only permission bits.
+        let error = run_configured("exit 0", |command| command.umask(0o1000))
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+
+        // With a group or a session of its own.
+        let (mut child, _input) = blocked_child_with(|c| c.umask(0o022).process_group(0));
+        assert_eq!(unix::process_group(child.id()), Ok(child.id()));
+        let gone = child.id();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let (mut child, _input) = blocked_child_with(|c| c.umask(0o022).new_session());
+        assert_eq!(unix::session(child.id()), Ok(child.id()));
+        assert_eq!(unix::process_group(child.id()), Ok(child.id()));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        // A group that cannot be joined (it no longer exists), a program
+        // that is not there, a directory that is not there: the reason,
+        // and no child.
+        let error = run_configured("exit 0", |c| c.umask(0o022).process_group(gone))
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error:?}");
+        let missing = dir.join("missing");
+        let error = Command::new(bytes(&missing)).umask(0o022).spawn();
+        let error = error.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound, "{error:?}");
+        let error = run_configured("exit 0", |c| c.umask(0o022).current_dir(bytes(&missing)))
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), ErrorKind::NotFound, "{error:?}");
+        // And nothing but the standard handles reaches such a child.
+        let (read, write) = io::pipe().unwrap();
+        io::set_inheritable(&write, true).unwrap();
+        let (mut child, input) = blocked_child_with(|command| command.umask(0o022));
+        // Had the child the write end too, this read would last as long as
+        // the child, which waits for us.
+        drop(write);
+        let (sender, receiver) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut buf = [0u8; 1];
+            let _ = sender.send(io::read(&read, &mut buf));
+        });
+        let result = receiver.recv_timeout(Duration::from_secs(20));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        drop(input);
+        reader.join().unwrap();
+        match result {
+            Ok(Ok(0)) => {}
+            other => panic!("the child inherited the pipe: {other:?}"),
+        }
+    }
+
+    /// Whether this process may dump core and be traced:
+    /// `prctl(PR_GET_DUMPABLE)`.
+    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+    fn dumpable() -> usize {
+        use oscall::raw::linux::{nr, syscall1};
+        const PR_GET_DUMPABLE: usize = 3;
+        // SAFETY: the call reads a flag of the process.
+        unsafe { syscall1(nr::PRCTL, PR_GET_DUMPABLE) }
+    }
+
+    /// The user and the groups of a child. What can be asked depends on
+    /// who runs the tests: root (as in a container) can become anyone,
+    /// anyone else only itself.
+    #[test]
+    #[cfg(not(windows))]
+    fn child_identity() {
+        use oscall::process::unix::CommandExt;
+
+        let (uid, gid) = own_ids();
+        // What one is already is always allowed.
+        let output = run_configured("id -u; id -g", |c| c.uid(uid).gid(gid)).unwrap();
+        assert_eq!(
+            output.stdout,
+            format!("{uid}\n{gid}\n"),
+            "{}",
+            output.stderr
+        );
+
+        if uid == 0 {
+            // Another user, with its group and no other: what the child
+            // is, and stays (it cannot go back).
+            let groups = [4242];
+            #[cfg(not(target_os = "macos"))]
+            let dumpable = dumpable();
+            let output = run_configured("id -u; id -g; id -G", |command| {
+                command.uid(4243).gid(4242).groups(&groups)
+            })
+            .unwrap();
+            assert_eq!(output.stdout, "4243\n4242\n4242\n", "{}", output.stderr);
+            // On Linux the child changes its identity while it shares the
+            // memory of this process, and what the kernel then notes on
+            // that memory (no core dump, no debugger) is not left on it.
+            #[cfg(not(target_os = "macos"))]
+            assert_eq!(self::dumpable(), dumpable);
+            // The user alone: the groups stay the caller's.
+            let before = run("id -G").stdout;
+            let output = run_configured("id -u; id -G", |c| c.uid(4243)).unwrap();
+            assert_eq!(output.stdout, format!("4243\n{before}"));
+            // The limits are set before the privilege goes.
+            use oscall::process::unix::{Limit, Resource};
+            let limits = [(
+                Resource::CoreSize,
+                Limit {
+                    soft: Some(0),
+                    hard: None,
+                },
+            )];
+            let output = run_configured("id -u; ulimit -H -c", |command| {
+                command.uid(4243).limits(&limits)
+            })
+            .unwrap();
+            assert_eq!(output.stdout, "4243\nunlimited\n", "{}", output.stderr);
+        } else {
+            // Not without privilege: the reason, and no child.
+            for configure in [
+                (|c| c.uid(0)) as for<'a> fn(Command<'a>) -> Command<'a>,
+                |c| c.gid(0),
+                |c| c.groups(&[]),
+                |c| c.groups(&[0]),
+            ] {
+                let error = run_configured("exit 0", configure).err().unwrap();
+                assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error:?}");
+            }
+        }
+    }
+
+    /// What `mode` of the helper does: starts a child that waits for its
+    /// input to end, with this process's own standard handles, and exits
+    /// without waiting for it. With `tied`, the child is one that does not
+    /// outlive this process.
+    #[cfg(any(target_os = "linux", target_os = "fullrust", windows))]
+    pub(super) fn orphan_helper(tied: bool) -> ! {
+        let (program, args) = filter();
+        let command = Command::new(&program).args(&args).stderr(Stdio::Null);
+        #[cfg(not(windows))]
+        let command = {
+            use oscall::process::linux::CommandExt;
+            if tied {
+                command.parent_death_signal(oscall::process::unix::SIGKILL)
+            } else {
+                command
+            }
+        };
+        #[cfg(windows)]
+        let job = {
+            use oscall::process::windows::{Job, JobLimits};
+            let job = Job::new().unwrap();
+            let mut limits = JobLimits::new();
+            limits.kill_on_close = tied;
+            job.set_limits(&limits).unwrap();
+            job
+        };
+        #[cfg(windows)]
+        let command = {
+            use oscall::process::windows::CommandExt;
+            command.job(&job)
+        };
+        let child = command.spawn().unwrap();
+        std::mem::forget(child);
+        // The handle of the job is closed by the system, with the process.
+        oscall::process::exit(0)
+    }
+
+    /// Runs the helper `mode`, which leaves a child behind, and reports
+    /// whether that child outlives it: it holds the write end of a pipe,
+    /// and waits for an input that does not come.
+    #[cfg(any(target_os = "linux", target_os = "fullrust", windows))]
+    fn orphan_survives(mode: &str) -> Option<bool> {
+        let exe = std::env::current_exe().unwrap();
+        let env = helper_env(mode);
+        let args = ["--exact", "--nocapture", "helper_child_process"];
+        let (in_read, in_write) = io::pipe().unwrap();
+        let (out_read, out_write) = io::pipe().unwrap();
+        let spawned = Command::new(bytes(&exe))
+            .args(&args)
+            .env(&env)
+            .stdin(Stdio::Handle(in_read.as_handle()))
+            .stdout(Stdio::Handle(out_write.as_handle()))
+            .stderr(Stdio::Null)
+            .spawn();
+        let mut helper = match spawned {
+            Ok(child) => child,
+            Err(error) if is_exec_format(error) => {
+                eprintln!("skipped: the system cannot execute {}", exe.display());
+                return None;
+            }
+            Err(error) => panic!("cannot run {}: {error}", exe.display()),
+        };
+        drop((in_read, out_write));
+        assert_eq!(wait(&mut helper).code(), Some(0));
+        // The helper is gone. The output ends when its child is too.
+        let (sender, ended) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            read_bytes(&out_read);
+            let _ = sender.send(());
+        });
+        // One that survives never ends it, however long this waits; one
+        // that does not is given the time a loaded machine may need.
+        let survives = ended.recv_timeout(Duration::from_millis(300)).is_err()
+            && (mode.ends_with("plain") || ended.recv_timeout(Duration::from_secs(60)).is_err());
+        // Its input ends: it exits by itself if it is still there.
+        drop(in_write);
+        reader.join().unwrap();
+        Some(survives)
+    }
+
+    /// A child that is sent a signal when its parent goes away, and one
+    /// that is not.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+    fn parent_death_signal() {
+        use oscall::process::linux::CommandExt;
+        use oscall::process::unix::{self, ExitStatusExt};
+
+        // While the thread that created it lives, nothing happens.
+        let (mut child, input) =
+            blocked_child_with(|command| command.parent_death_signal(unix::SIGTERM));
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(child.try_wait().unwrap(), None);
+        drop(input);
+        assert!(wait(&mut child).code().is_some());
+
+        // The parent is the thread, not the process: when the thread
+        // ends, the signal is sent.
+        let (mut child, _input) = std::thread::spawn(|| {
+            blocked_child_with(|command| command.parent_death_signal(unix::SIGTERM))
+        })
+        .join()
+        .unwrap();
+        assert_eq!(wait(&mut child).signal(), Some(unix::SIGTERM));
+
+        // Not a signal: no child.
+        for signal in [0, -1, 65, 1000] {
+            let error = run_configured("exit 0", |c| c.parent_death_signal(signal))
+                .err()
+                .unwrap();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+        }
+
+        // The process that ends: its child goes with it, where one that
+        // did not ask stays.
+        if let Some(survives) = orphan_survives("orphan:plain") {
+            assert!(survives);
+        }
+        if let Some(survives) = orphan_survives("orphan:tied") {
+            assert!(!survives);
+        }
+    }
+
+    /// The process is duplicated. Not this one: the copy would hold every
+    /// descriptor the tests that run at the same time have open, for as
+    /// long as it lives, and a pipe one of them closed would stay open (a
+    /// writer that is to die of `SIGPIPE` then does not). The helper runs
+    /// nothing else.
+    #[test]
+    #[cfg(not(windows))]
+    fn fork() {
+        if let Some(status) = helper("fork", &[]) {
+            assert_eq!(status.code(), Some(0));
+        }
+    }
+
+    /// What the helper does for the test above. The process has other
+    /// threads (the test harness's): the child only makes system calls,
+    /// and exits.
+    #[cfg(not(windows))]
+    pub(super) fn fork_helper() -> ! {
+        use oscall::process::unix::{self, ExitStatusExt, Fork};
+
+        let own = oscall::process::id();
+        let (read, write) = io::pipe().unwrap();
+        // SAFETY: the child calls nothing but `id`, `write` and `exit`,
+        // which are one system call each.
+        match unsafe { unix::fork() }.unwrap() {
+            Fork::Child => {
+                let id = oscall::process::id().to_ne_bytes();
+                let parent = oscall::process::parent_id().to_ne_bytes();
+                let written = io::write(&write, &id).is_ok_and(|n| n == 4)
+                    && io::write(&write, &parent).is_ok_and(|n| n == 4);
+                oscall::process::exit(if written { 42 } else { 1 })
+            }
+            Fork::Parent(mut child) => {
+                drop(write);
+                let said = read_bytes(&read);
+                assert_eq!(wait(&mut child).code(), Some(42));
+                assert_ne!(child.id(), own);
+                assert_eq!(said[..4], child.id().to_ne_bytes());
+                assert_eq!(said[4..], own.to_ne_bytes());
+            }
+        }
+
+        // A child that waits is a child like another: it can be killed.
+        let (read, write) = io::pipe().unwrap();
+        // SAFETY: as above, with `read`.
+        match unsafe { unix::fork() }.unwrap() {
+            Fork::Child => {
+                let mut byte = [0];
+                let _ = io::read(&read, &mut byte);
+                oscall::process::exit(3)
+            }
+            Fork::Parent(mut child) => {
+                assert_eq!(child.try_wait().unwrap(), None);
+                assert_eq!(unix::process_group(child.id()), unix::process_group(own));
+                child.kill().unwrap();
+                assert_eq!(wait(&mut child).signal(), Some(unix::SIGKILL));
+                drop(write);
+            }
+        }
+        oscall::process::exit(0)
+    }
+
+    /// The limits of a job are what was set.
+    #[test]
+    #[cfg(windows)]
+    fn job_limits() {
+        use oscall::process::windows::{Job, JobLimits};
+
+        let job = Job::new().unwrap();
+        assert_eq!(job.limits().unwrap(), JobLimits::new());
+        assert_eq!(JobLimits::new(), JobLimits::default());
+        let accounting = job.accounting().unwrap();
+        assert_eq!(accounting.total_processes, 0);
+        assert_eq!(accounting.active_processes, 0);
+        assert_eq!(accounting.terminated_processes, 0);
+        assert_eq!(accounting.user_time, Duration::ZERO);
+        assert_eq!(accounting.system_time, Duration::ZERO);
+
+        let mut limits = JobLimits::new();
+        limits.process_memory = Some(256 << 20);
+        limits.job_memory = Some(512 << 20);
+        limits.active_processes = Some(5);
+        limits.process_time = Some(Duration::from_millis(1500));
+        limits.job_time = Some(Duration::from_secs(90));
+        limits.kill_on_close = true;
+        job.set_limits(&limits).unwrap();
+        assert_eq!(job.limits().unwrap(), limits);
+
+        // Each alone, and that setting replaces what was there.
+        let mut one = JobLimits::new();
+        one.active_processes = Some(1);
+        job.set_limits(&one).unwrap();
+        assert_eq!(job.limits().unwrap(), one);
+        job.set_limits(&JobLimits::new()).unwrap();
+        assert_eq!(job.limits().unwrap(), JobLimits::new());
+        // Terminating a job that has nothing is nothing.
+        job.terminate(1).unwrap();
+        // The handle is one like another.
+        let handle: OwnedHandle = job.into();
+        drop(handle);
+    }
+
+    /// A child created in a job is in it, and ends with it.
+    #[test]
+    #[cfg(windows)]
+    fn job_spawn() {
+        use oscall::process::windows::{CommandExt, Job, JobLimits};
+
+        let in_job = |job: &Job| {
+            let (read, write) = io::pipe().unwrap();
+            let (program, args) = filter();
+            let child = Command::new(&program)
+                .args(&args)
+                .stdin(Stdio::Handle(read.as_handle()))
+                .stdout(Stdio::Null)
+                .stderr(Stdio::Null)
+                .job(job)
+                .spawn();
+            child.map(|child| (child, write))
+        };
+
+        let job = Job::new().unwrap();
+        let mut limits = JobLimits::new();
+        limits.active_processes = Some(2);
+        job.set_limits(&limits).unwrap();
+        let (mut first, _first_input) = in_job(&job).unwrap();
+        let (mut second, second_input) = in_job(&job).unwrap();
+        let accounting = job.accounting().unwrap();
+        assert_eq!(accounting.total_processes, 2);
+        assert_eq!(accounting.active_processes, 2);
+        // The job is full: no third child.
+        let full = in_job(&job).map(|_| ()).unwrap_err();
+        assert_eq!(job.accounting().unwrap().active_processes, 2);
+        // One that exits makes room.
+        drop(second_input);
+        assert!(wait(&mut second).code().is_some());
+        wait_for_active(&job, 1);
+        let (mut third, _third_input) = in_job(&job).unwrap();
+        assert_eq!(job.accounting().unwrap().total_processes, 3);
+        // Everything in the job, with the code given.
+        assert_eq!(first.try_wait().unwrap(), None);
+        job.terminate(77).unwrap();
+        assert_eq!(wait(&mut first).code(), Some(77));
+        assert_eq!(wait(&mut third).code(), Some(77));
+        wait_for_active(&job, 0);
+
+        // With no standard handle at all, the list of jobs is the only
+        // attribute.
+        let shell = shell();
+        let mut child = Command::new(&shell)
+            .args(&[RUN, "exit 5"])
+            .stdin(Stdio::Null)
+            .stdout(Stdio::Null)
+            .stderr(Stdio::Null)
+            .job(&job)
+            .spawn()
+            .unwrap();
+        assert_eq!(wait(&mut child).code(), Some(5));
+        assert_eq!(job.accounting().unwrap().total_processes, 4);
+
+        // What the full job said: `ERROR_NOT_ENOUGH_QUOTA`.
+        assert_eq!(full.raw_os_error(), 1816, "{full:?}");
+    }
+
+    /// Waits until `job` has `count` processes: a process that has exited
+    /// may be counted for a moment more.
+    #[cfg(windows)]
+    fn wait_for_active(job: &oscall::process::windows::Job, count: u32) {
+        let start = Instant::now();
+        loop {
+            let accounting = job.accounting().unwrap();
+            if accounting.active_processes == count {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "{accounting:?}, not {count}"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// A process assigned to a job, and a job whose last handle is closed.
+    #[test]
+    #[cfg(windows)]
+    fn job_assign_and_close() {
+        use oscall::process::windows::{Job, JobLimits};
+
+        let job = Job::new().unwrap();
+        let (mut child, _input) = blocked_child();
+        job.assign(&child).unwrap();
+        let accounting = job.accounting().unwrap();
+        assert_eq!(accounting.total_processes, 1);
+        assert_eq!(accounting.active_processes, 1);
+        // Closing a job leaves its processes alone...
+        drop(job);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(child.try_wait().unwrap(), None);
+
+        // ... unless it was told otherwise. Jobs nest: the child is now
+        // in both.
+        let job = Job::new().unwrap();
+        let mut limits = JobLimits::new();
+        limits.kill_on_close = true;
+        job.set_limits(&limits).unwrap();
+        job.assign(&child).unwrap();
+        assert_eq!(child.try_wait().unwrap(), None);
+        drop(job);
+        let closed = wait(&mut child);
+
+        // A process that has exited cannot be assigned.
+        let job = Job::new().unwrap();
+        let exited = job.assign(&child).unwrap_err();
+        assert_eq!(exited.kind(), ErrorKind::PermissionDenied, "{exited:?}");
+        // What the processes of a job that is closed exit with: nothing
+        // tells them from a process that ended well.
+        assert_eq!(closed.code(), Some(0), "{closed:?}");
+    }
+
+    /// The children of a process that ends, in a job that is closed with
+    /// it, end too; in a job that is not told to, they stay.
+    #[test]
+    #[cfg(windows)]
+    fn job_kill_on_parent_exit() {
+        assert_eq!(orphan_survives("orphan:plain"), Some(true));
+        assert_eq!(orphan_survives("orphan:tied"), Some(false));
+    }
+
+    /// A limit that is enforced: a process that goes on computing past
+    /// the processor time it is allowed is terminated.
+    #[test]
+    #[cfg(windows)]
+    fn job_time_limit() {
+        use oscall::process::windows::{CommandExt, Job, JobLimits};
+
+        let job = Job::new().unwrap();
+        let mut limits = JobLimits::new();
+        limits.process_time = Some(Duration::from_millis(100));
+        job.set_limits(&limits).unwrap();
+        let shell = shell();
+        // Counts for ever.
+        let mut child = Command::new(&shell)
+            .args(&[RUN, "for /L %i in (0,0,1) do @rem"])
+            .stdin(Stdio::Null)
+            .stdout(Stdio::Null)
+            .stderr(Stdio::Null)
+            .job(&job)
+            .spawn()
+            .unwrap();
+        let status = wait(&mut child);
+        // `STATUS_QUOTA_EXCEEDED`.
+        assert_eq!(status.code(), Some(0xc000_0044_u32 as i32), "{status:?}");
+        let accounting = job.accounting().unwrap();
+        assert_eq!(accounting.terminated_processes, 1, "{accounting:?}");
+        assert!(
+            accounting.user_time >= Duration::from_millis(100),
+            "{accounting:?}"
+        );
     }
 
     #[test]

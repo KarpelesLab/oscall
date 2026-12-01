@@ -30,15 +30,30 @@
 //! Spawning builds the argument and environment blocks the system wants, and
 //! needs the `alloc` feature for it.
 //!
+//! # Setting a child up, and containing it
+//!
+//! What a child can be given before its program starts has no form the
+//! systems share, and is in the extension modules:
+//!
+//! - `unix::CommandExt`: a process group or a session, resource limits,
+//!   a user, groups and a file creation mask;
+//! - `linux::CommandExt`: new namespaces and their user maps, a cgroup
+//!   (which is what limits the memory of a child and of everything it
+//!   starts), a signal to receive when the parent goes away;
+//! - `windows::CommandExt`: a console process group, a console, and a
+//!   `windows::Job` to be created in, which limits the memory, the
+//!   processor time and the number of the processes in it, and can
+//!   terminate them all, also when the parent goes away.
+//!
+//! `unix::fork` duplicates the calling process.
+//!
 //! # Other processes
 //!
 //! [`resource_usage`] says what the process has consumed, and
 //! [`Child::resource_usage`] what a child did; `unix::limit` reads and
 //! sets the limits of the process.
 //!
-//! Containing a child is each system's own business. On Linux: namespaces,
-//! user maps, cgroups (which is what limits the memory of a child and of
-//! everything it starts) and process descriptors, in `linux`.
+//! Process descriptors are in `linux`.
 //!
 //! [`exists`] and [`kill`] take the identifier of any process. Signals,
 //! process groups and sessions are in `unix`, console process groups in
@@ -47,7 +62,7 @@
 //! # Not covered
 //!
 //! Scheduling priorities: a Unix `nice` value and a Windows priority class
-//! have no meaning in common. Changing credentials is future work.
+//! have no meaning in common.
 //!
 //! Asking another process to stop has no portable form either: a signal
 //! reaches any process (`unix::send_signal`), a console control event only
@@ -454,6 +469,12 @@ pub struct Command<'a> {
     /// What `linux::CommandExt` sets.
     #[cfg(any(target_os = "linux", target_os = "fullrust"))]
     pub(crate) linux: linux::Options<'a>,
+    /// Linux and macOS only: what else `unix::CommandExt` sets.
+    #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+    pub(crate) setup: unix::Setup<'a>,
+    /// Windows only: the job object to create the child in.
+    #[cfg(windows)]
+    pub(crate) job: Option<BorrowedHandle<'a>>,
 }
 
 #[cfg(feature = "alloc")]
@@ -497,6 +518,10 @@ impl<'a> Command<'a> {
             new_console: false,
             #[cfg(any(target_os = "linux", target_os = "fullrust"))]
             linux: linux::Options::default(),
+            #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+            setup: unix::Setup::NONE,
+            #[cfg(windows)]
+            job: None,
         }
     }
 
@@ -615,8 +640,21 @@ impl<'a> Command<'a> {
     ///   stack of its own, sets itself up with raw system calls and calls
     ///   `execve`; the caller is suspended until then. Every descriptor
     ///   other than the three standard ones is closed in the child
-    ///   (`close_range`). The child is tracked by a pidfd.
-    /// - **macOS**: `posix_spawn`, with `POSIX_SPAWN_CLOEXEC_DEFAULT`.
+    ///   (`close_range`). The child is tracked by a pidfd. A child that
+    ///   is given another user or group (`unix::CommandExt`) is created
+    ///   with a copy of the caller's memory instead, as `fork` does, and
+    ///   the caller waits for it without being suspended: the kernel
+    ///   marks the memory of a process that changes identity as not to be
+    ///   dumped or debugged, and that must not be the caller's. It costs
+    ///   the copy of the page tables.
+    /// - **macOS**: `posix_spawn`, with `POSIX_SPAWN_CLOEXEC_DEFAULT`. A
+    ///   command with limits, a user, groups or a file creation mask
+    ///   (`unix::CommandExt`), which `posix_spawn` cannot set, calls
+    ///   `fork` first: the child sets those, its session or group, its
+    ///   standard descriptors and its directory with async-signal-safe
+    ///   calls, and replaces itself with the program by `posix_spawn`
+    ///   with `POSIX_SPAWN_SETEXEC`, which closes everything else and
+    ///   resets the signals as for any other child.
     /// - **Windows**: `CreateProcessW` with an explicit list of the handles
     ///   to inherit (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`). The handles the
     ///   child receives are inheritable duplicates that exist for the
@@ -961,7 +999,8 @@ impl CStrings {
     }
 }
 
-/// What Linux and macOS add: signals, process groups and sessions.
+/// What Linux and macOS add: signals, process groups and sessions, limits,
+/// the identity of a child, `fork`.
 #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
 pub mod unix {
     use super::Signal;
@@ -1187,9 +1226,49 @@ pub mod unix {
         sys::process::session(super::checked_pid(pid)?)
     }
 
-    /// More to set on a [`Command`] on Linux and macOS.
+    /// What [`CommandExt`] sets besides the group and the session.
     #[cfg(feature = "alloc")]
-    pub trait CommandExt {
+    #[derive(Clone, Copy)]
+    pub(crate) struct Setup<'a> {
+        pub(crate) limits: &'a [(Resource, Limit)],
+        pub(crate) groups: Option<&'a [u32]>,
+        pub(crate) gid: Option<u32>,
+        pub(crate) uid: Option<u32>,
+        pub(crate) umask: Option<u32>,
+    }
+
+    #[cfg(feature = "alloc")]
+    impl Setup<'_> {
+        pub(crate) const NONE: Self = Self {
+            limits: &[],
+            groups: None,
+            gid: None,
+            uid: None,
+            umask: None,
+        };
+
+        /// Whether nothing is set.
+        #[allow(dead_code)]
+        pub(crate) fn is_none(&self) -> bool {
+            self.limits.is_empty()
+                && self.groups.is_none()
+                && self.gid.is_none()
+                && self.uid.is_none()
+                && self.umask.is_none()
+        }
+    }
+
+    /// More to set on a [`Command`] on Linux and macOS.
+    ///
+    /// Everything here is done in the child, before the program starts
+    /// and in this order: the session or the process group, the standard
+    /// handles, the file creation mask, the limits, the groups, the
+    /// group, the user; then the working directory is entered, with the
+    /// new identity. If any of
+    /// it is refused, [`spawn`](Command::spawn) fails with the system's
+    /// reason and no child is left behind.
+    #[cfg(feature = "alloc")]
+    pub trait CommandExt<'a> {
         /// Puts the child in the process group `pgid`, which must be one
         /// of the caller's session, or with 0 in a new group of its own,
         /// named by its process identifier. By default the child is in
@@ -1211,10 +1290,62 @@ pub mod unix {
         /// child on Linux, `POSIX_SPAWN_SETSID` on macOS.
         /// [`process_group`](Self::process_group) is then ignored.
         fn new_session(self) -> Self;
+
+        /// Sets resource limits for the child: each one as [`set_limit`]
+        /// would in the child itself (`prlimit64` on Linux, `setrlimit`
+        /// on macOS), in the order given. The caller's own limits are not
+        /// touched; by default the child starts with them.
+        ///
+        /// A limit the system refuses makes [`spawn`](Command::spawn) fail
+        /// with the error [`set_limit`] documents. The limits are set
+        /// before the user changes, with the caller's privileges, and
+        /// before the program is started: with one that leaves no room to
+        /// start it (an address space smaller than the program), `spawn`
+        /// fails, or the program does as it starts.
+        fn limits(self, limits: &'a [(Resource, Limit)]) -> Self;
+
+        /// Sets the user of the child: `setuid`, which for a privileged
+        /// caller sets the real, the effective and the saved identifiers,
+        /// irrevocably. By default the child has the caller's.
+        ///
+        /// Changing to another user needs privilege (root, or
+        /// `CAP_SETUID` on Linux): without it [`spawn`](Command::spawn)
+        /// fails with [`ErrorKind::PermissionDenied`]. Naming the caller's
+        /// own user is always allowed.
+        ///
+        /// The supplementary groups are **not** changed unless
+        /// [`groups`](Self::groups) says so: a privileged caller that
+        /// gives a child another user should give it that user's groups,
+        /// or the child keeps the caller's.
+        fn uid(self, uid: u32) -> Self;
+
+        /// Sets the group of the child: `setgid`, before the user changes.
+        /// Needs privilege like [`uid`](Self::uid).
+        fn gid(self, gid: u32) -> Self;
+
+        /// Sets the supplementary groups of the child: `setgroups`, before
+        /// the group and the user change. An empty list leaves it none.
+        ///
+        /// This needs privilege even to set the groups the caller already
+        /// has (root, or on Linux `CAP_SETGID` in a user namespace that
+        /// allows `setgroups`): without it [`spawn`](Command::spawn) fails
+        /// with [`ErrorKind::PermissionDenied`]. The system limits the
+        /// length of the list (65536 groups on Linux, 16 on macOS) and
+        /// refuses a longer one with [`ErrorKind::InvalidInput`].
+        fn groups(self, groups: &'a [u32]) -> Self;
+
+        /// Sets the file creation mask of the child: the permission bits
+        /// that the files and directories it creates do *not* get
+        /// (`umask`). By default the child has the caller's.
+        ///
+        /// Only the nine permission bits count (`0o777`); a mask with any
+        /// other bit makes [`spawn`](Command::spawn) fail with
+        /// [`ErrorKind::InvalidInput`].
+        fn umask(self, mask: u32) -> Self;
     }
 
     #[cfg(feature = "alloc")]
-    impl CommandExt for Command<'_> {
+    impl<'a> CommandExt<'a> for Command<'a> {
         fn process_group(mut self, pgid: u32) -> Self {
             self.process_group = Some(pgid);
             self
@@ -1224,6 +1355,140 @@ pub mod unix {
             self.new_session = true;
             self
         }
+
+        fn limits(mut self, limits: &'a [(Resource, Limit)]) -> Self {
+            self.setup.limits = limits;
+            self
+        }
+
+        fn uid(mut self, uid: u32) -> Self {
+            self.setup.uid = Some(uid);
+            self
+        }
+
+        fn gid(mut self, gid: u32) -> Self {
+            self.setup.gid = Some(gid);
+            self
+        }
+
+        fn groups(mut self, groups: &'a [u32]) -> Self {
+            self.setup.groups = Some(groups);
+            self
+        }
+
+        fn umask(mut self, mask: u32) -> Self {
+            self.setup.umask = Some(mask);
+            self
+        }
+    }
+
+    /// Which of the two processes [`fork`] returned in.
+    #[cfg(feature = "alloc")]
+    #[derive(Debug)]
+    pub enum Fork {
+        /// The calling process, with the child it now has: to wait for,
+        /// like any other [`Child`].
+        Parent(Child),
+        /// The new process.
+        Child,
+    }
+
+    /// Duplicates the calling process: the new one is a copy of it at the
+    /// time of the call, with a copy of its memory and of its open
+    /// handles, and **only the calling thread**. Both return from the
+    /// call, and [`Fork`] says which is which.
+    ///
+    /// To run another program, use a [`Command`]: it is faster (the
+    /// memory is not copied), has none of the hazards below, and exists
+    /// everywhere. This is for what a `Command` cannot express, at the
+    /// price of the rules below. Windows has no such operation.
+    ///
+    /// `clone` with `SIGCHLD` and `CLONE_PIDFD` as a raw system call on
+    /// Linux and fullrust; `fork` of `libSystem` on macOS.
+    ///
+    /// # What the child inherits
+    ///
+    /// Everything `fork` copies: the memory, every descriptor
+    /// (close-on-exec or not: nothing is executed), the signal
+    /// dispositions and the signal mask, the working directory, the
+    /// limits. Pending signals, timers and memory locks are not, nor on
+    /// Linux the parent death signal.
+    ///
+    /// Every descriptor means those of the whole process, whichever
+    /// thread or library opened them: for as long as the child lives, a
+    /// pipe or a socket the parent closes is still open in it, and its
+    /// other end sees no end of stream and no broken pipe.
+    ///
+    /// The handlers of a [`Signals`](super::Signals) of the parent stay
+    /// installed in the child, where they report to the *parent's*
+    /// `Signals` (the two share what the handler writes to): a child
+    /// that is to live on should be created with those signals blocked,
+    /// or exit soon.
+    ///
+    /// # Safety
+    ///
+    /// The other threads of the process do not exist in the child, but
+    /// what they were doing does: a lock one of them held (the
+    /// allocator's, the one of `stdout`, any `Mutex`) stays locked for
+    /// ever, and data they were changing stays half changed. So:
+    ///
+    /// - **In a process that has other threads**, the child may only make
+    ///   system calls, through functions that take no lock, do not
+    ///   allocate and do not touch thread-local state (on macOS: the
+    ///   async-signal-safe functions of `libSystem`), until it replaces
+    ///   itself with another program or calls [`exit`](super::exit). Of
+    ///   oscall, that is what maps directly to one system call on handles
+    ///   and identifiers: [`io`](crate::io), [`id`](super::id),
+    ///   [`kill`](super::kill), [`send_signal`]. It must not allocate,
+    ///   panic, print through `std`, return from `main` or call
+    ///   `std::process::exit` (which runs `atexit` functions and flushes
+    ///   buffers the parent still owns). A test harness, a runtime or a
+    ///   library may have started threads the caller knows nothing
+    ///   about.
+    /// - **On Linux with a libc in the process** the call is made behind
+    ///   its back, as every system call of oscall is: the functions
+    ///   registered with `pthread_atfork` do not run (those of libc
+    ///   itself, which reset its allocator and its `stdio` locks in the
+    ///   child, included), and what libc caches about the calling thread
+    ///   is the parent's in the child: its thread identifier (which
+    ///   `raise`, `abort`, `pthread_kill` and recursive or
+    ///   error-checking mutexes rely on; glibc before 2.25 also cached
+    ///   the process identifier), the robust mutex list, the list of
+    ///   threads that no longer exist. The rule above therefore applies
+    ///   **even in a single-threaded process**: system calls only, then
+    ///   `execve` or [`exit`](super::exit). A program that needs a child
+    ///   that goes on running C code must call libc's own `fork`.
+    /// - **On fullrust** there is no libc, and the runtime to protect is
+    ///   fullrust's `std`, which is not told either. In a single-threaded
+    ///   process no lock can be held by a thread that is gone, and Rust
+    ///   code goes on working in the child, apart from what `std`
+    ///   remembers of the thread and of the process (identifiers it was
+    ///   asked for before); with other threads the first rule applies.
+    /// - **On macOS** `fork` runs the `atfork` handlers and `libSystem`
+    ///   keeps its own state consistent, but in a process with several
+    ///   threads only async-signal-safe functions are safe in the child,
+    ///   and the system frameworks (anything above `libSystem`) do not
+    ///   work in a forked child at all until it executes a program.
+    ///
+    /// Buffers held in memory exist twice: what one process flushes, the
+    /// other may flush again.
+    ///
+    /// # Errors
+    ///
+    /// The system's: [`ErrorKind::WouldBlock`] when the limit on
+    /// processes is reached, [`ErrorKind::OutOfMemory`]. No child exists
+    /// then.
+    #[cfg(feature = "alloc")]
+    pub unsafe fn fork() -> Result<Fork> {
+        // SAFETY: the caller's contract.
+        Ok(match unsafe { sys::process::fork() }? {
+            Some(inner) => Fork::Parent(Child {
+                inner,
+                status: None,
+                usage: None,
+            }),
+            None => Fork::Child,
+        })
     }
 
     /// More about an [`ExitStatus`] on Linux and macOS.
@@ -1281,15 +1546,194 @@ pub mod unix {
 }
 
 /// What Windows adds: console control events, console process groups, the
-/// command line as one string.
+/// command line as one string, job objects.
 #[cfg(windows)]
 pub mod windows {
+    use core::time::Duration;
+
     use super::Signal;
     #[cfg(feature = "alloc")]
     use super::{Child, Command};
     #[cfg(feature = "alloc")]
     use crate::AsPath;
-    use crate::{Result, sys};
+    use crate::{AsHandle, BorrowedHandle, OwnedHandle, Result, sys};
+
+    /// A job object: a group of processes that the system limits, accounts
+    /// for and terminates as one. The processes a member creates are
+    /// members too, and none can leave.
+    ///
+    /// A process is put in a job when it is created (`CommandExt::job`),
+    /// or afterwards ([`assign`](Self::assign)).
+    ///
+    /// Dropping the `Job` closes the handle. The job itself lasts as long
+    /// as it has processes, with its limits, but can no longer be reached;
+    /// with [`JobLimits::kill_on_close`], closing the last handle
+    /// terminates every process in it instead (their exit code is then 0,
+    /// like that of a process that ended well). Since the system closes the
+    /// handles of a process that ends, however it ends, that is how
+    /// children are made not to outlive their parent on Windows: the
+    /// parent creates such a job, keeps it, and creates its children in
+    /// it.
+    ///
+    #[cfg_attr(feature = "alloc", doc = "```no_run")]
+    #[cfg_attr(not(feature = "alloc"), doc = "```ignore")]
+    /// use oscall::process::Command;
+    /// use oscall::process::windows::{CommandExt, Job, JobLimits};
+    ///
+    /// let job = Job::new()?;
+    /// let mut limits = JobLimits::new();
+    /// limits.kill_on_close = true;
+    /// limits.job_memory = Some(1 << 30);
+    /// job.set_limits(&limits)?;
+    /// let mut child = Command::new("C:\\Windows\\System32\\cmd.exe")
+    ///     .job(&job)
+    ///     .spawn()?;
+    /// child.wait()?;
+    /// # Ok::<(), oscall::Error>(())
+    /// ```
+    ///
+    /// Jobs nest: a process that is itself in a job (as programs run by a
+    /// service, a terminal or a continuous integration runner often are)
+    /// can create jobs and put its children in them, and the limits of
+    /// every job a process is in apply together.
+    #[derive(Debug)]
+    pub struct Job(OwnedHandle);
+
+    /// The limits of a [`Job`]: see [`Job::set_limits`]. `None` is no
+    /// limit.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    #[non_exhaustive]
+    pub struct JobLimits {
+        /// The memory each process of the job may commit, in bytes
+        /// (`JOB_OBJECT_LIMIT_PROCESS_MEMORY`). An allocation beyond it
+        /// fails.
+        pub process_memory: Option<u64>,
+        /// The memory all the processes of the job may commit together,
+        /// in bytes (`JOB_OBJECT_LIMIT_JOB_MEMORY`).
+        pub job_memory: Option<u64>,
+        /// How many processes the job may have at one time
+        /// (`JOB_OBJECT_LIMIT_ACTIVE_PROCESS`). Creating or assigning one
+        /// more fails.
+        pub active_processes: Option<u32>,
+        /// The processor time each process may spend in user mode
+        /// (`JOB_OBJECT_LIMIT_PROCESS_TIME`), counted in units of 100
+        /// nanoseconds. A process that exceeds it is terminated, with
+        /// the exit code `0xC0000044` (`STATUS_QUOTA_EXCEEDED`).
+        pub process_time: Option<Duration>,
+        /// The processor time all the processes of the job may spend in
+        /// user mode together (`JOB_OBJECT_LIMIT_JOB_TIME`). When it is
+        /// exceeded every process of the job is terminated. Setting it
+        /// starts the count again from zero.
+        pub job_time: Option<Duration>,
+        /// Whether closing the last handle to the job terminates its
+        /// processes (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), with the exit
+        /// code 0.
+        pub kill_on_close: bool,
+    }
+
+    impl JobLimits {
+        /// No limit at all.
+        pub const fn new() -> Self {
+            Self {
+                process_memory: None,
+                job_memory: None,
+                active_processes: None,
+                process_time: None,
+                job_time: None,
+                kill_on_close: false,
+            }
+        }
+    }
+
+    /// What the processes of a [`Job`] have done: see [`Job::accounting`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    #[non_exhaustive]
+    pub struct JobAccounting {
+        /// The processor time spent in user mode by every process the job
+        /// ever had.
+        pub user_time: Duration,
+        /// The processor time spent in the kernel by every process the
+        /// job ever had.
+        pub system_time: Duration,
+        /// How many processes the job has had in its life, those of now
+        /// included.
+        pub total_processes: u32,
+        /// How many processes the job has now.
+        pub active_processes: u32,
+        /// How many processes were terminated for exceeding a limit.
+        pub terminated_processes: u32,
+    }
+
+    impl Job {
+        /// Creates a job with no name, no process and no limit:
+        /// `CreateJobObjectW`. The handle is not inheritable.
+        pub fn new() -> Result<Self> {
+            sys::process::job::create().map(Self)
+        }
+
+        /// Puts a process in the job: `AssignProcessToJobObject`.
+        /// `process` is a handle to it, such as a [`Child`] lends.
+        ///
+        /// A process that runs before it is assigned may by then have
+        /// created others, which are not in the job: to leave no such
+        /// window, create the process in the job (`CommandExt::job`).
+        ///
+        /// # Errors
+        ///
+        /// [`ErrorKind::PermissionDenied`](crate::ErrorKind::PermissionDenied)
+        /// when the process is in a job already that this one cannot
+        /// nest in, when it has exited, or when the handle lacks the
+        /// rights; the system's error when the limit on processes is
+        /// reached.
+        pub fn assign<H: AsHandle>(&self, process: H) -> Result<()> {
+            sys::process::job::assign(self.0.as_handle(), process.as_handle())
+        }
+
+        /// Sets the limits of the job, replacing all those it had:
+        /// `SetInformationJobObject` with
+        /// `JobObjectExtendedLimitInformation`. They apply to the
+        /// processes already in the job as to those that join.
+        ///
+        /// A memory limit that does not fit in the system's `SIZE_T` (on
+        /// 32-bit Windows) is the largest that does. A job that is nested
+        /// in another is still held by the limits of the outer one.
+        pub fn set_limits(&self, limits: &JobLimits) -> Result<()> {
+            sys::process::job::set_limits(self.0.as_handle(), limits)
+        }
+
+        /// The limits of the job: `QueryInformationJobObject`.
+        pub fn limits(&self) -> Result<JobLimits> {
+            sys::process::job::limits(self.0.as_handle())
+        }
+
+        /// Terminates every process of the job at once, each with
+        /// `exit_code` as its exit code: `TerminateJobObject`. The job
+        /// stays usable.
+        pub fn terminate(&self, exit_code: u32) -> Result<()> {
+            sys::process::job::terminate(self.0.as_handle(), exit_code)
+        }
+
+        /// What the processes of the job have consumed, and how many
+        /// there are: `QueryInformationJobObject` with
+        /// `JobObjectBasicAccountingInformation`.
+        pub fn accounting(&self) -> Result<JobAccounting> {
+            sys::process::job::accounting(self.0.as_handle())
+        }
+    }
+
+    impl AsHandle for Job {
+        #[inline]
+        fn as_handle(&self) -> BorrowedHandle<'_> {
+            self.0.as_handle()
+        }
+    }
+
+    impl From<Job> for OwnedHandle {
+        #[inline]
+        fn from(job: Job) -> Self {
+            job.0
+        }
+    }
 
     /// Ctrl-Break was typed in the console, or sent with
     /// [`send_ctrl_event`]: `CTRL_BREAK_EVENT`. Like
@@ -1372,6 +1816,15 @@ pub mod windows {
         /// The standard handles are still what the `Command` says: the
         /// caller's, by default, console or not.
         fn new_console(self) -> Self;
+
+        /// Creates the child in `job`
+        /// (`PROC_THREAD_ATTRIBUTE_JOB_LIST`): it is a member before it
+        /// runs anything, so everything it creates is in the job too.
+        ///
+        /// [`spawn`](Command::spawn) fails, with the system's
+        /// `ERROR_NOT_ENOUGH_QUOTA`, when the job cannot take one more
+        /// process (its limit on active processes).
+        fn job(self, job: &'a Job) -> Self;
     }
 
     #[cfg(feature = "alloc")]
@@ -1388,6 +1841,11 @@ pub mod windows {
 
         fn new_console(mut self) -> Self {
             self.new_console = true;
+            self
+        }
+
+        fn job(mut self, job: &'a Job) -> Self {
+            self.job = Some(job.0.as_handle());
             self
         }
     }

@@ -206,13 +206,18 @@ pub(crate) fn limit(resource: Resource) -> Result<Limit> {
     })
 }
 
-pub(crate) fn set_limit(resource: Resource, limit: Limit) -> Result<()> {
+/// `limit` as a `struct rlimit64`: the soft limit, then the hard one.
+fn raw_limit(limit: Limit) -> Result<[u64; 2]> {
     let raw = |value: Option<u64>| match value {
         None => Ok(UNLIMITED),
         Some(UNLIMITED) => Err(Error::from(crate::ErrorKind::InvalidInput)),
         Some(value) => Ok(value),
     };
-    let new = [raw(limit.soft)?, raw(limit.hard)?];
+    Ok([raw(limit.soft)?, raw(limit.hard)?])
+}
+
+pub(crate) fn set_limit(resource: Resource, limit: Limit) -> Result<()> {
+    let new = raw_limit(limit)?;
     // SAFETY: the kernel reads one `struct rlimit64`.
     unsafe { syscall!(PRLIMIT64, 0, resource_number(resource), &raw const new, 0) }.map(drop)
 }
@@ -228,13 +233,17 @@ pub(crate) fn session(pid: u32) -> Result<u32> {
 }
 
 #[cfg(feature = "alloc")]
-pub(crate) use spawn::{Child, spawn, wait_pidfd};
+pub(crate) use spawn::{Child, fork, spawn, wait_pidfd};
+
+#[cfg(feature = "alloc")]
+mod setup;
 
 #[cfg(feature = "alloc")]
 mod spawn {
     use core::ffi::{c_char, c_void};
 
     use super::contain::{self, CloneArgs};
+    use super::setup::Setup;
     use super::{
         AT_FDCWD, DefaultAction, RUsage, SIG_SETMASK, SIGCHLD, SIGKILL, SIGSET_SIZE, SIGSTOP,
         usage_from,
@@ -304,6 +313,8 @@ mod spawn {
         cgroup: i32,
         /// Whether to set `PR_SET_NO_NEW_PRIVS`.
         no_new_privileges: bool,
+        /// The mask, the limits, the identity and the parent death signal.
+        setup: Setup,
     }
 
     /// Creates a child process that shares the memory of the caller, runs
@@ -618,6 +629,8 @@ mod spawn {
                 }
                 let _ = syscall!(CLOSE_RANGE, exec.error + 1, u32::MAX, 0);
 
+                exec.setup.apply()?;
+
                 if !exec.dir.is_null() {
                     syscall!(CHDIR, exec.dir)?;
                 }
@@ -751,6 +764,9 @@ mod spawn {
         let paths = paths.pointers()?;
         let argv = argv.pointers()?;
         let envp = envp.pointers()?;
+        let mut limits = alloc::vec::Vec::new();
+        let setup = Setup::new(command, &mut limits)?;
+        let own_memory = setup.changes_identity();
 
         // Linux's own (`process::linux`). The maps of a new user namespace
         // are written by this thread while the child waits on a pipe.
@@ -832,6 +848,7 @@ mod spawn {
             },
             cgroup: -1,
             no_new_privileges: command.linux.no_new_privileges,
+            setup,
         };
 
         let stack = Stack(crate::mem::map_anonymous(
@@ -862,6 +879,10 @@ mod spawn {
         // CLONE_VFORK the two run at once, and the stack and `exec` are
         // kept until the pipe below says the child is done with them.
         let suspend = if sync.is_some() { 0 } else { CLONE_VFORK };
+        // A child that changes its identity gets a copy of the memory
+        // instead of sharing it (see `Setup::changes_identity`). Nothing
+        // else differs: it runs the same code on the copy of the stack.
+        let memory = if own_memory { 0 } else { CLONE_VM };
         let mut pidfd: i32 = -1;
         let mut cloned = None;
         // `clone` has no argument for a cgroup, and no bit left for the
@@ -869,7 +890,7 @@ mod spawn {
         let time = namespaces & CSIGNAL;
         if cgroup.is_some() || time != 0 {
             let args = CloneArgs {
-                flags: (CLONE_VM | suspend | CLONE_PIDFD | namespaces) as u64
+                flags: (memory | suspend | CLONE_PIDFD | namespaces) as u64
                     | if cgroup.is_some() {
                         contain::CLONE_INTO_CGROUP
                     } else {
@@ -907,7 +928,7 @@ mod spawn {
             None => {
                 // The signal the parent receives when the child exits is
                 // the low byte of the flags.
-                let flags = CLONE_VM | suspend | namespaces | SIGCHLD as usize;
+                let flags = memory | suspend | namespaces | SIGCHLD as usize;
                 // SAFETY: the stack is a fresh mapping; `child` only makes
                 // system calls, on what `exec` points to, which outlives
                 // it: this thread does not run until the child has called
@@ -1029,6 +1050,58 @@ mod spawn {
             pid: pid as u32,
             pidfd,
         })
+    }
+
+    /// `fork`: `None` in the child.
+    ///
+    /// # Safety
+    ///
+    /// The child is a copy of the calling thread alone, of which no
+    /// runtime was told: see `process::unix::fork`.
+    pub(crate) unsafe fn fork() -> Result<Option<Child>> {
+        // No stack is given: the child goes on with a copy of this one,
+        // and returns from the system call as the parent does. The two
+        // last arguments, whose order depends on the architecture, are
+        // not used with these flags.
+        let flags = SIGCHLD as usize;
+        let mut pidfd: i32 = -1;
+        // SAFETY: `pidfd` is written by the call, in the parent.
+        let mut cloned = unsafe { syscall!(CLONE, flags | CLONE_PIDFD, 0, &raw mut pidfd, 0, 0) };
+        if matches!(cloned, Err(error) if error.raw_os_error() == errno::EINVAL) {
+            // An emulator that does not know CLONE_PIDFD.
+            pidfd = -1;
+            // SAFETY: no memory is involved.
+            cloned = unsafe { syscall!(CLONE, flags, 0, 0, 0, 0) };
+        }
+        let pid = cloned?;
+        if pid == 0 {
+            return Ok(None);
+        }
+        let pidfd = if pidfd >= 0 {
+            // SAFETY: the descriptor was just created for us.
+            unsafe { OwnedHandle::from_raw(pidfd) }
+        } else {
+            // The child is ours and has not been waited for: its
+            // identifier cannot have been reused.
+            // SAFETY: no memory is involved.
+            match unsafe { syscall!(PIDFD_OPEN, pid, 0) } {
+                // SAFETY: the descriptor was just created.
+                Ok(fd) => unsafe { OwnedHandle::from_raw(fd as i32) },
+                Err(error) => {
+                    // A child that cannot be tracked cannot be returned.
+                    // SAFETY: no memory is involved.
+                    unsafe {
+                        let _ = syscall!(KILL, pid, SIGKILL);
+                        let _ = syscall!(WAITID, P_PID, pid, 0, WEXITED, 0);
+                    }
+                    return Err(error);
+                }
+            }
+        };
+        Ok(Some(Child {
+            pid: pid as u32,
+            pidfd,
+        }))
     }
 
     /// `siginfo_t`: 128 bytes, aligned like a pointer. Three `int`s

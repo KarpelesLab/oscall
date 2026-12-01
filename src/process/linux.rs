@@ -399,6 +399,7 @@ pub(crate) struct Options<'a> {
     pub(crate) deny_setgroups: bool,
     pub(crate) cgroup: Option<BorrowedHandle<'a>>,
     pub(crate) no_new_privileges: bool,
+    pub(crate) parent_death_signal: Option<i32>,
 }
 
 /// More to set on a [`Command`] on Linux.
@@ -508,6 +509,38 @@ pub trait CommandExt<'a> {
     /// with its own: [`set_no_new_privileges`], in the child, just before
     /// the program is run.
     fn no_new_privileges(self) -> Self;
+
+    /// Has the system send `signal` to the child when its parent goes
+    /// away: `prctl(PR_SET_PDEATHSIG)` in the child, once its identity is
+    /// set. With `unix::SIGKILL`, a child that cannot outlive the caller;
+    /// with a signal the program handles, one that is told.
+    ///
+    /// What the system means by "the parent" is **the thread that called
+    /// [`spawn`](Command::spawn)**, not the process: the signal is sent
+    /// when that thread ends, even if the process lives on. Spawn such a
+    /// child from a thread that lasts as long as the child should.
+    ///
+    /// The setting belongs to the child process alone: the processes it
+    /// creates do not have it. The system clears it when the program is
+    /// set-user-ID, set-group-ID or has file capabilities, and whenever
+    /// the child later changes its effective user or group; the child can
+    /// change or clear it itself.
+    ///
+    /// If the caller is already gone by the time the child asks, which a
+    /// process killed while it spawns can be, the child notices that its
+    /// parent is no longer the caller and sends itself the signal. (A
+    /// child that cannot see its parent, because it is in another process
+    /// namespace, cannot check.)
+    ///
+    /// A number that is no signal makes `spawn` fail with
+    /// [`InvalidInput`](crate::ErrorKind::InvalidInput).
+    ///
+    /// macOS has nothing of the kind, which is why this is not in `unix`:
+    /// a child there finds out by itself, by watching for its parent's
+    /// exit or for the end of a pipe the parent holds. On Windows, a job
+    /// object that is closed with the parent does it
+    /// (`process::windows::Job`).
+    fn parent_death_signal(self, signal: i32) -> Self;
 }
 
 #[cfg(feature = "alloc")]
@@ -539,6 +572,11 @@ impl<'a> CommandExt<'a> for Command<'a> {
 
     fn no_new_privileges(mut self) -> Self {
         self.linux.no_new_privileges = true;
+        self
+    }
+
+    fn parent_death_signal(mut self, signal: i32) -> Self {
+        self.linux.parent_death_signal = Some(signal);
         self
     }
 }

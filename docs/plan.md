@@ -73,7 +73,10 @@ One backend serves both, selected with
     bypasses it. That is fine for most calls, but not for what libc keeps
     state about: thread creation and the program break are left alone;
     children are created with `clone(CLONE_VM | CLONE_VFORK)` and run nothing
-    but system calls until `execve`; signal handlers are installed with
+    but system calls until `execve` (without `CLONE_VM` when the child
+    changes its user or group, which the kernel records on the memory;
+    `process::unix::fork` exists, is `unsafe`, and leaves its child the
+    same rule); signal handlers are installed with
     oscall's own restorer, only record the signal, and the previous
     disposition is put back when the subscription ends.
 
@@ -155,7 +158,7 @@ that run on every tested target.
 | `oscall::thread` | the current thread: id, yield, parallelism, name |
 | `oscall::net` | sockets (IPv4, IPv6, Unix-domain), addresses, options, vectored I/O, interfaces |
 | `oscall::event` | stateless `poll`, and a `Poller` (epoll, kqueue, I/O completion port with AFD) that waits for sockets, timers (one-shot and periodic), signals, child processes that exit, and wake-ups from other threads |
-| `oscall::process` | ids, exit, spawning children, wait, kill, resource usage, termination requests (signals, console events) |
+| `oscall::process` | ids, exit, spawning children, wait, kill, resource usage, termination requests (signals, console events); setting a child up and containing it is per system, in the extensions |
 | `oscall::raw` | the escape hatch, per system: `raw::linux` (`syscall0`..`syscall6`, `syscall!`, `check`, the system call numbers `nr`, `errno`), `raw::apple` (`errno`, `last_error`, `cvt`), `raw::windows` (`last_error`, `cvt`, `nt_error`, `with_wide`, `wide_to_wtf8`, `dll!`), `raw::wasi` (`errno`, `cvt`), and `raw::with_cstr` |
 
 What only one family of systems has is in extension modules named after it:
@@ -165,10 +168,14 @@ everything), `mem::macos` (`MAP_JIT`, regions), `mem::windows` (regions),
 (socket pairs, handle passing, peer credentials), `net::linux`,
 `net::windows`, `event::unix` (polling any handle), `event::windows` (waiting
 for any waitable handle), `thread::linux` and
-`thread::windows` (affinity), `process::unix` (signals, groups, limits),
-`process::linux` (namespaces and the maps of a user namespace, process
-descriptors, starting a child in new namespaces or in a cgroup, `prctl`
-attributes), `process::windows`.
+`thread::windows` (affinity), `process::unix` (signals, groups and sessions,
+limits of the process and of a child, the user, groups and file creation
+mask of a child, `fork`), `process::linux` (namespaces and the maps of a
+user namespace, process descriptors, starting a child in new namespaces or
+in a cgroup, `prctl` attributes, a signal for the child whose parent goes
+away), `process::windows` (console groups and events, job objects: limits
+on memory, processor time and the number of processes, accounting,
+terminating a whole tree, also when the parent ends).
 
 ## Not there yet
 
@@ -185,6 +192,14 @@ attributes), `process::windows`.
   `mem::macos::query` are extensions for that reason.
 - **Large pages on Windows**: they need a privilege
   (`SeLockMemoryPrivilege`) no test can be given.
+- **A child that ends with its parent, on macOS.** Linux has the parent
+  death signal and Windows a job that is closed with its last handle; macOS
+  has nothing the parent can set on a child, which has to watch for its
+  parent itself. There is therefore no portable form either.
+- **Containing a child's resources portably.** Limits are `RLIMIT_*` values
+  on Linux and macOS and job limits on Windows, which do not count the
+  same things; a tree of processes is only held together by a Windows job
+  (and by Linux cgroups).
 - **Opening a file for execution on Windows.** Mapping a file as code needs
   a handle opened with `FILE_EXECUTE`, which `fs::OpenOptions` cannot ask
   for: such a handle has to come from elsewhere for now.

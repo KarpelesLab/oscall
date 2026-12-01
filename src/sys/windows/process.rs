@@ -2,6 +2,7 @@
 
 use core::ffi::c_void;
 
+pub(crate) mod job;
 pub(crate) mod signal;
 
 use core::time::Duration;
@@ -367,6 +368,9 @@ mod spawn {
     const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x8_0000;
     const STARTF_USESTDHANDLES: u32 = 0x100;
     const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x2_0002;
+    /// Attribute 13, an input (`ProcThreadAttributeValue(13, FALSE, TRUE,
+    /// FALSE)`): the jobs to create the process in. Windows 10.
+    const PROC_THREAD_ATTRIBUTE_JOB_LIST: usize = 0x2_000d;
 
     const INFINITE: u32 = u32::MAX;
 
@@ -620,35 +624,49 @@ mod spawn {
         }
     }
 
-    /// An attribute list that names `handles` as the only handles a
-    /// process inherits. `handles` must outlive it.
-    fn handle_list(handles: &[*mut c_void]) -> Result<AttributeList> {
+    /// An attribute list that names `handles`, if there are any, as the
+    /// only handles a process inherits, and `jobs`, if there are any, as
+    /// the jobs it is created in. Both must outlive it.
+    fn attribute_list(handles: &[*mut c_void], jobs: &[*mut c_void]) -> Result<AttributeList> {
+        let attributes = [
+            (PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles),
+            (PROC_THREAD_ATTRIBUTE_JOB_LIST, jobs),
+        ];
+        let count = attributes
+            .iter()
+            .filter(|(_, value)| !value.is_empty())
+            .count() as u32;
         let mut size = 0;
         // SAFETY: with no buffer, the call only writes the size it needs
         // (and fails).
-        unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &raw mut size) };
+        unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), count, 0, &raw mut size) };
         let mut buffer = Vec::new();
         let words = size.div_ceil(size_of::<usize>()).max(1);
         reserve(&mut buffer, words)?;
         buffer.resize(words, 0usize);
         // SAFETY: the buffer has the size the system asked for.
         cvt(unsafe {
-            InitializeProcThreadAttributeList(buffer.as_mut_ptr().cast(), 1, 0, &raw mut size)
+            InitializeProcThreadAttributeList(buffer.as_mut_ptr().cast(), count, 0, &raw mut size)
         })?;
         let mut list = AttributeList(buffer);
-        // SAFETY: the list is initialised; the value is an array of
-        // handles of the size given, which the caller keeps alive.
-        cvt(unsafe {
-            UpdateProcThreadAttribute(
-                list.as_ptr(),
-                0,
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                handles.as_ptr().cast(),
-                size_of_val(handles),
-                ptr::null_mut(),
-                ptr::null(),
-            )
-        })?;
+        for (attribute, value) in attributes {
+            if value.is_empty() {
+                continue;
+            }
+            // SAFETY: the list is initialised; the value is an array of
+            // handles of the size given, which the caller keeps alive.
+            cvt(unsafe {
+                UpdateProcThreadAttribute(
+                    list.as_ptr(),
+                    0,
+                    attribute,
+                    value.as_ptr().cast(),
+                    size_of_val(value),
+                    ptr::null_mut(),
+                    ptr::null(),
+                )
+            })?;
+        }
         Ok(list)
     }
 
@@ -754,10 +772,13 @@ mod spawn {
             handles[count] = handle.as_raw();
             count += 1;
         }
-        // A list cannot be empty: with no handle to pass, nothing is
-        // inherited at all.
-        let mut list = if count > 0 {
-            Some(handle_list(&handles[..count])?)
+        // The job to be created in: a member before it runs.
+        let job = command.job.map(|job| [job.as_raw()]);
+        let jobs = job.as_ref().map_or(&[][..], |job| &job[..]);
+        // A list of handles cannot be empty: with no handle to pass,
+        // nothing is inherited at all.
+        let mut list = if count > 0 || !jobs.is_empty() {
+            Some(attribute_list(&handles[..count], jobs)?)
         } else {
             None
         };

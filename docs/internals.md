@@ -111,7 +111,16 @@ numbers.
   architecture: take them from the kernel's `vdso.lds.S`.
 - **Creating a child** (`sys/linux/process.rs`): `clone(CLONE_VM |
   CLONE_VFORK)` on a stack of its own, then system calls only until
-  `execve`. Three things change that, all in `process::linux`:
+  `execve`. Four things change that, three of them in `process::linux`:
+  - A child that changes its user or group (`process::unix`) is created
+    *without* `CLONE_VM`. `commit_creds` sets the dumpable flag of the *mm*
+    to `fs.suid_dumpable` when the effective or filesystem ids change, and
+    with `CLONE_VM` the mm is the parent's (measured: after such a spawn
+    the parent's `PR_GET_DUMPABLE` was 0: no core dump, no ptrace,
+    `/proc/self` owned by root). Restoring the flag afterwards would race
+    with other threads that spawn. The child runs the same code, on a copy.
+    Anything added to the child that changes credentials or capabilities
+    needs the same.
   - A child whose user namespace maps the parent writes is created *without*
     `CLONE_VFORK`: the parent must run while the child waits (on a pipe).
     The two then share memory and run at once; the stack and what the child
@@ -158,6 +167,24 @@ numbers.
   break, thread creation, `fork` without an immediate `exec`, signal
   dispositions libc reserves.
 
+- **What a child sets about itself** (`process::unix`) is prepared by the
+  parent as plain data (`process/setup.rs`) and applied by the child with
+  system calls, in this order, which matters: the limits
+  before the identity (raising a hard limit needs the privilege about to be
+  given up), groups before group before user, and `PR_SET_PDEATHSIG` after
+  them all, because the kernel clears it whenever the effective user or
+  group changes. The identity calls are the kernel's, which act on one
+  thread (libc's versions tell every thread; the child has one), and on x86
+  and arm they are the `32` variants: the plain ones take 16-bit ids.
+- **The parent death signal is about a thread**: it is sent when the thread
+  that created the child ends, not the process (measured: a child spawned
+  from a thread that returns dies at once, the process going on).
+- **A forked child holds every descriptor of the process**, those other
+  threads opened included, for as long as it lives: a pipe another test
+  has closed its end of stays open, and its writer gets no `SIGPIPE`, its
+  reader no end of stream. Tests of `fork` run in a helper process for
+  that reason, never in the harness process.
+
 ## macOS
 
 Declare `libSystem` functions in `unsafe extern "C"` blocks. `sys::cvt`,
@@ -178,6 +205,19 @@ a `Result`.
 - Structure layouts are the same on x86_64 and aarch64, but verify each one
   against Apple's headers (the `libc` crate's `src/unix/bsd/apple` is a good
   transcription).
+- **`posix_spawn` cannot set limits, a user, groups or a file creation
+  mask.** A command that asks for one is spawned by `fork`; the child calls
+  async-signal-safe functions only (`setsid`, `setpgid`, `dup2`, `open`,
+  `umask`, `setrlimit`, `setgroups`, `setgid`, `setuid`, `chdir`) and then
+  replaces itself with the program by `posix_spawn` with
+  `POSIX_SPAWN_SETEXEC`, which still does what only it can: close every
+  other descriptor (`POSIX_SPAWN_CLOEXEC_DEFAULT`) and reset the signals.
+  The standard descriptors are installed by the child itself, with the
+  file actions only marking them as inherited: with `POSIX_SPAWN_SETEXEC`
+  a `dup2` action whose source is close-on-exec, as every descriptor of
+  oscall is, fails with `EBADF` (measured on the CI runners of both
+  architectures), where the same action works when a process is spawned.
+  Everything else keeps the plain `posix_spawn`.
 
 ## Windows
 
@@ -203,6 +243,11 @@ a `Result`.
   `sys::io::wait_completion`. Calls that query or set information
   (`NtQueryInformationFile`, `NtSetInformationFile`, `FlushFileBuffers`) are
   waited for by the system itself. A handle oscall opened is synchronous.
+- **A child is put in a job at creation** with
+  `PROC_THREAD_ATTRIBUTE_JOB_LIST` (Windows 10), in the same attribute list
+  as the handles to inherit; a list is initialised for the number of
+  attributes it will really hold. Jobs nest since Windows 8, so this works
+  from a process that is itself in a job, as CI runners are.
 
 ## WebAssembly
 

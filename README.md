@@ -32,7 +32,7 @@ It is `no_std`; the default `std` feature only adds conversions to and from
 | `sync`, `thread` | wait/wake on an address; the current thread |
 | `net` | sockets: IPv4, IPv6, Unix-domain; options; interfaces |
 | `event` | `poll`, and a `Poller` over epoll, kqueue or an I/O completion port: sockets, timers, signals, child processes |
-| `process` | spawning children, wait, kill, termination requests |
+| `process` | spawning children, wait, kill, termination requests; per system: limits and identity of a child, `fork`, Windows job objects |
 
 Every function behaves the same on every system; what one system alone has is
 in an extension module named after it (`fs::unix`, `net::linux`, ...). On
