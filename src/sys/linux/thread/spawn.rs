@@ -406,8 +406,17 @@ unsafe extern "C" fn start(control: *mut c_void) -> ! {
     // the thread has not left.
     if unsafe { &(*control).state }.swap(EXITING, Ordering::AcqRel) == DETACHED {
         // Nobody will join: the mapping is this thread's to remove.
-        // SAFETY: the handle gave the mapping up when it detached.
-        unsafe { exit_unmapping(base, len) }
+        // First the kernel is told to clear no word when the thread ends:
+        // the word is in the mapping, and between `munmap` and the end
+        // of the thread another thread may have mapped something there,
+        // into which the kernel would write a zero. (A C library does the
+        // same before it unmaps the stack of a detached thread.)
+        // SAFETY: `set_tid_address` only records an address, here none;
+        // the handle gave the mapping up when it detached.
+        unsafe {
+            let _ = syscall!(SET_TID_ADDRESS, 0);
+            exit_unmapping(base, len)
+        }
     }
     loop {
         // SAFETY: ends the calling thread; whoever joins it unmaps the

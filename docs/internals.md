@@ -570,10 +570,25 @@ numbers.
     it. The wait in `spawn.rs` is the plain `FUTEX_WAIT`.
   - *A detached thread unmaps its own stack*, which it is standing on:
     `munmap` and `exit` are made from registers by one block of assembly
-    with nothing between them. The kernel then finds no word to clear,
-    which it ignores. Who unmaps is settled by one atomic, swapped by the
-    thread when its function returns and by the handle when it is
-    dropped.
+    with nothing between them. Before that the thread calls
+    `set_tid_address(0)`: the word the kernel clears when a thread ends
+    is in that mapping, and between the `munmap` and the end of the
+    thread another thread can map something at the same address, into
+    which the kernel (or qemu-user, which does the clearing itself)
+    writes a zero. Measured, as armv7 fullrust binaries under the
+    qemu-user of the fullrust image, the tests of `thread` run in a
+    loop: without the call 16 runs of 12 000 ended with `SIGSEGV` (13 of
+    6000 as a user, 3 of 6000 as root; so did one on master's CI), none
+    of 6000 when the test that detaches threads was left out, and with
+    the call none of 12 000. It was not seen on another target (300
+    runs of the armv7 musl binary under qemu 10 without the call), which
+    says how narrow the window is there, not that there is none: the
+    kernel writes that zero too (`mm_release` in `kernel/fork.c`). musl
+    does the same before it unmaps the stack of a detached thread. A
+    joined thread has no such window: its stack is unmapped by whoever
+    joins, after the zero is written. Who unmaps is
+    settled by one atomic, swapped by the thread when its function
+    returns and by the handle when it is dropped.
   - *Signals* are all blocked in the thread (the mask is set around
     `clone` and inherited): a handler of the program's would otherwise
     run on a thread its runtime does not know.
