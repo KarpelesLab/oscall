@@ -253,7 +253,11 @@ fn resource_usage() {
     let total = |usage: process::ResourceUsage| usage.user_time() + usage.system_time();
 
     let before = process::resource_usage().unwrap();
-    assert!(before.max_resident_memory() > 0);
+    // Not on Linux, whose count of resident pages is approximate: see
+    // `child_resource_usage`.
+    if !cfg!(any(target_os = "linux", target_os = "fullrust")) {
+        assert!(before.max_resident_memory() > 0);
+    }
     // Memory that is really used, and a tenth of a second of processor.
     let mut block = vec![0u8; BLOCK];
     for at in (0..BLOCK).step_by(512) {
