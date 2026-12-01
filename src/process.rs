@@ -389,6 +389,7 @@ impl<'a> List<'a> {
 /// Where one of the standard handles of a child process comes from.
 #[cfg(feature = "alloc")]
 #[derive(Clone, Copy, Debug, Default)]
+#[non_exhaustive]
 pub enum Stdio<'a> {
     /// The corresponding standard handle of the calling process (the
     /// default). If the caller has none, neither has the child.
