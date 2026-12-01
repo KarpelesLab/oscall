@@ -1167,6 +1167,11 @@ pub mod unix {
     /// process, and nothing remembers it: code that relies on a handler of
     /// its own (a runtime, a profiler) stops being told.
     ///
+    /// A signal that was sent before the call and is delivered after it
+    /// gets the default action too. A signal sent to a process reaches one
+    /// of its threads when that thread next runs, which can be a while
+    /// after the sender is done, on macOS in particular.
+    ///
     /// On macOS, for a signal that has a handler and whose default is to
     /// do nothing, oscall's handler takes the place of the other and
     /// discards the signal, as for [`ignore_signal`].

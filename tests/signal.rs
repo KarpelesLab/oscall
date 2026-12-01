@@ -157,6 +157,23 @@ mod unix {
         }
     }
 
+    /// Waits until no signal of the set has come for a while: those that
+    /// were sent are then all delivered. A signal sent to the process is
+    /// delivered to one of its threads when that thread next runs, which
+    /// on macOS can be well after `kill` has returned and the sender is
+    /// gone; one that arrives once its subscription is dropped meets the
+    /// previous action, and the default one terminates the tests.
+    fn quiesce(signals: &Signals) {
+        loop {
+            match signals.wait(Some(Duration::from_millis(250))) {
+                Ok(None) => return,
+                Ok(Some(_)) => {}
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => panic!("{error:?}"),
+            }
+        }
+    }
+
     /// Sends the signal to this process: one of its threads runs the
     /// handler, perhaps this one before the call returns, perhaps another
     /// a little later.
@@ -324,8 +341,9 @@ mod unix {
         assert_eq!(signals.wait(Some(Duration::from_millis(20))), Ok(None));
         drop(signals);
         raise(usr2());
-        // Not while it is on its way.
-        std::thread::sleep(Duration::from_millis(50));
+        // Not while it is on its way: it is ignored, so nothing tells
+        // when it has come.
+        std::thread::sleep(Duration::from_millis(500));
         unix::default_signal(unix::SIGUSR2).unwrap();
     }
 
@@ -496,6 +514,8 @@ mod unix {
         for waiter in waiters {
             assert_eq!(waiter.join().unwrap(), Ok(Some(usr1())));
         }
+        // More were sent than were waited for.
+        quiesce(&signals);
     }
 
     /// Many signals in a row: sent and awaited one at a time, none is
@@ -641,6 +661,9 @@ mod unix {
         }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         sender.join().unwrap();
+        // The default action is not put back while the sender's last
+        // signals are on their way: it would take them.
+        quiesce(&Signals::new(&[usr1()]).unwrap());
         unix::default_signal(unix::SIGUSR1).unwrap();
     }
 
