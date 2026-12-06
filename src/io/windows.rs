@@ -959,7 +959,7 @@ impl<'a> Iterator for Changes<'a> {
 }
 
 #[cfg(feature = "alloc")]
-pub use operation::Operation;
+pub use operation::{Operation, Packet};
 
 #[cfg(feature = "alloc")]
 mod operation {
@@ -976,7 +976,7 @@ mod operation {
     use crate::net::{Address, AsSocket, OwnedSocket, RawAddr, RecvFlags, SendFlags, UnixAddr};
     use crate::sys::io::{Overlapped, RawIoSlice, STATUS_PENDING};
     use crate::sys::net::{self as sys_net, ACCEPT_ADDR};
-    use crate::{AsHandle, Error, ErrorKind, OwnedHandle, Result};
+    use crate::{AsHandle, BorrowedHandle, Error, ErrorKind, OwnedHandle, Result};
 
     /// How long a dropped operation is waited for, once cancelled, before
     /// its memory is given up for lost.
@@ -1055,6 +1055,10 @@ mod operation {
         /// Where the system writes the changes in a directory: records
         /// that are aligned as `u32`s.
         records: Vec<u32>,
+        /// What `TransmitFile` sends before and after the file.
+        file_buffers: sys_net::TransmitBuffers,
+        /// The elements `TransmitPackets` sends.
+        packets: Vec<sys_net::PacketElement>,
     }
 
     /// The memory of one overlapped operation at a time, and the means to
@@ -1117,6 +1121,8 @@ mod operation {
                 has_source: false,
                 segments: Vec::new(),
                 records: Vec::new(),
+                file_buffers: sys_net::TransmitBuffers::NONE,
+                packets: Vec::new(),
             });
             Ok(Self(NonNull::from(Box::leak(inner))))
         }
@@ -1993,8 +1999,140 @@ mod operation {
             let len = len.map_or(0, NonZeroU32::get);
             // SAFETY: the structure is owned by the allocation, which
             // lives until the operation is complete.
-            let started =
-                unsafe { sys_net::transmit_file(socket, file, len, self.overlapped().cast()) };
+            let started = unsafe {
+                sys_net::transmit_file(socket, file, len, None, self.overlapped().cast())
+            };
+            self.started(Kind::Transfer, started)
+        }
+
+        /// [`send_file`](Self::send_file) with `head` sent before the
+        /// file and `tail` after it, in the same operation: a header and
+        /// a trailer around the content, with no copy of the content and
+        /// one completion for the whole. With no `file`, the two buffers
+        /// alone are sent (`offset` and `len` then mean nothing).
+        ///
+        /// The outcome is the count of every byte sent, the buffers'
+        /// included. [`take_buffers`](Self::take_buffers) hands back the
+        /// two buffers, `head` first, as they were given.
+        ///
+        /// Fails with [`InvalidInput`](ErrorKind::InvalidInput) for a
+        /// buffer of more than `u32::MAX` bytes. What `send_file` says of
+        /// the file holds here.
+        ///
+        /// `TransmitFile`, with `TRANSMIT_FILE_BUFFERS`.
+        pub fn send_file_with(
+            &mut self,
+            socket: impl AsSocket,
+            file: Option<BorrowedHandle<'_>>,
+            offset: u64,
+            len: Option<NonZeroU32>,
+            head: Vec<u8>,
+            tail: Vec<u8>,
+        ) -> Result<()> {
+            let socket = socket.as_socket().as_raw();
+            let file = file.map_or(ptr::null_mut(), |file| file.as_raw());
+            let head_len = u32::try_from(head.len()).map_err(|_| ErrorKind::InvalidInput)?;
+            let tail_len = u32::try_from(tail.len()).map_err(|_| ErrorKind::InvalidInput)?;
+            let mut bufs = Vec::new();
+            bufs.try_reserve_exact(2)
+                .map_err(|_| ErrorKind::OutOfMemory)?;
+            bufs.push(head);
+            bufs.push(tail);
+            let inner = self.prepare(socket as *mut c_void, Memory::Many(bufs))?;
+            inner.overlapped.offset = offset as u32;
+            inner.overlapped.offset_high = (offset >> 32) as u32;
+            inner.file_buffers = sys_net::TransmitBuffers {
+                head: inner.bufs[0].as_ptr(),
+                head_len,
+                tail: inner.bufs[1].as_ptr(),
+                tail_len,
+            };
+            let buffers = &raw const inner.file_buffers;
+            let len = len.map_or(0, NonZeroU32::get);
+            // SAFETY: the structure, the description of the buffers and
+            // the buffers are owned by the allocation, which lives until
+            // the operation is complete.
+            let started = unsafe {
+                sys_net::transmit_file(socket, file, len, Some(buffers), self.overlapped().cast())
+            };
+            self.started(Kind::Transfer, started)
+        }
+
+        /// Starts sending `packets` on `socket`, one after the other:
+        /// buffers the operation owns, and parts of files the system
+        /// reads itself, as [`send_file`](Self::send_file) does. On a
+        /// stream that is one sequence of bytes; on a socket of datagrams
+        /// (connected) the elements up to one that
+        /// [ends a packet](Packet::end_of_packet) are one datagram.
+        ///
+        /// The outcome is the count of bytes sent.
+        /// [`take_buffers`](Self::take_buffers) hands back the buffers of
+        /// the elements of memory, in their order.
+        ///
+        /// What `send_file` says of a file holds for each of them: it
+        /// **stays open until the operation is complete**.
+        ///
+        /// Fails with [`InvalidInput`](ErrorKind::InvalidInput) for more
+        /// than `u32::MAX` elements, a buffer of more than `u32::MAX`
+        /// bytes, or an offset beyond `i64::MAX`.
+        ///
+        /// `TransmitPackets`, which the socket's provider is asked for
+        /// (`SIO_GET_EXTENSION_FUNCTION_POINTER`).
+        pub fn send_packets(
+            &mut self,
+            socket: impl AsSocket,
+            packets: Vec<Packet<'_>>,
+        ) -> Result<()> {
+            let socket = socket.as_socket().as_raw();
+            let count = u32::try_from(packets.len()).map_err(|_| ErrorKind::InvalidInput)?;
+            let mut elements = Vec::new();
+            elements
+                .try_reserve_exact(packets.len())
+                .map_err(|_| ErrorKind::OutOfMemory)?;
+            let mut bufs = Vec::new();
+            for packet in packets {
+                let end = if packet.end {
+                    sys_net::TP_ELEMENT_EOP
+                } else {
+                    0
+                };
+                let element = match packet.data {
+                    PacketData::Memory(buf) => {
+                        let len = u32::try_from(buf.len()).map_err(|_| ErrorKind::InvalidInput)?;
+                        // The memory of a `Vec` stays where it is when the
+                        // `Vec` is moved.
+                        let element = sys_net::PacketElement {
+                            flags: sys_net::TP_ELEMENT_MEMORY | end,
+                            len,
+                            place: sys_net::PacketPlace {
+                                buffer: buf.as_ptr(),
+                            },
+                            file: ptr::null_mut(),
+                        };
+                        bufs.try_reserve(1).map_err(|_| ErrorKind::OutOfMemory)?;
+                        bufs.push(buf);
+                        element
+                    }
+                    PacketData::File { file, offset, len } => sys_net::PacketElement {
+                        flags: sys_net::TP_ELEMENT_FILE | end,
+                        len,
+                        place: sys_net::PacketPlace {
+                            offset: i64::try_from(offset).map_err(|_| ErrorKind::InvalidInput)?,
+                        },
+                        file: file.as_raw(),
+                    },
+                };
+                elements.push(element);
+            }
+            let inner = self.prepare(socket as *mut c_void, Memory::Many(bufs))?;
+            inner.packets = elements;
+            let packets = inner.packets.as_ptr();
+            // SAFETY: the structure, the elements and the buffers are
+            // owned by the allocation, which lives until the operation is
+            // complete.
+            let started = unsafe {
+                sys_net::transmit_packets(socket, packets, count, self.overlapped().cast())
+            };
             self.started(Kind::Transfer, started)
         }
 
@@ -2402,6 +2540,85 @@ mod operation {
                 .field("id", &self.id())
                 .field("result", &self.result())
                 .finish_non_exhaustive()
+        }
+    }
+
+    /// One element of what [`Operation::send_packets`] sends: a buffer, or
+    /// a part of a file.
+    ///
+    /// ```no_run
+    /// # fn main() -> oscall::Result<()> {
+    /// use std::num::NonZeroU32;
+    ///
+    /// use oscall::AsHandle;
+    /// use oscall::fs::OpenOptions;
+    /// use oscall::io::windows::{Operation, Packet};
+    /// # let socket = oscall::net::socket(
+    /// #     oscall::net::Family::Ipv4,
+    /// #     oscall::net::Type::Stream,
+    /// #     oscall::net::Protocol::Default,
+    /// # )?;
+    ///
+    /// let file = oscall::fs::open("body", &OpenOptions::new().read(true))?;
+    /// let mut send = Operation::new()?;
+    /// send.send_packets(
+    ///     &socket,
+    ///     vec![
+    ///         Packet::memory(b"HTTP/1.1 200 OK\r\n\r\n".to_vec()),
+    ///         Packet::file(file.as_handle(), 0, None),
+    ///     ],
+    /// )?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[derive(Debug)]
+    pub struct Packet<'a> {
+        data: PacketData<'a>,
+        end: bool,
+    }
+
+    #[derive(Debug)]
+    enum PacketData<'a> {
+        Memory(Vec<u8>),
+        File {
+            file: crate::BorrowedHandle<'a>,
+            offset: u64,
+            len: u32,
+        },
+    }
+
+    impl<'a> Packet<'a> {
+        /// The bytes of `buf`, which the operation owns until it is over
+        /// (`TP_ELEMENT_MEMORY`).
+        pub fn memory(buf: Vec<u8>) -> Self {
+            Self {
+                data: PacketData::Memory(buf),
+                end: false,
+            }
+        }
+
+        /// `len` bytes of the file of `file` from `offset`, or with
+        /// `None` everything from `offset` to the end of the file
+        /// (`TP_ELEMENT_FILE`). The handle is open for reading and
+        /// stays open until the operation is complete: see
+        /// [`Operation::send_file`].
+        pub fn file(file: crate::BorrowedHandle<'a>, offset: u64, len: Option<NonZeroU32>) -> Self {
+            Self {
+                data: PacketData::File {
+                    file,
+                    offset,
+                    len: len.map_or(0, NonZeroU32::get),
+                },
+                end: false,
+            }
+        }
+
+        /// Makes this the last element of a packet (`TP_ELEMENT_EOP`): on
+        /// a socket of datagrams, what came since the previous end is one
+        /// datagram.
+        pub fn end_of_packet(mut self) -> Self {
+            self.end = true;
+            self
         }
     }
 

@@ -1063,7 +1063,12 @@ mod overlapped {
 
     /// `WSAID_CONNECTEX`: {25a207b9-ddf3-4660-8ee9-76e58c74063e}.
     #[repr(C)]
-    struct Guid(u32, u16, u16, [u8; 8]);
+    pub(super) struct Guid(
+        pub(super) u32,
+        pub(super) u16,
+        pub(super) u16,
+        pub(super) [u8; 8],
+    );
     static WSAID_CONNECTEX: Guid = Guid(
         0x25a2_07b9,
         0xddf3,
@@ -1266,22 +1271,123 @@ mod overlapped {
         started(ret == 0)
     }
 
+    /// `TRANSMIT_FILE_BUFFERS`: what `TransmitFile` sends before and after
+    /// the file.
+    #[repr(C)]
+    pub(crate) struct TransmitBuffers {
+        pub(crate) head: *const u8,
+        pub(crate) head_len: u32,
+        pub(crate) tail: *const u8,
+        pub(crate) tail_len: u32,
+    }
+
+    impl TransmitBuffers {
+        pub(crate) const NONE: Self = Self {
+            head: ptr::null(),
+            head_len: 0,
+            tail: ptr::null(),
+            tail_len: 0,
+        };
+    }
+
+    const _: () = assert!(size_of::<TransmitBuffers>() == 4 * size_of::<usize>());
+
     /// `TransmitFile`: sends `len` bytes of `file`, or with 0 the rest of
-    /// it, from the offset the `OVERLAPPED` says.
+    /// it, from the offset the `OVERLAPPED` says; with `buffers`, what
+    /// they describe before and after it. `file` may be null: then the
+    /// buffers alone are sent.
     ///
     /// # Safety
     ///
     /// `overlapped` must point to an `OVERLAPPED` that lives until the
-    /// operation is complete.
+    /// operation is complete; so must `buffers`, and the memory they
+    /// describe.
     pub(crate) unsafe fn transmit_file(
         socket: RawSocket,
         file: *mut c_void,
         len: u32,
+        buffers: Option<*const TransmitBuffers>,
         overlapped: *mut c_void,
     ) -> Result<bool> {
+        let buffers = buffers.unwrap_or(ptr::null());
         // SAFETY: the caller's contract. The system chooses the size of
-        // each send, and nothing is sent before or after the file.
-        let ok = unsafe { ws2::TransmitFile(socket, file, len, 0, overlapped, ptr::null(), 0) };
+        // each send.
+        let ok = unsafe { ws2::TransmitFile(socket, file, len, 0, overlapped, buffers.cast(), 0) };
+        started(ok != 0)
+    }
+
+    /// `TP_ELEMENT_MEMORY`, `TP_ELEMENT_FILE` and `TP_ELEMENT_EOP`.
+    pub(crate) const TP_ELEMENT_MEMORY: u32 = 1;
+    pub(crate) const TP_ELEMENT_FILE: u32 = 2;
+    pub(crate) const TP_ELEMENT_EOP: u32 = 4;
+
+    /// Where the data of a `TRANSMIT_PACKETS_ELEMENT` is: an offset in a
+    /// file, or the address of memory. The two share their first bytes.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) union PacketPlace {
+        pub(crate) offset: i64,
+        pub(crate) buffer: *const u8,
+    }
+
+    /// `TRANSMIT_PACKETS_ELEMENT`: 24 bytes on every target, the file
+    /// handle after the offset (`LARGE_INTEGER` aligns the union on eight
+    /// bytes in 32-bit code too).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct PacketElement {
+        pub(crate) flags: u32,
+        pub(crate) len: u32,
+        pub(crate) place: PacketPlace,
+        pub(crate) file: *mut c_void,
+    }
+
+    const _: () = {
+        assert!(size_of::<PacketElement>() == 24);
+        assert!(core::mem::offset_of!(PacketElement, place) == 8);
+        assert!(core::mem::offset_of!(PacketElement, file) == 16);
+    };
+
+    /// `WSAID_TRANSMITPACKETS`: {d9689da0-1f90-11d3-9971-00c04f68c876}.
+    static WSAID_TRANSMITPACKETS: Guid = Guid(
+        0xd968_9da0,
+        0x1f90,
+        0x11d3,
+        [0x99, 0x71, 0x00, 0xc0, 0x4f, 0x68, 0xc8, 0x76],
+    );
+
+    /// `LPFN_TRANSMITPACKETS`.
+    type TransmitPackets = unsafe extern "system" fn(
+        socket: usize,
+        packets: *const PacketElement,
+        count: u32,
+        send_size: u32,
+        overlapped: *mut c_void,
+        flags: u32,
+    ) -> i32;
+
+    /// `TransmitPackets`: sends the `count` elements at `packets`, memory
+    /// and parts of files, one after the other.
+    ///
+    /// # Safety
+    ///
+    /// `overlapped` must point to an `OVERLAPPED` that lives, with the
+    /// array and the memory its elements describe, until the operation is
+    /// complete.
+    pub(crate) unsafe fn transmit_packets(
+        socket: RawSocket,
+        packets: *const PacketElement,
+        count: u32,
+        overlapped: *mut c_void,
+    ) -> Result<bool> {
+        let function = extension(socket, &WSAID_TRANSMITPACKETS)?;
+        // SAFETY: the function the provider gave for that GUID, which has
+        // this type.
+        let transmit_packets =
+            unsafe { core::mem::transmute::<*mut c_void, TransmitPackets>(function) };
+        // SAFETY: the caller's contract. The system chooses the size of
+        // each send.
+        let ok = unsafe { transmit_packets(socket, packets, count, 0, overlapped, 0) };
         started(ok != 0)
     }
 
@@ -1334,23 +1440,35 @@ mod overlapped {
 
     /// `ConnectEx`, which each socket's provider has to be asked for.
     fn connect_ex(socket: RawSocket) -> Result<ConnectEx> {
-        let mut function: Option<ConnectEx> = None;
+        let function = extension(socket, &WSAID_CONNECTEX)?;
+        // SAFETY: the function the provider gave for that GUID, which has
+        // this type.
+        Ok(unsafe { core::mem::transmute::<*mut c_void, ConnectEx>(function) })
+    }
+
+    /// The function of the socket's provider that `guid` names
+    /// (`SIO_GET_EXTENSION_FUNCTION_POINTER`): never null.
+    pub(super) fn extension(socket: RawSocket, guid: &Guid) -> Result<*mut c_void> {
+        let mut function: *mut c_void = ptr::null_mut();
         let mut returned = 0;
         // SAFETY: the call reads a GUID and writes one function pointer.
         cvt(unsafe {
             ws2::WSAIoctl(
                 socket,
                 SIO_GET_EXTENSION_FUNCTION_POINTER,
-                (&raw const WSAID_CONNECTEX).cast(),
+                ptr::from_ref(guid).cast(),
                 size_of::<Guid>() as u32,
                 (&raw mut function).cast(),
-                size_of::<Option<ConnectEx>>() as u32,
+                size_of::<*mut c_void>() as u32,
                 &raw mut returned,
                 ptr::null_mut(),
                 ptr::null(),
             )
         })?;
-        function.ok_or_else(|| ErrorKind::Unsupported.into())
+        if function.is_null() {
+            return Err(ErrorKind::Unsupported.into());
+        }
+        Ok(function)
     }
 
     /// `ConnectEx`: connects `socket`, which must be bound, to `addr`.

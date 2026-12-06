@@ -1409,6 +1409,122 @@ mod more {
     }
 
     #[test]
+    fn send_file_with_buffers_and_packets() {
+        use oscall::AsHandle;
+        use oscall::io::windows::Packet;
+
+        let dir = common::tmp_dir("io_windows_send_packets");
+        let path = dir.join("data");
+        let content: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &content).unwrap();
+        let file = fs::open(path.to_str().unwrap(), &OpenOptions::new().read(true)).unwrap();
+        let (client, server) = tcp_pair();
+        net::set_recv_timeout(&server, Some(Duration::from_secs(20))).unwrap();
+        let port = CompletionPort::new().unwrap();
+        port.associate_socket(&client, 7).unwrap();
+        let mut send = Operation::new().unwrap();
+        let receive = |len: usize| {
+            let mut received = vec![0u8; len];
+            let mut got = 0;
+            while got < len {
+                let count = net::recv(&server, &mut received[got..], RecvFlags::empty())
+                    .unwrap_or_else(|error| panic!("after {got} of {len} bytes: {error:?}"));
+                assert!(count > 0, "the stream ended after {got} of {len} bytes");
+                got += count;
+            }
+            received
+        };
+
+        // A head, a part of the file, a tail: one operation.
+        send.send_file_with(
+            &client,
+            Some(file.as_handle()),
+            100,
+            NonZeroU32::new(1000),
+            b"<head>".to_vec(),
+            b"</tail>".to_vec(),
+        )
+        .unwrap();
+        let expected = [&b"<head>"[..], &content[100..1100], b"</tail>"].concat();
+        assert!(receive(expected.len()) == expected);
+        let done = collect(&port, 1);
+        assert_eq!(done[0].id(), send.id());
+        assert_eq!(done[0].result().unwrap(), expected.len());
+        assert_eq!(
+            send.take_buffers().unwrap(),
+            [b"<head>".to_vec(), b"</tail>".to_vec()]
+        );
+        assert!(send.take_buffer().is_none());
+
+        // The buffers alone, one of them empty.
+        send.send_file_with(&client, None, 0, None, Vec::new(), b"tail only".to_vec())
+            .unwrap();
+        assert_eq!(receive(9), b"tail only");
+        assert_eq!(collect(&port, 1)[0].result().unwrap(), 9);
+
+        // Memory and parts of files, one after the other.
+        let packets = vec![
+            Packet::memory(b"first ".to_vec()),
+            Packet::file(file.as_handle(), 0, NonZeroU32::new(10)),
+            Packet::memory(Vec::new()),
+            Packet::memory(b" then ".to_vec()).end_of_packet(),
+            Packet::file(file.as_handle(), 19_990, None),
+        ];
+        assert!(format!("{packets:?}").contains("Memory"));
+        send.send_packets(&client, packets).unwrap();
+        let expected = [
+            &b"first "[..],
+            &content[..10],
+            b" then ",
+            &content[19_990..],
+        ]
+        .concat();
+        assert!(receive(expected.len()) == expected);
+        assert_eq!(collect(&port, 1)[0].result().unwrap(), expected.len());
+        assert_eq!(
+            send.take_buffers().unwrap(),
+            [b"first ".to_vec(), Vec::new(), b" then ".to_vec()]
+        );
+
+        // Not a socket to send on: it fails, at the start or as the
+        // outcome.
+        let unconnected = net::socket(Family::Ipv4, Type::Stream, Protocol::Default).unwrap();
+        match send.send_packets(&unconnected, vec![Packet::memory(b"x".to_vec())]) {
+            Err(error) => {
+                note!("TransmitPackets on a socket that is not connected: {error:?}");
+                assert!(send.result().is_none());
+            }
+            Ok(()) => {
+                let outcome = finish(&send);
+                note!("TransmitPackets on a socket that is not connected, started: {outcome:?}");
+                assert!(outcome.is_err());
+            }
+        }
+        assert_empty(&port);
+
+        // Datagrams on a connected socket: each end of a packet ends one.
+        let (receiver, to) = udp();
+        let sender = net::socket(Family::Ipv4, Type::Datagram, Protocol::Default).unwrap();
+        net::connect(&sender, &to).unwrap();
+        send.send_packets(
+            &sender,
+            vec![
+                Packet::memory(b"one ".to_vec()),
+                Packet::memory(b"datagram".to_vec()).end_of_packet(),
+                Packet::memory(b"another".to_vec()).end_of_packet(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(finish(&send).unwrap(), 19);
+        net::set_recv_timeout(&receiver, Some(Duration::from_secs(20))).unwrap();
+        let mut buf = [0u8; 64];
+        let first = net::recv(&receiver, &mut buf, RecvFlags::empty()).unwrap();
+        assert_eq!(&buf[..first], b"one datagram");
+        let second = net::recv(&receiver, &mut buf, RecvFlags::empty()).unwrap();
+        assert_eq!(&buf[..second], b"another");
+    }
+
+    #[test]
     fn completion_modes() {
         let port = CompletionPort::new().unwrap();
         let (read, write) = windows::pipe().unwrap();
