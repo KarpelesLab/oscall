@@ -281,7 +281,11 @@ another, and being told when mounts are attached and detached; handles of
 a path alone, `O_PATH`, a
 symbolic link's own among them, read and linked through the handle, and
 their permissions and times changed by the portable calls, and files created
-without a name, `O_TMPFILE`, named once complete or never), `net::unix`
+without a name, `O_TMPFILE`, named once complete or never; being told what
+happens to files, by `inotify` and by `fanotify`, with marks of files,
+mounts and filesystems, events with open handles or with file handles,
+and permission events answered; file handles, asked for and opened),
+`net::unix`
 (socket pairs, handle passing, peer credentials), `net::linux`,
 `net::windows`, `event::unix` (polling any handle), `event::windows` (waiting
 for any waitable handle), `thread::linux` (affinity, the nice value of a
@@ -644,7 +648,8 @@ and disabling it).
   `fs::linux` have the namespaces, the cgroup of a child, capabilities,
   system call filters with their supervisors and their tracers, Landlock,
   `ptrace`, and mounts, by paths and by handles, listed and described, in
-  any mount namespace, and watched, that a container is made of. Not
+  any mount namespace, and watched, with the files on them (`fanotify`,
+  its permission events, and `inotify`), that a container is made of. Not
   there: anything that manages cgroups (they are files: `fs` reads and
   writes them); a tracer that follows every thread of a process (the
   requests are there, `ptrace` says how; which threads exist is the
@@ -653,7 +658,9 @@ and disabling it).
   whose length the processor decides (`xsave`'s, SVE's and RISC-V's
   vectors: read as bytes, where each part is is the processor's to say);
   hardware breakpoints on RISC-V, whose kernel gives a tracer none; and
-  `fanotify` beyond mounts. `raw::linux` makes those calls meanwhile.
+  the answer of a permission event with an audit record (`FAN_INFO`),
+  which is for the audit subsystem alone. `raw::linux` makes those calls
+  meanwhile.
 - **Extended attributes as a portable thing.** Linux and macOS have them
   (`fs::unix`), with names that mean different things; Windows has
   alternate data streams, which are files within a file, opened and read

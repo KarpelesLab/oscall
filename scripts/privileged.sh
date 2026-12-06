@@ -49,7 +49,7 @@ RUN_IMAGE="${OSCALL_PRIVILEGED_IMAGE:-debian:trixie-slim}"
 # the system call filter of an ordinary container refuses: this is where
 # they run for the fullrust targets.
 TESTS=(process process_linux process_linux_single process_linux_security
-    process_linux_landlock process_linux_trace fs_linux io_linux)
+    process_linux_landlock process_linux_trace fs_linux fs_linux_notify io_linux)
 
 if ! command -v docker >/dev/null; then
     echo "docker not found" >&2

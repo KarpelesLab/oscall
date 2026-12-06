@@ -407,6 +407,46 @@ numbers.
     architecture, the low half first, in the third and fourth, which no
     architecture aligns. A read too short for the first event is
     `EINVAL`. A move within the namespace is one event with both bits.
+  - *`fs::linux::inotify` and `fs::linux::fanotify`* (`src/fs/linux/`,
+    the calls in `src/sys/linux/fs/notify.rs`): the records the kernel
+    writes are read with `from_ne_bytes` and checked whole when the buffer
+    is read, so the iterators need no `unsafe`, and a record that is not
+    what the kernel writes fails the read (`Other`). Every `fanotify`
+    record is padded to 4 bytes (`FANOTIFY_EVENT_ALIGN`) and holds nothing
+    wider than 4 bytes but the mask of the event, an `__aligned_u64`, the
+    `__u64`s of a range, after an explicit pad, and the identifier of a
+    mount (see above): one layout on the six architectures. A
+    `fanotify` read opens a descriptor for every event (and a pidfd with
+    `FAN_REPORT_PIDFD`), so `Records` gives each `Event` its handles once,
+    and closes those of the events it was not asked for when dropped;
+    `Event` is no `Clone` for that reason. `inotify` pads a name to 16
+    bytes, with at least one NUL. Measured on 6.18 (x86_64 and i686):
+    an unprivileged group (`FANOTIFY_UNPRIV`, Linux 5.13) must report
+    file handles and mark inodes alone, and is told the pid of its own
+    process and 0 for others; `FAN_REPORT_FID` with
+    `FAN_REPORT_DFID_NAME` reports the directory and the name of an entry
+    created, and not the entry: that is `FAN_REPORT_TARGET_FID`. Events
+    of a file that wait to be read are merged into one (the creation of
+    a file and its closing were one event, `CREATE | CLOSE_WRITE`). A
+    flush of the marks leaves in the queue what they told. Root of a user
+    namespace marks a `tmpfs` it mounted, as a filesystem and as a mount
+    (`ns_capable` of the group's namespace and of the filesystem's since
+    Linux 6.8), and `FAN_REPORT_PIDFD` is refused there (`capable`). A
+    mark of a mount refuses the events of directories (`EINVAL`).
+    Permission events, as root in the privileged container: the opener
+    waits, the event's handle reads the file without an event of its
+    own, `FAN_DENY` makes the open fail with `EPERM`, a second answer is
+    `ENOENT`, `FAN_DENY_ERRNO` is `EINVAL` in a group of the content
+    class, and closing the group lets what waits go on. File handles:
+    `open_by_handle_at` of a directory (`O_DIRECTORY`) succeeds for root
+    of the user namespace that mounted the filesystem (`may_decode_fh`,
+    Linux 6.10), and of a file needs `CAP_DAC_READ_SEARCH` of the initial
+    namespace. The test of the user namespace is `notify_marks` of
+    `tests/fs_linux.rs`; the rest is `tests/fs_linux_notify.rs`, whose
+    permission events run as root alone. The kernels of `scripts/vm.sh`
+    are built with `CONFIG_INOTIFY_USER`, `CONFIG_FANOTIFY` and
+    `CONFIG_FANOTIFY_ACCESS_PERMISSIONS` (the mount events of 6.15 need
+    the second as well).
   - *`/proc/self/mountinfo` and `POLLPRI`*: the file records the event
     count of its namespace when opened, and a `poll` that finds it
     changed answers `POLLPRI | POLLERR` and records the new count: the
@@ -1569,7 +1609,7 @@ package (`#![no_std]`, `#![no_main]`, its own `_start`): add to it when a
 module gains something whose system calls differ on 32-bit targets.
 
 `scripts/privileged.sh` runs the tests of what a container is made of
-(`process`, `process_linux*`, `fs_linux`) and those of io_uring
+(`process`, `process_linux*`, `fs_linux*`) and those of io_uring
 (`io_linux`) as root in a privileged container, for the targets the
 machine runs natively; `scripts/check.sh`
 calls it when there is docker. `scripts/vm.sh` runs the ones that need no

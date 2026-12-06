@@ -187,15 +187,33 @@
 //! [`OpenOptionsExt::tmpfile_no_link`] creates one that can never be given
 //! a name (`O_TMPFILE` with `O_EXCL`).
 //!
+//! # Being told what happens to files
+//!
+//! - [`inotify`]: watches of files and directories, by any user, of what
+//!   it may read.
+//! - [`fanotify`]: marks of files, directories, mounts and whole
+//!   filesystems, events with an open handle of the file or with a
+//!   [`FileHandle`] of it, and permission events, which hold an access to
+//!   a file until they are answered. [`watch_mounts`] is the part of it
+//!   that tells of mounts.
+//!
+//! A [`FileHandle`] is what a filesystem knows a file by, whatever its
+//! names: [`file_handle`] asks for one, and [`open_by_handle`] opens the
+//! file it stands for (`name_to_handle_at`, `open_by_handle_at`).
+//!
 //! # Not covered
 //!
-//! `fanotify` beyond mounts (the events of files and filesystems, and the
-//! permission events), and `statmount` of a mount by a handle of it
-//! (`STATMOUNT_BY_FD`, after Linux 6.18): [`raw::linux`](crate::raw::linux)
-//! makes those calls.
+//! `statmount` of a mount by a handle of it (`STATMOUNT_BY_FD`, after
+//! Linux 6.18), and the response of a permission event with an audit
+//! record (`FAN_INFO`): [`raw::linux`](crate::raw::linux) makes those
+//! calls.
 
+pub mod fanotify;
+mod handle;
+pub mod inotify;
 mod list;
 
+pub use handle::*;
 pub use list::*;
 
 use crate::{AsHandle, AsPath, BorrowedHandle, OwnedHandle, Result, sys};

@@ -43,7 +43,8 @@ KERNEL_SHA256=2b69564f7d4fea0c859b1959ba33709ee6e9139bd100e30a853b57159a8221b8
 IMAGE=oscall-vm
 # The tests that run no program but themselves.
 TESTS=(process_linux process_linux_single process_linux_security
-    process_linux_landlock process_linux_trace fs_linux mem_linux io_linux)
+    process_linux_landlock process_linux_trace fs_linux fs_linux_notify mem_linux
+    io_linux)
 # How long a machine may take to boot and run them, in seconds.
 TIMEOUT="${OSCALL_VM_TIMEOUT:-900}"
 
@@ -105,6 +106,9 @@ CONFIG_SECURITY=y
 CONFIG_SECURITY_LANDLOCK=y
 CONFIG_CROSS_MEMORY_ATTACH=y
 CONFIG_IO_URING=y
+CONFIG_INOTIFY_USER=y
+CONFIG_FANOTIFY=y
+CONFIG_FANOTIFY_ACCESS_PERMISSIONS=y
 EOF
     case "$1" in
         riscv*)

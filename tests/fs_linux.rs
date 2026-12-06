@@ -453,6 +453,9 @@ fn helper_child_process() {
     } else if let Some(root) = mode.strip_prefix("watch:") {
         container::helper_watch(std::path::Path::new(root));
         oscall::process::exit(0);
+    } else if let Some(root) = mode.strip_prefix("notify:") {
+        container::helper_notify(std::path::Path::new(root));
+        oscall::process::exit(0);
     }
     if mode == "wait" {
         // Until the other end of its input is closed.
@@ -1196,6 +1199,182 @@ mod container {
         assert_eq!(mount.namespace_id, own);
     }
 
+    /// Run in a new mount namespace, with `CAP_SYS_ADMIN` there (and in a
+    /// user namespace of its own, unless the test runs as root of the
+    /// system): marks of a whole filesystem and of a mount, by `fanotify`,
+    /// on a `tmpfs` it mounts under `root`, and files opened by their
+    /// handles.
+    pub(super) fn helper_notify(root: &Path) {
+        use oscall::fs::OpenOptions;
+        use oscall::fs::linux::fanotify::{
+            self, Access, Events, Info, InitFlags, MarkFlags, Target,
+        };
+        use oscall::fs::linux::{file_handle, open_by_handle};
+
+        if let Err(error) = mounts::set_propagation("/", Propagation::Private, true) {
+            assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error:?}");
+            skip!(
+                "(notify) no use of capabilities in the user namespace ({})",
+                common::confinement()
+            );
+            return;
+        }
+        // Root of the system, or of a user namespace and no more.
+        let initial = std::fs::read_to_string("/proc/self/uid_map")
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            == ["0", "0", "4294967295"];
+        let target = root.join("notified");
+        std::fs::create_dir(&target).unwrap();
+        let target_str = target.to_str().unwrap();
+        mounts::mount(
+            "oscall-notified",
+            target_str,
+            "tmpfs",
+            MountFlags::empty(),
+            "",
+        )
+        .unwrap();
+
+        let flags = InitFlags::REPORT_DFID_NAME_TARGET;
+        let group = match fanotify::init(flags, Access::Read, true) {
+            Ok(group) => group,
+            Err(error) if error.kind() == ErrorKind::Unsupported => {
+                skip!("(notify) the kernel has no fanotify: {error}");
+                return;
+            }
+            Err(error) => panic!("fanotify::init: {error:?}"),
+        };
+        // What takes the capability in the initial namespace.
+        let pidfd = fanotify::init(flags | InitFlags::REPORT_PIDFD, Access::Read, true);
+        if initial {
+            pidfd.unwrap();
+        } else {
+            let error = pidfd.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error:?}");
+        }
+
+        // The whole filesystem, for entries made in it; the mount, for
+        // files written and closed.
+        let created = Events::CREATE | Events::ONDIR;
+        let marked = fanotify::mark(
+            &group,
+            Target::Filesystem,
+            MarkFlags::empty(),
+            created,
+            None,
+            target_str,
+        );
+        match marked {
+            Ok(()) => {}
+            Err(error) if !initial && kernel_before(6, 8) => {
+                assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error:?}");
+                common::note(
+                    "skipped: no fanotify marks of filesystems in a user namespace before Linux 6.8",
+                );
+                mounts::unmount(target_str, UnmountFlags::empty()).unwrap();
+                return;
+            }
+            Err(error) => panic!("fanotify::mark: {error:?}"),
+        }
+        // A mount refuses events that have no file to open.
+        let error = fanotify::mark(
+            &group,
+            Target::Mount,
+            MarkFlags::empty(),
+            created,
+            None,
+            target_str,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+        let mount_file = std::fs::File::open(&target).unwrap();
+        let mount = common::handle_of(&mount_file);
+        fanotify::mark_handle(
+            &group,
+            Target::Mount,
+            MarkFlags::empty(),
+            Events::CLOSE_WRITE,
+            &mount,
+        )
+        .unwrap();
+
+        std::fs::create_dir(target.join("sub")).unwrap();
+        std::fs::write(target.join("sub/file"), b"by handle").unwrap();
+        let mut buf = [0u8; fanotify::MIN_BUFFER];
+        let mut seen = Vec::new();
+        for event in fanotify::read(&group, &mut buf).unwrap() {
+            // A group that reports file handles has no open handle.
+            assert!(event.file.is_none(), "{event:?}");
+            assert!(event.process.is_none(), "{event:?}");
+            assert_eq!(event.pid, oscall::process::id() as i32);
+            let mut name = None;
+            let mut file = None;
+            for info in event.info() {
+                match info {
+                    Info::DirFidName(fid) => name = fid.name.map(<[u8]>::to_vec),
+                    Info::Fid(fid) => file = Some(fid.file_handle().unwrap()),
+                    other => panic!("{other:?}"),
+                }
+            }
+            seen.push((event.events, name, file));
+        }
+        let sub = file_handle(None, target.join("sub").to_str().unwrap(), true).unwrap();
+        let file = file_handle(None, target.join("sub/file").to_str().unwrap(), true).unwrap();
+        // The creation of the file and its closing are one event, of one
+        // file: the kernel merges events of a file that wait to be read.
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert_eq!(seen[0].0, Events::CREATE | Events::ONDIR);
+        assert_eq!(seen[0].1.as_deref(), Some(&b"sub"[..]));
+        assert_eq!(seen[0].2, Some(sub));
+        assert_eq!(seen[1].0, Events::CREATE | Events::CLOSE_WRITE);
+        assert_eq!(seen[1].1.as_deref(), Some(&b"file"[..]));
+        assert_eq!(seen[1].2, Some(file));
+        let error = fanotify::read(&group, &mut buf).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::WouldBlock, "{error:?}");
+
+        // Opened by their handles, through any file of the filesystem: a
+        // directory by root of the user namespace that mounted it (Linux
+        // 6.10), a file by root of the system alone.
+        let directory = OpenOptions::new().read(true).directory(true);
+        match open_by_handle(&mount, &sub, &directory) {
+            Ok(opened) => {
+                let meta = oscall::fs::handle_metadata(&opened).unwrap();
+                let expected = oscall::fs::metadata(target.join("sub").to_str().unwrap()).unwrap();
+                assert_eq!(meta.inode(), expected.inode());
+            }
+            Err(error) if !initial && kernel_before(6, 10) => {
+                assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error:?}");
+                common::note(
+                    "skipped: no directory opened by its handle in a user namespace before Linux 6.10",
+                );
+            }
+            Err(error) => panic!("open_by_handle: {error:?}"),
+        }
+        let read = OpenOptions::new().read(true);
+        match open_by_handle(&mount, &file, &read) {
+            Ok(opened) => {
+                assert!(initial);
+                let mut data = [0u8; 16];
+                let count = oscall::io::read(&opened, &mut data).unwrap();
+                assert_eq!(&data[..count], b"by handle");
+            }
+            Err(error) => {
+                assert!(!initial, "{error:?}");
+                assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error:?}");
+            }
+        }
+
+        fanotify::flush(&group, Target::Filesystem).unwrap();
+        fanotify::flush(&group, Target::Mount).unwrap();
+        std::fs::write(target.join("other"), b"").unwrap();
+        let error = fanotify::read(&group, &mut buf).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::WouldBlock, "{error:?}");
+        drop((group, mount_file));
+        mounts::unmount(target_str, UnmountFlags::empty()).unwrap();
+    }
+
     /// A process that waits, in a user namespace whose maps are `uid` and
     /// `gid`, and what keeps it waiting.
     fn in_user_namespace(maps: &[IdMap; 1]) -> (oscall::process::Child, oscall::OwnedHandle) {
@@ -1654,6 +1833,13 @@ mod container {
     #[test]
     fn mount_watch() {
         mounting("fs_linux_watch", "watch", Namespaces::empty());
+    }
+
+    /// A filesystem and a mount marked by `fanotify`, and files opened by
+    /// their handles, by a child with the capability for mounting.
+    #[test]
+    fn notify_marks() {
+        mounting("fs_linux_notify", "notify", Namespaces::empty());
     }
     /// The mounts of another mount namespace, looked at from this one: a
     /// child that waits in a namespace of its own, a copy of this one.
