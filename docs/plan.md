@@ -224,20 +224,27 @@ large pages),
 `mem::unix` (access patterns, mapping over whatever an address holds),
 `io::linux` (io_uring: the ring and its two
 queues, also with a kernel thread that submits, with entries of twice the
-size, without the array of indexes, started disabled and restricted, and
-resized; typed entries for reads, writes, sockets and messages, binding
-and listening, zero-copy sends, timeouts and their updates, cancelling one
-or many, polling and its updates, epoll, files and names, `openat2`,
-lengths, ranges written out and extended attributes, pipes, `splice`,
-futexes, waiting for a child, messages to another ring and driver
-commands, with the multishot forms of accepting, receiving, polling and
-timing out; direct descriptors, made by accepting, opening, creating a
-socket or a pipe, and given a number; groups of buffers the kernel picks
-from, provided by entries or in a ring that owns them, received into a
-bundle at a time or used in pieces; the raw entry for the rest; registered
-buffers, cloned from another ring, files, tables of files that are updated
-and the range allocated from, event descriptors, personalities, busy
-polling, the clock of waits, the workers and the ring's own descriptor),
+size, with completions of mixed sizes, without the array of indexes,
+started disabled and restricted, and resized; typed entries for reads,
+writes, also vectored into registered buffers, sockets and messages,
+binding and listening, zero-copy sends, timeouts and their updates,
+cancelling one or many, polling and its updates, epoll, files and names,
+`openat2`, lengths, ranges written out and extended attributes, pipes,
+`splice`, futexes, one or several, waiting for a child, messages to
+another ring and driver commands, with the multishot forms of accepting,
+receiving, receiving messages (and a checked reader of what the kernel
+puts in their buffers), polling and timing out; direct descriptors, made
+by accepting, opening, creating a socket or a pipe, and given a number;
+groups of buffers the kernel picks from, provided by entries or in a ring
+that owns them, received into a bundle at a time or used in pieces, and a
+ring of buffers the program fills and the kernel sends from, one or a
+bundle at a time; the raw entry for the rest; registered buffers, cloned
+from another ring, files, tables of files that are updated and the range
+allocated from, event descriptors, personalities, busy polling by the
+devices the kernel tracks or by those named (`net::linux::napi_id`), the
+clock of waits and a region the waits read their arguments from,
+cancelling in the calling thread, the workers and the ring's own
+descriptor),
 `io::windows` (handles and pipes
 opened for overlapped operation, files opened without the system's cache,
 named pipes and their servers, with an access list, and a server that
@@ -412,10 +419,6 @@ and disabling it).
     an administrator gives the ring (`IORING_REGISTER_ZCRX_IFQ`,
     `CAP_NET_ADMIN`). Neither the loopback interface nor any card at hand
     does that: nothing to test it against.
-  - *Sending from a group of buffers*, bundles of sends included: the
-    program fills buffers it then hands to the kernel, the reverse of
-    what `BufRing` tracks. `recvmsg` as a multishot is left out for a
-    like reason: its buffers start with a header of the kernel's.
   - *Bundles and buffers in pieces are counted, not told.* A completion
     of a bundle names its first buffer and the count of bytes:
     `BufRing::take_bundle` finds the others in the order it put them in
@@ -428,7 +431,14 @@ and disabling it).
     holds for one entry at a time, of length 0, whose completions are taken
     in order (a worker of the kernel commits the length it was asked for,
     not the one it read): that is the `unsafe` contract of
-    `IncBufRing::take`.
+    `IncBufRing::take`. Sending from a `SendBufRing` is counted the same
+    way and has the same contract: the kernel takes off the ring all the
+    buffers it picks for a send when it picks them, and says the bytes it
+    sent; those it picked and did not send (a send that failed or ended
+    short) are the program's again with the next completion, which names
+    a buffer after them, or with `SendBufRing::reclaim`, which asks the
+    kernel where its head is. With two entries sending from one group,
+    the buffers before the one a completion names could be another's.
   - *What a registered ring descriptor cannot be made*: safe against use
     from another thread. The registration belongs to the thread, a `Ring`
     can be sent, and nothing in a process without thread-local storage
@@ -441,7 +451,8 @@ and disabling it).
     every part of `io::linux` that names the ring by its handle would lose
     (`AsHandle`, `msg_ring`, `Setup::attach_wq`, the drop of a `BufRing`);
     `IOPOLL`, which wants a block device with polled queues (none at hand,
-    and opening one wants root); mixed entry sizes (Linux 6.18).
+    and opening one wants root); submission entries of mixed sizes
+    (`SQE_MIXED`), which came after Linux 6.18, the kernel at hand.
     `NO_SQARRAY` is there (`Setup::no_sqarray`), and resizing
     (`Ring::resize`) for a ring that has it and defers its work: the
     kernel does not say where the array of indexes of resized queues is,
@@ -455,16 +466,16 @@ and disabling it).
     completion with the kernel's `IORING_NOP_CQE32` (Linux 6.18), and the
     commands of sockets, which fit an ordinary entry. No device at hand
     takes a command of 80 bytes (NVMe, ublk): that the second half of an
-    *entry* reaches a driver is by the kernel's sources only.
-  - *Regions of memory* (`IORING_REGISTER_MEM_REGION`, Linux 6.13): their
-    one use is arguments of a wait read from memory registered with a ring
-    that started disabled (`IORING_ENTER_EXT_ARG_REG`), which spares
-    `wait` the copy of 24 bytes; the offset to map one the kernel
-    allocates is not in its interface. A second way of waiting for that
-    was not worth it. Also left: polling by the identifiers of devices
-    (static NAPI tracking, whose identifiers `net` does not give), waiting
-    on several futexes, vectored reads and writes of registered buffers,
-    and cancelling synchronously.
+    *entry* reaches a driver is by the kernel's sources only. Completions
+    of mixed sizes (`Setup::cqe_mixed`, Linux 6.18) go through the same
+    `pop_wide`, which reads the size of each from its flags.
+  - *Regions of memory* (`IORING_REGISTER_MEM_REGION`, Linux 6.13): the
+    one use there is of them, arguments of a wait read from memory
+    registered with a ring that started disabled, is
+    `Ring::register_wait_region`, with a page of the program's own that
+    the kernel pins, which needs no offset to map (the offset of a region
+    the kernel allocates is not in its interface). A region for other
+    uses, or of more than the one argument `wait` writes, has no use yet.
   - *A setup option the kernel lacks is `InvalidInput`*, not
     `Unsupported`: there is no ring to ask yet. For everything else the
     ring asks once, when it is made (`IORING_REGISTER_PROBE`), and

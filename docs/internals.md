@@ -586,6 +586,17 @@ numbers.
     the entries can be doubled (`SQE128`, `CQE32`): the ring keeps a shift
     for each queue, maps and bounds the arrays by it, and every index goes
     through it; an ordinary `push` zeroes the second half of a wide entry.
+    Completions of mixed sizes (`CQE_MIXED`, Linux 6.18) are read place by
+    place: one flagged `IORING_CQE_F_32` takes the next place too, and
+    moves the head by two; one flagged `IORING_CQE_F_SKIP` is the place
+    the kernel leaves empty at the end of the queue when a wide one would
+    not fit there (`io_cqe_cache_refill`), and is skipped. The kernel
+    publishes both places of a wide one with one store of the tail;
+    `pop_wide` still takes one whose second place is not published yet
+    for not there yet, and never reads a second half past the end of the
+    array. Measured with `IORING_NOP_CQE32` on a queue of eight places,
+    over rounds that wrap where a wide one does not fit. Entries of mixed
+    sizes (`SQE_MIXED`) are not in 6.18.
   - **A thread of the kernel that submits** (`SQPOLL`) reads the tail at
     any time, which `push` already allowed for (the entry, then the tail
     with `Release`). What it adds is the wake-up: the thread sets
@@ -615,13 +626,20 @@ numbers.
     operation that came with the same release is missing (`MSG_RING` for
     registered ring descriptors, 5.18; `SOCKET` for rings of buffers and
     sparse tables, 5.19; `MKDIRAT` for the limit on workers, 5.15;
-    `SEND_ZC` for the range of direct descriptors, 6.0; `FTRUNCATE` for
-    busy polling, 6.9). The affinity of workers came with 5.14, which
+    `SEND_ZC` for the range of direct descriptors and cancelling
+    synchronously, 6.0; `FTRUNCATE` for busy polling, 6.9). The affinity of workers came with 5.14, which
     brought no operation: the witness is the feature `RSRC_TAGS` (5.13),
     one release early. Linux 6.12 (the clock of waits, cloned buffers,
     incremental rings of buffers) brought none either, and its witness is
-    the feature `MIN_TIMEOUT` of the same release; 6.13 (resizing) is told
-    from 6.12 by nothing, and says `EINVAL` there. None of
+    the feature `MIN_TIMEOUT` of the same release; 6.13 (resizing, regions
+    of memory, static tracking of NAPI) is told from 6.12 by nothing, and
+    says `EINVAL` there. A region for the arguments of waits is refused
+    with `EINVAL` too by a 6.13 ring that is not disabled, which the ring
+    tells itself (it remembers whether it was made disabled and enabled
+    since), so that `EINVAL` from a disabled ring is a kernel without
+    regions; a static mode of NAPI is refused by 6.9 to 6.12 for setting
+    what they take as reserved, and nothing else in that registration
+    can be refused with `EINVAL` when the mode is right. None of
     this could be run on an old kernel: every machine at hand, and CI,
     has 6.x.
   - **`Sqe::flags` drops `FIXED_FILE` and `BUFFER_SELECT`.** With the
@@ -685,6 +703,57 @@ numbers.
     ends it, and the count stays right; hence the contract of
     `IncBufRing::take`. The bookkeeping of both kinds lives in the
     mapping, after the ring, where the kernel never looks.
+  - **Sending from a group** (`SendBufRing`): the kernel picks buffers
+    from the head of the ring, and for a send (`io_buffers_select`, from
+    6.10 to 6.18 as read) moves the head past all it picked *at once*,
+    before it sends; a short send of a bundle is retried from where it
+    stopped without picking again, and the completion has the bytes
+    sent in all and the first buffer of the pick. So the count tells how
+    many buffers were sent (the last perhaps in part), not how many were
+    picked: a send that fails or ends short leaves picked buffers the
+    completion does not cover. Those are freed by the next completion,
+    which names a buffer after them (everything before the head of the
+    pick was picked by an entry that completed, as long as one entry at a
+    time sends from the group, which is the contract of `complete`), or
+    by `reclaim`, which reads the kernel's head
+    (`IORING_REGISTER_PBUF_STATUS`). A bundle that finds more queued when
+    it is done goes on (`IORING_CQE_F_MORE`), each completion a whole
+    pick. Measured on 6.18: one buffer a send without a bundle, many
+    with; a send to a closed peer completes with `EPIPE` and the first
+    buffer named, the buffers gone from the ring. A group with nothing
+    queued is `ENOBUFS`, with no buffer named.
+  - **`recvmsg` as a multishot**: each buffer holds `struct
+    io_uring_recvmsg_out`, then exactly the room the `msghdr` of the entry
+    gave the address and the control messages, whatever was received,
+    then the data. The header has the length of the address before it
+    was cut, that of the control messages written, and that of the data
+    before it was cut (`io_recvmsg_multishot`); `RecvMsgOut::parse`
+    takes the lengths of the room from the caller's `MsgHdr` and bounds
+    every slice by the buffer and by its room. The kernel copies the
+    `msghdr` when the entry is submitted and uses only its lengths.
+  - **The region of waits** is memory of the program's
+    (`IORING_MEM_REGION_TYPE_USER`): a page the ring maps and keeps, which
+    the kernel pins and maps for itself, so the offset to map one the
+    kernel allocates, which its interface does not give, is not needed.
+    `wait` writes `struct io_uring_reg_wait` at offset 0 and passes the
+    offset, with `IORING_ENTER_EXT_ARG_REG`, in place of a pointer; the
+    kernel reads it during the call only, which takes `&mut`. Registering
+    one needs a ring that is disabled (`io_register_mem_region`), there is
+    no unregistering, and the page outlives the descriptor in `Drop`.
+  - **Cancelling synchronously** returns, for one operation, once it is
+    cancelled or done (it waits on the completion queue's wait queue
+    while the operation runs, `-EALREADY`), and for "all" or "any" the
+    count it found, at once (`__io_async_cancel` counts the running ones
+    without waiting). While it waits it looks again only when a
+    completion is posted, or at the timeout. Measured: a timeout's
+    completion is in the queue when the call returns; a read of a pipe
+    handed to a worker (`IOSQE_ASYNC`) is interrupted and waited for,
+    except now and then (one run in tens to a hundred), when the first
+    look finds it running in the worker (`EALREADY`) and the worker then
+    turns it into a wait for readiness, which no completion comes to
+    find: the call waited for its whole timeout, a minute, and the next
+    call found the read at once. (That the worker turns it into a wait
+    is read from the sources, not seen.) Hence a timeout is worth giving.
   - **Resizing** (`IORING_REGISTER_RESIZE_RINGS`, Linux 6.13, rings that
     defer their work): the kernel writes back the offsets of the new
     queues but not that of the array of indexes, which it neither fills

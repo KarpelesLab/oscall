@@ -4171,7 +4171,7 @@ fn multishot_messages() {
         let out = RecvMsgOut::parse(bufs.bytes(&buf), &msg).unwrap();
         assert_eq!(out.payload(), data);
         assert!(!out.truncated() && !out.name_truncated() && !out.control_truncated());
-        assert_eq!(out.address(), Some(from.clone()));
+        assert_eq!(out.address(), Some(from));
         assert!(out.control().is_empty());
         bufs.give_back(buf);
     }
@@ -4277,10 +4277,17 @@ fn cancelling_synchronously() {
             .unwrap(),
         1
     );
-    assert_eq!(
-        ring.cancel_sync(Cancel::UserData(5), Some(LONG)).unwrap(),
-        0
-    );
+    // The kernel looks again each time a completion is posted: an
+    // operation that a worker hands to polling meanwhile is found then,
+    // or at the next call, the first having timed out.
+    let short = Some(Duration::from_millis(100));
+    match ring.cancel_sync(Cancel::UserData(5), short) {
+        Ok(found) => assert_eq!(found, 0),
+        Err(error) => {
+            assert_eq!(error.kind(), ErrorKind::TimedOut);
+            assert_eq!(ring.cancel_sync(Cancel::UserData(5), short).unwrap(), 0);
+        }
+    }
     let done = reap(&mut ring, 2);
     assert_eq!(
         of(&done, 4).result().unwrap_err().kind(),

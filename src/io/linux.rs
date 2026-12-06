@@ -129,9 +129,10 @@
 //! # Multishot
 //!
 //! Some entries complete more than once: [`Sqe::accept_multishot`],
-//! [`Sqe::recv_multishot`], [`Sqe::read_multishot`],
-//! [`Sqe::poll_multishot`], [`Sqe::timeout_multishot`], and a
-//! [zero-copy send](self#zero-copy-sends). Each of their completions has
+//! [`Sqe::recv_multishot`], [`Sqe::recvmsg_multishot`],
+//! [`Sqe::read_multishot`], [`Sqe::poll_multishot`],
+//! [`Sqe::timeout_multishot`], a [`Sqe::send_bundle`] that finds more to
+//! send, and a [zero-copy send](self#zero-copy-sends). Each of their completions has
 //! the user data of the entry, and [`Cqe::has_more`] says whether another
 //! will come (`IORING_CQE_F_MORE`):
 //!
@@ -187,7 +188,16 @@
 //!   fills in pieces, keeping a buffer for the next completion until it is
 //!   full ([`Cqe::buffer_more`]). Where a piece starts is not in the
 //!   completion: [`IncBufRing::take`] counts it from the pieces before,
-//!   which is why it must see every completion of the group, in order.
+//!   which is why it must see every completion of the group, in order;
+//! - a multishot [`recvmsg`](Sqe::recvmsg_multishot) puts a header of the
+//!   kernel's, the address of the sender and the control messages before
+//!   the data of each buffer: [`RecvMsgOut::parse`] reads them.
+//!
+//! The other way round, a [`SendBufRing`] (Linux 6.10 to send from) is a
+//! group of buffers the *program* fills and queues, and that an entry
+//! sends from in that order, one buffer or all that is queued at once
+//! ([`Sqe::send_bundle`]); the completion says which buffers the kernel is
+//! done with ([`SendBufRing::complete`]).
 //!
 //! # Zero-copy sends
 //!
@@ -229,15 +239,13 @@
 //!
 //! # What is not here
 //!
-//! - `recvmsg` as a multishot, whose buffers start with a header of the
-//!   kernel's; sending from a group of buffers (bundles of sends).
 //! - Receiving without a copy (`IORING_OP_RECV_ZC`), which needs a queue
 //!   of a network card that splits headers from data, given to the ring
 //!   by an administrator.
 //! - Polling the device for completions (`IORING_SETUP_IOPOLL`), rings
 //!   on memory the program supplies (`IORING_SETUP_NO_MMAP`) or with no
-//!   descriptor (`IORING_SETUP_REGISTERED_FD_ONLY`), and the regions of
-//!   memory a wait reads its arguments from.
+//!   descriptor (`IORING_SETUP_REGISTERED_FD_ONLY`), and submission
+//!   entries of mixed sizes (`IORING_SETUP_SQE_MIXED`, after Linux 6.18).
 //!
 //! # Where there is no io_uring
 //!
@@ -3047,6 +3055,10 @@ impl Ring {
     /// A signal handler that runs in the thread ends the wait with
     /// [`Interrupted`](ErrorKind::Interrupted), unless entries were
     /// submitted, whose count is then returned.
+    ///
+    /// On a ring with a [region for waits](Self::register_wait_region),
+    /// the timeout is written there for the kernel to read, rather than
+    /// passed for it to copy.
     pub fn wait(&mut self, want: u32, timeout: Option<Duration>) -> Result<usize> {
         let Some(timeout) = timeout else {
             return self.enter(

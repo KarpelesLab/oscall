@@ -216,6 +216,10 @@ impl Ring {
     /// with 0; or fails with [`TimedOut`](ErrorKind::TimedOut) when
     /// `timeout` has passed first, and with
     /// [`NotFound`](ErrorKind::NotFound) if there is no such operation.
+    /// (While it waits, the kernel looks again each time a completion is
+    /// posted, and only then: an operation that a worker of the kernel
+    /// hands over to waiting for readiness just as it is first asked about
+    /// may be found only by the next call, after the timeout.)
     /// For several, it returns how many it found, 0 included, without
     /// waiting for those that were running. Either way, what was cancelled
     /// still completes in the queue as usual
