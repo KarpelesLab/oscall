@@ -266,6 +266,166 @@ fn port_and_poller() {
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
 }
 
+/// An operation on pinned memory, which needs no allocator: there without
+/// `alloc` too.
+#[test]
+fn pinned_operations() {
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::pin::pin;
+
+    use oscall::io::windows::PinnedOperation;
+    use oscall::net::{self, Address, Family, Protocol, RecvFlags, SendFlags, Type};
+
+    let wait = |operation: &PinnedOperation| -> oscall::Result<usize> {
+        operation.wait(Some(LONG)).expect("the operation completes")
+    };
+    let dir = common::tmp_dir("io_windows_pinned");
+    let path = dir.join("data");
+    let file = windows::open(
+        path.to_str().unwrap(),
+        &OpenOptions::new().read(true).write(true).create_new(true),
+    )
+    .unwrap();
+    let port = CompletionPort::new().unwrap();
+    port.associate(&file, 3).unwrap();
+
+    let mut operation = pin!(PinnedOperation::new().unwrap());
+    assert!(!operation.is_pending());
+    assert!(!operation.completed_at_start());
+    assert!(operation.result().is_none());
+    assert!(operation.wait(Some(Duration::ZERO)).is_none());
+    assert!(!operation.cancel().unwrap());
+    assert!(operation.source().is_none());
+    assert!(format!("{operation:?}").contains("result: None"));
+    let id = operation.as_ref().id();
+    assert_ne!(id, 0);
+
+    // A write and a read of a file, whose completions name the operation.
+    let data = *b"pinned memory";
+    // SAFETY: `data` outlives the operation, which is waited for.
+    unsafe {
+        operation
+            .as_mut()
+            .write(&file, data.as_ptr(), data.len(), Some(2))
+    }
+    .unwrap();
+    let mut batch = [Completion::EMPTY; 4];
+    let deadline = Instant::now() + LONG;
+    let mut taken = 0;
+    while taken == 0 {
+        taken = port.wait(&mut batch, Some(Duration::from_secs(1))).unwrap();
+        assert!(Instant::now() < deadline);
+    }
+    assert_eq!(taken, 1);
+    assert_eq!(batch[0].id(), id);
+    assert_eq!(batch[0].key(), 3);
+    assert_eq!(operation.result().unwrap().unwrap(), 13);
+    assert_eq!(std::fs::read(&path).unwrap(), b"\0\0pinned memory");
+    let mut buf = [b'.'; 16];
+    // SAFETY: `buf` outlives the operation, which is waited for before it
+    // is looked at.
+    unsafe {
+        operation
+            .as_mut()
+            .read(&file, buf[1..].as_mut_ptr(), 6, Some(2))
+    }
+    .unwrap();
+    assert_eq!(wait(&operation).unwrap(), 6);
+    assert_eq!(&buf[..8], b".pinned.");
+    // The end of the file is an error, as for an `Operation`.
+    // SAFETY: as above.
+    unsafe {
+        operation
+            .as_mut()
+            .read(&file, buf.as_mut_ptr(), 4, Some(100))
+    }
+    .unwrap();
+    assert_eq!(wait(&operation).unwrap_err().raw_os_error(), 38);
+    let mut drained = 0;
+    while drained < 2 {
+        drained += port.wait(&mut batch, Some(LONG)).unwrap();
+    }
+    assert_eq!(operation.as_ref().id(), id);
+
+    // Datagrams, with their address.
+    let localhost = Address::from(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+    let receiver = net::socket(Family::Ipv4, Type::Datagram, Protocol::Default).unwrap();
+    net::bind(&receiver, &localhost).unwrap();
+    let to = net::local_addr(&receiver).unwrap();
+    let sender = net::socket(Family::Ipv4, Type::Datagram, Protocol::Default).unwrap();
+    net::bind(&sender, &localhost).unwrap();
+    let from = net::local_addr(&sender).unwrap();
+    let mut recv = pin!(PinnedOperation::new().unwrap());
+    let (mut a, mut b) = ([0u8; 3], [0u8; 16]);
+    {
+        let mut bufs = [io::IoSliceMut::new(&mut a), io::IoSliceMut::new(&mut b)];
+        // SAFETY: the arrays outlive the operation, which is waited for in
+        // this block.
+        unsafe {
+            recv.as_mut()
+                .recv_from(&receiver, &mut bufs, RecvFlags::empty())
+        }
+        .unwrap();
+        // Busy while in flight.
+        let mut other = [0u8; 4];
+        let mut others = [io::IoSliceMut::new(&mut other)];
+        // SAFETY: nothing is started.
+        let err = unsafe {
+            recv.as_mut()
+                .recv(&receiver, &mut others, RecvFlags::empty())
+        }
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ResourceBusy);
+        let parts = [io::IoSlice::new(b"pin"), io::IoSlice::new(b"ned!")];
+        // SAFETY: the parts are statics.
+        unsafe {
+            operation
+                .as_mut()
+                .send_to(&sender, &parts, &to, SendFlags::empty())
+        }
+        .unwrap();
+        assert_eq!(wait(&operation).unwrap(), 7);
+        assert_eq!(wait(&recv).unwrap(), 7);
+    }
+    assert_eq!(&a, b"pin");
+    assert_eq!(&b[..4], b"ned!");
+    assert_eq!(recv.source().unwrap(), from);
+
+    // Cancelled; and dropped in flight, which waits for the cancel.
+    let mut buf = [0u8; 8];
+    {
+        let mut bufs = [io::IoSliceMut::new(&mut buf)];
+        // SAFETY: the operation is cancelled and waited for in this block.
+        unsafe { recv.as_mut().recv(&receiver, &mut bufs, RecvFlags::empty()) }.unwrap();
+        assert!(recv.is_pending());
+        assert!(recv.cancel().unwrap());
+        assert_eq!(wait(&recv).unwrap_err().kind(), ErrorKind::Canceled);
+    }
+    let mut buf = [0u8; 8];
+    {
+        let mut dropped = Box::pin(PinnedOperation::new().unwrap());
+        let mut bufs = [io::IoSliceMut::new(&mut buf)];
+        // SAFETY: dropping the operation waits for it, in this block.
+        unsafe {
+            dropped
+                .as_mut()
+                .recv(&receiver, &mut bufs, RecvFlags::empty())
+        }
+        .unwrap();
+        assert!(dropped.is_pending());
+        let start = Instant::now();
+        drop(dropped);
+        assert!(start.elapsed() < LONG);
+    }
+    // The socket still works.
+    net::send_to(&sender, b"after", &to, SendFlags::empty()).unwrap();
+    let mut bufs = [io::IoSliceMut::new(&mut buf)];
+    // SAFETY: the operation is waited for before `buf` is looked at.
+    unsafe { recv.as_mut().recv(&receiver, &mut bufs, RecvFlags::empty()) }.unwrap();
+    assert_eq!(wait(&recv).unwrap(), 5);
+    assert_eq!(&buf[..5], b"after");
+}
+
 #[cfg(feature = "alloc")]
 mod operations {
     use std::collections::HashMap;

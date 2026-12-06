@@ -1574,6 +1574,9 @@ impl<'a> Iterator for ControlMessages<'a> {
 #[cfg(feature = "alloc")]
 pub use operation::{Operation, Packet};
 
+mod pinned;
+pub use pinned::PinnedOperation;
+
 #[cfg(feature = "alloc")]
 mod operation {
     use alloc::boxed::Box;

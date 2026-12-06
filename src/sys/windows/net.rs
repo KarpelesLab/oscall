@@ -212,7 +212,6 @@ mod ws2 {
         ) -> i32;
         pub(super) fn ioctlsocket(socket: usize, command: i32, arg: *mut u32) -> i32;
         // The message is a `WSAMSG`.
-        #[cfg(feature = "alloc")]
         pub(super) fn WSASendMsg(
             socket: usize,
             msg: *const c_void,
@@ -221,7 +220,6 @@ mod ws2 {
             overlapped: *mut c_void,
             completion: *const c_void,
         ) -> i32;
-        #[cfg(feature = "alloc")]
         pub(super) fn WSAIoctl(
             socket: usize,
             code: u32,
@@ -236,7 +234,6 @@ mod ws2 {
     });
 
     dll!("mswsock.dll" {
-        #[cfg(feature = "alloc")]
         pub(super) fn AcceptEx(
             listener: usize,
             socket: usize,
@@ -247,7 +244,6 @@ mod ws2 {
             received: *mut u32,
             overlapped: *mut c_void,
         ) -> i32;
-        #[cfg(feature = "alloc")]
         pub(super) fn TransmitFile(
             socket: usize,
             file: *mut c_void,
@@ -1092,10 +1088,10 @@ pub(crate) fn interface_addrs(f: &mut crate::net::AddrVisitor<'_>) -> Result<()>
 // Overlapped operations: `io::windows`
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "alloc")]
+#[cfg_attr(not(feature = "alloc"), allow(unused_imports))]
 pub(crate) use overlapped::*;
 
-#[cfg(feature = "alloc")]
+#[cfg_attr(not(feature = "alloc"), allow(dead_code))]
 mod overlapped {
     use core::ffi::c_void;
     use core::ptr;
