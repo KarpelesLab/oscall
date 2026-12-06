@@ -1208,7 +1208,7 @@ mod block {
     use std::pin::{Pin, pin};
     use std::time::Duration;
 
-    use oscall::io::macos::{self, Block};
+    use oscall::io::macos::{self, Block, BlockBatch};
     use oscall::{ErrorKind, fs, io};
 
     use super::{common, serial};
@@ -1385,6 +1385,165 @@ mod block {
             assert_eq!(io::read(&fifo.0, &mut left), Ok(4));
             assert_eq!(&left, b"late");
         }
+    }
+
+    #[test]
+    fn batch() {
+        let _serial = serial();
+        let path = common::tmp_dir("io_macos_block_batch").join("file");
+        let file = fs::open(path.to_str().unwrap(), &read_write()).unwrap();
+
+        // Nothing to submit.
+        let batch = BlockBatch::new();
+        assert!(batch.is_empty());
+        assert!(format!("{batch:?}").starts_with("BlockBatch"));
+        let err = batch.submit(None).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let err = BlockBatch::default().submit_and_wait().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+
+        // Two writes, started and waited for by one call.
+        let data = *b"first part, second part!";
+        let mut back = [[0u8; 12]; 2];
+        let mut one = [0u8; 1];
+        let mut a = pin!(Block::new());
+        let mut b = pin!(Block::new());
+        let mut batch = BlockBatch::new();
+        // SAFETY: `data` outlives the blocks and is not written.
+        unsafe {
+            batch
+                .write(a.as_mut(), &file, data.as_ptr(), 12, 0)
+                .unwrap();
+            batch
+                .write(b.as_mut(), &file, data[12..].as_ptr(), 12, 12)
+                .unwrap();
+        }
+        assert_eq!(batch.len(), 2);
+        batch.submit_and_wait().unwrap();
+        assert_eq!(a.result(), Some(Ok(12)));
+        assert_eq!(b.result(), Some(Ok(12)));
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+
+        // Two reads, started by one call and waited for one by one.
+        let [first, second] = &mut back;
+        let mut batch = BlockBatch::new();
+        // SAFETY: `back` outlives the blocks, and is read once they are
+        // over.
+        unsafe {
+            batch
+                .read(a.as_mut(), &file, first.as_mut_ptr(), 12, 0)
+                .unwrap();
+            batch
+                .read(b.as_mut(), &file, second.as_mut_ptr(), 12, 12)
+                .unwrap();
+        }
+        batch.submit(None).unwrap();
+        assert_eq!(finish(&a), Ok(12));
+        assert_eq!(finish(&b), Ok(12));
+        assert_eq!(back.concat(), data);
+
+        // A batch that is dropped has started nothing.
+        let mut batch = BlockBatch::new();
+        // SAFETY: nothing is started.
+        unsafe { batch.write(a.as_mut(), &file, b"never".as_ptr(), 5, 0) }.unwrap();
+        // What cannot be added: an offset the system cannot hold.
+        // SAFETY: as above.
+        let err = unsafe { batch.write(b.as_mut(), &file, data.as_ptr(), 1, u64::MAX) };
+        assert_eq!(err.unwrap_err().kind(), ErrorKind::InvalidInput);
+        assert_eq!(batch.len(), 1);
+        // The batch is forgotten here: it borrows the blocks, and owns nothing.
+        assert_eq!(a.result(), None);
+        assert!(!a.is_pending());
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+
+        // A block in flight cannot be added.
+        let fifo = Fifo::new("io_macos_block_batch_fifo");
+        // SAFETY: `one` outlives the block, read once the read is over.
+        unsafe { a.as_mut().read(&fifo.0, one.as_mut_ptr(), 1, 0) }.unwrap();
+        let mut batch = BlockBatch::new();
+        // SAFETY: nothing is started.
+        let err = unsafe { batch.read(a.as_mut(), &file, one.as_mut_ptr(), 1, 0) };
+        assert_eq!(err.unwrap_err().kind(), ErrorKind::ResourceBusy);
+        assert!(batch.is_empty());
+        io::write(&fifo.0, b"b").unwrap();
+        assert_eq!(finish(&a), Ok(1));
+        assert_eq!(&one, b"b");
+    }
+
+    /// Sixteen blocks, as many as a batch takes, in an array on the
+    /// stack; and a seventeenth, refused.
+    #[test]
+    fn batch_full() {
+        let _serial = serial();
+        let path = common::tmp_dir("io_macos_block_batch_full").join("file");
+        std::fs::write(&path, b"0123456789abcdefghij").unwrap();
+        let file = fs::open(path.to_str().unwrap(), &read_write()).unwrap();
+        assert_eq!(macos::BATCH_MAX, 16);
+        let mut bufs = [[0u8; 2]; 17];
+        let mut blocks = pin!(core::array::from_fn::<Block, 17, _>(|_| Block::new()));
+        // SAFETY: the blocks of a pinned array are pinned as well: nothing
+        // moves them out of it.
+        let blocks = unsafe { blocks.as_mut().get_unchecked_mut() };
+        // SAFETY: as above.
+        let mut pinned = blocks
+            .iter_mut()
+            .map(|block| unsafe { Pin::new_unchecked(block) });
+        let mut batch = BlockBatch::new();
+        let (last, many) = bufs.split_last_mut().unwrap();
+        for (i, buf) in many.iter_mut().enumerate() {
+            let block = pinned.next().unwrap();
+            // SAFETY: `bufs` outlives the blocks (declared before them),
+            // and is read once they are over.
+            unsafe { batch.read(block, &file, buf.as_mut_ptr(), 2, i as u64) }.unwrap();
+        }
+        let block = pinned.next().unwrap();
+        // SAFETY: nothing is started.
+        let err = unsafe { batch.read(block, &file, last.as_mut_ptr(), 2, 0) };
+        assert_eq!(err.unwrap_err().kind(), ErrorKind::InvalidInput);
+        assert_eq!(batch.len(), 16);
+        batch.submit_and_wait().unwrap();
+        for (i, buf) in many.iter().enumerate() {
+            assert_eq!(&buf[..], &b"0123456789abcdefghij"[i..i + 2]);
+        }
+    }
+
+    /// One block the kernel refuses, between two it would take: none is
+    /// started, as with `Batch`.
+    #[test]
+    fn batch_refused() {
+        let _serial = serial();
+        let path = common::tmp_dir("io_macos_block_batch_refused").join("file");
+        std::fs::write(&path, b"0123456789").unwrap();
+        let file = fs::open(path.to_str().unwrap(), &read_write()).unwrap();
+        let read_only = fs::open(path.to_str().unwrap(), &fs::OpenOptions::new().read(true));
+        let read_only = read_only.unwrap();
+        let mut bufs = [[0u8; 4]; 2];
+        let [first, second] = &mut bufs;
+        let mut a = pin!(Block::new());
+        let mut b = pin!(Block::new());
+        let mut c = pin!(Block::new());
+        let mut batch = BlockBatch::new();
+        // SAFETY: the buffers outlive the blocks.
+        unsafe {
+            batch
+                .read(a.as_mut(), &file, first.as_mut_ptr(), 4, 0)
+                .unwrap();
+            batch
+                .write(b.as_mut(), &read_only, b"no".as_ptr(), 2, 0)
+                .unwrap();
+            batch
+                .read(c.as_mut(), &file, second.as_mut_ptr(), 4, 6)
+                .unwrap();
+        }
+        let err = batch.submit(None).unwrap_err();
+        if err.kind() != ErrorKind::WouldBlock {
+            assert_eq!(err.kind(), ErrorKind::BadHandle, "{err:?}");
+        }
+        for block in [&a, &b, &c] {
+            assert!(!block.is_pending());
+            assert_eq!(block.result(), None);
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"0123456789");
     }
 
     #[test]

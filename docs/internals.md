@@ -1125,9 +1125,16 @@ a `Result`.
     ends), hence `unsafe` reads and writes and a safe flush. `Operation`
     and `Block` share `Core` (the block, its state, its outcome) and
     `wait_on`; without `alloc`, `wait_blocks` lists 32 blocks in flight
-    at most. A `Batch` of blocks was left out: one more set of the same
-    methods, and nothing asked for it. Its tests are `mod block` of
-    `tests/io_macos.rs`, which needs no `alloc`.
+    at most. `BlockBatch` is `Batch` for blocks: it borrows each block
+    as a `Pin<&'a mut Block>`, in an array of `AIO_LISTIO_MAX` places, and
+    the list of `lio_listio` is another such array on the stack, so it
+    needs no `alloc` either. What it adds is the same `prepare` with the
+    notice cleared, and the same look at each block with `aio_error`
+    after the call; a block is borrowed until the batch is submitted or
+    dropped, and from then on the promise of `Pin` covers it as it covers
+    one started alone. Its tests are `mod block` of `tests/io_macos.rs`,
+    which needs no `alloc`; the refusal of a list in part and the limit of
+    the process are measured once, on `Batch`.
   - *The rest of what the system has.* `preadv` and `pwritev` are in
     `libSystem`; `F_NOCACHE` is accepted and asks no alignment of a
     read.

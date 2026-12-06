@@ -263,7 +263,8 @@ asynchronous I/O for files: an operation that owns the memory of a read, a
 write or a flush, or is given memory the caller keeps, several started
 with one call, waiting for one of several, being told by a signal that a
 poller waits for, cancelling, and the limits of the system; and a control
-block in memory the caller pins, which allocates nothing),
+block in memory the caller pins, which allocates nothing, alone or several
+started with one call),
 `fs::unix` (owners, FIFOs, permission checks for the real user, extended
 attributes; the owner, FIFOs and checks under a directory too; the
 current directory set to a directory handle, `fchdir`, which Windows, whose

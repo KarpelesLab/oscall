@@ -19,7 +19,8 @@
 //! - **[`limits`]**: how few operations the system takes.
 //! - **A [`Block`]**: the control block of an operation in memory the
 //!   caller provides, for a program without an allocator, with
-//!   [`wait_blocks`]: see [below](self#memory-the-caller-provides).
+//!   [`wait_blocks`] and a [`BlockBatch`]: see
+//!   [below](self#memory-the-caller-provides).
 //!
 //! ```no_run
 //! # #[cfg(feature = "alloc")]
@@ -239,7 +240,10 @@
 //! reads and writes are `unsafe`, with the contract of
 //! `Operation::read_kept`. A flush has no buffer, and is safe.
 //!
-//! A block has no [`Batch`] of its own: `lio_listio` is for `Operation`s.
+//! Several blocks are started with one call (`lio_listio`) by a
+//! [`BlockBatch`], which is to `Block` what `Batch` is to `Operation`, and
+//! allocates nothing either: the list the kernel is given is an array of
+//! [`BATCH_MAX`] places on the stack.
 
 #[cfg(feature = "alloc")]
 use crate::ErrorKind;
@@ -292,7 +296,7 @@ pub const BATCH_MAX: usize = sys::LISTIO_MAX;
 #[cfg(feature = "alloc")]
 pub use operation::{Batch, Operation, wait};
 
-pub use block::{Block, wait_blocks};
+pub use block::{Block, BlockBatch, wait_blocks};
 
 /// What an `Operation` and a [`Block`] have in common: the control block
 /// the kernel knows an operation by, and what became of the operation.
@@ -353,7 +357,6 @@ mod core_block {
         }
 
         /// The block, for an operation that is not in flight.
-        #[cfg(feature = "alloc")]
         pub(super) fn cb_mut(&mut self) -> &mut Aiocb {
             self.cb.get_mut()
         }
@@ -532,10 +535,10 @@ mod block {
     use core::pin::Pin;
     use core::time::Duration;
 
-    use super::Result;
-    use super::core_block::{Core, Listed, wait_on};
+    use super::core_block::{Core, Listed, State, wait_on};
+    use super::{BATCH_MAX, Result, sys};
     use crate::process::Signal;
-    use crate::sys::aio::Request;
+    use crate::sys::aio::{Aiocb, Request};
     use crate::{AsHandle, ErrorKind};
 
     /// The control block of one asynchronous operation at a time, in
@@ -740,6 +743,218 @@ mod block {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.debug_struct("Block")
                 .field("result", &self.result())
+                .finish_non_exhaustive()
+        }
+    }
+
+    /// Several reads and writes of [`Block`]s to start with one call:
+    /// `lio_listio`, as `Batch` does for `Operation`s, and without
+    /// allocating: the batch is an array of [`BATCH_MAX`] places, and so is
+    /// the list the kernel is given. It is there without the `alloc`
+    /// feature.
+    ///
+    /// Each read or write is described as it would be started, with the
+    /// pinned block that is to hold it, which the batch borrows; nothing is
+    /// asked of the system until [`submit`](Self::submit) or
+    /// [`submit_and_wait`](Self::submit_and_wait). A batch that is dropped
+    /// instead has started nothing.
+    ///
+    /// ```no_run
+    /// # fn main() -> oscall::Result<()> {
+    /// use core::pin::pin;
+    ///
+    /// use oscall::fs::{self, OpenOptions};
+    /// use oscall::io::macos::{Block, BlockBatch};
+    ///
+    /// let file = fs::open("data", &OpenOptions::new().read(true))?;
+    /// let mut first = [0u8; 4096];
+    /// let mut second = [0u8; 4096];
+    /// // Declared after the buffers, and so dropped before them.
+    /// let mut a = pin!(Block::new());
+    /// let mut b = pin!(Block::new());
+    /// let mut batch = BlockBatch::new();
+    /// // SAFETY: the buffers outlive the blocks, whose drop waits for
+    /// // their operations, and are read once those are over.
+    /// unsafe {
+    ///     batch.read(a.as_mut(), &file, first.as_mut_ptr(), 4096, 0)?;
+    ///     batch.read(b.as_mut(), &file, second.as_mut_ptr(), 4096, 4096)?;
+    /// }
+    /// batch.submit_and_wait()?;
+    /// let count = a.result().expect("it is over")?;
+    /// let data = &first[..count];
+    /// # drop(data);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// What the kernel does with a list, and with a list it refuses in
+    /// part, is as for `Batch`: see [`submit`](Self::submit). A flush
+    /// cannot be part of one.
+    pub struct BlockBatch<'a> {
+        blocks: [Option<Pin<&'a mut Block>>; BATCH_MAX],
+        count: usize,
+    }
+
+    impl<'a> BlockBatch<'a> {
+        /// A batch of nothing. This asks nothing of the system.
+        pub const fn new() -> Self {
+            Self {
+                blocks: [const { None }; BATCH_MAX],
+                count: 0,
+            }
+        }
+
+        /// How many blocks the batch has.
+        #[inline]
+        pub fn len(&self) -> usize {
+            self.count
+        }
+
+        /// Whether the batch has no block.
+        #[inline]
+        pub fn is_empty(&self) -> bool {
+            self.count == 0
+        }
+
+        fn add(
+            &mut self,
+            mut block: Pin<&'a mut Block>,
+            handle: impl AsHandle,
+            request: Request,
+            ptr: *mut u8,
+            len: usize,
+            offset: u64,
+        ) -> Result<()> {
+            if self.count == BATCH_MAX {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            let fd = handle.as_handle().as_raw();
+            let offset = i64::try_from(offset).map_err(|_| ErrorKind::InvalidInput)?;
+            // SAFETY: nothing is moved out of the block, whose core is
+            // changed in place.
+            let core = unsafe { &mut block.as_mut().get_unchecked_mut().core };
+            core.prepare(fd, request, ptr, len, offset)?;
+            // The notice of a list is the list's: none of its blocks is
+            // told of by itself.
+            core.cb_mut().set_notice(None);
+            self.blocks[self.count] = Some(block);
+            self.count += 1;
+            Ok(())
+        }
+
+        /// Adds a read into the `len` bytes at `ptr`, as [`Block::read`]
+        /// would start it, which `block` is to hold.
+        ///
+        /// Fails with [`InvalidInput`](ErrorKind::InvalidInput) when the
+        /// batch is full ([`BATCH_MAX`]) or for an offset the system
+        /// cannot hold, and with [`ResourceBusy`](ErrorKind::ResourceBusy)
+        /// if `block` is in flight. Nothing is asked of the system: what is
+        /// wrong with the handle is told when the batch is submitted.
+        ///
+        /// # Safety
+        ///
+        /// As [`Block::read`], from the moment the batch is submitted,
+        /// whatever the submission returns.
+        pub unsafe fn read(
+            &mut self,
+            block: Pin<&'a mut Block>,
+            handle: impl AsHandle,
+            ptr: *mut u8,
+            len: usize,
+            offset: u64,
+        ) -> Result<()> {
+            self.add(block, handle, Request::Read, ptr, len, offset)
+        }
+
+        /// Adds a write of the `len` bytes at `ptr`, as [`Block::write`]
+        /// would start it. Errors are as for [`read`](Self::read).
+        ///
+        /// # Safety
+        ///
+        /// As [`Block::write`], from the moment the batch is submitted,
+        /// whatever the submission returns.
+        pub unsafe fn write(
+            &mut self,
+            block: Pin<&'a mut Block>,
+            handle: impl AsHandle,
+            ptr: *const u8,
+            len: usize,
+            offset: u64,
+        ) -> Result<()> {
+            let ptr = ptr.cast_mut();
+            self.add(block, handle, Request::Write, ptr, len, offset)
+        }
+
+        fn submit_list(self, wait: bool, notice: Option<Signal>) -> Result<()> {
+            if self.count == 0 {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            let mut list = [core::ptr::null_mut::<Aiocb>(); BATCH_MAX];
+            for (place, block) in list.iter_mut().zip(self.blocks.iter().flatten()) {
+                *place = block.core.cb();
+            }
+            let notice = notice.map(|signal| signal.0);
+            // SAFETY: each block is pinned, was prepared by `add`, and
+            // cannot have been started since: the batch borrows it. A
+            // pinned block stays where it is until it is dropped, and its
+            // drop waits for its operation; the memory it names is the
+            // caller's, by the contract of `read` and `write`.
+            let submitted = unsafe { sys::submit_list(&list[..self.count], wait, notice) };
+            // Whatever the call said, the kernel has what it has.
+            for block in self.blocks.iter().flatten() {
+                // SAFETY: the block is borrowed, and so still there.
+                if unsafe { sys::submitted(block.core.cb()) } {
+                    block.core.state.set(State::InFlight);
+                }
+            }
+            submitted
+        }
+
+        /// Starts the operations of the batch, and returns once the
+        /// kernel has them. With `notice`, that signal is sent to the
+        /// process once, when the last of them is over, in the place of
+        /// whatever notice each [`Block`] was [set](Block::set_notice) to
+        /// give; with `None` nothing is sent.
+        ///
+        /// **An error does not always mean that nothing was started**,
+        /// and each `Block` says what became of it, as for the `submit` of
+        /// a `Batch` (measured on macOS 15 and 26): the kernel looks at
+        /// every block before it starts any, and if it refuses one for
+        /// what it is (the refusals of [`Block::read`]) **none is
+        /// started**; if the process has too few places left
+        /// ([`WouldBlock`](ErrorKind::WouldBlock)), **the first ones are
+        /// started**, as many as there were places. An empty batch fails
+        /// with [`InvalidInput`](ErrorKind::InvalidInput).
+        ///
+        /// `lio_listio` with `LIO_NOWAIT`.
+        pub fn submit(self, notice: Option<Signal>) -> Result<()> {
+            self.submit_list(false, notice)
+        }
+
+        /// Starts the operations of the batch and waits until they are
+        /// all over: when this returns `Ok`, every
+        /// [`result`](Block::result) is there, and the outcome of each is
+        /// its own. No signal is sent. Errors are as for
+        /// [`submit`](Self::submit), after which the blocks that were
+        /// started may still be in flight, as they may when a signal that
+        /// is handled ends the wait ([`Interrupted`](ErrorKind::Interrupted)).
+        ///
+        /// `lio_listio` with `LIO_WAIT`.
+        pub fn submit_and_wait(self) -> Result<()> {
+            self.submit_list(true, None)
+        }
+    }
+
+    impl Default for BlockBatch<'_> {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl fmt::Debug for BlockBatch<'_> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("BlockBatch")
+                .field("len", &self.count)
                 .finish_non_exhaustive()
         }
     }
