@@ -531,9 +531,27 @@ numbers.
     block, the tracer reads the values, writes others, and the helper
     finds them once it goes on. (`syscall` overwrites `rcx` and `r11`
     before the stores after it: `clobber_abi("C")` declares them late,
-    and an input pointer shared one, which hung the helper.)
+    and an input pointer shared one, which hung the helper.) The parts
+    of AMX are 17 (the configuration of the tiles, 64 bytes: palette,
+    start row, then from 16 the bytes of a row of 16 tiles, from 48
+    their rows) and 18 (eight tiles of 16 rows of 64 bytes), at 2752 and
+    2816 on Intel's (the set is then 11008 bytes). `XCR0` at 464 is the
+    kernel's `max_features`, with the tiles even for a thread that has
+    not asked for them (`ARCH_REQ_XCOMP_PERM`): those it writes as
+    zeroes, and refuses to take back (`validate_user_xstate_header`).
+    Since `whole` covers every part named, a buffer of 4096 bytes is
+    refused on such a processor; the kernel takes back only a whole set
+    anyway (`count != fpu_user_cfg.max_size` is `EFAULT`). Unmeasured:
+    no processor here has AMX, and the test says so.
     `NT_ARM_SVE` (`struct user_sve_header`, then FP/SIMD alone or the
-    whole of SVE, `SVE_PT_SVE_*_OFFSET`) and `NT_RISCV_VECTOR` (five
+    whole of SVE, `SVE_PT_SVE_*_OFFSET`), `NT_ARM_ZA` (`struct
+    user_za_header`, then, with `PSTATE.ZA`, as many rows as the
+    streaming vector length has bytes, from `ZA_PT_ZA_OFFSET` = 16:
+    `ZA_PT_SIZE(vq)` is 16 + (16 vq)², 65552 at the longest; the header
+    alone otherwise, and written alone it disables the array, in
+    `za_get` and `za_set` of `arch/arm64/kernel/ptrace.c`), `NT_ARM_ZT`
+    (64 bytes, zeroes while the array is disabled, enabling it when
+    written) and `NT_RISCV_VECTOR` (five
     words, then 32 registers of `vlenb` bytes; `EINVAL` for a thread that
     has not used the vectors, read in the sources of 6.18) are compiled
     and checked against the kernel's macros by unit tests only: no
