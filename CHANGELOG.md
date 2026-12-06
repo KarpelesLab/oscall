@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2](https://github.com/KarpelesLab/oscall/compare/v0.1.1...v0.1.2) - 2026-12-06
+
+### Other
+
+- net tests: a timeout reads back in ticks of the clock of Linux
+- permissions, times and fchdir on handles of a path, O_TMPFILE | O_EXCL
+- permissions and times of a handle of a path on Linux, and unix::fchdir
+- :linux: a file without a name that can never be given one (O_TMPFILE | O_EXCL)
+- :linux tests: a name with `..` is a name in the parent, for link_handle too
+- open_beneath, an open that cannot leave its directory
+- `..` is the parent in the paths of the `_at` functions
+- handles of a path and unnamed files in fs::linux
+- :linux: handles of a path alone, and files without a name
+- fs::unix under a directory, and why not extended attributes there
+- owners, FIFOs and access checks under a directory
+- io tests: an unbuffered write that extends the file may be done in the call
+
 ## [0.1.1](https://github.com/KarpelesLab/oscall/compare/v0.1.0...v0.1.1) - 2026-12-01
 
 ### Other
