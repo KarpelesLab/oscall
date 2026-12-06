@@ -2554,6 +2554,111 @@ mod more {
     }
 
     #[test]
+    fn access_lists_built() {
+        use oscall::io::windows::{
+            AccessEntry, AccessRights, SecurityDescriptor, Sid, pipe_server_with_security,
+        };
+
+        // SIDs, written and read.
+        assert_eq!(Sid::everyone().to_string(), "S-1-1-0");
+        assert_eq!(Sid::local_system().to_string(), "S-1-5-18");
+        assert_eq!(Sid::administrators().to_string(), "S-1-5-32-544");
+        assert_eq!(Sid::users().to_string(), "S-1-5-32-545");
+        assert_eq!(Sid::authenticated_users().to_string(), "S-1-5-11");
+        assert_eq!(Sid::interactive().to_string(), "S-1-5-4");
+        assert_eq!(
+            Sid::administrators().as_bytes(),
+            [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 2, 0, 0]
+        );
+        let text = "S-1-5-21-1004336348-1177238915-682003330-512";
+        let parsed: Sid = text.parse().unwrap();
+        assert_eq!(parsed.to_string(), text);
+        assert_eq!(format!("{parsed:?}"), format!("Sid({text})"));
+        assert_eq!(Sid::parse("S-1-5-32-544").unwrap(), Sid::administrators());
+        let hex = Sid::parse("S-1-0x123456789ABC-7").unwrap();
+        assert_eq!(hex.to_string(), "S-1-0x123456789ABC-7");
+        assert_eq!(Sid::parse("S-1-5").unwrap().as_bytes().len(), 8);
+        for bad in [
+            "",
+            "BA",
+            "S-2-5-18",
+            "S-1-",
+            "S-1-5-",
+            "S-1-5--1",
+            "S-1-5-+1",
+            "S-1-5-4294967296",
+            "S-1-0x12-1",
+            "S-1-5-1-2-3-4-5-6-7-8-9-10-11-12-13-14-15-16",
+        ] {
+            let err = Sid::parse(bad).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{bad:?}");
+        }
+        let me = Sid::current_user().unwrap();
+        note!("the user of the tests: {me}");
+        assert!(me.to_string().starts_with("S-1-5-"), "{me}");
+        assert_eq!(Sid::parse(&me.to_string()).unwrap(), me);
+
+        let rights = AccessRights::GENERIC_READ | AccessRights::GENERIC_WRITE;
+        assert_eq!(rights.mask(), 0xC000_0000);
+        assert_eq!(AccessRights::from_mask(0x1f01ff).mask(), 0x1f01ff);
+
+        let both = PipeOptions::new().read(true).write(true);
+        let first = both.first_instance(true);
+
+        // Everyone denied everything, and allowed it after: the denial
+        // comes first, and decides.
+        let deny = SecurityDescriptor::from_entries(&[
+            AccessEntry::allow(Sid::everyone(), AccessRights::GENERIC_ALL),
+            AccessEntry::deny(Sid::everyone(), AccessRights::GENERIC_ALL),
+        ])
+        .unwrap();
+        let name = pipe_name("built denied");
+        let server = pipe_server_with_security(name.as_str(), &first, &deny).unwrap();
+        let err = pipe_client(name.as_str(), &both).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied, "{err:?}");
+        drop(server);
+
+        // No entry at all allows nothing.
+        let nothing = SecurityDescriptor::from_entries(&[]).unwrap();
+        let name = pipe_name("built empty");
+        let server = pipe_server_with_security(name.as_str(), &first, &nothing).unwrap();
+        let err = pipe_client(name.as_str(), &both).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied, "{err:?}");
+        drop(server);
+
+        // This user allowed reading and writing; denied to another SID
+        // that is not the user's.
+        let mine = SecurityDescriptor::from_entries(&[
+            AccessEntry::allow(me, rights),
+            AccessEntry::deny(Sid::parse("S-1-5-21-1-2-3-4242").unwrap(), rights),
+        ])
+        .unwrap();
+        let name = pipe_name("built mine");
+        let server = pipe_server_with_security(name.as_str(), &first, &mine).unwrap();
+        let client = pipe_client(name.as_str(), &both).unwrap();
+        assert_eq!(io::write(&client, b"mine").unwrap(), 4);
+        let mut buf = [0u8; 8];
+        assert_eq!(io::read(&server, &mut buf).unwrap(), 4);
+        drop((client, server));
+
+        // Reading alone: a client that asks to write is refused.
+        let read_only = SecurityDescriptor::from_entries(&[
+            AccessEntry::allow(Sid::everyone(), AccessRights::GENERIC_READ),
+            AccessEntry::allow(Sid::local_system(), AccessRights::GENERIC_ALL),
+        ])
+        .unwrap();
+        let name = pipe_name("built read only");
+        let out = PipeOptions::new().write(true).first_instance(true);
+        let server = pipe_server_with_security(name.as_str(), &out, &read_only).unwrap();
+        let err = pipe_client(name.as_str(), &both).unwrap_err();
+        note!("a client that asks to write a pipe that lets it read: {err:?}");
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied, "{err:?}");
+        let reader = pipe_client(name.as_str(), &PipeOptions::new().read(true));
+        note!("and one that asks to read: {reader:?}");
+        drop(server);
+    }
+
+    #[test]
     fn named_pipes_and_their_clients() {
         use oscall::io::windows::{
             impersonate_pipe_client, pipe_client_process_id, pipe_client_session_id,

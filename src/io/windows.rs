@@ -817,7 +817,9 @@ pub fn pipe_server_with_security<P: AsPath + ?Sized>(
 /// (`WD` everyone, `SY` the system, `BA` the administrators, `AU` the
 /// users who have logged on, `OW` the owner) or a SID (`S-1-5-...`).
 /// `P` after `D:` keeps the list from inheriting entries. Microsoft's
-/// documentation has the whole of it.
+/// documentation has the whole of it. Or it is built from typed entries
+/// ([`from_entries`](Self::from_entries): [`AccessEntry`], [`Sid`],
+/// [`AccessRights`]), with no text in between.
 ///
 /// It is the system's memory, freed when this is dropped (`LocalFree`).
 pub struct SecurityDescriptor(core::ptr::NonNull<core::ffi::c_void>);
@@ -843,6 +845,372 @@ impl SecurityDescriptor {
         core::ptr::NonNull::new(descriptor)
             .map(Self)
             .ok_or_else(|| ErrorKind::InvalidInput.into())
+    }
+
+    /// The descriptor of an access list made of `entries`, built by
+    /// oscall rather than read from text: each entry allows or denies
+    /// rights to an account or a group ([`Sid`]). The list is protected
+    /// from the entries of a parent (as `P` in SDDL), and the descriptor
+    /// has no owner and no group, which the system then takes from the
+    /// creator.
+    ///
+    /// ```no_run
+    /// # fn main() -> oscall::Result<()> {
+    /// use oscall::io::windows::{AccessEntry, AccessRights, SecurityDescriptor, Sid};
+    ///
+    /// // Everything for the system, the administrators and this user,
+    /// // reading for everyone else.
+    /// let security = SecurityDescriptor::from_entries(&[
+    ///     AccessEntry::allow(Sid::local_system(), AccessRights::GENERIC_ALL),
+    ///     AccessEntry::allow(Sid::administrators(), AccessRights::GENERIC_ALL),
+    ///     AccessEntry::allow(Sid::current_user()?, AccessRights::GENERIC_ALL),
+    ///     AccessEntry::allow(Sid::everyone(), AccessRights::GENERIC_READ),
+    /// ])?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The system checks the entries in their order, and the first that
+    /// allows or denies a right decides it: the denials are put first
+    /// (the order Windows calls canonical), each kind in the order given.
+    /// An empty list allows nothing to anyone, which is not the same as
+    /// no list at all.
+    ///
+    /// Fails with [`InvalidInput`](ErrorKind::InvalidInput) for a list
+    /// of more than 64 KiB (a thousand entries, or so).
+    ///
+    /// The descriptor is self-relative (`SECURITY_DESCRIPTOR_RELATIVE`,
+    /// the list after it) and is checked by the system
+    /// (`IsValidSecurityDescriptor`).
+    pub fn from_entries(entries: &[AccessEntry]) -> Result<Self> {
+        let list_len = entries.iter().try_fold(ACL_HEADER, |len: usize, entry| {
+            len.checked_add(ACE_HEADER + entry.sid.len as usize)
+        });
+        let list_len = list_len
+            .filter(|&len| len <= u16::MAX as usize && entries.len() <= u16::MAX as usize)
+            .ok_or(ErrorKind::InvalidInput)?;
+        let len = DESCRIPTOR_LEN + list_len;
+        let memory = sys::local_alloc(len)?;
+        // SAFETY: the memory is `len` bytes, zeroed, and this function's.
+        let bytes = unsafe { core::slice::from_raw_parts_mut(memory.cast::<u8>(), len) };
+        bytes[0] = SECURITY_DESCRIPTOR_REVISION;
+        let control = SE_DACL_PRESENT | SE_DACL_PROTECTED | SE_SELF_RELATIVE;
+        bytes[2..4].copy_from_slice(&control.to_le_bytes());
+        bytes[DACL_OFFSET..DACL_OFFSET + 4].copy_from_slice(&(DESCRIPTOR_LEN as u32).to_le_bytes());
+        let list = &mut bytes[DESCRIPTOR_LEN..];
+        list[0] = ACL_REVISION;
+        list[2..4].copy_from_slice(&(list_len as u16).to_le_bytes());
+        list[4..6].copy_from_slice(&(entries.len() as u16).to_le_bytes());
+        let mut at = ACL_HEADER;
+        let denials = entries.iter().filter(|entry| !entry.allow);
+        let allowances = entries.iter().filter(|entry| entry.allow);
+        for entry in denials.chain(allowances) {
+            let sid = entry.sid.as_bytes();
+            let ace_len = ACE_HEADER + sid.len();
+            let ace = &mut list[at..at + ace_len];
+            ace[0] = if entry.allow {
+                ACCESS_ALLOWED_ACE_TYPE
+            } else {
+                ACCESS_DENIED_ACE_TYPE
+            };
+            ace[2..4].copy_from_slice(&(ace_len as u16).to_le_bytes());
+            ace[4..8].copy_from_slice(&entry.rights.0.to_le_bytes());
+            ace[ACE_HEADER..].copy_from_slice(sid);
+            at += ace_len;
+        }
+        let descriptor = Self(core::ptr::NonNull::new(memory).ok_or(ErrorKind::OutOfMemory)?);
+        // SAFETY: the descriptor has as many bytes as it says.
+        if !unsafe { sys::is_valid_security_descriptor(memory) } {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        Ok(descriptor)
+    }
+}
+
+/// `SECURITY_DESCRIPTOR_RELATIVE`: the revision, a byte of nothing, the
+/// control, and the offsets of the owner, the group, the system list and
+/// the access list; the same 20 bytes in 32- and 64-bit code.
+#[repr(C)]
+struct DescriptorRelative {
+    revision: u8,
+    sbz1: u8,
+    control: u16,
+    owner: u32,
+    group: u32,
+    sacl: u32,
+    dacl: u32,
+}
+
+/// `ACL`, the header of a list: the revision, a byte of nothing, the
+/// size of the list, the count of its entries and two bytes of nothing.
+#[repr(C)]
+struct AclHeader {
+    revision: u8,
+    sbz1: u8,
+    size: u16,
+    count: u16,
+    sbz2: u16,
+}
+
+/// `ACCESS_ALLOWED_ACE` and `ACCESS_DENIED_ACE`, but for the SID that
+/// follows: `ACE_HEADER` (the type, the flags, the size) and the mask.
+#[repr(C)]
+struct AceHeader {
+    kind: u8,
+    flags: u8,
+    size: u16,
+    mask: u32,
+}
+
+const DESCRIPTOR_LEN: usize = size_of::<DescriptorRelative>();
+const DACL_OFFSET: usize = core::mem::offset_of!(DescriptorRelative, dacl);
+const ACL_HEADER: usize = size_of::<AclHeader>();
+const ACE_HEADER: usize = size_of::<AceHeader>();
+
+const _: () = {
+    assert!(DESCRIPTOR_LEN == 20 && DACL_OFFSET == 16);
+    assert!(core::mem::offset_of!(DescriptorRelative, control) == 2);
+    assert!(ACL_HEADER == 8 && core::mem::offset_of!(AclHeader, count) == 4);
+    assert!(ACE_HEADER == 8 && core::mem::offset_of!(AceHeader, mask) == 4);
+};
+
+const SECURITY_DESCRIPTOR_REVISION: u8 = 1;
+const ACL_REVISION: u8 = 2;
+const SE_DACL_PRESENT: u16 = 0x0004;
+const SE_DACL_PROTECTED: u16 = 0x1000;
+const SE_SELF_RELATIVE: u16 = 0x8000;
+const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+
+/// The identifier of an account or a group (a SID), as an
+/// [`AccessEntry`] names it: one of the well-known ones, the user of the
+/// process, or any other from its text (`S-1-5-21-...`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Sid {
+    bytes: [u8; sys::MAX_SID],
+    len: u8,
+}
+
+impl Sid {
+    /// The SID of `authority` and `sub_authorities` (at most 15 of them).
+    const fn of(authority: u64, sub_authorities: &[u32]) -> Self {
+        let mut bytes = [0; sys::MAX_SID];
+        bytes[0] = 1;
+        bytes[1] = sub_authorities.len() as u8;
+        let authority = authority.to_be_bytes();
+        let mut i = 0;
+        while i < 6 {
+            bytes[2 + i] = authority[2 + i];
+            i += 1;
+        }
+        let mut i = 0;
+        while i < sub_authorities.len() {
+            let sub = sub_authorities[i].to_le_bytes();
+            let mut j = 0;
+            while j < 4 {
+                bytes[8 + 4 * i + j] = sub[j];
+                j += 1;
+            }
+            i += 1;
+        }
+        Self {
+            bytes,
+            len: (8 + 4 * sub_authorities.len()) as u8,
+        }
+    }
+
+    /// Everyone (`S-1-1-0`, `WD` in SDDL).
+    pub const fn everyone() -> Self {
+        Self::of(1, &[0])
+    }
+
+    /// The system's own account (`S-1-5-18`, `SY`).
+    pub const fn local_system() -> Self {
+        Self::of(5, &[18])
+    }
+
+    /// The administrators of the machine (`S-1-5-32-544`, `BA`).
+    pub const fn administrators() -> Self {
+        Self::of(5, &[32, 544])
+    }
+
+    /// The users of the machine (`S-1-5-32-545`, `BU`).
+    pub const fn users() -> Self {
+        Self::of(5, &[32, 545])
+    }
+
+    /// Every user who has logged on (`S-1-5-11`, `AU`).
+    pub const fn authenticated_users() -> Self {
+        Self::of(5, &[11])
+    }
+
+    /// The users logged on at the machine itself (`S-1-5-4`, `IU`).
+    pub const fn interactive() -> Self {
+        Self::of(5, &[4])
+    }
+
+    /// The user the process runs as, from its access token
+    /// (`GetTokenInformation`, `TokenUser`).
+    pub fn current_user() -> Result<Self> {
+        let mut bytes = [0; sys::MAX_SID];
+        let len = sys::current_user_sid(&mut bytes)?;
+        Ok(Self {
+            bytes,
+            len: len as u8,
+        })
+    }
+
+    /// The SID of its text, `S-1-` and the authority and the
+    /// sub-authorities in decimal, separated by `-` (the authority may be
+    /// hexadecimal, `0x` and twelve digits, as the system writes one of
+    /// 2<sup>32</sup> or more). The abbreviations of SDDL (`BA`...) are
+    /// not taken.
+    ///
+    /// Fails with [`InvalidInput`](ErrorKind::InvalidInput) for anything
+    /// else, and for more than 15 sub-authorities.
+    pub fn parse(text: &str) -> Result<Self> {
+        let invalid = || crate::Error::from(ErrorKind::InvalidInput);
+        let rest = text
+            .strip_prefix("S-1-")
+            .or_else(|| text.strip_prefix("s-1-"))
+            .ok_or_else(invalid)?;
+        let mut parts = rest.split('-');
+        let authority = parts.next().ok_or_else(invalid)?;
+        let authority = match authority
+            .strip_prefix("0x")
+            .or_else(|| authority.strip_prefix("0X"))
+        {
+            Some(hex) if hex.len() == 12 => u64::from_str_radix(hex, 16),
+            Some(_) => return Err(invalid()),
+            None => authority.parse::<u32>().map(u64::from),
+        }
+        .map_err(|_| invalid())?;
+        let mut subs = [0u32; 15];
+        let mut count = 0;
+        for part in parts {
+            let slot = subs.get_mut(count).ok_or_else(invalid)?;
+            if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(invalid());
+            }
+            *slot = part.parse().map_err(|_| invalid())?;
+            count += 1;
+        }
+        Ok(Self::of(authority, &subs[..count]))
+    }
+
+    /// The SID as the system has it: a revision, the count of the
+    /// sub-authorities, the authority (six bytes, big-endian) and the
+    /// sub-authorities (little-endian).
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len as usize]
+    }
+}
+
+impl fmt::Display for Sid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut authority = [0; 8];
+        authority[2..].copy_from_slice(&self.bytes[2..8]);
+        let authority = u64::from_be_bytes(authority);
+        if authority >> 32 == 0 {
+            write!(f, "S-1-{authority}")?;
+        } else {
+            write!(f, "S-1-0x{authority:012X}")?;
+        }
+        for sub in self.bytes[8..self.len as usize].as_chunks::<4>().0 {
+            write!(f, "-{}", u32::from_le_bytes(*sub))?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for Sid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Sid({self})")
+    }
+}
+
+impl core::str::FromStr for Sid {
+    type Err = crate::Error;
+
+    #[inline]
+    fn from_str(text: &str) -> Result<Self> {
+        Self::parse(text)
+    }
+}
+
+flags! {
+    /// What an [`AccessEntry`] allows or denies: the generic rights, which
+    /// each kind of object maps to its own, and the standard ones, which
+    /// every object has. [`from_mask`](Self::from_mask) takes the rights
+    /// of a kind of object (`FILE_READ_DATA`...).
+    pub struct AccessRights: u32 {
+        /// Reading (`GENERIC_READ`, `GR` in SDDL).
+        const GENERIC_READ = 0x8000_0000;
+        /// Writing (`GENERIC_WRITE`, `GW`).
+        const GENERIC_WRITE = 0x4000_0000;
+        /// Executing (`GENERIC_EXECUTE`, `GX`).
+        const GENERIC_EXECUTE = 0x2000_0000;
+        /// Everything (`GENERIC_ALL`, `GA`).
+        const GENERIC_ALL = 0x1000_0000;
+        /// Deleting the object (`DELETE`, `SD`).
+        const DELETE = 0x0001_0000;
+        /// Reading its security descriptor, but for the system list
+        /// (`READ_CONTROL`, `RC`).
+        const READ_CONTROL = 0x0002_0000;
+        /// Changing its access list (`WRITE_DAC`, `WD`).
+        const WRITE_DAC = 0x0004_0000;
+        /// Changing its owner (`WRITE_OWNER`, `WO`).
+        const WRITE_OWNER = 0x0008_0000;
+        /// Waiting on it (`SYNCHRONIZE`).
+        const SYNCHRONIZE = 0x0010_0000;
+    }
+}
+
+impl AccessRights {
+    /// The rights of the mask `mask`, as the system has them: the flags
+    /// above and the specific rights of a kind of object, in the low 16
+    /// bits.
+    #[inline]
+    pub const fn from_mask(mask: u32) -> Self {
+        Self(mask)
+    }
+
+    /// The rights as a mask.
+    #[inline]
+    pub const fn mask(self) -> u32 {
+        self.0
+    }
+}
+
+/// An entry of an access list: rights that one account or group is
+/// allowed, or denied. See [`SecurityDescriptor::from_entries`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AccessEntry {
+    allow: bool,
+    sid: Sid,
+    rights: AccessRights,
+}
+
+impl AccessEntry {
+    /// `rights` allowed to `sid` (`ACCESS_ALLOWED_ACE`, `A` in SDDL).
+    #[inline]
+    pub const fn allow(sid: Sid, rights: AccessRights) -> Self {
+        Self {
+            allow: true,
+            sid,
+            rights,
+        }
+    }
+
+    /// `rights` denied to `sid` (`ACCESS_DENIED_ACE`, `D` in SDDL).
+    #[inline]
+    pub const fn deny(sid: Sid, rights: AccessRights) -> Self {
+        Self {
+            allow: false,
+            sid,
+            rights,
+        }
     }
 }
 

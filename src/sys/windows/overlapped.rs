@@ -90,6 +90,20 @@ dll!("advapi32.dll" {
     ) -> i32;
     fn ImpersonateNamedPipeClient(pipe: *mut c_void) -> i32;
     fn RevertToSelf() -> i32;
+    fn OpenProcessToken(process: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
+    fn GetTokenInformation(
+        token: *mut c_void,
+        class: u32,
+        info: *mut c_void,
+        len: u32,
+        returned: *mut u32,
+    ) -> i32;
+    fn IsValidSecurityDescriptor(descriptor: *const c_void) -> i32;
+});
+
+dll!("kernel32.dll" {
+    fn LocalAlloc(flags: u32, len: usize) -> *mut c_void;
+    fn GetCurrentProcess() -> *mut c_void;
 });
 
 dll!("ntdll.dll" {
@@ -858,6 +872,94 @@ pub(crate) fn security_from_sddl(sddl: &[u16]) -> Result<*mut c_void> {
 pub(crate) unsafe fn local_free(memory: *mut c_void) {
     // SAFETY: the caller's contract.
     unsafe { LocalFree(memory) };
+}
+
+/// `len` bytes of memory, zeroed, to be freed with [`local_free`]
+/// (`LocalAlloc`, `LMEM_ZEROINIT`), aligned as the system's heap aligns:
+/// on eight bytes at least.
+pub(crate) fn local_alloc(len: usize) -> Result<*mut c_void> {
+    const LMEM_ZEROINIT: u32 = 0x40;
+    // SAFETY: no memory is involved but what the call returns.
+    let memory = unsafe { LocalAlloc(LMEM_ZEROINIT, len) };
+    if memory.is_null() {
+        return Err(last_error());
+    }
+    Ok(memory)
+}
+
+/// Whether the system takes the security descriptor at `descriptor` for
+/// one (`IsValidSecurityDescriptor`).
+///
+/// # Safety
+///
+/// `descriptor` points to as many bytes as the descriptor says it has.
+pub(crate) unsafe fn is_valid_security_descriptor(descriptor: *const c_void) -> bool {
+    // SAFETY: the caller's contract.
+    unsafe { IsValidSecurityDescriptor(descriptor) != 0 }
+}
+
+/// The largest SID: eight bytes and fifteen sub-authorities
+/// (`SECURITY_MAX_SID_SIZE`).
+pub(crate) const MAX_SID: usize = 68;
+
+/// `TOKEN_USER`, and room for the SID it points to.
+#[repr(C)]
+struct TokenUser {
+    sid: *mut u8,
+    attributes: u32,
+    room: [u64; MAX_SID.div_ceil(8)],
+}
+
+const _: () = {
+    #[cfg(target_pointer_width = "64")]
+    assert!(core::mem::offset_of!(TokenUser, room) == 16);
+    #[cfg(target_pointer_width = "32")]
+    assert!(core::mem::offset_of!(TokenUser, room) == 8);
+};
+
+/// Writes the SID of the user of the process to `sid`, and returns its
+/// length (`GetTokenInformation`, `TokenUser`).
+pub(crate) fn current_user_sid(sid: &mut [u8; MAX_SID]) -> Result<usize> {
+    const TOKEN_QUERY: u32 = 0x8;
+    const TOKEN_USER: u32 = 1;
+    let mut token = ptr::null_mut();
+    // SAFETY: the pseudo-handle of the process needs no closing, and the
+    // call writes one handle.
+    cvt(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) })?;
+    // SAFETY: the handle was just opened, and is this function's.
+    let token = unsafe { OwnedHandle::from_raw(token) };
+    let mut user = MaybeUninit::<TokenUser>::zeroed();
+    let mut returned = 0;
+    // SAFETY: the call writes at most as many bytes as it is told the
+    // structure has.
+    cvt(unsafe {
+        GetTokenInformation(
+            token.as_raw(),
+            TOKEN_USER,
+            user.as_mut_ptr().cast(),
+            size_of::<TokenUser>() as u32,
+            &raw mut returned,
+        )
+    })?;
+    let base = user.as_ptr().cast::<u8>();
+    // SAFETY: zeroed, then written by the system.
+    let at = unsafe { (*user.as_ptr()).sid };
+    let offset = at.addr().wrapping_sub(base.addr());
+    // The SID is within what the system wrote, after the structure, as
+    // its header and as many sub-authorities as it says.
+    let written = (returned as usize).min(size_of::<TokenUser>());
+    if offset < 2 * size_of::<usize>() || offset + 8 > written {
+        return Err(ErrorKind::Other.into());
+    }
+    // SAFETY: within the structure, as just checked.
+    let count = unsafe { *base.add(offset + 1) } as usize;
+    let len = 8 + 4 * count;
+    if len > MAX_SID || offset + len > written {
+        return Err(ErrorKind::Other.into());
+    }
+    // SAFETY: as above; the two do not overlap.
+    unsafe { ptr::copy_nonoverlapping(base.add(offset), sid.as_mut_ptr(), len) };
+    Ok(len)
 }
 
 /// `ImpersonateNamedPipeClient`: the calling thread acts as the client of
