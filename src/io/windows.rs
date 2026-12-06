@@ -1620,7 +1620,6 @@ mod extended {
 
 /// The kind of the records of a watch.
 #[derive(Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(feature = "alloc"), allow(dead_code))]
 enum Records {
     /// `FILE_NOTIFY_INFORMATION`.
     Plain,
@@ -1639,7 +1638,6 @@ enum Records {
 ///
 /// As `sys::watch`: the structure and the records live, and nothing
 /// else uses them, until the operation is complete.
-#[cfg_attr(not(feature = "alloc"), allow(dead_code))]
 unsafe fn start_watch(
     directory: crate::sys::RawHandle,
     overlapped: *mut crate::sys::io::Overlapped,
@@ -1689,7 +1687,6 @@ unsafe fn start_watch(
 
 impl<'a> Changes<'a> {
     /// The plain records in `records`.
-    #[cfg_attr(not(feature = "alloc"), allow(dead_code))]
     fn of(records: &'a [u64]) -> Self {
         // SAFETY: `u64`s are pairs of `u32`s, aligned for them.
         let records = unsafe {
@@ -1701,7 +1698,6 @@ impl<'a> Changes<'a> {
 
 impl<'a> ExtendedChanges<'a> {
     /// The extended records, or the `full` ones, in `records`.
-    #[cfg_attr(not(feature = "alloc"), allow(dead_code))]
     fn of(records: &'a [u64], full: bool) -> Self {
         // SAFETY: `u64`s are bytes, which any value is.
         let records = unsafe {
@@ -1939,6 +1935,22 @@ flags! {
     }
 }
 
+/// The flags of a message the system received, as oscall has them.
+fn message_flags(raw: u32) -> MessageFlags {
+    let mut flags = MessageFlags::empty();
+    for (bit, flag) in [
+        (sys_net::MSG_TRUNC, MessageFlags::TRUNCATED),
+        (sys_net::MSG_CTRUNC, MessageFlags::CONTROL_TRUNCATED),
+        (sys_net::MSG_BCAST, MessageFlags::BROADCAST),
+        (sys_net::MSG_MCAST, MessageFlags::MULTICAST),
+    ] {
+        if raw & bit != 0 {
+            flags |= flag;
+        }
+    }
+    flags
+}
+
 /// Where a datagram arrived, or where one is to leave from: an address of
 /// the machine and the index of an interface (`IN_PKTINFO`,
 /// `IN6_PKTINFO`).
@@ -2025,7 +2037,7 @@ impl Ecn {
 
 /// Control messages to send with a datagram, written one after the other
 /// into memory the caller provides, as the system takes them: what
-/// `Operation::send_msg_with` and `PinnedOperation::send_msg` are given.
+/// `Operation::send_msg_with` and [`PinnedOperation::send_msg`] are given.
 ///
 /// ```
 /// # fn main() -> oscall::Result<()> {
@@ -2354,7 +2366,6 @@ flags! {
 
 /// The flags of a send of a file (`packets` false) or of packets, with or
 /// without `TF_REUSE_SOCKET` (`reuse`).
-#[cfg_attr(not(feature = "alloc"), allow(dead_code))]
 fn transmit_flags(flags: TransmitFlags, packets: bool, reuse: bool) -> Result<u32> {
     if flags.contains(TransmitFlags::WRITE_BEHIND)
         && (packets || reuse || flags.contains(TransmitFlags::DISCONNECT))
@@ -2373,7 +2384,6 @@ fn transmit_flags(flags: TransmitFlags, packets: bool, reuse: bool) -> Result<u3
 /// for reading and stays open until the operation is complete: see
 /// `Operation::send_file`.
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(not(feature = "alloc"), allow(dead_code))]
 pub struct FilePart<'a> {
     file: BorrowedHandle<'a>,
     offset: u64,
@@ -2395,18 +2405,16 @@ impl<'a> FilePart<'a> {
 }
 
 /// One element of what a send of packets on memory the caller keeps sends
-/// (`Operation::send_packets_kept`, `PinnedOperation::send_packets`): a
+/// (`Operation::send_packets_kept`, [`PinnedOperation::send_packets`]): a
 /// part of memory, or a part of a file, as `Packet` is for
 /// `Operation::send_packets`.
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(not(feature = "alloc"), allow(dead_code))]
 pub struct KeptPacket<'a> {
     data: KeptData<'a>,
     end: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(not(feature = "alloc"), allow(dead_code))]
 enum KeptData<'a> {
     Memory(&'a [u8]),
     File(FilePart<'a>),
@@ -2444,7 +2452,6 @@ impl<'a> KeptPacket<'a> {
     }
 
     /// The element as the system takes it.
-    #[cfg_attr(not(feature = "alloc"), allow(dead_code))]
     fn element(&self) -> Result<sys_net::PacketElement> {
         let end = if self.end { sys_net::TP_ELEMENT_EOP } else { 0 };
         Ok(match self.data {
@@ -2511,7 +2518,7 @@ impl fmt::Debug for ReusableSocket {
 pub use operation::{Operation, Packet};
 
 mod pinned;
-pub use pinned::PinnedOperation;
+pub use pinned::{AcceptRoom, MessageRoom, PinnedOperation, TransmitRoom, WatchRoom};
 
 #[cfg(feature = "alloc")]
 pub mod rio;
@@ -3446,18 +3453,7 @@ mod operation {
             self.result()?.ok()?;
             // SAFETY: as in `control_messages`.
             let raw = unsafe { (*self.0.as_ptr()).msg.flags };
-            let mut flags = MessageFlags::empty();
-            for (bit, flag) in [
-                (sys_net::MSG_TRUNC, MessageFlags::TRUNCATED),
-                (sys_net::MSG_CTRUNC, MessageFlags::CONTROL_TRUNCATED),
-                (sys_net::MSG_BCAST, MessageFlags::BROADCAST),
-                (sys_net::MSG_MCAST, MessageFlags::MULTICAST),
-            ] {
-                if raw & bit != 0 {
-                    flags |= flag;
-                }
-            }
-            Some(flags)
+            Some(super::message_flags(raw))
         }
 
         /// Starts sending the content of `bufs` as one datagram, to

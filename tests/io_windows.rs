@@ -426,6 +426,261 @@ fn pinned_operations() {
     assert_eq!(&buf[..5], b"after");
 }
 
+#[test]
+fn pinned_operations_with_room() {
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::num::NonZeroU32;
+    use std::pin::pin;
+
+    use oscall::AsHandle;
+    use oscall::io::windows::{
+        AcceptRoom, ChangeKind, ControlBuilder, FilePart, KeptPacket, MessageRoom, PacketInfo,
+        PinnedOperation, TransmitFlags, TransmitRoom, Watch, WatchRoom,
+    };
+    use oscall::net::{self, Address, Family, Protocol, RecvFlags, SendFlags, Type};
+
+    fn wait<R>(operation: &PinnedOperation<R>) -> oscall::Result<usize> {
+        operation.wait(Some(LONG)).expect("the operation completes")
+    }
+    let localhost = Address::from(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+    let tcp = || net::socket(Family::Ipv4, Type::Stream, Protocol::Default).unwrap();
+
+    // An accept and a connect, at once.
+    let listener = tcp();
+    net::bind(&listener, &localhost).unwrap();
+    net::listen(&listener, 1).unwrap();
+    let addr = net::local_addr(&listener).unwrap();
+    let mut accept = pin!(PinnedOperation::with_room(AcceptRoom::new()).unwrap());
+    assert!(format!("{:?}", accept.room()).contains("AcceptRoom"));
+    assert!(accept.as_mut().take_accepted().is_none());
+    accept.as_mut().accept(&listener, tcp()).unwrap();
+    let client = tcp();
+    net::bind(&client, &localhost).unwrap();
+    let mut connect = pin!(PinnedOperation::new().unwrap());
+    connect.as_mut().connect(&client, &addr).unwrap();
+    assert_eq!(wait(&connect).unwrap(), 0);
+    connect.as_mut().finish_connect().unwrap().unwrap();
+    assert!(connect.as_mut().finish_connect().is_none());
+    wait(&accept).unwrap();
+    let (server, peer) = accept.as_mut().take_accepted().unwrap().unwrap();
+    assert!(accept.as_mut().take_accepted().is_none());
+    assert_eq!(peer, net::local_addr(&client).unwrap());
+    assert_eq!(net::peer_addr(&client).unwrap(), addr);
+    net::set_recv_timeout(&server, Some(Duration::from_secs(20))).unwrap();
+    let receive = |len: usize| {
+        let mut received = vec![0u8; len];
+        let mut got = 0;
+        while got < len {
+            let count = net::recv(&server, &mut received[got..], RecvFlags::empty()).unwrap();
+            assert!(count > 0, "the stream ended after {got} of {len} bytes");
+            got += count;
+        }
+        received
+    };
+
+    // A file, then a file with a head and a tail, then packets.
+    let dir = common::tmp_dir("io_windows_pinned_room");
+    let path = dir.join("data");
+    let content: Vec<u8> = (0..5000u32).map(|i| (i % 241) as u8).collect();
+    std::fs::write(&path, &content).unwrap();
+    let file = fs::open(path.to_str().unwrap(), &OpenOptions::new().read(true)).unwrap();
+    let part =
+        |offset: u64, len: u32| FilePart::new(file.as_handle(), offset, NonZeroU32::new(len));
+    connect
+        .as_mut()
+        .send_file(&client, Some(part(100, 400)), TransmitFlags::empty())
+        .unwrap();
+    assert!(receive(400) == content[100..500]);
+    assert_eq!(wait(&connect).unwrap(), 400);
+    let mut transmit = pin!(PinnedOperation::with_room(TransmitRoom::<3>::new()).unwrap());
+    let (head, tail) = (*b"<pinned>", *b"</pinned>");
+    // SAFETY: the arrays outlive the operation, which is waited for.
+    unsafe {
+        transmit.as_mut().send_file_with(
+            &client,
+            Some(FilePart::whole(file.as_handle())),
+            io::IoSlice::new(&head),
+            io::IoSlice::new(&tail),
+            TransmitFlags::empty(),
+        )
+    }
+    .unwrap();
+    let expected = [&head[..], &content, &tail[..]].concat();
+    assert!(receive(expected.len()) == expected);
+    assert_eq!(wait(&transmit).unwrap(), expected.len());
+    let words = *b"three elements";
+    let packets = [
+        KeptPacket::memory(&words[..6]),
+        KeptPacket::file(part(0, 4)),
+        KeptPacket::memory(&words[6..]),
+    ];
+    // SAFETY: as above.
+    unsafe {
+        transmit
+            .as_mut()
+            .send_packets(&client, &packets, TransmitFlags::empty())
+    }
+    .unwrap();
+    let expected = [&words[..6], &content[..4], &words[6..]].concat();
+    assert!(receive(expected.len()) == expected);
+    assert_eq!(wait(&transmit).unwrap(), expected.len());
+    // More than the room holds: nothing is started.
+    let four = [KeptPacket::memory(b"x"); 4];
+    // SAFETY: nothing is started.
+    let err = unsafe {
+        transmit
+            .as_mut()
+            .send_packets(&client, &four, TransmitFlags::empty())
+    }
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert_eq!(transmit.result().unwrap().unwrap(), expected.len());
+
+    // Datagrams with control data.
+    let receiver = net::socket(Family::Ipv4, Type::Datagram, Protocol::Default).unwrap();
+    net::bind(
+        &receiver,
+        &SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)).into(),
+    )
+    .unwrap();
+    let number = net::local_addr(&receiver).unwrap().as_ip().unwrap().port();
+    let to = Address::from(SocketAddr::from((Ipv4Addr::LOCALHOST, number)));
+    net::windows::set_packet_info(&receiver, true).unwrap();
+    let sender = net::socket(Family::Ipv4, Type::Datagram, Protocol::Default).unwrap();
+    net::bind(&sender, &localhost).unwrap();
+    let from = net::local_addr(&sender).unwrap();
+    let mut recv = pin!(PinnedOperation::with_room(MessageRoom::<2, 128>::new()).unwrap());
+    let mut send = pin!(PinnedOperation::with_room(MessageRoom::<2, 64>::new()).unwrap());
+    let (mut a, mut b) = ([0u8; 4], [0u8; 32]);
+    {
+        let mut bufs = [io::IoSliceMut::new(&mut a), io::IoSliceMut::new(&mut b)];
+        // SAFETY: the arrays outlive the operation, which is waited for in
+        // this block.
+        unsafe {
+            recv.as_mut()
+                .recv_msg(&receiver, &mut bufs, RecvFlags::empty())
+        }
+        .unwrap();
+        assert!(recv.control_messages().is_none());
+        let mut room = [0u8; 64];
+        let mut control = ControlBuilder::new(&mut room);
+        control
+            .packet_info(&PacketInfo::new(Ipv4Addr::LOCALHOST.into(), 0))
+            .unwrap();
+        let parts = [io::IoSlice::new(b"pinned "), io::IoSlice::new(b"message")];
+        // SAFETY: the parts are statics.
+        unsafe {
+            send.as_mut().send_msg(
+                &sender,
+                &parts,
+                Some(&to),
+                control.as_bytes(),
+                SendFlags::empty(),
+            )
+        }
+        .unwrap();
+        assert_eq!(wait(&send).unwrap(), 14);
+        assert_eq!(wait(&recv).unwrap(), 14);
+    }
+    assert_eq!(&a, b"pinn");
+    assert_eq!(&b[..10], b"ed message");
+    assert_eq!(recv.source().unwrap(), from);
+    assert_eq!(
+        recv.packet_info().unwrap().addr,
+        std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)
+    );
+    assert!(recv.message_flags().unwrap().is_empty());
+    assert!(send.control_messages().is_none());
+    // Too many buffers, too much control data: nothing is started.
+    let parts = [io::IoSlice::new(b"x"); 3];
+    // SAFETY: nothing is started.
+    let err = unsafe {
+        send.as_mut()
+            .send_msg(&sender, &parts, Some(&to), &[], SendFlags::empty())
+    }
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    // SAFETY: nothing is started.
+    let err = unsafe {
+        send.as_mut().send_msg(
+            &sender,
+            &parts[..1],
+            Some(&to),
+            &[0; 65],
+            SendFlags::empty(),
+        )
+    }
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+
+    // A watch, whose records are in the room.
+    let watched = dir.join("watched");
+    std::fs::create_dir(&watched).unwrap();
+    let directory = windows::open(
+        watched.to_str().unwrap(),
+        &OpenOptions::new().read(true).directory(true),
+    )
+    .unwrap();
+    let mut watch = Box::pin(PinnedOperation::with_room(WatchRoom::<4096>::new()).unwrap());
+    watch
+        .as_mut()
+        .watch(&directory, Watch::FILE_NAMES, false)
+        .unwrap();
+    assert!(watch.changes().is_none());
+    std::fs::write(watched.join("pinned.txt"), b"x").unwrap();
+    assert!(wait(&watch).unwrap() > 0);
+    let told: Vec<_> = watch
+        .changes()
+        .unwrap()
+        .map(|change| {
+            (
+                change.kind(),
+                String::from_utf16(change.name_wide()).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(told, [(ChangeKind::Added, "pinned.txt".to_owned())]);
+    assert!(watch.extended_changes().is_none());
+    assert!(!watch.has_full_records());
+    // Dropped in flight: cancelled, and waited for.
+    watch
+        .as_mut()
+        .watch(&directory, Watch::FILE_NAMES, false)
+        .unwrap();
+    let start = Instant::now();
+    drop(watch);
+    assert!(start.elapsed() < LONG);
+    // Extended or full records, on a handle of their own.
+    let directory = windows::open(
+        watched.to_str().unwrap(),
+        &OpenOptions::new().read(true).directory(true),
+    )
+    .unwrap();
+    let mut full = pin!(PinnedOperation::with_room(WatchRoom::<8192>::new()).unwrap());
+    match full
+        .as_mut()
+        .watch_full(&directory, Watch::FILE_NAMES, false)
+    {
+        Err(error) => note!("no full or extended records in a pinned watch: {error:?}"),
+        Ok(()) => {
+            std::fs::write(watched.join("full.txt"), b"x").unwrap();
+            let outcome = wait(&full);
+            note!(
+                "a pinned watch of full records ({}): {outcome:?}",
+                full.has_full_records()
+            );
+            if outcome.is_ok() {
+                let names: Vec<_> = full
+                    .extended_changes()
+                    .unwrap()
+                    .map(|change| String::from_utf16(change.name_wide()).unwrap())
+                    .collect();
+                assert!(names.contains(&"full.txt".to_owned()), "{names:?}");
+            }
+        }
+    }
+}
+
 #[cfg(feature = "alloc")]
 mod operations {
     use std::collections::HashMap;
