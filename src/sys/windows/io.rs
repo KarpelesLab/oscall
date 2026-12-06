@@ -84,6 +84,7 @@ dll!("kernel32.dll" {
     fn GetCurrentProcess() -> *mut c_void;
     fn GetStdHandle(which: u32) -> *mut c_void;
     fn GetConsoleMode(handle: *mut c_void, mode: *mut u32) -> i32;
+    fn GetConsoleScreenBufferInfo(handle: *mut c_void, info: *mut ConsoleScreenBufferInfo) -> i32;
     fn SetHandleInformation(handle: *mut c_void, mask: u32, flags: u32) -> i32;
     fn GetHandleInformation(handle: *mut c_void, flags: *mut u32) -> i32;
     fn GetNamedPipeHandleStateW(
@@ -552,6 +553,37 @@ pub(crate) fn is_terminal(handle: BorrowedHandle<'_>) -> bool {
     // SAFETY: `mode` is written by the call, which fails on anything but a
     // console.
     unsafe { GetConsoleMode(handle.as_raw(), &raw mut mode) != 0 }
+}
+
+/// `CONSOLE_SCREEN_BUFFER_INFO`: the `COORD`s and the `SMALL_RECT` are
+/// pairs and quadruples of `SHORT`.
+#[repr(C)]
+struct ConsoleScreenBufferInfo {
+    size: [i16; 2],
+    cursor_position: [i16; 2],
+    attributes: u16,
+    /// Left, top, right, bottom, all of them included.
+    window: [i16; 4],
+    maximum_window_size: [i16; 2],
+}
+
+pub(crate) fn terminal_size(handle: BorrowedHandle<'_>) -> Result<crate::io::TerminalSize> {
+    let mut info = ConsoleScreenBufferInfo {
+        size: [0; 2],
+        cursor_position: [0; 2],
+        attributes: 0,
+        window: [0; 4],
+        maximum_window_size: [0; 2],
+    };
+    // SAFETY: `info` is written by the call, which fails on anything but
+    // an output console.
+    cvt(unsafe { GetConsoleScreenBufferInfo(handle.as_raw(), &raw mut info) })?;
+    let [left, top, right, bottom] = info.window;
+    let span = |from: i16, to: i16| (i32::from(to) - i32::from(from) + 1).clamp(0, 0xFFFF) as u16;
+    Ok(crate::io::TerminalSize {
+        rows: span(top, bottom),
+        columns: span(left, right),
+    })
 }
 
 pub(crate) fn set_inheritable(handle: BorrowedHandle<'_>, inheritable: bool) -> Result<()> {

@@ -1,6 +1,6 @@
 //! `io` on macOS.
 
-use core::ffi::{c_int, c_void};
+use core::ffi::{c_int, c_ulong, c_void};
 
 use crate::io::{IoSlice, IoSliceMut, SeekFrom};
 use crate::sys::{cvt, cvt_long};
@@ -18,6 +18,8 @@ const O_NONBLOCK: c_int = 0x4;
 const F_SETFD: c_int = 2;
 const F_DUPFD_CLOEXEC: c_int = 67;
 const FD_CLOEXEC: c_int = 1;
+/// `_IOR('t', 104, struct winsize)`.
+const TIOCGWINSZ: c_ulong = 0x4008_7468;
 
 unsafe extern "C" {
     #[link_name = "read"]
@@ -33,6 +35,10 @@ unsafe extern "C" {
     fn c_pipe(fds: *mut c_int) -> c_int;
     pub(crate) fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     fn isatty(fd: c_int) -> c_int;
+    // Variadic, and declared so: aarch64 passes variadic arguments on the
+    // stack.
+    #[link_name = "ioctl"]
+    fn c_ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
 }
 
 /// `struct iovec`.
@@ -170,6 +176,32 @@ pub(crate) fn stderr() -> Option<BorrowedHandle<'static>> {
 pub(crate) fn is_terminal(handle: BorrowedHandle<'_>) -> bool {
     // SAFETY: no memory is involved.
     unsafe { isatty(handle.as_raw()) == 1 }
+}
+
+pub(crate) fn terminal_size(handle: BorrowedHandle<'_>) -> Result<crate::io::TerminalSize> {
+    // `struct winsize`: four `unsigned short`, the rows and the columns
+    // first. Only terminals answer.
+    let mut size = [0u16; 4];
+    // SAFETY: the request writes a `struct winsize`; the pointer is the
+    // variadic argument.
+    cvt(unsafe { c_ioctl(handle.as_raw(), TIOCGWINSZ, size.as_mut_ptr()) })?;
+    Ok(crate::io::TerminalSize {
+        rows: size[0],
+        columns: size[1],
+    })
+}
+
+/// # Safety
+///
+/// As `io::unix::ioctl`.
+pub(crate) unsafe fn ioctl(
+    handle: BorrowedHandle<'_>,
+    request: c_ulong,
+    arg: *mut c_void,
+) -> Result<c_int> {
+    // SAFETY: the caller's contract; the argument is passed as the
+    // variadic one, a pointer as the declaration of `ioctl` wants.
+    cvt(unsafe { c_ioctl(handle.as_raw(), request, arg) })
 }
 
 pub(crate) fn set_inheritable(handle: BorrowedHandle<'_>, inheritable: bool) -> Result<()> {

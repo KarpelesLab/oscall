@@ -1043,6 +1043,41 @@ pub trait OpenOptionsExt: sealed::Sealed + Sized {
     /// not undo: `tmpfile_no_link(false)` does. The rules and errors are
     /// those of [`tmpfile`](Self::tmpfile).
     fn tmpfile_no_link(self, no_link: bool) -> Self;
+
+    /// Opens a block device only if nothing else has it: `O_EXCL`
+    /// without `O_CREAT`. The open fails with
+    /// [`ResourceBusy`](crate::ErrorKind::ResourceBusy) (`EBUSY`) while
+    /// the device is mounted, is part of a RAID array, a device-mapper
+    /// target or a swap area, or is open by another such exclusive
+    /// open. While the handle is open, mounting the device, and other
+    /// exclusive opens of it, fail in turn. This is how `mkfs` and
+    /// `fsck` keep from writing to a filesystem in use; an open that
+    /// does not ask for it still succeeds.
+    ///
+    /// Read, write or both may be asked for; create, create-new,
+    /// truncate, [`path_only`](Self::path_only) and
+    /// [`tmpfile`](Self::tmpfile) may not
+    /// ([`InvalidInput`](crate::ErrorKind::InvalidInput)), as `O_EXCL`
+    /// means something else with them.
+    ///
+    /// For anything else than a block device, Linux leaves the flag's
+    /// meaning undefined; the filesystems in the kernel ignore it. Check
+    /// what was opened with [`handle_metadata`](crate::fs::handle_metadata)
+    /// when it matters.
+    ///
+    /// ```no_run
+    /// use oscall::fs::{self, OpenOptions};
+    /// use oscall::fs::linux::OpenOptionsExt;
+    ///
+    /// let options = OpenOptions::new().read(true).write(true).exclusive(true);
+    /// match fs::open("/dev/sdb1", &options) {
+    ///     Ok(_device) => { /* nothing has it mounted, nor will */ }
+    ///     Err(e) if e.kind() == oscall::ErrorKind::ResourceBusy => { /* in use */ }
+    ///     Err(e) => return Err(e),
+    /// }
+    /// # Ok::<(), oscall::Error>(())
+    /// ```
+    fn exclusive(self, exclusive: bool) -> Self;
 }
 
 impl OpenOptionsExt for crate::fs::OpenOptions {
@@ -1063,13 +1098,28 @@ impl OpenOptionsExt for crate::fs::OpenOptions {
         self.tmpfile_no_link = no_link;
         self
     }
+
+    #[inline]
+    fn exclusive(mut self, exclusive: bool) -> Self {
+        self.exclusive = exclusive;
+        self
+    }
 }
 
 /// The checks of [`OpenOptions`](crate::fs::OpenOptions) with one of the
 /// options of [`OpenOptionsExt`] set.
 pub(crate) fn check(options: &crate::fs::OpenOptions) -> Result<()> {
     let writes = options.write || options.append;
-    let valid = if options.path_only {
+    let valid = if options.exclusive {
+        !options.path_only
+            && !options.tmpfile
+            && !options.tmpfile_no_link
+            && !options.create
+            && !options.create_new
+            && !options.truncate
+            && !options.directory
+            && (options.read || writes)
+    } else if options.path_only {
         !options.tmpfile
             && !options.tmpfile_no_link
             && !writes

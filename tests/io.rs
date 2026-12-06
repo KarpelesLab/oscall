@@ -1035,3 +1035,101 @@ mod overlapped {
         }
     }
 }
+
+#[test]
+fn terminal_size_of_what_is_not_one() {
+    // A file, which every system has (WASI has no pipes), and a pipe.
+    let dir = common::tmp_dir("io-terminal-size");
+    let file = create(&dir.join("file"));
+    let expected = if cfg!(target_os = "wasi") {
+        Some(ErrorKind::Unsupported)
+    } else if cfg!(windows) {
+        Some(ErrorKind::BadHandle)
+    } else {
+        None
+    };
+    let check = |handle: BorrowedHandle<'_>| {
+        let error = io::terminal_size(handle).unwrap_err();
+        match expected {
+            Some(kind) => assert_eq!(error, kind),
+            // ENOTTY, 25 on both.
+            None => assert_eq!(error.raw_os_error(), 25),
+        }
+    };
+    check(handle_of(&file));
+    #[cfg(not(target_os = "wasi"))]
+    {
+        let (reader, writer) = io::pipe().unwrap();
+        check(reader.as_handle());
+        check(writer.as_handle());
+    }
+}
+
+/// The size a pseudo-terminal is given by its master, read from its slave,
+/// with `io::unix::ioctl` to make the pair.
+#[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+#[test]
+fn terminal_size_of_a_pseudo_terminal() {
+    use oscall::fs::{self, OpenOptions};
+    use oscall::io::unix::ioctl;
+
+    #[cfg(not(target_os = "macos"))]
+    mod request {
+        pub const TIOCSWINSZ: core::ffi::c_ulong = 0x5414;
+        pub const TIOCGPTN: core::ffi::c_ulong = 0x8004_5430;
+        pub const TIOCSPTLCK: core::ffi::c_ulong = 0x4004_5431;
+    }
+    #[cfg(target_os = "macos")]
+    mod request {
+        pub const TIOCSWINSZ: core::ffi::c_ulong = 0x8008_7467;
+        pub const TIOCPTYGRANT: core::ffi::c_ulong = 0x2000_7454;
+        pub const TIOCPTYUNLK: core::ffi::c_ulong = 0x2000_7452;
+        pub const TIOCPTYGNAME: core::ffi::c_ulong = 0x4080_7453;
+    }
+
+    let options = OpenOptions::new().read(true).write(true);
+    let master = match fs::open("/dev/ptmx", &options) {
+        Ok(master) => master,
+        Err(error) => {
+            eprintln!("skipped: /dev/ptmx: {error}");
+            return;
+        }
+    };
+    assert!(io::is_terminal(&master));
+    // Rows, columns, and the size in pixels.
+    let mut size: [u16; 4] = [37, 123, 0, 0];
+    // SAFETY: the request reads a `struct winsize`.
+    unsafe { ioctl(&master, request::TIOCSWINSZ, size.as_mut_ptr().cast()) }.unwrap();
+
+    #[cfg(not(target_os = "macos"))]
+    let name = {
+        let mut unlock: core::ffi::c_int = 0;
+        // SAFETY: the request reads an `int`.
+        unsafe { ioctl(&master, request::TIOCSPTLCK, (&raw mut unlock).cast()) }.unwrap();
+        let mut number: core::ffi::c_uint = 0;
+        // SAFETY: the request writes an `unsigned int`.
+        unsafe { ioctl(&master, request::TIOCGPTN, (&raw mut number).cast()) }.unwrap();
+        format!("/dev/pts/{number}")
+    };
+    #[cfg(target_os = "macos")]
+    let name = {
+        let none = core::ptr::null_mut();
+        // SAFETY: the two requests take nothing.
+        unsafe { ioctl(&master, request::TIOCPTYGRANT, none) }.unwrap();
+        unsafe { ioctl(&master, request::TIOCPTYUNLK, none) }.unwrap();
+        let mut name = [0u8; 128];
+        // SAFETY: the request writes 128 bytes.
+        unsafe { ioctl(&master, request::TIOCPTYGNAME, name.as_mut_ptr().cast()) }.unwrap();
+        let len = name.iter().position(|&b| b == 0).unwrap();
+        String::from_utf8(name[..len].to_vec()).unwrap()
+    };
+    let slave = fs::open(name.as_str(), &options).unwrap();
+    let got = io::terminal_size(&slave).unwrap();
+    assert_eq!((got.rows(), got.columns()), (37, 123));
+    assert_eq!(io::terminal_size(&master).unwrap(), got);
+
+    // A request no terminal knows.
+    // SAFETY: an unknown request touches no memory.
+    let error = unsafe { ioctl(&slave, 0x7fff_0000, core::ptr::null_mut()) }.unwrap_err();
+    assert!(matches!(error.raw_os_error(), 25 | 22), "{error:?}");
+}

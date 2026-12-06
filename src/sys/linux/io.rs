@@ -176,10 +176,31 @@ pub(crate) fn stderr() -> Option<BorrowedHandle<'static>> {
 }
 
 pub(crate) fn is_terminal(handle: BorrowedHandle<'_>) -> bool {
-    // `struct winsize`: four `unsigned short`. Only terminals answer.
+    terminal_size(handle).is_ok()
+}
+
+pub(crate) fn terminal_size(handle: BorrowedHandle<'_>) -> Result<crate::io::TerminalSize> {
+    // `struct winsize`: four `unsigned short`, the rows and the columns
+    // first. Only terminals answer.
     let mut size = [0u16; 4];
     // SAFETY: the request writes a `struct winsize`.
-    unsafe { syscall!(IOCTL, handle.as_raw(), TIOCGWINSZ, size.as_mut_ptr()) }.is_ok()
+    unsafe { syscall!(IOCTL, handle.as_raw(), TIOCGWINSZ, size.as_mut_ptr()) }?;
+    Ok(crate::io::TerminalSize {
+        rows: size[0],
+        columns: size[1],
+    })
+}
+
+/// # Safety
+///
+/// As `io::unix::ioctl`.
+pub(crate) unsafe fn ioctl(
+    handle: BorrowedHandle<'_>,
+    request: core::ffi::c_ulong,
+    arg: *mut core::ffi::c_void,
+) -> Result<i32> {
+    // SAFETY: the caller's contract. The kernel's result is an `int`.
+    unsafe { syscall!(IOCTL, handle.as_raw(), request as usize, arg) }.map(|ret| ret as i32)
 }
 
 pub(crate) fn set_inheritable(handle: BorrowedHandle<'_>, inheritable: bool) -> Result<()> {

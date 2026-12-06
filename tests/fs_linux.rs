@@ -2082,3 +2082,50 @@ mod container {
         assert!(dir.join("outside").exists());
     }
 }
+
+/// An exclusive open of a block device (`O_EXCL` without `O_CREAT`): one
+/// in use is refused, and one that was not is then refused to anyone else
+/// who asks the same, though not to an ordinary open. The devices are the
+/// machine's own, opened for reading only, and held for no longer than the
+/// checks take.
+#[test]
+fn exclusive_block_devices() {
+    use oscall::fs::linux::OpenOptionsExt;
+    use oscall::fs::{self, FileType, OpenOptions};
+
+    let plain = OpenOptions::new().read(true);
+    let exclusive = plain.exclusive(true);
+    let (mut busy, mut free) = (0, 0);
+    for entry in std::fs::read_dir("/dev").unwrap() {
+        let path = entry.unwrap().path();
+        let path = path.to_str().unwrap();
+        if !fs::metadata(path).is_ok_and(|m| m.file_type() == FileType::BlockDevice) {
+            continue;
+        }
+        // No permission, no medium, no such device: nothing to learn.
+        let Ok(_open) = fs::open(path, &plain) else {
+            continue;
+        };
+        match fs::open(path, &exclusive) {
+            Err(error) if error.kind() == ErrorKind::ResourceBusy => busy += 1,
+            Ok(held) => {
+                assert_eq!(
+                    fs::open(path, &exclusive).unwrap_err(),
+                    ErrorKind::ResourceBusy,
+                    "{path}"
+                );
+                fs::open(path, &plain).unwrap();
+                drop(held);
+                // Given back with the handle.
+                drop(fs::open(path, &exclusive).unwrap());
+                free += 1;
+            }
+            Err(_) => {}
+        }
+    }
+    if busy + free == 0 {
+        common::skip("no block device may be opened");
+    } else {
+        common::note(&format!("block devices: {busy} in use, {free} free"));
+    }
+}

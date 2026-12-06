@@ -179,6 +179,10 @@ pub(crate) fn open_flags(options: &OpenOptions) -> usize {
             flags |= O_TRUNC;
         }
     }
+    if options.exclusive {
+        // Without `O_CREAT`: a block device that nothing else has.
+        flags |= O_EXCL;
+    }
     if options.no_follow {
         flags |= O_NOFOLLOW;
     }

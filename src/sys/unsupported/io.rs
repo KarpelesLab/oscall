@@ -84,6 +84,10 @@ pub(crate) fn is_terminal(_: BorrowedHandle<'_>) -> bool {
     false
 }
 
+pub(crate) fn terminal_size(_: BorrowedHandle<'_>) -> Result<crate::io::TerminalSize> {
+    unsupported()
+}
+
 pub(crate) fn set_inheritable(_: BorrowedHandle<'_>, _: bool) -> Result<()> {
     unsupported()
 }

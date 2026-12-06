@@ -417,3 +417,47 @@ fn tmpfile_no_link() {
     let tmp = fs::open(s(&dir), &options.tmpfile(true).tmpfile_no_link(false)).unwrap();
     linux::link_handle(&tmp, &handle, "named").unwrap();
 }
+
+/// `O_EXCL` without `O_CREAT`: the options it goes with, and a regular
+/// file, which it leaves alone. Block devices are in `fs_linux`.
+#[test]
+fn exclusive() {
+    let dir = common::tmp_dir("fs_linux_path_exclusive");
+    let file = dir.join("file");
+    std::fs::write(&file, b"data").unwrap();
+    let exclusive = OpenOptions::new().read(true).exclusive(true);
+    for options in [
+        OpenOptions::new().exclusive(true),
+        exclusive.write(true).create(true),
+        exclusive.write(true).create_new(true),
+        exclusive.write(true).truncate(true),
+        exclusive.directory(true),
+        exclusive.path_only(true),
+        exclusive.write(true).tmpfile(true),
+        exclusive.write(true).tmpfile_no_link(true),
+    ] {
+        assert_eq!(
+            fs::open(s(&file), &options).unwrap_err(),
+            ErrorKind::InvalidInput,
+            "{options:?}"
+        );
+    }
+    // Nothing is created: the file must be there.
+    assert_eq!(
+        fs::open(s(&dir.join("absent")), &exclusive).unwrap_err(),
+        ErrorKind::NotFound
+    );
+    // A regular file is opened, twice over.
+    let first = fs::open(s(&file), &exclusive.write(true)).unwrap();
+    let second = fs::open(s(&file), &exclusive.append(true)).unwrap();
+    oscall::io::write(&second, b"more").unwrap();
+    let mut buf = [0; 8];
+    assert_eq!(oscall::io::read(&first, &mut buf).unwrap(), 8);
+    assert_eq!(&buf, b"datamore");
+    // `exclusive(false)` undoes it.
+    fs::open(
+        s(&file),
+        &exclusive.exclusive(false).write(true).truncate(true),
+    )
+    .unwrap();
+}

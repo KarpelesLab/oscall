@@ -226,6 +226,59 @@ pub fn is_terminal(handle: impl AsHandle) -> bool {
     sys::io::is_terminal(handle.as_handle())
 }
 
+/// The size of a terminal, in characters: see [`terminal_size`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TerminalSize {
+    pub(crate) rows: u16,
+    pub(crate) columns: u16,
+}
+
+impl TerminalSize {
+    /// The number of lines the terminal shows.
+    #[inline]
+    pub const fn rows(&self) -> u16 {
+        self.rows
+    }
+
+    /// The number of characters a line of the terminal holds.
+    #[inline]
+    pub const fn columns(&self) -> u16 {
+        self.columns
+    }
+}
+
+/// The size of the terminal `handle` is open on: its visible window, in
+/// rows and columns of characters.
+///
+/// A terminal that was never told its size (a pseudo-terminal whose master
+/// never set it, a serial line) may report zero for both: callers that lay
+/// out text should take that as "unknown".
+///
+/// `ioctl(TIOCGWINSZ)` on Linux and macOS. On Windows, the window of the
+/// console screen buffer (`GetConsoleScreenBufferInfo`): the handle must be
+/// one of an output console, standard output or standard error, as the
+/// input console has no size. WASI cannot tell: fails with
+/// [`ErrorKind::Unsupported`].
+///
+/// ```no_run
+/// use oscall::io;
+///
+/// let columns = io::stdout()
+///     .and_then(|out| io::terminal_size(out).ok())
+///     .map_or(80, |size| size.columns());
+/// # let _ = columns;
+/// ```
+///
+/// # Errors
+///
+/// `ENOTTY` on Linux and macOS for a handle that is not a terminal;
+/// [`ErrorKind::BadHandle`] on Windows for one that is not an output
+/// console.
+#[inline]
+pub fn terminal_size(handle: impl AsHandle) -> Result<TerminalSize> {
+    sys::io::terminal_size(handle.as_handle())
+}
+
 /// Sets whether child processes inherit `handle`.
 ///
 /// Every handle oscall creates starts out private. An inheritable handle
@@ -401,6 +454,71 @@ impl fmt::Debug for IoSliceMut<'_> {
 // ---------------------------------------------------------------------------
 
 // Their documentation is in the files: a module each.
+/// What Linux and macOS have in common and the other systems lack: the
+/// commands of device drivers, `ioctl`.
+#[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+pub mod unix {
+    use core::ffi::{c_int, c_ulong, c_void};
+
+    use crate::{AsHandle, Result, sys};
+
+    /// Sends `request` to the driver of what `handle` is open on, with
+    /// `arg`, and returns what the driver returns (zero, for most
+    /// requests).
+    ///
+    /// The requests and what their argument is differ between systems
+    /// and between drivers: take them from the system's headers. Linux
+    /// encodes them in 32 bits (`<asm-generic/ioctl.h>`), macOS in an
+    /// `unsigned long` of which it uses 32 bits (`<sys/ioccom.h>`): the
+    /// same `_IOR`, `_IOW` and `_IOWR` scheme on both, with different
+    /// numbers. A request whose argument is an integer rather than a
+    /// pointer takes it as `arg`, as
+    /// [`ptr::without_provenance_mut`](core::ptr::without_provenance_mut)
+    /// makes one.
+    ///
+    /// ```no_run
+    /// # #[cfg(any(target_os = "linux", target_os = "fullrust"))] {
+    /// use oscall::fs::{self, OpenOptions};
+    /// use oscall::io::unix::ioctl;
+    ///
+    /// // The size of a block device, in bytes (`<linux/fs.h>`).
+    /// const BLKGETSIZE64: core::ffi::c_ulong = 0x80081272;
+    ///
+    /// let device = fs::open("/dev/sda", &OpenOptions::new().read(true))?;
+    /// let mut size = 0u64;
+    /// // SAFETY: the request writes a `u64`.
+    /// unsafe { ioctl(&device, BLKGETSIZE64, (&raw mut size).cast()) }?;
+    /// # }
+    /// # Ok::<(), oscall::Error>(())
+    /// ```
+    ///
+    /// `ioctl` on Linux, with the system call itself; `ioctl` of
+    /// `libSystem` on macOS.
+    ///
+    /// # Safety
+    ///
+    /// `arg` must be what `request` takes: when it is a pointer, to memory
+    /// the driver may read or write as the request says, of the size the
+    /// request says, for the duration of the call. Some requests change
+    /// what a handle is, or close it, behind oscall's back: that is the
+    /// caller's to keep sound.
+    ///
+    /// # Errors
+    ///
+    /// What the driver reports: `ENOTTY` for a request it does not know
+    /// (whatever the handle is, despite the name), `EINVAL` for an
+    /// argument it refuses.
+    #[inline]
+    pub unsafe fn ioctl(
+        handle: impl AsHandle,
+        request: c_ulong,
+        arg: *mut c_void,
+    ) -> Result<c_int> {
+        // SAFETY: the caller's contract.
+        unsafe { sys::io::ioctl(handle.as_handle(), request, arg) }
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "fullrust"))]
 pub mod linux;
 
