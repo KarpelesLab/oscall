@@ -234,12 +234,18 @@ for the rest; registered buffers, files, tables of files that are updated,
 event descriptors, the workers and the ring's own descriptor),
 `io::windows` (handles and pipes
 opened for overlapped operation, files opened without the system's cache,
-named pipes and their servers, a completion port and what a handle tells
-it, and an operation that owns the memory the system writes to, or is
-given memory the caller keeps: reads and writes, into one buffer or into
-pages, receives and sends with several buffers and with addresses,
-accepting and connecting, sending a file on a socket, waiting for the
-client of a pipe, and for changes in a directory), `io::macos` (POSIX
+named pipes and their servers, with an access list, and a server that
+acts as its client; a completion port and what a handle tells it; an
+operation that owns the memory the system writes to, or is given memory
+the caller keeps: reads and writes, into one buffer or into pages,
+receives and sends with one buffer or several and with addresses,
+datagrams with their control data (packet information), accepting and
+connecting, sending a file on a socket with what comes before and after
+it, and sequences of buffers and parts of files (`TransmitPackets`),
+waiting for the client of a pipe, and for changes in a directory, in
+plain or extended records; an operation on memory the caller pins, which
+does not allocate; and registered I/O, `RIO`, on a socket that owns its
+queues and its registered slots), `io::macos` (POSIX
 asynchronous I/O for files: an operation that owns the memory of a read, a
 write or a flush, or is given memory the caller keeps, several started
 with one call, waiting for one of several, being told by a signal that a
@@ -442,15 +448,38 @@ and disabling it).
     registered file as a descriptor, receiving without a copy) and
     registrations (personalities, NAPI, clocks, cloned buffers, memory
     regions).
-- **More of overlapped I/O**: control data with a datagram (`WSARecvMsg`,
-  `WSASendMsg`: `net` has no control data on Windows to give them a
-  meaning); several buffers the caller keeps (the forms on kept memory
-  take one, or pages); what `TransmitFile` can send before and after the
-  file, and `TransmitPackets`; registered buffers (`RIO`); the access list
-  of a named pipe, and acting as its client (the pipes of `pipe_server`
-  have the default one, and a client lets itself be identified, no more);
-  the extended records of a watched directory
-  (`ReadDirectoryChangesExW`); and `Operation`s that do not allocate.
+- **More of overlapped I/O.** What `io::windows` leaves out:
+  - *Registered I/O beyond one socket and its slots.* `rio::RegisteredSocket`
+    owns a socket, its request queue, a completion queue and one
+    registered buffer cut into slots, each the program's or the system's,
+    because Microsoft's documentation makes undefined everything a looser
+    shape would leave to the program: a buffer deregistered or freed under
+    a request, a request queue used once its socket is closed, a
+    completion queue closed under requests or given more of them than it
+    has room for, and two threads on one queue. Out for that reason: the
+    forms with addresses (`RIOReceiveEx`, `RIOSendEx`, whose addresses
+    are parts of registered buffers too, and would need slots of their
+    own), several buffers to a request, the flags that defer requests
+    (`RIO_MSG_DEFER`, `RIO_MSG_COMMIT_ONLY`) or keep a completion from
+    notifying, completions to a port, queues shared by several sockets,
+    and resizing. Each needs a type that tracks what it lends, not a flag.
+  - *Control data on a send* other than packet information: a received
+    datagram has all of its control messages (`Operation::control_messages`),
+    a send gives a `PacketInfo` or nothing. There is no builder of
+    control messages, nor the options that ask for others (`IP_ECN`,
+    `IP_RECVTOS`...): `raw` sets them meanwhile.
+  - *The flags of `TransmitFile` and `TransmitPackets`* (`TF_DISCONNECT`
+    and `TF_REUSE_SOCKET`, which hand the socket back for another
+    `AcceptEx` or `ConnectEx`, and the choice of a thread or an APC),
+    and the forms of both on memory the caller keeps.
+  - *What a `PinnedOperation` does not start*: accepting, connecting,
+    sending files and packets, messages and watches, whose extra memory
+    (the addresses of `AcceptEx`, the records of a watch) an
+    `Operation` keeps on the heap; they would each want room the caller
+    pins too.
+  - *The full records of a watched directory*
+    (`DirectoryNotifyFullInformation`, Windows 11 22H2 and later), and an
+    access list built otherwise than from its text (SDDL).
 - **More of name resolution.** `net::resolve` asks the system's resolver
   on macOS and Windows, and on Linux, where the kernel has none and the C
   library's is out of reach, a resolver of oscall's own: `/etc/hosts`,

@@ -23,9 +23,19 @@
 //!   their outcome and hands the buffer back. What it starts: reads and
 //!   writes of files and pipes, into one buffer or into pages; receives
 //!   and sends on sockets, with one buffer or several, with or without
-//!   an address; accepting and making connections; sending a file on a
-//!   socket; waiting for the client of a named pipe; and waiting for
-//!   changes in a directory.
+//!   an address, and datagrams with their control data
+//!   ([`PacketInfo`]); accepting and making connections; sending a file
+//!   on a socket, with what comes before and after it, and sequences of
+//!   buffers and parts of files ([`Packet`]); waiting for the client of a
+//!   named pipe; and waiting for changes in a directory, in plain or in
+//!   [extended](ExtendedChange) records.
+//!
+//! Besides those, a [`PinnedOperation`] is an operation on memory the
+//! caller places and pins, which needs no allocator; [`rio`] is
+//! registered I/O, a socket whose receives and sends go through queues
+//! into memory registered once; and named pipes are given an access list
+//! ([`SecurityDescriptor`]) and let their server act as their client
+//! ([`impersonate_pipe_client`]).
 //!
 //! ```no_run
 //! # #[cfg(feature = "alloc")]

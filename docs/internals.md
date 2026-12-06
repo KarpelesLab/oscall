@@ -1236,6 +1236,61 @@ the same on every system, and the whole resolver of Linux.
     (`SIO_GET_EXTENSION_FUNCTION_POINTER`), wants a bound socket, and like
     `AcceptEx` leaves a socket that is only like the others after
     `SO_UPDATE_CONNECT_CONTEXT` or `SO_UPDATE_ACCEPT_CONTEXT`.
+    `TransmitPackets` and `WSARecvMsg` are asked for the same way
+    (`sys::net::extension`), at each call; `WSASendMsg` is exported.
+  - *What the system is given besides the buffers stays in the
+    allocation* for as long as the operation runs: the `WSAMSG` of
+    `WSARecvMsg` and `WSASendMsg` (the system writes the lengths of the
+    address and of the control data, and the flags, into it when a
+    receive completes), the array of `WSABUF`s it names, the
+    `TRANSMIT_FILE_BUFFERS` of `TransmitFile` and the array of
+    `TRANSMIT_PACKETS_ELEMENT`s. Microsoft documents only that the
+    `WSABUF`s of `WSARecv` and `WSASend` are read by the call; of the
+    others it says nothing, so they are kept. A `TRANSMIT_PACKETS_ELEMENT`
+    is 24 bytes in 32-bit code too: `LARGE_INTEGER` aligns its union on
+    eight bytes, and the file handle follows the offset.
+  - *Control messages* (`WSACMSGHDR`) are aligned as a pointer, header
+    and data alike (`MAX_NATURAL_ALIGNMENT` is 8 in 64-bit code and 4 in
+    32-bit code, the size of `cmsg_len`), which is the layout of Unix
+    with `cmsg_len` the size of a pointer. A dual-stack socket tells the
+    packet information of IPv4 datagrams only if `IP_PKTINFO` is set as
+    well as `IPV6_PKTINFO` (by the documentation of `WSARecvMsg`):
+    `net::windows::set_packet_info` sets both, unless the socket is IPv6
+    only.
+  - *`NtNotifyChangeDirectoryFileEx`* came with Windows 10 version 1709,
+    and is looked up in `ntdll` when first needed, so that a program
+    still starts on the versions before. Its extended records
+    (`FILE_NOTIFY_EXTENDED_INFORMATION`, the same 88 bytes in 32- and
+    64-bit code) hold 64-bit numbers: the buffer of every watch is
+    `u64`s. By the documentation of `ReadDirectoryChangesExW` only NTFS
+    has them (`ERROR_INVALID_FUNCTION` elsewhere).
+  - *A `PinnedOperation` waits for ever when it is dropped in flight*: its
+    memory is the caller's, pinned, and Rust promises that pinned memory
+    is not reused before its value is dropped, which is what makes it
+    sound without leaking. An `Operation`, whose memory is its own, gives
+    up after a few seconds and leaks it.
+  - *Registered I/O* (`RIO`) is a table of functions of the provider
+    (`SIO_GET_MULTIPLE_EXTENSION_FUNCTION_POINTER`) on a socket made with
+    `WSA_FLAG_REGISTERED_IO`, none of which checks anything:
+    `rio::RegisteredSocket` owns all of what they use (see `plan.md`).
+    Dropped with requests in flight, it closes the socket first, which
+    ends them with `WSA_OPERATION_ABORTED` by the documentation of
+    `RIOReceive`, takes their completions, and only then deregisters the
+    buffer and closes the completion queue. `RIO_INVALID_BUFFERID` is
+    `0xFFFFFFFF` as a pointer, zero-extended in 64-bit code (not -1).
+  - *Acting as the client of a pipe* (`ImpersonateNamedPipeClient`)
+    takes the identity of the last message read: before anything was
+    read it is `ERROR_CANNOT_IMPERSONATE` by the system's own message. A
+    client of `pipe_client` asks for `SECURITY_IDENTIFICATION` unless its
+    options allow impersonation, and a server acting as such a client
+    can open nothing (`ERROR_BAD_IMPERSONATION_LEVEL`).
+  - What came with these (vectored and pinned operations on kept
+    memory, head and tail buffers, `TransmitPackets`, messages, extended
+    records, access lists, impersonation and `RIO`) has tests in
+    `tests/io_windows.rs` that were written without a Windows machine at
+    hand: what they assert is Microsoft's documentation, and what it
+    does not say they report (`note!`) rather than assert. Measure, then
+    move what was measured here.
 - **The command line is split by oscall** (`process/env.rs`), by the
   rules of Microsoft's C runtime since 2008, which `std` applies too: the
   inverse of what `Command` quotes. The splitter is portable code with
