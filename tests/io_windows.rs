@@ -2213,6 +2213,103 @@ mod more {
     }
 
     #[test]
+    fn watch_extended() {
+        let dir = common::tmp_dir("io_windows_watch_extended");
+        let path = dir.to_str().unwrap();
+        let directory =
+            windows::open(path, &OpenOptions::new().read(true).directory(true)).unwrap();
+        let port = CompletionPort::new().unwrap();
+        port.associate(&directory, 1).unwrap();
+        let filter = Watch::FILE_NAMES | Watch::SIZE | Watch::LAST_WRITE;
+        let mut operation = Operation::new().unwrap();
+        assert!(operation.extended_changes().is_none());
+
+        match operation.watch_extended(&directory, 8192, filter, false) {
+            Ok(()) => {}
+            Err(error) => {
+                // Windows 10 before 1709, or a file system that is not
+                // NTFS: what the documentation says, not a failure here.
+                note!("no extended records of changes here: {error:?}");
+                assert!(
+                    error.kind() == ErrorKind::Unsupported || error.raw_os_error() == 1,
+                    "{error:?}"
+                );
+                return;
+            }
+        }
+        std::fs::write(dir.join("extended.txt"), b"twelve bytes").unwrap();
+        let outcome = finish(&operation);
+        collect(&port, 1);
+        if let Err(error) = &outcome {
+            note!("an extended watch failed: {error:?}");
+            assert_eq!(error.raw_os_error(), 1, "{error:?}");
+            return;
+        }
+        assert!(outcome.unwrap() > 0);
+        // Not the records of the other kind.
+        assert!(operation.changes().is_none());
+        let changes: Vec<_> = operation.extended_changes().unwrap().collect();
+        note!("extended changes: {changes:?}");
+        let added = changes
+            .iter()
+            .find(|change| change.kind() == ChangeKind::Added)
+            .expect("the file is told as added");
+        assert_eq!(added.name(), b"extended.txt");
+        assert_eq!(
+            String::from_utf16(added.name_wide()).unwrap(),
+            "extended.txt"
+        );
+        assert_ne!(added.file_id(), 0);
+        assert_ne!(added.parent_id(), 0);
+        assert_ne!(added.parent_id(), added.file_id());
+        // A file, which is no reparse point; created within the last hour.
+        assert_eq!(added.attributes() & 0x10, 0);
+        assert!(added.reparse_tag().is_none());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let created = added.created().expect("a time of creation");
+        assert!((created.secs - now).abs() < 3600, "{created:?}");
+        note!(
+            "added: size {}, allocated {}, modified {:?}, changed {:?}, accessed {:?}",
+            added.size(),
+            added.allocated_size(),
+            added.modified(),
+            added.changed(),
+            added.accessed()
+        );
+
+        // The identifier of a file is the same once renamed; what changed
+        // since the last watch is told by the next.
+        let id = added.file_id();
+        std::fs::rename(dir.join("extended.txt"), dir.join("renamed.txt")).unwrap();
+        operation
+            .watch_extended(&directory, 8192, filter, false)
+            .unwrap();
+        finish(&operation).unwrap();
+        collect(&port, 1);
+        let changes: Vec<_> = operation.extended_changes().unwrap().collect();
+        note!("extended changes of a rename: {changes:?}");
+        let to = changes
+            .iter()
+            .find(|change| change.kind() == ChangeKind::RenamedTo)
+            .expect("the new name is told");
+        assert_eq!(to.name(), b"renamed.txt");
+        assert_eq!(to.file_id(), id);
+        assert_eq!(to.size(), 12);
+
+        // Cancelled.
+        operation
+            .watch_extended(&directory, 8192, filter, false)
+            .unwrap();
+        assert!(operation.cancel().unwrap());
+        assert_eq!(finish(&operation).unwrap_err().kind(), ErrorKind::Canceled);
+        assert!(operation.extended_changes().is_none());
+        collect(&port, 1);
+    }
+
+    #[test]
     fn unbuffered() {
         let dir = common::tmp_dir("io_windows_unbuffered");
         let path = dir.join("data");

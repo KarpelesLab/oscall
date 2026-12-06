@@ -12,7 +12,7 @@
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
 use core::ptr;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use core::time::Duration;
 
 use crate::sys::io::{
@@ -21,7 +21,7 @@ use crate::sys::io::{
 };
 use crate::sys::time::{to_units, unbiased};
 use crate::sys::{RawHandle, cvt, dll, last_error};
-use crate::{BorrowedHandle, Error, OwnedHandle, Result};
+use crate::{BorrowedHandle, Error, ErrorKind, OwnedHandle, Result};
 
 dll!("kernel32.dll" {
     fn CreateIoCompletionPort(
@@ -62,6 +62,8 @@ dll!("kernel32.dll" {
         security: *const c_void,
     ) -> *mut c_void;
     fn GetCurrentProcessId() -> u32;
+    fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
     fn SetFileCompletionNotificationModes(handle: *mut c_void, flags: u8) -> i32;
     fn ConnectNamedPipe(pipe: *mut c_void, overlapped: *mut Overlapped) -> i32;
     fn DisconnectNamedPipe(pipe: *mut c_void) -> i32;
@@ -465,6 +467,98 @@ pub(crate) unsafe fn watch(
             subtree.into(),
         )
     }
+}
+
+/// `NtNotifyChangeDirectoryFileEx`, which came with Windows 10 version
+/// 1709: as `NtNotifyChangeDirectoryFile`, and the kind of the records.
+type NotifyChangeDirectoryFileEx = unsafe extern "system" fn(
+    handle: *mut c_void,
+    event: *mut c_void,
+    apc_routine: *const c_void,
+    apc_context: *const c_void,
+    status: *mut IoStatusBlock,
+    buf: *mut c_void,
+    len: u32,
+    filter: u32,
+    subtree: u8,
+    class: i32,
+) -> i32;
+
+/// `DirectoryNotifyExtendedInformation`: `FILE_NOTIFY_EXTENDED_INFORMATION`
+/// records.
+const DIRECTORY_NOTIFY_EXTENDED_INFORMATION: i32 = 2;
+
+static NTDLL: [u16; 10] = {
+    let ascii = b"ntdll.dll\0";
+    let mut wide = [0; 10];
+    let mut i = 0;
+    while i < wide.len() {
+        wide[i] = ascii[i] as u16;
+        i += 1;
+    }
+    wide
+};
+
+/// The function, once found.
+static NOTIFY_EX: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+
+/// Looks up `NtNotifyChangeDirectoryFileEx`, which not every Windows 10
+/// has, so that importing it would keep the program from starting there.
+fn notify_ex() -> Result<NotifyChangeDirectoryFileEx> {
+    let mut function = NOTIFY_EX.load(Ordering::Relaxed);
+    if function.is_null() {
+        // SAFETY: both names are NUL-terminated; ntdll is loaded in every
+        // process, and never unloaded.
+        function = unsafe {
+            let ntdll = GetModuleHandleW(NTDLL.as_ptr());
+            if ntdll.is_null() {
+                return Err(ErrorKind::Unsupported.into());
+            }
+            GetProcAddress(ntdll, c"NtNotifyChangeDirectoryFileEx".as_ptr().cast())
+        };
+        if function.is_null() {
+            return Err(ErrorKind::Unsupported.into());
+        }
+        // Racing threads store the same address.
+        NOTIFY_EX.store(function, Ordering::Relaxed);
+    }
+    // SAFETY: the address of the function of that name, which has the type
+    // its header declares.
+    Ok(unsafe { core::mem::transmute::<*mut c_void, NotifyChangeDirectoryFileEx>(function) })
+}
+
+/// [`watch`], for records of the extended kind
+/// (`FILE_NOTIFY_EXTENDED_INFORMATION`), which are aligned as `u64`s.
+/// [`Unsupported`](ErrorKind::Unsupported) where the system has no such
+/// call.
+///
+/// # Safety
+///
+/// As [`watch`].
+pub(crate) unsafe fn watch_extended(
+    handle: RawHandle,
+    overlapped: *mut Overlapped,
+    buf: *mut u64,
+    len: u32,
+    filter: u32,
+    subtree: bool,
+) -> Result<i32> {
+    let notify = notify_ex()?;
+    // SAFETY: as in `read`.
+    Ok(unsafe {
+        notify(
+            handle,
+            (*overlapped).event,
+            ptr::null(),
+            overlapped.cast(),
+            overlapped.cast::<IoStatusBlock>(),
+            buf.cast(),
+            len,
+            filter,
+            subtree.into(),
+            DIRECTORY_NOTIFY_EXTENDED_INFORMATION,
+        )
+    })
 }
 
 /// `SetFileCompletionNotificationModes`.

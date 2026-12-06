@@ -264,6 +264,7 @@ use crate::net::AsSocket;
 use crate::sys::io::OverlappedEntry;
 use crate::sys::net as sys_net;
 use crate::sys::overlapped as sys;
+use crate::time::Timestamp;
 use crate::{AsHandle, AsPath, BorrowedHandle, ErrorKind, OwnedHandle, Result};
 
 /// Opens a file as [`fs::open`](crate::fs::open) does, for overlapped
@@ -874,29 +875,30 @@ impl<'a> Change<'a> {
     /// WTF-8 for a name that is not valid UTF-16.
     #[cfg(feature = "alloc")]
     pub fn name(&self) -> alloc::vec::Vec<u8> {
-        let mut name = alloc::vec![0; self.name.len() * 3];
-        let len = crate::path::wide_to_wtf8(self.name, &mut name).unwrap_or(0);
-        name.truncate(len);
-        name
+        wide_name(self.name)
+    }
+}
+
+/// A name of UTF-16, shown as a string.
+struct WideName<'a>(&'a [u16]);
+
+impl fmt::Debug for WideName<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("\"")?;
+        for unit in char::decode_utf16(self.0.iter().copied()) {
+            let unit = unit.unwrap_or(char::REPLACEMENT_CHARACTER);
+            fmt::Display::fmt(&unit.escape_debug(), f)?;
+        }
+        f.write_str("\"")
     }
 }
 
 impl fmt::Debug for Change<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut debug = f.debug_struct("Change");
-        debug.field("kind", &self.kind);
-        struct Name<'a>(&'a [u16]);
-        impl fmt::Debug for Name<'_> {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("\"")?;
-                for unit in char::decode_utf16(self.0.iter().copied()) {
-                    let unit = unit.unwrap_or(char::REPLACEMENT_CHARACTER);
-                    fmt::Display::fmt(&unit.escape_debug(), f)?;
-                }
-                f.write_str("\"")
-            }
-        }
-        debug.field("name", &Name(self.name)).finish()
+        f.debug_struct("Change")
+            .field("kind", &self.kind)
+            .field("name", &WideName(self.name))
+            .finish()
     }
 }
 
@@ -946,18 +948,238 @@ impl<'a> Iterator for Changes<'a> {
                 let name = self.records.as_ptr().cast::<u8>().add(name_start);
                 core::slice::from_raw_parts(name.cast::<u16>(), name_len / 2)
             };
-            let kind = match action {
-                1 => ChangeKind::Added,
-                2 => ChangeKind::Removed,
-                3 => ChangeKind::Modified,
-                4 => ChangeKind::RenamedFrom,
-                5 => ChangeKind::RenamedTo,
-                // What this version does not know of is passed over.
-                _ => continue,
+            // What this version does not know of is passed over.
+            let Some(kind) = change_kind(action) else {
+                continue;
             };
             return Some(Change { kind, name });
         }
     }
+}
+
+/// The kind of change of an action of the system, or `None` for one this
+/// version does not know of.
+fn change_kind(action: u32) -> Option<ChangeKind> {
+    Some(match action {
+        1 => ChangeKind::Added,
+        2 => ChangeKind::Removed,
+        3 => ChangeKind::Modified,
+        4 => ChangeKind::RenamedFrom,
+        5 => ChangeKind::RenamedTo,
+        _ => return None,
+    })
+}
+
+/// A name of UTF-16 as a path oscall takes: UTF-8, or WTF-8.
+#[cfg(feature = "alloc")]
+fn wide_name(name: &[u16]) -> alloc::vec::Vec<u8> {
+    let mut bytes = alloc::vec![0; name.len() * 3];
+    let len = crate::path::wide_to_wtf8(name, &mut bytes).unwrap_or(0);
+    bytes.truncate(len);
+    bytes
+}
+
+/// The offsets of `FILE_NOTIFY_EXTENDED_INFORMATION`, the same in 32- and
+/// 64-bit code: two `DWORD`s, six `LARGE_INTEGER`s, two `DWORD`s, two
+/// `LARGE_INTEGER`s, the length of the name and the name.
+mod extended {
+    pub(super) const ACTION: usize = 4;
+    pub(super) const CREATION_TIME: usize = 8;
+    pub(super) const LAST_WRITE_TIME: usize = 16;
+    pub(super) const CHANGE_TIME: usize = 24;
+    pub(super) const LAST_ACCESS_TIME: usize = 32;
+    pub(super) const ALLOCATED: usize = 40;
+    pub(super) const SIZE: usize = 48;
+    pub(super) const ATTRIBUTES: usize = 56;
+    pub(super) const REPARSE_TAG: usize = 60;
+    pub(super) const FILE_ID: usize = 64;
+    pub(super) const PARENT_ID: usize = 72;
+    pub(super) const NAME_LEN: usize = 80;
+    pub(super) const NAME: usize = 84;
+}
+
+/// `FILE_ATTRIBUTE_REPARSE_POINT`.
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+/// One change in a directory watched with `Operation::watch_extended`,
+/// with what the file system knew of the file when it happened: see
+/// `Operation::extended_changes`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ExtendedChange<'a> {
+    kind: ChangeKind,
+    /// The fixed part of the record.
+    record: &'a [u8],
+    name: &'a [u16],
+}
+
+impl<'a> ExtendedChange<'a> {
+    fn u64_at(&self, at: usize) -> u64 {
+        let mut bytes = [0; 8];
+        bytes.copy_from_slice(&self.record[at..at + 8]);
+        u64::from_ne_bytes(bytes)
+    }
+
+    /// A time of the record, `None` for zero.
+    fn time_at(&self, at: usize) -> Option<Timestamp> {
+        filetime(self.u64_at(at))
+    }
+
+    /// What happened.
+    #[inline]
+    pub fn kind(&self) -> ChangeKind {
+        self.kind
+    }
+
+    /// The name of what changed, relative to the watched directory: see
+    /// [`Change::name_wide`].
+    #[inline]
+    pub fn name_wide(&self) -> &'a [u16] {
+        self.name
+    }
+
+    /// [`name_wide`](Self::name_wide) as a path oscall takes: UTF-8, or
+    /// WTF-8 for a name that is not valid UTF-16.
+    #[cfg(feature = "alloc")]
+    pub fn name(&self) -> alloc::vec::Vec<u8> {
+        wide_name(self.name)
+    }
+
+    /// The identifier of the file on its volume (`FileId`), which stays
+    /// the same across renames.
+    pub fn file_id(&self) -> u64 {
+        self.u64_at(extended::FILE_ID)
+    }
+
+    /// The identifier of the directory the file is in (`ParentFileId`).
+    pub fn parent_id(&self) -> u64 {
+        self.u64_at(extended::PARENT_ID)
+    }
+
+    /// The size of the file in bytes (`FileSize`).
+    pub fn size(&self) -> u64 {
+        self.u64_at(extended::SIZE)
+    }
+
+    /// The space the file takes on its volume (`AllocatedLength`).
+    pub fn allocated_size(&self) -> u64 {
+        self.u64_at(extended::ALLOCATED)
+    }
+
+    /// The attributes of the file (`FileAttributes`): the system's
+    /// `FILE_ATTRIBUTE_*` values.
+    pub fn attributes(&self) -> u32 {
+        read_u32(self.record, extended::ATTRIBUTES)
+    }
+
+    /// The tag of the reparse point the file is (`ReparsePointTag`), or
+    /// `None` if it is none.
+    pub fn reparse_tag(&self) -> Option<u32> {
+        (self.attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+            .then(|| read_u32(self.record, extended::REPARSE_TAG))
+    }
+
+    /// When the file was created, or `None` if the system said nothing.
+    pub fn created(&self) -> Option<Timestamp> {
+        self.time_at(extended::CREATION_TIME)
+    }
+
+    /// When its data was last written (`LastModificationTime`).
+    pub fn modified(&self) -> Option<Timestamp> {
+        self.time_at(extended::LAST_WRITE_TIME)
+    }
+
+    /// When its data or its attributes last changed (`LastChangeTime`).
+    pub fn changed(&self) -> Option<Timestamp> {
+        self.time_at(extended::CHANGE_TIME)
+    }
+
+    /// When it was last read (`LastAccessTime`), as precisely as the
+    /// volume records that.
+    pub fn accessed(&self) -> Option<Timestamp> {
+        self.time_at(extended::LAST_ACCESS_TIME)
+    }
+}
+
+impl fmt::Debug for ExtendedChange<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExtendedChange")
+            .field("kind", &self.kind)
+            .field("name", &WideName(self.name))
+            .field("file_id", &self.file_id())
+            .field("parent_id", &self.parent_id())
+            .field("size", &self.size())
+            .field("attributes", &self.attributes())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The changes a watch with extended records was told of: an iterator of
+/// [`ExtendedChange`]s, in the order they happened. See
+/// `Operation::extended_changes`.
+#[derive(Clone, Debug)]
+pub struct ExtendedChanges<'a> {
+    /// The records the system wrote, which start aligned as `u64`s.
+    records: &'a [u8],
+    /// Where the next record starts; past the end when there is none.
+    next: usize,
+}
+
+impl<'a> Iterator for ExtendedChanges<'a> {
+    type Item = ExtendedChange<'a>;
+
+    fn next(&mut self) -> Option<ExtendedChange<'a>> {
+        loop {
+            let start = self.next;
+            // The name is read in place: it has to be aligned as `u16`s,
+            // which a record that starts at a multiple of four is.
+            if !start.is_multiple_of(4) || start.checked_add(extended::NAME)? > self.records.len() {
+                return None;
+            }
+            let record = &self.records[start..];
+            let next = read_u32(record, 0) as usize;
+            let action = read_u32(record, extended::ACTION);
+            let name_len = read_u32(record, extended::NAME_LEN) as usize;
+            if !name_len.is_multiple_of(2) || extended::NAME.checked_add(name_len)? > record.len() {
+                return None;
+            }
+            self.next = match next {
+                0 => usize::MAX,
+                next => start.saturating_add(next),
+            };
+            // SAFETY: the range is within the records, as just checked,
+            // and starts at a multiple of two bytes of memory that is
+            // aligned as `u64`s: it is aligned for `u16`s, which have no
+            // invalid value.
+            let name = unsafe {
+                let name = record.as_ptr().add(extended::NAME);
+                core::slice::from_raw_parts(name.cast::<u16>(), name_len / 2)
+            };
+            // What this version does not know of is passed over.
+            let Some(kind) = change_kind(action) else {
+                continue;
+            };
+            return Some(ExtendedChange {
+                kind,
+                record: &record[..extended::NAME],
+                name,
+            });
+        }
+    }
+}
+
+/// A `FILETIME` as a timestamp, `None` for zero.
+fn filetime(units: u64) -> Option<Timestamp> {
+    /// Seconds from 1601-01-01 to 1970-01-01, and units of 100 ns in a
+    /// second.
+    const EPOCH_DIFFERENCE: i64 = 11_644_473_600;
+    const UNITS_PER_SEC: u64 = 10_000_000;
+    if units == 0 {
+        return None;
+    }
+    Some(Timestamp {
+        secs: (units / UNITS_PER_SEC) as i64 - EPOCH_DIFFERENCE,
+        nanos: (units % UNITS_PER_SEC) as u32 * 100,
+    })
 }
 
 flags! {
@@ -1163,7 +1385,9 @@ mod operation {
     use core::ptr::{self, NonNull};
     use core::time::Duration;
 
-    use super::{Changes, ControlMessages, MessageFlags, PacketInfo, Watch, outcome, sys};
+    use super::{
+        Changes, ControlMessages, ExtendedChanges, MessageFlags, PacketInfo, Watch, outcome, sys,
+    };
     use crate::io::{IoSlice, IoSliceMut};
     use crate::net::{Address, AsSocket, OwnedSocket, RawAddr, RecvFlags, SendFlags, UnixAddr};
     use crate::sys::io::{Overlapped, RawIoSlice, STATUS_PENDING};
@@ -1247,8 +1471,10 @@ mod operation {
         /// The pages of a scattered read or a gathered write, and a zero.
         segments: Vec<u64>,
         /// Where the system writes the changes in a directory: records
-        /// that are aligned as `u32`s.
-        records: Vec<u32>,
+        /// that are aligned as `u64`s.
+        records: Vec<u64>,
+        /// Whether the records are extended ones.
+        extended: bool,
         /// What `TransmitFile` sends before and after the file.
         file_buffers: sys_net::TransmitBuffers,
         /// The elements `TransmitPackets` sends.
@@ -1323,6 +1549,7 @@ mod operation {
                 has_source: false,
                 segments: Vec::new(),
                 records: Vec::new(),
+                extended: false,
                 file_buffers: sys_net::TransmitBuffers::NONE,
                 packets: Vec::new(),
                 msg: sys_net::WsaMsg::EMPTY,
@@ -2661,13 +2888,26 @@ mod operation {
             filter: Watch,
             subtree: bool,
         ) -> Result<()> {
+            self.start_watch(directory, capacity, filter, subtree, false)
+        }
+
+        fn start_watch(
+            &mut self,
+            directory: impl AsHandle,
+            capacity: usize,
+            filter: Watch,
+            subtree: bool,
+            extended: bool,
+        ) -> Result<()> {
             let directory = directory.as_handle().as_raw();
-            let words = capacity.div_ceil(4);
+            // Extended records hold 64-bit numbers.
+            let words = capacity.div_ceil(8);
             let len = words
-                .checked_mul(4)
+                .checked_mul(8)
                 .and_then(|len| u32::try_from(len).ok())
                 .ok_or(ErrorKind::InvalidInput)?;
             let inner = self.prepare(directory, Memory::None)?;
+            inner.extended = extended;
             inner.records.clear();
             inner
                 .records
@@ -2678,23 +2918,35 @@ mod operation {
             // SAFETY: the structure and the buffer are owned by the
             // allocation, which lives until the operation is complete.
             let status = unsafe {
-                sys::watch(
-                    directory,
-                    self.overlapped(),
-                    records,
-                    len,
-                    filter.bits(),
-                    subtree,
-                )
+                if extended {
+                    sys::watch_extended(
+                        directory,
+                        self.overlapped(),
+                        records,
+                        len,
+                        filter.bits(),
+                        subtree,
+                    )
+                } else {
+                    Ok(sys::watch(
+                        directory,
+                        self.overlapped(),
+                        records.cast(),
+                        len,
+                        filter.bits(),
+                        subtree,
+                    ))
+                }
             };
-            self.started_status(Kind::Watch, status)
+            match status {
+                Ok(status) => self.started_status(Kind::Watch, status),
+                Err(error) => self.started(Kind::Watch, Err(error)),
+            }
         }
 
-        /// The changes a [`watch`](Self::watch) was told of: `None` while
-        /// it is in flight, if it failed, and for another kind of
-        /// operation. An iterator of nothing when changes were lost (the
-        /// outcome is then 0).
-        pub fn changes(&self) -> Option<Changes<'_>> {
+        /// The records a watch wrote, if it is complete and was one of
+        /// the `extended` kind.
+        fn records(&self, extended: bool) -> Option<&[u64]> {
             if self.kind() != Kind::Watch {
                 return None;
             }
@@ -2703,11 +2955,70 @@ mod operation {
             // complete: the system writes nothing any more, and nothing
             // else does while `self` is borrowed. The system wrote no
             // more than the buffer holds.
+            unsafe {
+                let inner = self.0.as_ptr();
+                if (*inner).extended != extended {
+                    return None;
+                }
+                let records: &Vec<u64> = &(*inner).records;
+                Some(&records[..bytes.div_ceil(8).min(records.len())])
+            }
+        }
+
+        /// The changes a [`watch`](Self::watch) was told of: `None` while
+        /// it is in flight, if it failed, and for another kind of
+        /// operation. An iterator of nothing when changes were lost (the
+        /// outcome is then 0).
+        pub fn changes(&self) -> Option<Changes<'_>> {
+            let records = self.records(false)?;
+            // SAFETY: `u64`s are pairs of `u32`s, aligned for them.
             let records = unsafe {
-                let records: &Vec<u32> = &(*self.0.as_ptr()).records;
-                &records[..bytes.div_ceil(4).min(records.len())]
+                core::slice::from_raw_parts(records.as_ptr().cast::<u32>(), records.len() * 2)
             };
             Some(Changes { records, next: 0 })
+        }
+
+        /// [`watch`](Self::watch), told of each change with what the
+        /// file system knows of the file at that moment: its identifier
+        /// and its parent's, its size, attributes and times
+        /// ([`ExtendedChange`](super::ExtendedChange)). Read them with
+        /// [`extended_changes`](Self::extended_changes).
+        ///
+        /// A record is 88 bytes and the name. What `watch` says holds,
+        /// with one more thing: **the system notes changes in the form
+        /// of the first watch of the handle**, which this and `watch`
+        /// must not be mixed on.
+        ///
+        /// By Microsoft's documentation only NTFS has these records:
+        /// another file system, or a directory of another machine, fails
+        /// with the code of `ERROR_INVALID_FUNCTION` (1), at the start or
+        /// as the outcome. Windows 10 before version 1709 has no such
+        /// call: [`Unsupported`](ErrorKind::Unsupported) there.
+        ///
+        /// `ReadDirectoryChangesExW` with
+        /// `ReadDirectoryNotifyExtendedInformation`
+        /// (`NtNotifyChangeDirectoryFileEx`, which is looked up when first
+        /// needed, so that a program still starts where it is missing).
+        pub fn watch_extended(
+            &mut self,
+            directory: impl AsHandle,
+            capacity: usize,
+            filter: Watch,
+            subtree: bool,
+        ) -> Result<()> {
+            self.start_watch(directory, capacity, filter, subtree, true)
+        }
+
+        /// The changes a [`watch_extended`](Self::watch_extended) was
+        /// told of: `None` as for [`changes`](Self::changes), and for a
+        /// watch that was not extended.
+        pub fn extended_changes(&self) -> Option<ExtendedChanges<'_>> {
+            let records = self.records(true)?;
+            // SAFETY: `u64`s are bytes, which any value is.
+            let records = unsafe {
+                core::slice::from_raw_parts(records.as_ptr().cast::<u8>(), records.len() * 8)
+            };
+            Some(ExtendedChanges { records, next: 0 })
         }
 
         /// What is left to do once an accept or a connect has completed,
