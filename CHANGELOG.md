@@ -7,6 +7,77 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3](https://github.com/KarpelesLab/oscall/compare/v0.1.2...v0.1.3) - 2026-12-06
+
+### Other
+
+- :windows: packets of files want a handle open for overlapped operation
+- what a refused send leaves, and packets of files open for overlapped operation
+- :windows: the address of a slot of a group, and a completion queue with room for both ways
+- the plan is done; what it says of the design stays, as design.md
+- the receive options of Windows and access lists with owners, as they are now
+- the receive options of Windows and access lists with an owner and inheritance
+- :windows: access lists with an owner, a group and inheritance
+- :windows: the hop limit, extended packet information and ICMP errors of a receive
+- the container bullet, joined again
+- extended attributes under a directory, and audited answers of fanotify
+- :linux: permission events answered with a record of the audit subsystem
+- :linux: extended attributes under a directory handle
+- scatter and gather on pinned memory, registered I/O on the program's
+- scatter and gather on pinned memory, registered I/O on the program's
+- :windows: registered I/O on memory the program brings
+- :windows: scattered reads and gathered writes on a PinnedOperation
+- the tiles of AMX and the array of SME, no longer left out
+- :linux: the tiles of AMX and the array of SME, named
+- what the CI systems do not have
+- overlapped I/O, what came of what was left out, and what still is
+- :windows: no reference to the room of a PinnedOperation while the system may write it
+- :windows: PinnedOperation waits for the client of a named pipe
+- :windows: registered I/O in groups: sockets sharing a queue, pools of slots, addresses, deferred requests, ports and resizing
+- :windows: PinnedOperation with room of its own: accepts, connects, files, packets, messages and watches
+- :windows: access lists built from typed entries, not from text
+- :windows: the full records of a watched directory, where the system has them
+- :windows: the flags of TransmitFile and TransmitPackets, sockets handed back for reuse, and kept memory
+- :windows: control messages built for sends, and the options that ask for the type of service and ECN
+- the register sets whose length the processor decides, xsave's, SVE's and RISC-V's vectors, named where they are
+- :linux: inotify, fanotify beyond mounts with its permission events, and file handles
+- :macos: BlockBatch, several pinned blocks started with one lio_listio, without allocating
+- what io_uring has now, and the rest of it
+- :linux: sending from a group of buffers (SendBufRing, Sqe::send_bundle)
+- :linux: static NAPI tracking, and net::linux::napi_id
+- :linux: completions of mixed sizes (Setup::cqe_mixed, Linux 6.18)
+- :linux: several futexes, vectors of registered buffers, recvmsg as a multishot, cancelling synchronously, and the wait region
+- name resolution, what this round added
+- service_port and service_name, from the system's services file
+- IDNA as UTS #46 has it, and where its tables come from
+- :dns: IDNA as UTS #46 has it: the mapping, NFC, joiners and bidi
+- the tables of Unicode that IDNA needs, generated
+- :resolve on Linux: _gateway, _outbound, _localdnsstub and _localdnsproxy
+- :dns::sort: rules 3, 4 and 7 of RFC 6724, and /etc/gai.conf, on Linux
+- :dns: sortlist, no-tld-query, and LOCALDOMAIN and RES_OPTIONS on Linux
+- name resolution, what is there and what is not, and why
+- :resolve on Linux: /etc/nsswitch.conf, myhostname, and systemd-resolved over varlink
+- :dns: IDNA (to_ascii, to_unicode) and a cache a program keeps
+- :dns: records of any type, EDNS, the options of resolv.conf, and a query that does not block
+- :dns: RFC 6724 order of addresses, and net::resolve on Linux uses it
+- what io_uring has now, and why the rest is left out
+- :linux: bundles, buffers used in pieces, rings without the array of indexes, resizing
+- :linux: the remaining operations of io_uring, direct descriptors, and five registrations
+- :windows tests: report what the documentation does not say, rather than assert it
+- more of overlapped I/O, and what is left of it
+- :windows: registered I/O (RIO), a socket, its queues and its slots owned together
+- :windows: PinnedOperation, an operation on pinned memory that does not allocate
+- :windows: named pipes with an access list, and acting as their client
+- :windows: watches of a directory with extended records (ReadDirectoryChangesExW)
+- :windows: datagrams with control data (WSARecvMsg, WSASendMsg), and packet information in net::windows
+- :windows: TransmitFile with a head and a tail, and TransmitPackets
+- :windows: receives and sends with several buffers the caller keeps
+- other mount namespaces, mount events, ptrace beyond the general registers, TSYNC, stacks
+- :linux: where the stack of a thread is
+- floating-point registers, hardware breakpoints, changing a call, reading filters
+- every thread of the process at once (LANDLOCK_RESTRICT_SELF_TSYNC)
+- :linux: the mounts of another mount namespace, and being told when mounts change
+
 ## [0.1.2](https://github.com/KarpelesLab/oscall/compare/v0.1.1...v0.1.2) - 2026-12-06
 
 ### Other
