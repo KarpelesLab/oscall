@@ -31,6 +31,15 @@ pub enum Cancel<'a> {
     Any,
 }
 
+/// `IO_URING_NAPI_REGISTER_OP`, `IO_URING_NAPI_STATIC_ADD_ID` and
+/// `IO_URING_NAPI_STATIC_DEL_ID`; `IO_URING_NAPI_TRACKING_DYNAMIC` and
+/// `IO_URING_NAPI_TRACKING_STATIC`.
+const NAPI_REGISTER_OP: u8 = 0;
+const NAPI_STATIC_ADD_ID: u8 = 1;
+const NAPI_STATIC_DEL_ID: u8 = 2;
+const NAPI_TRACKING_DYNAMIC: u32 = 0;
+const NAPI_TRACKING_STATIC: u32 = 1;
+
 /// `CLOCK_MONOTONIC` and `CLOCK_BOOTTIME`.
 const CLOCK_MONOTONIC: u32 = 1;
 const CLOCK_BOOTTIME: u32 = 7;
@@ -114,21 +123,75 @@ impl Ring {
     ///
     /// The time is counted in microseconds; replaces what was registered.
     pub fn register_napi(&self, busy_poll: Duration, prefer_busy_poll: bool) -> Result<()> {
+        self.napi(
+            NAPI_REGISTER_OP,
+            NAPI_TRACKING_DYNAMIC,
+            busy_poll,
+            prefer_busy_poll,
+        )
+        .map_err(|error| self.napi_unsupported(error))
+    }
+
+    /// [`register_napi`](Self::register_napi), for the devices the program
+    /// names ([`napi_add_id`](Self::napi_add_id)) and no other: the kernel
+    /// does not keep track of them by itself (`IORING_REGISTER_NAPI` with
+    /// `IO_URING_NAPI_TRACKING_STATIC`, Linux 6.13;
+    /// [`Unsupported`](ErrorKind::Unsupported) before). It starts with none,
+    /// and replaces what was registered.
+    pub fn register_napi_static(&self, busy_poll: Duration, prefer_busy_poll: bool) -> Result<()> {
+        self.napi(
+            NAPI_REGISTER_OP,
+            NAPI_TRACKING_STATIC,
+            busy_poll,
+            prefer_busy_poll,
+        )
+        .map_err(|error| {
+            // A kernel that has busy polling but not this mode finds a
+            // member it takes as reserved set: `EINVAL`.
+            if error.raw_os_error() == crate::sys::errno::EINVAL {
+                ErrorKind::Unsupported.into()
+            } else {
+                self.napi_unsupported(error)
+            }
+        })
+    }
+
+    /// Adds the queue of a network device whose identifier is `id`
+    /// ([`net::linux::napi_id`](crate::net::linux::napi_id)) to those the
+    /// ring polls in the mode of
+    /// [`register_napi_static`](Self::register_napi_static)
+    /// (`IO_URING_NAPI_STATIC_ADD_ID`). Fails with
+    /// [`AlreadyExists`](ErrorKind::AlreadyExists) if it is there, and with
+    /// [`InvalidInput`](ErrorKind::InvalidInput) in the other mode, or for
+    /// an identifier no queue can have (0, which a socket has before it
+    /// receives or on the loopback interface, and those below the number of
+    /// processors the kernel was built for). The kernel does not check
+    /// that the queue is there: one it does not find is not polled, and is
+    /// dropped once it has not been for a while.
+    pub fn napi_add_id(&self, id: u32) -> Result<()> {
+        self.napi(NAPI_STATIC_ADD_ID, id, Duration::ZERO, false)
+    }
+
+    /// Removes the queue `id` from those [`napi_add_id`](Self::napi_add_id)
+    /// added (`IO_URING_NAPI_STATIC_DEL_ID`). Fails with
+    /// [`NotFound`](ErrorKind::NotFound) if it is not there, and with
+    /// [`InvalidInput`](ErrorKind::InvalidInput) in the other mode.
+    pub fn napi_remove_id(&self, id: u32) -> Result<()> {
+        self.napi(NAPI_STATIC_DEL_ID, id, Duration::ZERO, false)
+    }
+
+    fn napi(&self, opcode: u8, op_param: u32, busy_poll: Duration, prefer: bool) -> Result<()> {
         let mut napi = sys::Napi {
             busy_poll_to: u32::try_from(busy_poll.as_micros()).unwrap_or(u32::MAX),
-            prefer_busy_poll: prefer_busy_poll.into(),
-            // `IO_URING_NAPI_REGISTER_OP`, with
-            // `IO_URING_NAPI_TRACKING_DYNAMIC`.
-            opcode: 0,
+            prefer_busy_poll: prefer.into(),
+            opcode,
             pad: [0; 2],
-            op_param: 0,
+            op_param,
             resv: 0,
         };
         // SAFETY: the operation reads one structure, and writes the
         // settings it replaces to it.
-        unsafe { self.register(sys::IORING_REGISTER_NAPI, (&raw mut napi).cast(), 1) }
-            .map(drop)
-            .map_err(|error| self.napi_unsupported(error))
+        unsafe { self.register(sys::IORING_REGISTER_NAPI, (&raw mut napi).cast(), 1) }.map(drop)
     }
 
     /// Stops the busy polling of [`register_napi`](Self::register_napi)

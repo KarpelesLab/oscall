@@ -2361,6 +2361,15 @@ pub mod linux {
         Ok(get(socket, sys::net::ExtOpt::FastOpen)?.max(0) as u32)
     }
 
+    /// The identifier of the queue of a network device the socket last
+    /// received from (`SO_INCOMING_NAPI_ID`, Linux 4.12): what
+    /// [`Ring::napi_add_id`](crate::io::linux::Ring::napi_add_id) polls.
+    /// 0 when it has received nothing yet, or from a device that has no
+    /// such queues, as the loopback interface.
+    pub fn napi_id<S: AsSocket + ?Sized>(socket: &S) -> Result<u32> {
+        Ok(get(socket, sys::net::ExtOpt::IncomingNapiId)? as u32)
+    }
+
     /// The name servers and the search list of the system, as
     /// `/etc/resolv.conf` has them: what [`resolve`] asks when
     /// `/etc/nsswitch.conf` names `dns` (or there is no such line) and

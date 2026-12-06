@@ -4395,3 +4395,49 @@ fn mixed_completions() {
     );
     assert_eq!(ring.in_flight(), 0);
 }
+
+#[test]
+fn napi_by_identifier() {
+    // A socket that received over the loopback interface has no queue of
+    // a device to poll.
+    let (near, far) = tcp_pair();
+    assert_eq!(net::linux::napi_id(&near).unwrap(), 0);
+    net::send(&far, b"x", SendFlags::empty()).unwrap();
+    let mut buf = [0u8; 1];
+    net::recv(&near, &mut buf, RecvFlags::empty()).unwrap();
+    assert_eq!(net::linux::napi_id(&near).unwrap(), 0);
+
+    let Some(ring) = ring(4) else { return };
+    if let Err(error) = ring.register_napi(Duration::from_micros(10), false) {
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        note!("skipped: no busy polling for io_uring here: {error}");
+        return;
+    }
+    // Identifiers are for the static mode only.
+    const ID: u32 = 1 << 20;
+    let err = ring.napi_add_id(ID).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    match ring.register_napi_static(Duration::from_micros(10), true) {
+        Ok(()) => {}
+        Err(error) if too_old("static tracking of NAPI", (6, 13), &error) => return,
+        Err(error) => panic!("register_napi_static: {error}"),
+    }
+    // The kernel takes any identifier a queue could have, without looking
+    // for the queue.
+    ring.napi_add_id(ID).unwrap();
+    let err = ring.napi_add_id(ID).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+    ring.napi_add_id(ID + 1).unwrap();
+    ring.napi_remove_id(ID).unwrap();
+    let err = ring.napi_remove_id(ID).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::NotFound);
+    // Not one no queue can have.
+    let err = ring.napi_add_id(0).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    // Registering again starts afresh.
+    ring.register_napi_static(Duration::from_micros(10), false)
+        .unwrap();
+    let err = ring.napi_remove_id(ID + 1).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::NotFound);
+    ring.unregister_napi().unwrap();
+}

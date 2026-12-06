@@ -59,6 +59,8 @@ const SO_RCVBUF: i32 = 8;
 const SO_KEEPALIVE: i32 = 9;
 const SO_LINGER: i32 = 13;
 const SO_REUSEPORT: i32 = 15;
+/// The same on every architecture oscall has (`asm-generic/socket.h`).
+const SO_INCOMING_NAPI_ID: i32 = 56;
 const SO_PEERCRED: i32 = 17;
 // The timeouts are a `timeval` of two longs under the old names, and of two
 // 64-bit integers under the new ones: the same thing on 64-bit targets,
@@ -642,6 +644,7 @@ pub(crate) enum ExtOpt {
     Cork,
     QuickAck,
     FastOpen,
+    IncomingNapiId,
 }
 
 fn ext_option(opt: ExtOpt) -> (i32, i32) {
@@ -650,6 +653,7 @@ fn ext_option(opt: ExtOpt) -> (i32, i32) {
         ExtOpt::Cork => (IPPROTO_TCP, TCP_CORK),
         ExtOpt::QuickAck => (IPPROTO_TCP, TCP_QUICKACK),
         ExtOpt::FastOpen => (IPPROTO_TCP, TCP_FASTOPEN),
+        ExtOpt::IncomingNapiId => (SOL_SOCKET, SO_INCOMING_NAPI_ID),
     }
 }
 
