@@ -1881,8 +1881,13 @@ mod more {
                 start.elapsed()
             );
             // Done in the call that starts it or after it, the system
-            // says it will tell, and tells.
-            assert!(!at_start);
+            // says it will tell, and tells. A write that extends the file
+            // may be done there and then, without the cache too (it was,
+            // in the call, on the windows-11-arm runner); one over what
+            // is there was not, on any.
+            if what == "a write over what is there" {
+                assert!(!at_start);
+            }
             collect(&port, 1);
         }
         let mut back = Pages::new(LEN);
