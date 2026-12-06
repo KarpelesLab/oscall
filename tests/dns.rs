@@ -260,7 +260,9 @@ fn services() {
             return;
         }
     }
-    assert_eq!(net::service_port("HTTP", Protocol::Udp), Ok(80));
+    // Names are matched without case. (Ubuntu's and Windows' files have
+    // http for tcp only, so no udp here.)
+    assert_eq!(net::service_port("HTTP", Protocol::Tcp), Ok(80));
     assert_eq!(net::service_port("http", Protocol::Default), Ok(80));
     // Another name of the service.
     assert_eq!(net::service_port("www", Protocol::Tcp), Ok(80));
@@ -303,14 +305,23 @@ fn linux_dns_environment() {
         assert!(config.use_tcp());
         return;
     }
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
+    const ENOEXEC: i32 = 8;
+    let exe = std::env::current_exe().unwrap();
+    let status = std::process::Command::new(&exe)
         .args(["--exact", "linux_dns_environment", "--test-threads=1"])
         .env("OSCALL_TEST_DNS_CHILD", "1")
         .env("LOCALDOMAIN", "one.example\ttwo.example  ")
         .env("RES_OPTIONS", "ndots:4 nonsense use-vc")
-        .status()
-        .unwrap();
-    assert!(status.success());
+        .status();
+    match status {
+        Ok(status) => assert!(status.success()),
+        // A foreign binary, under an emulator the system does not run
+        // binaries with.
+        Err(error) if error.raw_os_error() == Some(ENOEXEC) => {
+            eprintln!("skipped: the system cannot execute {}", exe.display());
+        }
+        Err(error) => panic!("cannot run {}: {error}", exe.display()),
+    }
 }
 
 /// WebAssembly has no resolver and no sockets to ask a server with.

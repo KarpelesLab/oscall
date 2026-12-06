@@ -183,7 +183,15 @@ fn fanotify_unprivileged() {
     assert_eq!(error.kind(), ErrorKind::WouldBlock, "{error:?}");
 
     std::fs::write(dir.join("first"), b"x").unwrap();
-    let first = file_handle(None, path_str(&dir.join("first")), false).unwrap();
+    let first = match file_handle(None, path_str(&dir.join("first")), false) {
+        Ok(handle) => handle,
+        // A kernel built without `CONFIG_FHANDLE`.
+        Err(error) if error.kind() == ErrorKind::Unsupported => {
+            common::note(&format!("skipped: no file handles here: {error}"));
+            return;
+        }
+        Err(error) => panic!("file_handle: {error:?}"),
+    };
     std::fs::rename(dir.join("first"), dir.join("second")).unwrap();
     std::fs::remove_file(dir.join("second")).unwrap();
     let directory = file_handle(None, path_str(&dir), true).unwrap();
@@ -377,6 +385,11 @@ fn fanotify_permission() {
             common::skip(&format!("no fanotify here: {error}"));
             return;
         }
+        // Root of a container whose system call filter refuses it.
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+            common::skip(&format!("fanotify is not permitted here: {error}"));
+            return;
+        }
         Err(error) => panic!("fanotify::init: {error:?}"),
     };
     let marked = fanotify::mark(
@@ -468,6 +481,11 @@ fn fanotify_open_handles() {
         Ok(group) => group,
         Err(error) if error.kind() == ErrorKind::Unsupported => {
             common::skip(&format!("no fanotify here: {error}"));
+            return;
+        }
+        // Root of a container whose system call filter refuses it.
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+            common::skip(&format!("fanotify is not permitted here: {error}"));
             return;
         }
         Err(error) => panic!("fanotify::init: {error:?}"),

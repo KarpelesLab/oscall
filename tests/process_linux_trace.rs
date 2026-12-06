@@ -918,6 +918,13 @@ mod linux {
                         common::confinement()
                     ));
                 }
+                // A kernel built without `CONFIG_CHECKPOINT_RESTORE`,
+                // where the request is not there.
+                Err(error) if error.kind() == ErrorKind::InvalidInput => {
+                    common::note(&format!(
+                        "skipped: the filters of a tracee are not shown by this kernel: {error}"
+                    ));
+                }
                 Err(error) => panic!("seccomp_filter_len: {error:?}"),
             }
 

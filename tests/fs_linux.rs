@@ -1320,7 +1320,15 @@ mod container {
             }
             seen.push((event.events, name, file));
         }
-        let sub = file_handle(None, target.join("sub").to_str().unwrap(), true).unwrap();
+        let sub = match file_handle(None, target.join("sub").to_str().unwrap(), true) {
+            Ok(handle) => handle,
+            // A kernel built without `CONFIG_FHANDLE`.
+            Err(error) if error.kind() == ErrorKind::Unsupported => {
+                common::note(&format!("skipped: no file handles here: {error}"));
+                return;
+            }
+            Err(error) => panic!("file_handle: {error:?}"),
+        };
         let file = file_handle(None, target.join("sub/file").to_str().unwrap(), true).unwrap();
         // The creation of the file and its closing are one event, of one
         // file: the kernel merges events of a file that wait to be read.
