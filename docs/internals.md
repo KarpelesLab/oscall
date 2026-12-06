@@ -1575,10 +1575,15 @@ the same on every system, and the whole resolver of Linux.
     `0xFFFFFFFF` as a pointer, zero-extended in 64-bit code (not -1).
     Memory the program brings (`with_memory`, `Group::register_memory`)
     is registered the same way, but never freed: once its requests are
-    over it is deregistered and is the program's again. For it the drop
-    waits without a limit, as a `PinnedOperation`'s does, and a group
-    that gives up on the rest still deregisters the pools of the
-    program's, which no request names by then. A pool of the program's
+    over it is deregistered and is the program's again. *A request on a
+    socket that was closed need not complete*: a receive in flight on a
+    socket of datagrams of a group, whose socket `close_socket` closed,
+    had no completion in a minute on the three targets, against the
+    documentation of `RIOReceive`. So the drop waits `DROP_PATIENCE` for
+    memory of the program's too (waiting without a limit would hang), and a
+    group that gives up deregisters the pools of the program's that no
+    request names and leaves the others to the system, as its contract
+    says; the tests take every completion before they drop. A pool of the program's
     starts at a multiple of eight, as one of the group's does (`u64`s),
     so that the alignment of the slots of addresses and control data,
     checked as offsets into the buffer, holds of their addresses too.

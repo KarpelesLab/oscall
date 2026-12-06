@@ -249,14 +249,19 @@ mod registered {
         assert!((1..=8).contains(&count), "{count}");
         assert!(b"received".starts_with(&rio.slot(1).unwrap()[..count]));
 
-        // Dropped with a receive in flight: the socket is closed, and the
-        // drop waits for what that ends before the memory is the
-        // program's again.
+        // Dropped once every request completed, the memory is the
+        // program's again. (Dropped with a receive in flight, it would be
+        // the system's: a request on a socket that was closed need not
+        // complete.)
         rio.recv(2).unwrap();
+        net::send(&server, b"!", SendFlags::empty()).unwrap();
+        assert_eq!(complete(&mut rio, 1)[0].result().unwrap(), 1);
+        assert_eq!(rio.in_flight(), 0);
         let start = Instant::now();
         drop(rio);
         assert!(start.elapsed() < Duration::from_secs(10));
         let bytes = memory.slice();
+        assert_eq!(bytes[128], b'!');
         assert_eq!(&bytes[..12], b"program sent");
         assert!(b"received".starts_with(&bytes[64..64 + count]));
         assert!(bytes[64 + count..128].iter().all(|&byte| byte == b'm'));
@@ -382,9 +387,10 @@ mod registered {
         assert_eq!(recv.result().unwrap(), 4);
         assert_eq!(&group.slot(slot(program, 2)).unwrap()[..4], b"back");
 
-        // Deregistered, the memory is the program's again; a pool of the
-        // program's registered again is dropped with a receive in flight,
-        // which the drop waits for.
+        // Deregistered, the memory is the program's again; so it is when
+        // a pool of the program's registered again is dropped with the
+        // group, once its receive completed. (Dropped with the receive in
+        // flight, the pool would be the system's.)
         group.deregister(program).unwrap();
         assert!(group.slot(slot(program, 0)).is_none());
         assert_eq!(&memory.slice()[64..71], b"program");
@@ -400,9 +406,14 @@ mod registered {
             )
             .unwrap();
         assert_eq!(group.in_flight(), 1);
+        let sender = net::socket(Family::Ipv4, Type::Datagram, Protocol::Default).unwrap();
+        net::send_to(&sender, b"last", &a_addr, SendFlags::empty()).unwrap();
+        assert_eq!(complete(&mut group, 1)[0].result().unwrap(), 4);
+        assert_eq!(group.in_flight(), 0);
         let start = Instant::now();
         drop(group);
         assert!(start.elapsed() < Duration::from_secs(10));
-        assert!(memory.slice()[192..256].iter().all(|&byte| byte == b'm'));
+        assert_eq!(&memory.slice()[192..196], b"last");
+        assert!(memory.slice()[196..256].iter().all(|&byte| byte == b'm'));
     }
 }

@@ -2622,6 +2622,11 @@ fn transmit_flags(flags: TransmitFlags, packets: bool, reuse: bool) -> Result<u3
 /// with `None` everything from `offset` to the end. The handle is open
 /// for reading and stays open until the operation is complete: see
 /// `Operation::send_file`.
+///
+/// The offset is the system's only on a handle open for overlapped
+/// operation ([`open`]): on another, `TransmitFile` sends from the
+/// position of the file, wherever the last read or send left it (measured
+/// on the CI runners), and `TransmitPackets` sends what it sends.
 #[derive(Clone, Copy, Debug)]
 pub struct FilePart<'a> {
     file: BorrowedHandle<'a>,

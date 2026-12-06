@@ -489,7 +489,11 @@ fn pinned_operations_with_room() {
     let path = dir.join("data");
     let content: Vec<u8> = (0..5000u32).map(|i| (i % 241) as u8).collect();
     std::fs::write(&path, &content).unwrap();
-    let file = fs::open(path.to_str().unwrap(), &OpenOptions::new().read(true)).unwrap();
+    // Open for overlapped operation: on another handle the system sends
+    // from the position of the file, which the first send moved, not from
+    // the offset asked (measured: the whole file sent next started where
+    // the first send had ended).
+    let file = windows::open(path.to_str().unwrap(), &OpenOptions::new().read(true)).unwrap();
     let part =
         |offset: u64, len: u32| FilePart::new(file.as_handle(), offset, NonZeroU32::new(len));
     connect
@@ -2189,7 +2193,9 @@ mod more {
         let path = dir.join("data");
         let content: Vec<u8> = (0..20_000u32).map(|i| (i % 249) as u8).collect();
         std::fs::write(&path, &content).unwrap();
-        let file = fs::open(path.to_str().unwrap(), &OpenOptions::new().read(true)).unwrap();
+        // Open for overlapped operation: on another handle the system sends
+        // from the position of the file, not from the offset asked.
+        let file = windows::open(path.to_str().unwrap(), &OpenOptions::new().read(true)).unwrap();
         let part =
             |offset: u64, len: u32| FilePart::new(file.as_handle(), offset, NonZeroU32::new(len));
         // The file of packets is open for overlapped operation: see
@@ -3824,16 +3830,34 @@ mod more {
             ErrorKind::InvalidInput
         );
         assert_eq!(group.reserved(), reserved);
-        let ended = of(&complete(&mut group, 1), pending);
-        note!("a receive whose socket was closed: {:?}", ended.result());
-        assert!(ended.result().is_err());
-        assert!(group.reserved() < reserved);
-        group.deregister(data).unwrap();
-        assert_eq!(
-            group.deregister(data).unwrap_err().kind(),
-            ErrorKind::InvalidInput
+        // Its completion need not come (it did not, in a minute, on the
+        // CI runners); if it does, it gives the slot and the room back.
+        let mut batch = [RequestCompletion::EMPTY; 4];
+        let taken = group
+            .complete(&mut batch, Some(Duration::from_secs(2)))
+            .unwrap();
+        note!(
+            "completions of a receive whose socket was closed, in 2 s: {:?}",
+            &batch[..taken]
         );
-        assert!(group.slot(slot(data, 0)).is_none());
+        if taken > 0 {
+            let ended = of(&batch[..taken], pending);
+            assert!(ended.result().is_err());
+            assert!(group.reserved() < reserved);
+            group.deregister(data).unwrap();
+            assert_eq!(
+                group.deregister(data).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+            assert!(group.slot(slot(data, 0)).is_none());
+        } else {
+            // A pool with a slot lent is not deregistered.
+            assert_eq!(group.in_flight(), 1);
+            assert_eq!(
+                group.deregister(data).unwrap_err().kind(),
+                ErrorKind::ResourceBusy
+            );
+        }
 
         // Control data, flags, and two parts to a request, on a socket
         // that asks for packet information.
@@ -3868,7 +3892,15 @@ mod more {
         };
         let (sender, sender_addr) = udp();
         net::send_to(&sender, b"in two parts", &c_addr, SendFlags::empty()).unwrap();
-        let done = complete(&mut group, 1);
+        // The completion of the receive on the closed socket may come
+        // late, before this one.
+        let mut done = complete(&mut group, 1);
+        while !done
+            .iter()
+            .any(|completion| completion.request() == received)
+        {
+            done.extend(complete(&mut group, 1));
+        }
         let outcome = of(&done, received).result();
         note!("a receive with control data: {outcome:?}");
         assert_eq!(outcome.unwrap(), 12);

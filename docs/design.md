@@ -518,9 +518,11 @@ was none of to test against.
     `Group::register_memory`). Microsoft's documentation makes undefined
     a buffer deregistered or freed under a request, so those are
     `unsafe`, as the kept forms are: the program answers for the memory
-    until it is given back, and the object that has it waits for its
-    requests when dropped, for as long as it takes, rather than leak
-    what is not its own. Not there: one slot lent to several sends at once (the system
+    until it is given back. A request on a socket that was closed need
+    not complete (one did not, in a minute, on the CI runners), so a
+    drop waits a few seconds and then leaves to the system the memory a
+    request still names: a program has its memory back by taking every
+    completion before the drop. Not there: one slot lent to several sends at once (the system
     only reads it; a group lends a slot to one request at a time, which
     is simpler to track); a group used by several threads at once
     (Microsoft's documentation has one thread on a queue at a time:
