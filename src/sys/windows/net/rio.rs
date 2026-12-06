@@ -79,7 +79,7 @@ struct EventNotification {
     notify_reset: i32,
 }
 
-/// The `Iocp` member, which is not used and is the larger of the two.
+/// The `Iocp` member, the larger of the two.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct IocpNotification {

@@ -499,37 +499,46 @@ and disabling it).
     bundles, updating a link timeout): `InvalidInput` in the completion, as
     the kernel says.
 - **More of overlapped I/O.** What `io::windows` leaves out:
-  - *Registered I/O beyond one socket and its slots.* `rio::RegisteredSocket`
-    owns a socket, its request queue, a completion queue and one
-    registered buffer cut into slots, each the program's or the system's,
-    because Microsoft's documentation makes undefined everything a looser
-    shape would leave to the program: a buffer deregistered or freed under
-    a request, a request queue used once its socket is closed, a
-    completion queue closed under requests or given more of them than it
-    has room for, and two threads on one queue. Out for that reason: the
-    forms with addresses (`RIOReceiveEx`, `RIOSendEx`, whose addresses
-    are parts of registered buffers too, and would need slots of their
-    own), several buffers to a request, the flags that defer requests
-    (`RIO_MSG_DEFER`, `RIO_MSG_COMMIT_ONLY`) or keep a completion from
-    notifying, completions to a port, queues shared by several sockets,
-    and resizing. Each needs a type that tracks what it lends, not a flag.
-  - *Control data on a send* other than packet information: a received
-    datagram has all of its control messages (`Operation::control_messages`),
-    a send gives a `PacketInfo` or nothing. There is no builder of
-    control messages, nor the options that ask for others (`IP_ECN`,
-    `IP_RECVTOS`...): `raw` sets them meanwhile.
-  - *The flags of `TransmitFile` and `TransmitPackets`* (`TF_DISCONNECT`
-    and `TF_REUSE_SOCKET`, which hand the socket back for another
-    `AcceptEx` or `ConnectEx`, and the choice of a thread or an APC),
-    and the forms of both on memory the caller keeps.
-  - *What a `PinnedOperation` does not start*: accepting, connecting,
-    sending files and packets, messages and watches, whose extra memory
-    (the addresses of `AcceptEx`, the records of a watch) an
-    `Operation` keeps on the heap; they would each want room the caller
-    pins too.
-  - *The full records of a watched directory*
-    (`DirectoryNotifyFullInformation`, Windows 11 22H2 and later), and an
-    access list built otherwise than from its text (SDDL).
+  - *Registered memory the program brings.* `rio::RegisteredSocket` (one
+    socket) and `rio::Group` (several sockets on one completion queue,
+    pools of slots, the forms with addresses, several parts to a request,
+    deferred requests and those that do not notify, completions to a
+    port, resizing) own the memory they register, because Microsoft's
+    documentation makes undefined a buffer deregistered or freed under a
+    request: memory of the program's (large pages, a mapping) would make
+    the program answer for it, `unsafe` as the kept forms are, and is not
+    there. Nor are: one slot lent to several sends at once (the system
+    only reads it; a group lends a slot to one request at a time, which
+    is simpler to track); a group used by several threads at once
+    (Microsoft's documentation has one thread on a queue at a time:
+    `&mut self`); and a receive queue and a send queue that are not the
+    same completion queue. The rule that the completion queue has room
+    for every request of every socket is the group's, from the
+    documentation of `RIOCreateRequestQueue`; nothing was measured of
+    several parts to a request, which the documentation has at one on
+    Windows 8 and does not say beyond.
+  - *Control data on a send* is built (`ControlBuilder`: packet
+    information, `IP_TOS`, `IPV6_TCLASS`, `IP_ECN`, `IPV6_ECN`, or any
+    message) and the options that ask for the type of service and ECN on
+    a receive are set (`net::windows::set_recv_tos`, `set_recv_ecn`);
+    the others (`IP_RECVTTL`, `IPV6_HOPLIMIT`, `IP_PKTINFO_EX`,
+    `IP_RECVERR`...) are set with `raw`, and their messages read as
+    bytes (`ControlMessage::data`). Which messages a send is allowed is
+    the system's to say; the tests report what it took.
+  - *`TF_REUSE_SOCKET` on memory the caller keeps, for an `Operation`*:
+    a kept send (`send_file_kept`, `send_packets_kept`) and then
+    `disconnect_for_reuse` do it in two operations; one form for each
+    combination was not worth its names. A `PinnedOperation` has
+    `send_packets_and_reuse`. The size of each send of `TransmitFile`
+    and `TransmitPackets` is left to the system, and so is data sent
+    with `ConnectEx` or received with `AcceptEx`.
+  - *Scattered reads and gathered writes on pinned memory*
+    (`ReadFileScatter`, `WriteFileGather`): the array of pages they
+    take would be room of its own; an `Operation` does them.
+  - *Access lists* built from typed entries
+    (`SecurityDescriptor::from_entries`) have no owner, group, system
+    list, inheritance of entries or conditions: SDDL has all of them
+    (`SecurityDescriptor::from_sddl`).
 - **More of name resolution.** `net::resolve` asks the system's resolver
   on macOS and Windows, and on Linux, where the kernel has none and the C
   library's is out of reach, a resolver of oscall's own, which follows

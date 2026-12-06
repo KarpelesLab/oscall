@@ -1522,13 +1522,67 @@ the same on every system, and the whole resolver of Linux.
     client of `pipe_client` asks for `SECURITY_IDENTIFICATION` unless its
     options allow impersonation, and a server acting as such a client
     can open nothing (`ERROR_BAD_IMPERSONATION_LEVEL`).
+  - *Control messages built for a send* (`ControlBuilder`) are laid out
+    as those received: the length is a `usize`, header and data aligned
+    as a pointer. The type of service, the traffic class and the
+    codepoint of ECN are `INT`s (as msquic writes them); a received one
+    is read as an `INT`, or as a byte if the system wrote one byte. The
+    options that ask for them are `IP_RECVTOS` and `IPV6_RECVTCLASS`
+    (40), `IP_RECVECN` and `IPV6_RECVECN` (56), set on both families of
+    a dual-stack socket as `IP_PKTINFO` is; the messages are `IP_TOS`
+    (3), `IPV6_TCLASS` (39), `IP_ECN` and `IPV6_ECN` (50).
+  - *`TF_REUSE_SOCKET`* goes with `TF_DISCONNECT` (Microsoft's
+    documentation has it valid only so), and `TF_WRITE_BEHIND` with
+    neither: those are refused before the call. The operation owns the
+    socket while it runs (`Kind::Reuse`) and hands it back as a
+    `ReusableSocket`, closing it if the operation failed. The flags of
+    `TransmitPackets` are those of `TransmitFile` but `TF_WRITE_BEHIND`.
+  - *Full records of a watch* (`DirectoryNotifyFullInformation`, 3) are
+    the extended ones with a `WORD` for the length of the name, then
+    `FileNameFlags` and a reserved byte (the offsets are checked against
+    a `#[repr(C)]` copy of `FILE_NOTIFY_FULL_INFORMATION`). A system
+    that does not know the class is expected to refuse it at the start,
+    which starts nothing: `STATUS_INVALID_INFO_CLASS` (remembered, and
+    the class not asked for again), `STATUS_INVALID_PARAMETER` or
+    `STATUS_NOT_SUPPORTED` have the extended records asked for instead.
+    Which statuses an older system gives was not measured.
+  - *An access list built from entries* is written by oscall as a
+    self-relative descriptor (`SECURITY_DESCRIPTOR_RELATIVE`, 20 bytes
+    on every target, the `ACL` after it, each `ACE` eight bytes and its
+    SID) into memory of `LocalAlloc`, so that `LocalFree` frees it as it
+    frees one from SDDL; `IsValidSecurityDescriptor` checks it. The user
+    of the process is the `TokenUser` of its token.
+  - *The room of a `PinnedOperation`* is a field of the pinned value, so
+    the system's pointers into it (the addresses of `AcceptEx`, the
+    `WSAMSG` and its `WSABUF`s, `TRANSMIT_FILE_BUFFERS` and the elements
+    of `TransmitPackets`, the records of a watch) stay valid for as long
+    as the operation runs, and drop waits for that. The length of the
+    address of a received message is read through a pointer into the
+    room, which the generic part of the value keeps. The records are
+    aligned on eight bytes by a `#[repr(align(8))]` array.
+  - *A `rio::Group`* gets the table of functions from a socket of its
+    own made for the purpose, and every one of the thirteen, those of
+    the addresses and of resizing being optional. The context of a
+    request is the index of its record, which holds the slots it was
+    lent; the context of a request queue is the index of its socket. An
+    address slot is a `SOCKADDR_INET` (28 bytes) at a multiple of four,
+    control data at a multiple of eight. Notified to a port, the queue
+    names an `OVERLAPPED` of the group's, and a handle of the port the
+    group duplicated, so that neither the number of the port nor the
+    structure can be another's while a packet may still come; a group
+    that does not know its packet was taken leaks the structure. The
+    event of a queue leaked with requests in flight is leaked too, for
+    the same reason, in `RegisteredSocket` as well. A request that does
+    not notify is looked for every millisecond while one is in flight.
   - What came with these (vectored and pinned operations on kept
-    memory, head and tail buffers, `TransmitPackets`, messages, extended
-    records, access lists, impersonation and `RIO`) has tests in
-    `tests/io_windows.rs` that were written without a Windows machine at
-    hand: what they assert is Microsoft's documentation, and what it
-    does not say they report (`note!`) rather than assert. Measure, then
-    move what was measured here.
+    memory, head and tail buffers, `TransmitPackets` and its flags,
+    sockets reused, messages and the control data of sends, extended
+    and full records, access lists from text and from entries,
+    impersonation, `RIO` and its groups, and the room of a pinned
+    operation) has tests in `tests/io_windows.rs` that were written
+    without a Windows machine at hand: what they assert is Microsoft's
+    documentation, and what it does not say they report (`note!`)
+    rather than assert. Measure, then move what was measured here.
 - **The command line is split by oscall** (`process/env.rs`), by the
   rules of Microsoft's C runtime since 2008, which `std` applies too: the
   inverse of what `Command` quotes. The splitter is portable code with
