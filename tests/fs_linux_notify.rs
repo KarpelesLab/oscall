@@ -168,6 +168,11 @@ fn fanotify_unprivileged() {
         }
         Err(error) => panic!("fanotify::init: {error:?}"),
     };
+    // An answer to be recorded needs a group made for that, whatever it
+    // answers.
+    let error =
+        fanotify::respond_audited(&group, &group, fanotify::Response::Allow, None).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
     let events = Events::CREATE | Events::DELETE | Events::RENAME | Events::ONDIR;
     fanotify::mark(
         &group,
@@ -465,6 +470,122 @@ fn fanotify_permission() {
     let records = fanotify::read(&group, &mut buf).unwrap();
     drop(records);
     drop(group);
+    opener.join().unwrap().unwrap();
+}
+
+/// Permission events answered with a record of the audit subsystem, and
+/// the rule of the answer (Linux 6.3): root of the system alone, with a
+/// kernel built with `CONFIG_AUDITSYSCALL`. Whether a record is written
+/// depends on the rules of the audit subsystem, which the test leaves
+/// alone: what it checks is that the kernel takes the answers.
+#[test]
+fn fanotify_permission_audited() {
+    use fanotify::{AuditRule, Response, Trust};
+
+    if !root_of_the_system() {
+        common::skip("fanotify permission events take root of the system");
+        return;
+    }
+    let dir = std::path::absolute(common::tmp_dir("fs_linux_fanotify_audit")).unwrap();
+    let file = dir.join("guarded");
+    std::fs::write(&file, b"secret").unwrap();
+    let flags = InitFlags::CLASS_CONTENT | InitFlags::ENABLE_AUDIT;
+    let group = match fanotify::init(flags, Access::Read, false) {
+        Ok(group) => group,
+        Err(error) if error.kind() == ErrorKind::Unsupported => {
+            common::skip(&format!("no fanotify here: {error}"));
+            return;
+        }
+        // Root of a container whose system call filter refuses it.
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+            common::skip(&format!("fanotify is not permitted here: {error}"));
+            return;
+        }
+        // A kernel built without `CONFIG_AUDITSYSCALL` knows no such flag.
+        Err(error) if error.kind() == ErrorKind::InvalidInput => {
+            common::note(&format!(
+                "skipped: the kernel has no audit of system calls: {error}"
+            ));
+            return;
+        }
+        Err(error) => panic!("fanotify::init: {error:?}"),
+    };
+    let marked = fanotify::mark(
+        &group,
+        Target::Inode,
+        MarkFlags::empty(),
+        Events::OPEN_PERM,
+        None,
+        path_str(&file),
+    );
+    if let Err(error) = marked {
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+        common::skip(&format!(
+            "the kernel has no fanotify permission events: {error}"
+        ));
+        return;
+    }
+
+    // The rule is checked before the event is looked for: a handle of no
+    // event says `ENOENT` of a rule the kernel takes, and a kernel before
+    // 6.3 refuses the rule (`EINVAL`).
+    let rule = AuditRule::new(0x0123_4567, Trust::No, Trust::Yes);
+    let other = std::fs::File::open(&dir).unwrap();
+    let other = common::handle_of(&other);
+    let rules = match fanotify::respond_audited(&group, &other, Response::Allow, Some(rule)) {
+        Err(error) if error.raw_os_error() == 2 => true,
+        Err(error) if error.kind() == ErrorKind::InvalidInput => {
+            common::note(&format!(
+                "skipped: no rule in the answer before Linux 6.3: {error}"
+            ));
+            false
+        }
+        other => panic!("respond_audited: {other:?}"),
+    };
+    let error = fanotify::respond_audited(&group, &other, Response::Allow, None).unwrap_err();
+    assert_eq!(error.raw_os_error(), 2, "{error:?}");
+
+    let mut answers = vec![(Response::Deny, None, false), (Response::Allow, None, true)];
+    if rules {
+        answers.push((Response::Deny, Some(rule), false));
+        answers.push((Response::Allow, Some(AuditRule::default()), true));
+    }
+    let mut buf = [0u8; fanotify::MIN_BUFFER];
+    for (response, rule, allowed) in answers {
+        let opener = {
+            let file = file.clone();
+            std::thread::spawn(move || std::fs::File::open(file).map(drop))
+        };
+        let mut records = fanotify::read(&group, &mut buf).unwrap();
+        let event = records.next().unwrap();
+        assert!(records.next().is_none());
+        assert_eq!(event.events, Events::OPEN_PERM);
+        let handle = event.file.as_ref().unwrap().as_ref().unwrap();
+        fanotify::respond_audited(&group, handle, response, rule).unwrap();
+        // Answered once.
+        let error = fanotify::respond_audited(&group, handle, response, rule).unwrap_err();
+        assert_eq!(error.raw_os_error(), 2, "{error:?}");
+        drop(event);
+        let opened = opener.join().unwrap();
+        match opened {
+            Ok(()) => assert!(allowed, "{response:?} {rule:?}"),
+            Err(error) => {
+                assert!(!allowed, "{response:?} {rule:?}: {error}");
+                assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+            }
+        }
+    }
+
+    // A group that may record answers need not.
+    let opener = {
+        let file = file.clone();
+        std::thread::spawn(move || std::fs::File::open(file).map(drop))
+    };
+    let mut records = fanotify::read(&group, &mut buf).unwrap();
+    let event = records.next().unwrap();
+    let handle = event.file.as_ref().unwrap().as_ref().unwrap();
+    fanotify::respond(&group, handle, Response::Allow).unwrap();
+    drop((event, records));
     opener.join().unwrap().unwrap();
 }
 

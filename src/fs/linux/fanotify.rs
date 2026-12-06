@@ -22,7 +22,9 @@
 //!   [`Events::OPEN_PERM`]...) holds the process that opens or reads a
 //!   file until the group answers ([`respond`]) whether it may. That takes
 //!   `CAP_SYS_ADMIN` in the initial user namespace, and a kernel built
-//!   with `CONFIG_FANOTIFY_ACCESS_PERMISSIONS`.
+//!   with `CONFIG_FANOTIFY_ACCESS_PERMISSIONS`. A group made with
+//!   [`InitFlags::ENABLE_AUDIT`] may have the audit subsystem record an
+//!   answer, and the rule it was decided by ([`respond_audited`]).
 //!
 //! Marks of a mount or a filesystem take `CAP_SYS_ADMIN` in the user
 //! namespace of the group and in the one the filesystem (or the mount
@@ -77,6 +79,11 @@ crate::macros::flags! {
         /// A handle of the process of each event,
         /// [`Event::process`] (`FAN_REPORT_PIDFD`, Linux 5.15).
         const REPORT_PIDFD = 0x0000_0080;
+        /// The answers to permission events may have the audit subsystem
+        /// record them ([`respond_audited`]) (`FAN_ENABLE_AUDIT`, Linux
+        /// 4.15). It takes `CAP_AUDIT_WRITE`, and a kernel built with
+        /// `CONFIG_AUDITSYSCALL`.
+        const ENABLE_AUDIT = 0x0000_0040;
         /// [`Event::pid`] is the thread that caused the event, and not its
         /// process (`FAN_REPORT_TID`).
         const REPORT_TID = 0x0000_0100;
@@ -391,9 +398,106 @@ pub fn respond<H: AsHandle + ?Sized, F: AsHandle + ?Sized>(
     file: &F,
     response: Response,
 ) -> Result<()> {
+    write_response(group.as_handle(), file.as_handle(), response, None)
+}
+
+/// How far the program that answers trusts the process of an event (the
+/// subject) or its file (the object), for the record of an answer: the
+/// `subj_trust` and `obj_trust` of
+/// `struct fanotify_response_info_audit_rule`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Trust {
+    /// Not trusted (0).
+    No,
+    /// Trusted (1).
+    Yes,
+    /// Not said (2): what the record of an answer without a rule has.
+    #[default]
+    Unknown,
+}
+
+impl Trust {
+    const fn bits(self) -> u32 {
+        match self {
+            Self::No => 0,
+            Self::Yes => 1,
+            Self::Unknown => 2,
+        }
+    }
+}
+
+/// The rule of the program that answers by which it decided, which the
+/// record of the answer holds (`struct fanotify_response_info_audit_rule`,
+/// Linux 6.3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct AuditRule {
+    /// The number of the rule, the program's own (`fan_info`).
+    pub rule: u32,
+    /// How far the process of the event is trusted.
+    pub subject: Trust,
+    /// How far the file of the event is trusted.
+    pub object: Trust,
+}
+
+impl AuditRule {
+    /// A rule from its three parts.
+    pub const fn new(rule: u32, subject: Trust, object: Trust) -> Self {
+        Self {
+            rule,
+            subject,
+            object,
+        }
+    }
+}
+
+/// As [`respond`], and the audit subsystem records the answer
+/// (`FAN_AUDIT`), with the rule it was decided by when there is one
+/// (`FAN_INFO`, Linux 6.3). The group must have been made with
+/// [`InitFlags::ENABLE_AUDIT`].
+///
+/// The record is an `AUDIT_FANOTIFY` one of the system call of the process
+/// that waited: `resp=` the answer, `fan_type=` 1 with a rule and 0
+/// without, `fan_info=` the number of the rule in hexadecimal,
+/// `subj_trust=` and `obj_trust=`. It is written when the audit subsystem
+/// keeps a context for that call; with audit off, or no rule of the
+/// audit subsystem that wants one, the answer is given and nothing is
+/// recorded, without an error.
+///
+/// # Errors
+///
+/// As [`respond`], and [`InvalidInput`](ErrorKind::InvalidInput) for a
+/// group made without [`InitFlags::ENABLE_AUDIT`], and for a rule on a
+/// kernel older than 6.3.
+pub fn respond_audited<H: AsHandle + ?Sized, F: AsHandle + ?Sized>(
+    group: &H,
+    file: &F,
+    response: Response,
+    rule: Option<AuditRule>,
+) -> Result<()> {
+    write_response(group.as_handle(), file.as_handle(), response, Some(rule))
+}
+
+/// The `write` of [`respond`] and [`respond_audited`]: `audit` is `None`
+/// for no record, `Some(None)` for one without a rule.
+fn write_response(
+    group: BorrowedHandle<'_>,
+    file: BorrowedHandle<'_>,
+    response: Response,
+    audit: Option<Option<AuditRule>>,
+) -> Result<()> {
     const FAN_ALLOW: u32 = 0x01;
     const FAN_DENY: u32 = 0x02;
-    let response = match response {
+    const FAN_AUDIT: u32 = 0x10;
+    const FAN_INFO: u32 = 0x20;
+    /// `FAN_RESPONSE_INFO_AUDIT_RULE`.
+    const INFO_AUDIT_RULE: u8 = 1;
+    /// `struct fanotify_response`.
+    const RESPONSE_LEN: usize = 8;
+    /// `struct fanotify_response_info_audit_rule`, which follows it.
+    const RULE_LEN: usize = 16;
+
+    let mut response = match response {
         Response::Allow => FAN_ALLOW,
         Response::Deny => FAN_DENY,
         Response::DenyWith(errno) => {
@@ -401,12 +505,29 @@ pub fn respond<H: AsHandle + ?Sized, F: AsHandle + ?Sized>(
             FAN_DENY | u32::from(errno) << 24
         }
     };
-    let mut record = [0u8; 8];
-    record[..4].copy_from_slice(&file.as_handle().as_raw().to_ne_bytes());
-    record[4..].copy_from_slice(&response.to_ne_bytes());
-    match crate::io::write(group.as_handle(), &record)? {
-        8 => Ok(()),
-        _ => Err(ErrorKind::Other.into()),
+    let mut record = [0u8; RESPONSE_LEN + RULE_LEN];
+    let mut len = RESPONSE_LEN;
+    if let Some(rule) = audit {
+        response |= FAN_AUDIT;
+        if let Some(rule) = rule {
+            response |= FAN_INFO;
+            let info = &mut record[RESPONSE_LEN..];
+            // The header: a type, a pad, and the length of the whole.
+            info[0] = INFO_AUDIT_RULE;
+            info[2..4].copy_from_slice(&(RULE_LEN as u16).to_ne_bytes());
+            info[4..8].copy_from_slice(&rule.rule.to_ne_bytes());
+            info[8..12].copy_from_slice(&rule.subject.bits().to_ne_bytes());
+            info[12..16].copy_from_slice(&rule.object.bits().to_ne_bytes());
+            len += RULE_LEN;
+        }
+    }
+    record[..4].copy_from_slice(&file.as_raw().to_ne_bytes());
+    record[4..8].copy_from_slice(&response.to_ne_bytes());
+    // The kernel says how much it took: the response, and the rule.
+    if crate::io::write(group, &record[..len])? == len {
+        Ok(())
+    } else {
+        Err(ErrorKind::Other.into())
     }
 }
 

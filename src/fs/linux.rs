@@ -215,9 +215,7 @@
 //! # Not covered
 //!
 //! `statmount` of a mount by a handle of it (`STATMOUNT_BY_FD`, after
-//! Linux 6.18), and the response of a permission event with an audit
-//! record (`FAN_INFO`): [`raw::linux`](crate::raw::linux) makes those
-//! calls.
+//! Linux 6.18): [`raw::linux`](crate::raw::linux) makes that call.
 
 pub mod fanotify;
 mod handle;
