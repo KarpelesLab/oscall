@@ -509,21 +509,41 @@ and disabling it).
     access list built otherwise than from its text (SDDL).
 - **More of name resolution.** `net::resolve` asks the system's resolver
   on macOS and Windows, and on Linux, where the kernel has none and the C
-  library's is out of reach, a resolver of oscall's own: `/etc/hosts`,
-  then the servers of `/etc/resolv.conf` over UDP, and TCP when an answer
-  is cut. Not there on Linux: `/etc/nsswitch.conf` and the sources it can
-  name besides files and DNS (multicast DNS, LDAP, `systemd-machined`),
-  talking to `systemd-resolved` otherwise than as the name server
-  `resolv.conf` says it is (D-Bus, varlink), a cache, the options of
-  `resolv.conf` beyond `ndots`, `timeout` and `attempts`, and the sorting
-  of addresses by RFC 6724 (IPv6 comes first, and what the machine has no
-  route to last). Not there anywhere: names in other scripts (IDNA: the
-  caller converts), DNSSEC validation, EDNS, DNS over TLS or HTTPS,
-  records other than addresses and pointers (`SRV`, `MX`, `TXT`), services
-  by name, and a lookup that does not block: the system resolvers of macOS
-  and Windows have asynchronous forms (`GetAddrInfoExW`,
-  `getaddrinfo_async_start`) that share no shape, and the DNS client
-  waits on one socket at a time.
+  library's is out of reach, a resolver of oscall's own, which follows
+  the `hosts` line of `/etc/nsswitch.conf` (`files`, `dns`, `myhostname`,
+  and `resolve`, which is `systemd-resolved` over varlink) and sorts by
+  RFC 6724 (`dns::sort`). `net::dns` has records of every type, EDNS,
+  the options of `resolv.conf`, a `Query` that does not block, IDNA
+  (`to_ascii`, `to_unicode`) and a `Cache` the program keeps. Not there:
+  - *DNSSEC validation, and DNS over TLS or HTTPS*: they need the
+    cryptography of signatures and TLS, which a crate without
+    dependencies (rule 1) would have to carry itself, and that is not
+    this crate's business. The `AD` bit a server sets is passed on with
+    `trust-ad`, and that is all.
+  - *The other sources of `nsswitch.conf`* (`mdns4_minimal`, `mymachines`,
+    `ldap`, `wins`...) are taken as not installed: each is a protocol or
+    a service of its own. `myhostname` does not know `_gateway` and
+    `_outbound`, which need the routing table; `systemd-resolved` is not
+    asked over D-Bus.
+  - *Of RFC 6724*, rules 3, 4 and 7 (deprecated addresses, home
+    addresses, native transport) need the state of the system's
+    addresses and tunnels; `/etc/gai.conf` is not read.
+  - *Of `resolv.conf`*: `sortlist`, `LOCALDOMAIN`, `RES_OPTIONS`, and
+    options other than `ndots`, `timeout`, `attempts`, `rotate`
+    (a server drawn at random: the C libraries' turn kept between calls
+    would be global state), `edns0`, `single-request(-reopen)`, `use-vc`,
+    `no-aaaa` and `trust-ad`.
+  - *Of IDNA*: normalisation, the compatibility mappings of UTS #46 and
+    the contextual and bidirectional rules need tables of Unicode the
+    standard library does not have. `to_ascii` does the rest
+    (lowercasing, full width forms, dots, Punycode) and says so;
+    `net::resolve` still takes ASCII only, as the systems differ.
+  - *A cache inside `net::resolve`*: there would be state kept between
+    calls, which the crate has none of; `dns::Cache` is the program's.
+  - *Services by name*, and a lookup that does not block through the
+    system resolvers of macOS and Windows: their asynchronous forms
+    (`GetAddrInfoExW`, `getaddrinfo_async_start`) share no shape. A
+    `dns::Query` does not block on any system.
 - **Where the stack of a thread is, on Linux, for a thread oscall did not
   make.** `thread::linux::stack_bounds` answers for the threads of
   `spawn_raw`, whose stacks oscall records, and for the first thread, from

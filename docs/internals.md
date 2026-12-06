@@ -834,15 +834,22 @@ numbers.
     `[stack]` (`PROCMAP_QUERY` or the text of `/proc/self/maps`), down to
     the soft `RLIMIT_STACK`.
 - **Name resolution** (`net::resolve`, `sys/linux/resolve.rs`): the kernel
-  has none, and the C library's is out of reach, so the Linux backend is
-  `/etc/hosts`, then `net::dns` with the servers of `/etc/resolv.conf`.
-  Both files are read a line at a time through a buffer on the stack. The
-  addresses are then ordered by RFC 6724 (`net/dns/sort.rs`, public as
-  `dns::sort`): a datagram socket connected to each address sends
-  nothing, and its local address is the source the rules compare, or it
-  fails when the machine has no route (how a machine without IPv6 gets
-  `127.0.0.1` before `::1`). The comparison is an insertion sort of its
-  own, which needs nothing of the rules to be a total order.
+  has none, and the C library's is out of reach, so the Linux backend
+  reads the `hosts` line of `/etc/nsswitch.conf` (`net/dns/conf.rs`
+  parses it, actions included) and asks its sources in order: `files`
+  (`/etc/hosts`), `dns` (`net::dns` with the servers of
+  `/etc/resolv.conf`), `myhostname` (`uname` and the interface
+  addresses), `resolve` (`net/dns/varlink.rs`: `systemd-resolved` on its
+  Unix socket, JSON ended by a NUL). Each source gives a status
+  (`SUCCESS`, `NOTFOUND`, `UNAVAIL`, `TRYAGAIN`) as glibc's modules do,
+  and a source oscall does not know is `UNAVAIL`. The files are read a
+  line at a time through a buffer on the stack. The addresses are then
+  ordered by RFC 6724 (`net/dns/sort.rs`, public as `dns::sort`): a
+  datagram socket connected to each address sends nothing, and its local
+  address is the source the rules compare, or it fails when the machine
+  has no route (how a machine without IPv6 gets `127.0.0.1` before
+  `::1`). The comparison is an insertion sort of its own, which needs
+  nothing of the rules to be a total order.
 - A libc may be present in the process (plain Linux targets) and knows nothing
   of what oscall does. Do not touch what libc keeps state about: the program
   break, thread creation, `fork` without an immediate `exec`, signal
@@ -1095,21 +1102,33 @@ the same on every system, and the whole resolver of Linux.
   everywhere), every loop is bounded by something the message cannot
   change (the length of a name, a count of jumps, a count of aliases, the
   message's own length), and a message that lies is `None`, which its
-  callers treat as a server that failed. Add a unit test with the
+  callers treat as a server that failed. A response is read whole
+  (`check`: every section, the data of every type `Data` knows, the
+  `OPT` record) before anything of it is believed, so that `Response`
+  can give its records without failing. Add a unit test with the
   malformed case for anything it learns to read; `noise` there runs
-  20 000 generated messages through it.
+  20 000 generated messages through it. The JSON reader of
+  `varlink.rs` follows the same rules.
+- **One question is a state machine** (`net/dns/exchange.rs`): the
+  servers in turn, UDP, TCP after a cut, again without EDNS after
+  `FORMERR`, all with non-blocking sockets. It never waits: `run` in
+  `dns.rs` waits for one or two with `poll`, and `Query` lets the
+  program wait. A socket put aside is kept open until the next call
+  (`Retired`), so that a program can deregister it from a poller first.
 - **What makes an answer the answer**: the datagram socket is connected,
   so the kernel drops what comes from elsewhere; the identifier is random
   and the port the system's choice; and the question in the response
   must be the one asked. Anything else on the socket is skipped, not an
   error.
 - **Nothing is allocated**, and a `Config` is plain data of a fixed size.
-  The one place memory can be wanted is a response over TCP longer than
-  4 KiB.
+  A response is held in 4 KiB on the stack; the one place memory can be
+  wanted is a response over TCP longer than that, and `Cache`, which is
+  behind `alloc`. No state is kept between calls: `rotate` draws.
 - **Tests run a name server of their own** (`tests/dns.rs`: UDP and TCP
-  on one loopback port, answering by the name asked) and never ask for a
-  name outside the machine: a test that needs the Internet fails where
-  there is none, and is slow where a resolver times out.
+  on one loopback port, answering by the name asked, with EDNS, the `AD`
+  bit, typed records and late answers) and never ask for a name outside
+  the machine: a test that needs the Internet fails where there is none,
+  and is slow where a resolver times out.
 
 ## Windows
 
