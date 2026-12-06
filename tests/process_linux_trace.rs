@@ -138,6 +138,8 @@ mod linux {
         #[cfg(feature = "alloc")]
         ("trace_child", children::trace_child),
         #[cfg(feature = "alloc")]
+        ("registers_and_hardware", children::registers_and_hardware),
+        #[cfg(feature = "alloc")]
         ("seize_and_attach", children::seize_and_attach),
         #[cfg(feature = "alloc")]
         ("trace_family", children::trace_family),
@@ -410,6 +412,7 @@ mod linux {
                 "parent" => helper_parent(false),
                 "parent-refused" => helper_parent(true),
                 "family" => helper_family(),
+                "hardware" => helper_hardware(),
                 _ => panic!("unknown helper mode {mode}"),
             }
             oscall::process::exit(0);
@@ -720,6 +723,277 @@ mod linux {
             assert_eq!(info.stop, SyscallStop::None, "{info:?}");
             ptrace::cont(pid, 0).unwrap();
             helper.finish();
+        }
+
+        /// The words the helper `hardware` is watched writing, and checks
+        /// the result of a system call its tracer changed against.
+        static WATCHED: AtomicUsize = AtomicUsize::new(0);
+        static EXPECTED: AtomicUsize = AtomicUsize::new(0);
+
+        /// The helper of `registers_and_hardware`: says where its words
+        /// are, stops itself with a signal, writes a word its tracer may
+        /// watch, and makes a system call its tracer may change.
+        fn helper_hardware() {
+            let pid = oscall::process::id();
+            say(&format!(
+                "{} {}",
+                WATCHED.as_ptr().addr(),
+                EXPECTED.as_ptr().addr()
+            ));
+            // SAFETY: no memory is involved; the tracer swallows the
+            // signal.
+            unsafe { syscall!(KILL, pid, SIGUSR1) }.unwrap();
+            WATCHED.store(1, Ordering::SeqCst);
+            // SAFETY: no argument.
+            let answer = unsafe { syscall!(GETPPID) }.unwrap();
+            assert_eq!(answer, EXPECTED.load(Ordering::SeqCst));
+        }
+
+        /// Whether the kernel is older than the release `major.minor`.
+        fn kernel_before(major: u32, minor: u32) -> bool {
+            let name = linux::system_name().unwrap();
+            let release = String::from_utf8_lossy(name.release()).into_owned();
+            let mut parts = release
+                .split(|c: char| !c.is_ascii_digit())
+                .map(|part| part.parse::<u32>().unwrap_or(0));
+            let found = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+            found < (major, minor)
+        }
+
+        /// Sets a watchpoint on the 8 bytes at `address` of the stopped
+        /// tracee, where the processor has them; whether it did.
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        fn watch(pid: u32, address: usize) -> bool {
+            let len = size_of::<usize>();
+            let control = ptrace::debug_control(0, ptrace::Trigger::Write, len).unwrap();
+            let length = if len == 8 { 0b10 } else { 0b11 };
+            assert_eq!(control, 1 | 0b01 << 16 | length << 18);
+            assert_eq!(ptrace::debug_control(4, ptrace::Trigger::Write, 4), None);
+            assert_eq!(ptrace::debug_control(0, ptrace::Trigger::Read, 4), None);
+            assert_eq!(ptrace::debug_control(0, ptrace::Trigger::Execute, 4), None);
+            assert_eq!(ptrace::debug_register(pid, ptrace::DEBUG_CONTROL), Ok(0));
+            let error = ptrace::debug_register(pid, 8).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+            ptrace::set_debug_register(pid, 0, address).unwrap();
+            assert_eq!(ptrace::debug_register(pid, 0), Ok(address));
+            ptrace::set_debug_register(pid, ptrace::DEBUG_CONTROL, control).unwrap();
+            // The kernel writes the enable bit it likes, local or global.
+            let read = ptrace::debug_register(pid, ptrace::DEBUG_CONTROL).unwrap();
+            assert_eq!(read & 0xffff_0000, control & 0xffff_0000, "{read:#x}");
+            assert_ne!(read & 0b11, 0, "{read:#x}");
+            // An address that is not one of the length watched.
+            let error = ptrace::set_debug_register(pid, 1, address + 1)
+                .and_then(|()| {
+                    let both =
+                        control | ptrace::debug_control(1, ptrace::Trigger::Write, len).unwrap();
+                    ptrace::set_debug_register(pid, ptrace::DEBUG_CONTROL, both)
+                })
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+            ptrace::set_debug_register(pid, 1, 0).unwrap();
+            true
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        fn watch(pid: u32, address: usize) -> bool {
+            let breakpoints = ptrace::hw_breakpoints(pid).unwrap();
+            let mut state = ptrace::hw_watchpoints(pid).unwrap();
+            if state.slots() == 0 || breakpoints.slots() == 0 {
+                common::note("skipped: no hardware breakpoints on this processor");
+                return false;
+            }
+            let register = ptrace::HwDebugRegister::new(address as u64, ptrace::Trigger::Write, 8);
+            state.registers[0] = register.unwrap();
+            ptrace::set_hw_watchpoints(pid, &state).unwrap();
+            assert_eq!(
+                ptrace::hw_watchpoints(pid).unwrap().registers[0],
+                state.registers[0]
+            );
+            assert!(ptrace::HwDebugRegister::new(0, ptrace::Trigger::Execute, 8).is_none());
+            true
+        }
+
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
+        fn watch(_pid: u32, _address: usize) -> bool {
+            common::note("skipped: no hardware watchpoints by register sets on this architecture");
+            false
+        }
+
+        /// Turns the watchpoint of [`watch`] off, and checks what the
+        /// processor said of it.
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        fn unwatch(pid: u32) {
+            let status = ptrace::debug_register(pid, ptrace::DEBUG_STATUS).unwrap();
+            assert_eq!(status & 0xf, 1, "{status:#x}");
+            ptrace::set_debug_register(pid, ptrace::DEBUG_CONTROL, 0).unwrap();
+            ptrace::set_debug_register(pid, ptrace::DEBUG_STATUS, 0).unwrap();
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        fn unwatch(pid: u32) {
+            let mut state = ptrace::hw_watchpoints(pid).unwrap();
+            state.registers[0].control = 0;
+            ptrace::set_hw_watchpoints(pid, &state).unwrap();
+        }
+
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
+        fn unwatch(_pid: u32) {}
+
+        /// The registers beyond the general ones, a hardware watchpoint, a
+        /// system call changed by the tracer, and the filter of the
+        /// tracee.
+        pub(super) fn registers_and_hardware() {
+            let allow = [seccomp::Instruction::ret(Action::Allow)];
+            let setup = Setup::new().trace().filter(&allow);
+            let Some(helper) = Helper::spawn("hardware", setup) else {
+                return;
+            };
+            let mut helper = match helper {
+                Ok(helper) => helper,
+                Err(error) if missing("ptrace", &error) => return,
+                Err(error) if error.raw_os_error() == EPERM => {
+                    common::skip(&format!("ptrace is refused here: {error}"));
+                    return;
+                }
+                Err(error) => panic!("spawn: {error:?}"),
+            };
+            let pid = helper.pid();
+            assert_eq!(helper.stop(), Stop::Signal(SIGTRAP));
+            let options = Options::TRACE_SYSGOOD | Options::EXIT_KILL;
+            ptrace::set_options(pid, options).unwrap();
+            ptrace::cont(pid, 0).unwrap();
+            let words = helper.numbers();
+            assert_eq!(helper.stop(), Stop::Signal(SIGUSR1));
+
+            // The floating-point registers, as structures and as bytes.
+            let fp = ptrace::fp_registers(pid).unwrap();
+            #[cfg(target_arch = "x86_64")]
+            assert_eq!(fp.mxcsr & 0xffc0, 0x1f80, "{fp:?}");
+            ptrace::set_fp_registers(pid, &fp).unwrap();
+            assert_eq!(ptrace::fp_registers(pid).unwrap(), fp);
+            #[cfg(not(target_arch = "arm"))]
+            {
+                let mut bytes = [0u8; 1024];
+                let len = ptrace::get_regset(pid, ptrace::REGSET_FLOATING_POINT, &mut bytes);
+                assert_eq!(len, Ok(size_of::<ptrace::FpRegisters>()));
+            }
+            #[cfg(target_arch = "x86")]
+            {
+                let fx = ptrace::fx_registers(pid).unwrap();
+                ptrace::set_fx_registers(pid, &fx).unwrap();
+                assert_eq!(ptrace::fx_registers(pid).unwrap(), fx);
+            }
+            #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+            {
+                let mut xstate = [0u8; 4096];
+                let len = ptrace::get_regset(pid, ptrace::REGSET_X86_XSTATE, &mut xstate);
+                // As much as the processor has, of which the first part is
+                // what `fxsave` stores.
+                let len = len.unwrap();
+                assert!(len >= 576, "{len}");
+                #[cfg(target_arch = "x86_64")]
+                assert_eq!(xstate[24..28], fp.mxcsr.to_ne_bytes());
+            }
+
+            // The filter it runs under, which only a tracer with the
+            // capability, and no filter of its own, may read.
+            match ptrace::seccomp_filter_len(pid, 0) {
+                Ok(len) => {
+                    assert_eq!(len, allow.len());
+                    let mut buf =
+                        Box::new([seccomp::Instruction::default(); ptrace::MAX_FILTER_LEN]);
+                    assert_eq!(ptrace::seccomp_filter(pid, 0, &mut buf), Ok(&allow[..]));
+                    assert_eq!(ptrace::seccomp_filter_logs(pid, 0), Ok(false));
+                    let error = ptrace::seccomp_filter_len(pid, 1).unwrap_err();
+                    assert_eq!(error.kind(), ErrorKind::NotFound, "{error:?}");
+                    let error = ptrace::seccomp_filter_logs(pid, 1).unwrap_err();
+                    assert_eq!(error.kind(), ErrorKind::NotFound, "{error:?}");
+                }
+                Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+                    common::skip(&format!(
+                        "the filters of a tracee are not shown here ({}): {error}",
+                        common::confinement()
+                    ));
+                }
+                Err(error) => panic!("seccomp_filter_len: {error:?}"),
+            }
+
+            // A watchpoint on the word it writes next.
+            let watching = watch(pid, words[0]);
+            if watching {
+                ptrace::cont(pid, 0).unwrap();
+                assert_eq!(helper.stop(), Stop::Signal(SIGTRAP));
+                let info = ptrace::signal_info(pid).unwrap();
+                // TRAP_HWBKPT.
+                assert_eq!(info.code, 4, "{info:?}");
+                // After the write on x86, before it on ARM.
+                #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+                assert_eq!(ptrace::peek(pid, words[0]), Ok(1));
+                unwatch(pid);
+                ptrace::syscall(pid, 0).unwrap();
+            } else {
+                ptrace::syscall(pid, 0).unwrap();
+            }
+
+            // The system call it makes next, another one, and what it
+            // returns, another value.
+            assert_eq!(helper.stop(), Stop::Syscall);
+            let mut info = ptrace::syscall_info(pid).unwrap();
+            let SyscallStop::Entry { number, args } = info.stop else {
+                panic!("{info:?}");
+            };
+            assert_eq!(number, nr::GETPPID as u64);
+            info.stop = SyscallStop::Entry {
+                number: nr::GETPID as u64,
+                args,
+            };
+            match ptrace::set_syscall_info(pid, &info) {
+                Ok(()) => {
+                    // Not a stop of another kind.
+                    let mut exit = info;
+                    exit.stop = SyscallStop::Exit {
+                        value: 0,
+                        is_error: false,
+                    };
+                    let error = ptrace::set_syscall_info(pid, &exit).unwrap_err();
+                    assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+                    exit.stop = SyscallStop::None;
+                    let error = ptrace::set_syscall_info(pid, &exit).unwrap_err();
+                    assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+                    ptrace::syscall(pid, 0).unwrap();
+                    assert_eq!(helper.stop(), Stop::Syscall);
+                    let mut info = ptrace::syscall_info(pid).unwrap();
+                    let made = SyscallStop::Exit {
+                        value: i64::from(pid),
+                        is_error: false,
+                    };
+                    assert_eq!(info.stop, made, "{info:?}");
+                    info.stop = SyscallStop::Exit {
+                        value: 4242,
+                        is_error: false,
+                    };
+                    ptrace::set_syscall_info(pid, &info).unwrap();
+                    ptrace::poke(pid, words[1], 4242).unwrap();
+                }
+                Err(error) if error.raw_os_error() == EIO && kernel_before(6, 16) => {
+                    common::note("skipped: no PTRACE_SET_SYSCALL_INFO before Linux 6.16");
+                    ptrace::poke(pid, words[1], oscall::process::id() as usize).unwrap();
+                }
+                Err(error) => panic!("set_syscall_info: {error:?}"),
+            }
+            ptrace::cont(pid, 0).unwrap();
+            let flags = WaitFlags::EXITED | WaitFlags::STOPPED | WaitFlags::ALL_CHILDREN;
+            loop {
+                match helper.event(flags).event {
+                    WaitEvent::Exited(status) => {
+                        assert_eq!(status, 0);
+                        break;
+                    }
+                    // A signal of the runtime's own, which it gets.
+                    WaitEvent::Trapped(Stop::Signal(signal)) => ptrace::cont(pid, signal).unwrap(),
+                    other => panic!("{other:?}"),
+                }
+            }
         }
 
         /// A process that runs, taken and let go: by `seize`, which stops

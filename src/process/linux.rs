@@ -130,13 +130,13 @@
 //!
 //! # Not covered
 //!
-//! Managing cgroups (they are files); of `ptrace`, the requests that are
-//! one architecture's (hardware breakpoints, `PTRACE_GETREGS` and its
-//! kin, which [`ptrace::get_regset`] replaces), reading the filters of a
-//! tracee, and changing a system call by `PTRACE_SET_SYSCALL_INFO`
-//! (Linux 6.16): [`raw::linux`](crate::raw::linux) makes those calls.
-//! Mounting and the root directory are in
-//! [`fs::linux`](crate::fs::linux).
+//! Managing cgroups (they are files); of `ptrace`, `PTRACE_GETREGS` and
+//! its kin, which [`ptrace::get_regset`] replaces, and the rest of the
+//! requests that are one architecture's (the TLS and the system call
+//! dispatch of a tracee, the tags of aarch64's memory):
+//! [`raw::linux`](crate::raw::linux) makes those calls. Mounting and the
+//! root directory are in [`fs::linux`](crate::fs::linux), with the mounts
+//! of another namespace, whose identifier [`mount_namespace_id`] is.
 
 mod caps;
 mod filecaps;

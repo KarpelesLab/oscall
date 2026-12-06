@@ -90,6 +90,35 @@
 //! number and arguments are registers), skip it, or let it be. Without a
 //! tracer that asked, the call fails with `ENOSYS`.
 //!
+//! # What one architecture alone has
+//!
+//! The general registers are [`Registers`], and the floating-point and
+//! vector ones [`FpRegisters`] ([`fp_registers`]), one structure for each
+//! of the six architectures; x86 has `FxRegisters` besides. Sets whose
+//! length the processor decides (`xsave`'s, SVE's, RISC-V's vectors) are
+//! read as bytes, with [`get_regset`]. Hardware breakpoints and
+//! watchpoints are the debug registers of x86 (`debug_register`,
+//! `debug_control`), two register sets of aarch64 (`hw_breakpoints`,
+//! `hw_watchpoints`), and two requests of 32-bit ARM
+//! (`hw_debug_register`). RISC-V has none a tracer can set.
+//!
+//! # Changing a system call, and reading filters
+//!
+//! [`set_syscall_info`] (Linux 6.16) changes the call a tracee is stopped
+//! at, its number, its arguments or what it returns, in the same terms on
+//! every architecture. [`seccomp_filter`] reads the filters a tracee runs
+//! under, for a tracer with `CAP_SYS_ADMIN` and no filter of its own.
+//!
+//! # Following every thread of a process
+//!
+//! Each thread is a tracee of its own: [`seize`] each of those
+//! `/proc/<pid>/task` lists, with [`Options::TRACE_CLONE`], and those it
+//! creates afterwards are traced from their start ([`Stop::Clone`], then
+//! [`Stop::Interrupted`] in the new thread). Which thread stopped is what
+//! [`wait`](super::wait) answers; which ones exist is the tracer's to
+//! keep, from those events and the ends it waits for: oscall keeps no
+//! list.
+//!
 //! # What is needed of the system
 //!
 //! `ptrace` is in every kernel. qemu-user has none of it
@@ -767,4 +796,580 @@ pub fn signal_info(pid: u32) -> Result<SignalInfo> {
 /// what.
 pub fn syscall_info(pid: u32) -> Result<SyscallInfo> {
     sys::process::ptrace::syscall_info(pid)
+}
+
+/// The floating-point and vector registers of a thread of the target
+/// architecture: what [`fp_registers`] reads. On x86_64, the kernel's
+/// `struct user_fpregs_struct`: the 512 bytes `fxsave` stores, the x87
+/// unit and the 16 `xmm` registers ([`REGSET_FLOATING_POINT`]). The
+/// upper halves of the `ymm` registers and what came after them are in
+/// [`REGSET_X86_XSTATE`].
+#[cfg(target_arch = "x86_64")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FpRegisters {
+    /// The x87 control word.
+    pub cwd: u16,
+    /// The x87 status word.
+    pub swd: u16,
+    /// Which x87 registers are in use, one bit each (the abridged tag
+    /// word of `fxsave`).
+    pub ftw: u16,
+    /// The last x87 opcode.
+    pub fop: u16,
+    /// The address of the last x87 instruction.
+    pub rip: u64,
+    /// The address of its operand.
+    pub rdp: u64,
+    /// The SSE control and status register.
+    pub mxcsr: u32,
+    /// The bits of `mxcsr` the processor has.
+    pub mxcsr_mask: u32,
+    /// `st0` to `st7` (or `mm0` to `mm7`): 80 bits each, in 16 bytes.
+    pub st: [u128; 8],
+    /// `xmm0` to `xmm15`.
+    pub xmm: [u128; 16],
+    /// Room `fxsave` leaves free.
+    pub padding: [u64; 12],
+}
+
+/// The floating-point registers of a thread of the target architecture:
+/// what [`fp_registers`] reads. On x86, the kernel's `struct
+/// user_i387_struct`: the 108 bytes `fsave` stores, the x87 unit alone
+/// ([`REGSET_FLOATING_POINT`]). The SSE registers are in [`FxRegisters`].
+#[cfg(target_arch = "x86")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[allow(missing_docs)]
+pub struct FpRegisters {
+    /// The control word, in the low 16 bits.
+    pub cwd: u32,
+    /// The status word.
+    pub swd: u32,
+    /// The tag word: two bits per register.
+    pub twd: u32,
+    pub fip: u32,
+    pub fcs: u32,
+    pub foo: u32,
+    pub fos: u32,
+    /// `st0` to `st7`, 10 bytes each, one after the other.
+    pub st_space: [u32; 20],
+}
+
+/// The registers of a thread of an x86 processor as `fxsave` stores them:
+/// the x87 unit and the 8 `xmm` registers (`NT_PRXFPREG`, the kernel's
+/// `struct user_fxsr_struct`). [`fx_registers`] reads them.
+#[cfg(target_arch = "x86")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[allow(missing_docs)]
+pub struct FxRegisters {
+    pub cwd: u16,
+    pub swd: u16,
+    /// The abridged tag word: one bit per register.
+    pub twd: u16,
+    pub fop: u16,
+    pub fip: u32,
+    pub fcs: u32,
+    pub foo: u32,
+    pub fos: u32,
+    /// The SSE control and status register.
+    pub mxcsr: u32,
+    pub reserved: u32,
+    /// `st0` to `st7`: 80 bits each, in 16 bytes.
+    pub st: [u128; 8],
+    /// `xmm0` to `xmm7`.
+    pub xmm: [u128; 8],
+    pub padding: [u64; 28],
+}
+
+/// The floating-point and SIMD registers of a thread of the target
+/// architecture: what [`fp_registers`] reads. On aarch64, the kernel's
+/// `struct user_fpsimd_state` ([`REGSET_FLOATING_POINT`]). The scalable
+/// vectors of SVE, where the processor has them, are in another set
+/// (`NT_ARM_SVE`, 0x405, of a length the vectors decide).
+#[cfg(target_arch = "aarch64")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FpRegisters {
+    /// `v0` to `v31`.
+    pub vregs: [u128; 32],
+    /// The floating-point status register.
+    pub fpsr: u32,
+    /// The floating-point control register.
+    pub fpcr: u32,
+    /// Unused.
+    pub reserved: [u32; 2],
+}
+
+/// The floating-point registers of a thread of the target architecture:
+/// what [`fp_registers`] reads. On 32-bit ARM, those of VFP and NEON
+/// (`NT_ARM_VFP`, the kernel's `struct user_vfp`): [`REGSET_FLOATING_POINT`]
+/// there is the obsolete FPA unit, which nothing has.
+#[cfg(target_arch = "arm")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FpRegisters {
+    /// `d0` to `d31` (16 of them on a processor with VFPv3-D16).
+    pub fpregs: [u64; 32],
+    /// The status and control register.
+    pub fpscr: u32,
+}
+
+/// The floating-point registers of a thread of the target architecture:
+/// what [`fp_registers`] reads. On RISC-V, those of the D extension
+/// (the kernel's `struct __riscv_d_ext_state`), 64 bits each on riscv32
+/// too. The vector registers are in another set (`NT_RISCV_VECTOR`,
+/// 0x901, of a length the vectors decide).
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FpRegisters {
+    /// `f0` to `f31`.
+    pub f: [u64; 32],
+    /// The control and status register.
+    pub fcsr: u32,
+}
+
+const _: () = assert!(
+    size_of::<FpRegisters>()
+        == if cfg!(target_arch = "x86_64") {
+            512
+        } else if cfg!(target_arch = "x86") {
+            108
+        } else if cfg!(target_arch = "aarch64") {
+            528
+        } else {
+            // 32 registers of 64 bits, the control register, and room to
+            // align the whole to 8 bytes.
+            264
+        }
+);
+#[cfg(target_arch = "x86_64")]
+const _: () = assert!(
+    core::mem::offset_of!(FpRegisters, st) == 32
+        && core::mem::offset_of!(FpRegisters, xmm) == 160
+        && core::mem::offset_of!(FpRegisters, padding) == 416
+);
+#[cfg(target_arch = "x86")]
+const _: () = assert!(
+    size_of::<FxRegisters>() == 512
+        && core::mem::offset_of!(FxRegisters, st) == 32
+        && core::mem::offset_of!(FxRegisters, xmm) == 160
+);
+#[cfg(target_arch = "aarch64")]
+const _: () = assert!(core::mem::offset_of!(FpRegisters, fpsr) == 512);
+
+/// The register set of the whole state `xsave` stores (`NT_X86_XSTATE`),
+/// of a length the processor decides, for [`get_regset`]. Its first 512
+/// bytes are what `fxsave` stores ([`FpRegisters`] on x86_64,
+/// `FxRegisters` on x86); the 64 bits at 512 say which parts of the
+/// state follow (`XSTATE_BV`); in what comes after, each part is where
+/// leaf 0xD of `cpuid` says, the upper halves of the `ymm` registers
+/// (AVX) at 576.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+pub const REGSET_X86_XSTATE: u32 = 0x202;
+
+/// The floating-point registers of the stopped tracee `pid`:
+/// `ptrace(PTRACE_GETREGSET)` with `NT_PRFPREG` (with `NT_ARM_VFP` on
+/// 32-bit ARM). [`FpRegisters`] says what they are on the target
+/// architecture.
+///
+/// # Errors
+///
+/// [`Other`](crate::ErrorKind::Other) for a tracee of another
+/// architecture than the caller, whose registers are not this structure,
+/// and for a processor that has fewer (an ARM one with no VFP, a RISC-V
+/// one with no D extension); [`InvalidInput`](crate::ErrorKind::InvalidInput)
+/// where the kernel has no floating point to show.
+pub fn fp_registers(pid: u32) -> Result<FpRegisters> {
+    sys::process::ptrace::fp_registers(pid)
+}
+
+/// Replaces the floating-point registers of the stopped tracee `pid`:
+/// `ptrace(PTRACE_SETREGSET)`, with the set [`fp_registers`] reads.
+pub fn set_fp_registers(pid: u32, registers: &FpRegisters) -> Result<()> {
+    sys::process::ptrace::set_fp_registers(pid, registers)
+}
+
+/// The registers of the stopped tracee `pid` as `fxsave` stores them, its
+/// `xmm` registers among them: `ptrace(PTRACE_GETREGSET)` with
+/// `NT_PRXFPREG`. x86 alone: on x86_64 [`fp_registers`] reads these.
+///
+/// # Errors
+///
+/// [`InvalidInput`](crate::ErrorKind::InvalidInput) for a processor with
+/// no SSE.
+#[cfg(target_arch = "x86")]
+pub fn fx_registers(pid: u32) -> Result<FxRegisters> {
+    sys::process::ptrace::fx_registers(pid)
+}
+
+/// Replaces the registers [`fx_registers`] reads.
+#[cfg(target_arch = "x86")]
+pub fn set_fx_registers(pid: u32, registers: &FxRegisters) -> Result<()> {
+    sys::process::ptrace::set_fx_registers(pid, registers)
+}
+
+/// What a hardware breakpoint or watchpoint stops the tracee at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Trigger {
+    /// Running the instruction at the address: a breakpoint, which
+    /// needs no change to the code (and so works in memory that cannot
+    /// be written, and in code shared with other processes).
+    Execute,
+    /// Writing to the bytes watched.
+    Write,
+    /// Reading or writing them.
+    ReadWrite,
+    /// Reading them alone: ARM has it, x86 has not.
+    Read,
+}
+
+/// The number of a debug register of x86 that says which watched address
+/// stopped the tracee: `DR6`. [`debug_register`] reads it after a
+/// `SIGTRAP`, with a bit for each of `DR0` to `DR3` that was reached.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+pub const DEBUG_STATUS: usize = 6;
+/// The number of the debug register of x86 that turns the others on:
+/// `DR7`, of which [`debug_control`] makes the bits.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+pub const DEBUG_CONTROL: usize = 7;
+
+/// Reads the debug register `index` of the stopped tracee `pid`:
+/// `ptrace(PTRACE_PEEKUSER)` at the offset of `u_debugreg[index]` in the
+/// kernel's `struct user`. x86 alone.
+///
+/// The processor has four addresses to watch, `DR0` to `DR3` (indexes 0
+/// to 3), what happened, [`DEBUG_STATUS`] (6), and what to do,
+/// [`DEBUG_CONTROL`] (7). The kernel keeps them per thread, and a
+/// hardware breakpoint is the writing of an address and then of the
+/// control:
+///
+/// ```no_run
+/// # #[cfg(any(target_arch = "x86_64", target_arch = "x86"))] {
+/// use oscall::process::linux::ptrace::{self, Trigger};
+///
+/// # let (pid, address) = (0, 0);
+/// // Stops the tracee when it writes the 4 bytes at `address`.
+/// ptrace::set_debug_register(pid, 0, address)?;
+/// let control = ptrace::debug_control(0, Trigger::Write, 4).unwrap();
+/// ptrace::set_debug_register(pid, ptrace::DEBUG_CONTROL, control)?;
+/// # }
+/// # Ok::<(), oscall::Error>(())
+/// ```
+///
+/// The tracee then stops with a `SIGTRAP` ([`Stop::Signal`]) after the
+/// write, with the bit of the register in [`DEBUG_STATUS`]; a breakpoint
+/// ([`Trigger::Execute`]) stops it before the instruction.
+///
+/// # Errors
+///
+/// [`InvalidInput`](crate::ErrorKind::InvalidInput) for an index past 7.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+pub fn debug_register(pid: u32, index: usize) -> Result<usize> {
+    sys::process::ptrace::debug_register(pid, index)
+}
+
+/// Writes the debug register `index` of the stopped tracee `pid`:
+/// `ptrace(PTRACE_POKEUSER)`. See [`debug_register`].
+///
+/// # Errors
+///
+/// [`InvalidInput`](crate::ErrorKind::InvalidInput) for an index past 7,
+/// 4 and 5 (which do not exist), an address in the kernel's half of the
+/// address space, and a control the kernel refuses: a watched length
+/// other than 1, 2, 4 and 8 (8 on x86_64 alone), an address that is not
+/// a multiple of it, a breakpoint of another length than 1;
+/// [`StorageFull`](crate::ErrorKind::StorageFull) (`ENOSPC`) when the
+/// processor's debug registers are all taken, by the kernel's own users
+/// among them.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+pub fn set_debug_register(pid: u32, index: usize, value: usize) -> Result<()> {
+    sys::process::ptrace::set_debug_register(pid, index, value)
+}
+
+/// The bits of [`DEBUG_CONTROL`] that turn on the address register `slot`
+/// (0 to 3) for `trigger` and `len` bytes: its local enable bit, its two
+/// bits of condition and its two bits of length. A control that turns on
+/// several is the union of theirs.
+///
+/// `None` for a slot past 3, for [`Trigger::Read`], which x86 has not,
+/// for a breakpoint ([`Trigger::Execute`]) of another length than 1, and
+/// for a length other than 1, 2, 4 and 8.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+pub const fn debug_control(slot: usize, trigger: Trigger, len: usize) -> Option<usize> {
+    if slot > 3 {
+        return None;
+    }
+    let condition = match trigger {
+        Trigger::Execute if len == 1 => 0b00,
+        Trigger::Execute | Trigger::Read => return None,
+        Trigger::Write => 0b01,
+        Trigger::ReadWrite => 0b11,
+    };
+    let length = match len {
+        1 => 0b00,
+        2 => 0b01,
+        4 => 0b11,
+        8 => 0b10,
+        _ => return None,
+    };
+    Some(1 << (2 * slot) | condition << (16 + 4 * slot) | length << (18 + 4 * slot))
+}
+
+/// The control of a breakpoint or watchpoint register of ARM, enabled for
+/// a program (`DBGBCR`, `DBGWCR`): which bytes of the doubleword at the
+/// address are watched, the condition, and the level of privilege it
+/// stops at. For `HwDebugRegister` on aarch64, and
+/// `set_hw_debug_register` on 32-bit ARM.
+///
+/// A breakpoint ([`Trigger::Execute`]) is 4 bytes for an A64 or A32
+/// instruction, 2 for a Thumb one; a watchpoint 1 to 8 bytes, within the
+/// 8-byte-aligned doubleword its address is in. `None` otherwise, and for
+/// [`Trigger::Execute`] given another length than 2 and 4.
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+pub const fn hw_debug_control(trigger: Trigger, len: usize) -> Option<u32> {
+    // arch/arm64/include/asm/hw_breakpoint.h: ARM_BREAKPOINT_EXECUTE, LOAD,
+    // STORE; AARCH64_BREAKPOINT_EL0 (ARM_BREAKPOINT_USER on ARM).
+    let kind = match trigger {
+        Trigger::Execute if len == 2 || len == 4 => 0,
+        Trigger::Execute => return None,
+        Trigger::Read => 1,
+        Trigger::Write => 2,
+        Trigger::ReadWrite => 3,
+    };
+    if len == 0 || len > 8 {
+        return None;
+    }
+    let bytes = (1u32 << len) - 1;
+    Some(bytes << 5 | kind << 3 | 2 << 1 | 1)
+}
+
+/// One breakpoint or watchpoint register of aarch64, as the kernel shows
+/// it to a tracer: part of [`HwDebugState`].
+#[cfg(target_arch = "aarch64")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct HwDebugRegister {
+    /// The address watched.
+    pub address: u64,
+    /// What is watched there, and whether the register is on: 0 for off,
+    /// [`hw_debug_control`] for on.
+    pub control: u32,
+    pad: u32,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl HwDebugRegister {
+    /// A register that stops the tracee at `address` for `trigger` and
+    /// `len` bytes; `None` where [`hw_debug_control`] is.
+    pub const fn new(address: u64, trigger: Trigger, len: usize) -> Option<Self> {
+        match hw_debug_control(trigger, len) {
+            Some(control) => Some(Self {
+                address,
+                control,
+                pad: 0,
+            }),
+            None => None,
+        }
+    }
+}
+
+/// The hardware breakpoints, or watchpoints, of a thread of aarch64: the
+/// `NT_ARM_HW_BREAK` and `NT_ARM_HW_WATCH` register sets (the kernel's
+/// `struct user_hwdebug_state`), which [`hw_breakpoints`] and
+/// [`hw_watchpoints`] read.
+#[cfg(target_arch = "aarch64")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct HwDebugState {
+    /// How many registers the processor has, in the low 8 bits
+    /// ([`slots`](Self::slots)), and the version of its debug
+    /// architecture in the 8 above. Not written.
+    pub info: u32,
+    pad: u32,
+    /// The registers; those past [`slots`](Self::slots) do not exist.
+    pub registers: [HwDebugRegister; 16],
+}
+
+#[cfg(target_arch = "aarch64")]
+impl HwDebugState {
+    /// How many registers of the kind the processor has, which the
+    /// kernel lets a tracer use: 2 to 16.
+    pub const fn slots(&self) -> usize {
+        (self.info & 0xff) as usize
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+const _: () = assert!(size_of::<HwDebugState>() == 8 + 16 * 16);
+
+/// The hardware breakpoints of the stopped tracee `pid`:
+/// `ptrace(PTRACE_GETREGSET)` with `NT_ARM_HW_BREAK`. aarch64 alone (a
+/// 32-bit ARM program on an aarch64 kernel is traced with the requests of
+/// 32-bit ARM, `set_hw_debug_register`).
+///
+/// A breakpoint is set by reading the set, writing a register
+/// ([`HwDebugRegister::new`] with [`Trigger::Execute`]) and the set back
+/// ([`set_hw_breakpoints`]). The tracee stops with a `SIGTRAP`
+/// ([`Stop::Signal`]) before the instruction, whose
+/// [`code`](SignalInfo::code) is `TRAP_HWBKPT` (4) and whose
+/// [`address`](SignalInfo::address) is the one watched.
+///
+/// # Errors
+///
+/// [`InvalidInput`](crate::ErrorKind::InvalidInput) on a kernel built
+/// without hardware breakpoints. A processor, or a hypervisor, that has
+/// none says 0 [`slots`](HwDebugState::slots).
+#[cfg(target_arch = "aarch64")]
+pub fn hw_breakpoints(pid: u32) -> Result<HwDebugState> {
+    sys::process::ptrace::hw_debug(pid, sys::process::ptrace::NT_ARM_HW_BREAK)
+}
+
+/// Replaces the hardware breakpoints of the stopped tracee `pid`:
+/// `ptrace(PTRACE_SETREGSET)` with `NT_ARM_HW_BREAK`. The registers the
+/// processor has are written, as many as [`HwDebugState::slots`] says:
+/// `state` is one [`hw_breakpoints`] read, changed.
+///
+/// # Errors
+///
+/// [`InvalidInput`](crate::ErrorKind::InvalidInput) for a control that is
+/// no breakpoint and an address the program cannot have code at;
+/// [`StorageFull`](crate::ErrorKind::StorageFull) (`ENOSPC`) when the
+/// registers are taken by the kernel's own users.
+#[cfg(target_arch = "aarch64")]
+pub fn set_hw_breakpoints(pid: u32, state: &HwDebugState) -> Result<()> {
+    sys::process::ptrace::set_hw_debug(pid, sys::process::ptrace::NT_ARM_HW_BREAK, state)
+}
+
+/// The hardware watchpoints of the stopped tracee `pid`:
+/// `ptrace(PTRACE_GETREGSET)` with `NT_ARM_HW_WATCH`, as
+/// [`hw_breakpoints`] for data. The tracee stops with a `SIGTRAP` after
+/// the access, whose [`address`](SignalInfo::address) is the one
+/// accessed.
+#[cfg(target_arch = "aarch64")]
+pub fn hw_watchpoints(pid: u32) -> Result<HwDebugState> {
+    sys::process::ptrace::hw_debug(pid, sys::process::ptrace::NT_ARM_HW_WATCH)
+}
+
+/// Replaces the hardware watchpoints of the stopped tracee `pid`:
+/// `ptrace(PTRACE_SETREGSET)` with `NT_ARM_HW_WATCH`, as
+/// [`set_hw_breakpoints`].
+#[cfg(target_arch = "aarch64")]
+pub fn set_hw_watchpoints(pid: u32, state: &HwDebugState) -> Result<()> {
+    sys::process::ptrace::set_hw_debug(pid, sys::process::ptrace::NT_ARM_HW_WATCH, state)
+}
+
+/// Reads a hardware breakpoint or watchpoint register of the stopped
+/// tracee `pid`: `ptrace(PTRACE_GETHBPREGS)`. 32-bit ARM alone.
+///
+/// `number` names the register: 0 for what the processor has (the
+/// version of its debug architecture in bits 24 to 31, the largest length
+/// a watchpoint may have in 16 to 23, how many watchpoint registers in 8
+/// to 15, and how many breakpoint registers in 0 to 7); for breakpoint
+/// `n`, `2n + 1` for its address and `2n + 2` for its control
+/// ([`hw_debug_control`]); for watchpoint `n`, `-(2n + 1)` and
+/// `-(2n + 2)`. A register is set by writing its address, then its
+/// control.
+///
+/// # Errors
+///
+/// [`InvalidInput`](crate::ErrorKind::InvalidInput) for a register the
+/// processor has not; `EIO` on a kernel built without hardware
+/// breakpoints.
+#[cfg(target_arch = "arm")]
+pub fn hw_debug_register(pid: u32, number: i32) -> Result<u32> {
+    sys::process::ptrace::hw_debug_register(pid, number)
+}
+
+/// Writes a register [`hw_debug_register`] reads:
+/// `ptrace(PTRACE_SETHBPREGS)`.
+#[cfg(target_arch = "arm")]
+pub fn set_hw_debug_register(pid: u32, number: i32, value: u32) -> Result<()> {
+    sys::process::ptrace::set_hw_debug_register(pid, number, value)
+}
+
+/// Changes the system call the tracee `pid` is stopped at:
+/// `ptrace(PTRACE_SET_SYSCALL_INFO)` (Linux 6.16). `info` is what
+/// [`syscall_info`] read, with its [`stop`](SyscallInfo::stop) changed:
+///
+/// - at [`SyscallStop::Entry`] or [`SyscallStop::Seccomp`], the number
+///   of the call and its arguments: the call made is that one, or none
+///   for the number -1 (`u64::MAX`), which then fails with `ENOSYS`
+///   unless the tracer sets what it returns at its exit;
+/// - at [`SyscallStop::Exit`], what the call returns.
+///
+/// The same on every architecture, where [`set_registers`] needs to know
+/// which register is what, and which ones the kernel reads again. The
+/// kind of stop cannot be changed, and the architecture, the instruction
+/// pointer and the stack pointer are not written.
+///
+/// # Errors
+///
+/// [`InvalidInput`](crate::ErrorKind::InvalidInput) for a stop of another
+/// kind than the one the tracee is at, and for [`SyscallStop::None`];
+/// `ERANGE` for a number or an argument that does not fit in the
+/// registers of the tracee (a 32-bit one); `EIO` before Linux 6.16.
+pub fn set_syscall_info(pid: u32, info: &SyscallInfo) -> Result<()> {
+    sys::process::ptrace::set_syscall_info(pid, info)
+}
+
+/// The most instructions a filter may have (`BPF_MAXINSNS`): the size of
+/// the buffer [`seccomp_filter`] writes to.
+pub const MAX_FILTER_LEN: usize = 4096;
+
+/// The number of instructions of the system call filter `index` of the
+/// stopped tracee `pid`: `ptrace(PTRACE_SECCOMP_GET_FILTER)` with no
+/// buffer. Filter 0 is the first installed, which the thread inherited
+/// from the furthest; the one installed last, which runs first, has the
+/// highest index.
+///
+/// # Errors
+///
+/// [`NotFound`](crate::ErrorKind::NotFound) for an index past the last
+/// filter; [`InvalidInput`](crate::ErrorKind::InvalidInput) for a tracee
+/// that has no filter, or the strict mode, and for a kernel built without
+/// `CONFIG_CHECKPOINT_RESTORE`;
+/// [`PermissionDenied`](crate::ErrorKind::PermissionDenied) without
+/// `CAP_SYS_ADMIN` in the initial user namespace, and for a tracer that
+/// has a filter itself (the kernel will not show a filter to a process it
+/// could help to escape its own); `EMEDIUMTYPE` for a filter that was
+/// installed as eBPF, and has no classic form.
+pub fn seccomp_filter_len(pid: u32, index: usize) -> Result<usize> {
+    sys::process::ptrace::seccomp_filter_len(pid, index)
+}
+
+/// Reads the system call filter `index` of the stopped tracee `pid`:
+/// `ptrace(PTRACE_SECCOMP_GET_FILTER)`. The instructions are those it was
+/// installed with ([`seccomp::install`](super::seccomp::install)), which
+/// a checkpoint program installs again elsewhere.
+///
+/// The kernel writes the whole filter, and is told no length: `buf` holds
+/// the largest a filter can be, 32 KiB (put it on the heap, or in a
+/// static, rather than on a small stack).
+///
+/// # Errors
+///
+/// As [`seccomp_filter_len`].
+pub fn seccomp_filter(
+    pid: u32,
+    index: usize,
+    buf: &mut [super::seccomp::Instruction; MAX_FILTER_LEN],
+) -> Result<&[super::seccomp::Instruction]> {
+    let len = sys::process::ptrace::seccomp_filter(pid, index, buf)?;
+    Ok(&buf[..len])
+}
+
+/// Whether the system call filter `index` of the stopped tracee `pid` was
+/// installed with
+/// [`FilterFlags::LOG`](super::seccomp::FilterFlags::LOG), the one flag
+/// the kernel remembers of a filter: `ptrace(PTRACE_SECCOMP_GET_METADATA)`.
+///
+/// # Errors
+///
+/// As [`seccomp_filter_len`].
+pub fn seccomp_filter_logs(pid: u32, index: usize) -> Result<bool> {
+    sys::process::ptrace::seccomp_filter_logs(pid, index)
 }
