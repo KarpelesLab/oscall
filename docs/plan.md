@@ -204,7 +204,7 @@ that run on every tested target.
 | Module | Contents |
 |---|---|
 | `oscall` | `Error`, `ErrorKind`, `Result`; `OwnedHandle`, `BorrowedHandle`, `AsHandle`; `AsPath` |
-| `oscall::mem` | page size; anonymous and file mappings, anywhere, at a free address or inside a placeholder (`MapOptions`); shared memory with a handle; protect, reserve/commit/decommit, advise, flush, lock; executable memory and the instruction cache; an owning `Mapping` |
+| `oscall::mem` | page size; anonymous and file mappings, anywhere, at a free address, near an address if the system will, or inside a placeholder (`MapOptions`); shared memory with a handle; protect, reserve/commit/decommit, advise, flush, lock; executable memory and the instruction cache; an owning `Mapping` |
 | `oscall::io` | read/write, positional and vectored I/O, seek, pipes (blocking or not), duplicate, standard handles, inheritance |
 | `oscall::fs` | open, metadata, permissions, times, locks, links, rename, copy, space, preallocation, directory listing, the same operations relative to a directory handle (`..` included), and an open confined beneath a directory (`open_beneath`: `openat2` with `RESOLVE_BENEATH` on Linux, a walk of the path elsewhere) |
 | `oscall::time` | wall clock, monotonic, boot-time and CPU clocks (through the vDSO on Linux), sleep |
@@ -221,7 +221,8 @@ What only one family of systems has is in extension modules named after it:
 everything; what is mapped, as a list and at an address, and which pages
 are in memory), `mem::macos` (`MAP_JIT`, regions), `mem::windows` (regions,
 large pages),
-`mem::unix` (access patterns), `io::linux` (io_uring: the ring and its two
+`mem::unix` (access patterns, mapping over whatever an address holds),
+`io::linux` (io_uring: the ring and its two
 queues, also with a kernel thread that submits, with entries of twice the
 size, started disabled and restricted; typed entries for reads, writes,
 sockets and messages, zero-copy sends, timeouts, cancelling one or many,
@@ -242,7 +243,8 @@ client of a pipe, and for changes in a directory), `io::macos` (POSIX
 asynchronous I/O for files: an operation that owns the memory of a read, a
 write or a flush, or is given memory the caller keeps, several started
 with one call, waiting for one of several, being told by a signal that a
-poller waits for, cancelling, and the limits of the system),
+poller waits for, cancelling, and the limits of the system; and a control
+block in memory the caller pins, which allocates nothing),
 `fs::unix` (owners, FIFOs, permission checks for the real user, extended
 attributes; the owner, FIFOs and checks under a directory too; the
 current directory set to a directory handle, `fchdir`, which Windows, whose
@@ -383,10 +385,6 @@ and disabling it).
   state of the process and threads behind a call. What libdispatch does
   on those threads is `read` and `pread`, which a program with threads
   does with `io`; what the kernel does itself is `io::macos`.
-- **Asynchronous I/O on macOS without allocating**: an `Operation` keeps
-  its control block on the heap, which is what lets it be moved and
-  forgotten while the kernel knows the block by its address. A form on a
-  block the caller pins would be `unsafe` from end to end.
 - **More of io_uring.** What `io::linux` leaves to `Sqe::from_raw`, or
   out:
   - *Direct descriptors* (an accept, an open or a socket whose file goes
@@ -474,10 +472,13 @@ and disabling it).
   there), a quality of service class (macOS) and a priority within a
   priority class (Windows) are three scales with no meaning in common:
   each is in its extension.
-- **Mapping over an arbitrary mapping** (`MAP_FIXED` proper) and **address
-  hints**: Windows has neither. `MapOptions::at` fails when the address is
-  taken, and `MapOptions::in_placeholder` replaces part of a placeholder,
-  which is what every system can do.
+- **Mapping over an arbitrary mapping, portably** (`MAP_FIXED` proper):
+  Windows replaces nothing but a placeholder, and a mapping cannot be
+  turned back into one. It is `mem::unix::MapOptionsExt::replace_at` on
+  Linux and macOS; `MapOptions::in_placeholder`, which replaces part of a
+  placeholder, is what every system can do. (Hints are portable:
+  `MapOptions::hint` is a preference on all three, which Windows, having
+  none, honours by asking for the address and then for none.)
 - **A portable `mem::query`.** Each system now says what is mapped at an
   address (`mem::linux::query`, `mem::macos::query`,
   `mem::windows::query`), and nothing portable is made of the three,

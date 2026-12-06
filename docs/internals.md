@@ -432,6 +432,21 @@ numbers.
   which is also what a unit test does everywhere, to compare the two.
   The name the `ioctl` gives has no escapes, and its size counts the
   byte that ends it; the text writes a line feed as `\012`.
+- **Mapping over what is there, and hints** (`mem::unix`,
+  `MapOptions::hint`). `replace_at` is `MAP_FIXED`, and a failure is left
+  as the kernel left it: unlike a placeholder, the range may hold memory
+  the caller still has, which a reservation put there "in case" would
+  destroy when the kernel refused before touching anything, as it nearly
+  always does. By the sources of `mm/vma.c` the range is unmapped before
+  the steps that can still fail (the accounting of memory, the `mmap` of
+  the file), and Linux 6.12 puts back what was there unless the pages
+  were cleared, which for a file they are before its `mmap` is called. A
+  hint is the address without `MAP_FIXED` (the kernel follows it when the
+  range is free and above `vm.mmap_min_addr`); macOS starts looking for
+  free space there, which is also what `at` stands on; Windows has none,
+  and `sys/windows/mem.rs` asks for the address, then for none
+  (`make_placed`). The tests do not map over free address space: another
+  thread of the harness may have mapped there meanwhile.
 - **File capabilities** (`process::linux`), as measured: removing them
   without `CAP_SETFCAP` is `EPERM` also when there are none, the kernel
   asking before it looks; root of a user namespace writes revision 2 and
@@ -868,6 +883,19 @@ a `Result`.
     with no handler for it, left the process alone: the system discards
     that signal by default, which is why it is the one `io::macos`
     names.
+  - *A control block the caller provides* (`Block`). The kernel knows an
+    operation by the address of its block, and `Block` is sound for the
+    promise of `Pin`: what is pinned is dropped before its memory is used
+    for anything else, and the drop of a block in flight cancels and then
+    waits, with no limit (`Core::finish(None)`), where an `Operation`
+    waits 5 s and leaks its allocation. The buffer has no such promise (a
+    `Box::pin` that is forgotten is never dropped, and a borrow it held
+    ends), hence `unsafe` reads and writes and a safe flush. `Operation`
+    and `Block` share `Core` (the block, its state, its outcome) and
+    `wait_on`; without `alloc`, `wait_blocks` lists 32 blocks in flight
+    at most. A `Batch` of blocks was left out: one more set of the same
+    methods, and nothing asked for it. Its tests are `mod block` of
+    `tests/io_macos.rs`, which needs no `alloc`.
   - *The rest of what the system has.* `preadv` and `pwritev` are in
     `libSystem`; `F_NOCACHE` is accepted and asks no alignment of a
     read.
