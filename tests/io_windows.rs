@@ -3534,6 +3534,331 @@ mod more {
     }
 
     #[test]
+    fn registered_io_groups() {
+        use oscall::io::windows::rio::{
+            self, CompletionKind, Group, MessageSlots, Part, RequestCompletion, RequestFlags, Slot,
+        };
+
+        /// Takes `count` completions.
+        fn complete(group: &mut Group, count: usize) -> Vec<RequestCompletion> {
+            let mut done = Vec::new();
+            let deadline = Instant::now() + LONG;
+            while done.len() < count {
+                let mut batch = [RequestCompletion::EMPTY; 4];
+                let taken = group
+                    .complete(&mut batch, Some(Duration::from_secs(1)))
+                    .unwrap();
+                done.extend_from_slice(&batch[..taken]);
+                assert!(Instant::now() < deadline, "{done:?}");
+            }
+            assert_eq!(done.len(), count, "{done:?}");
+            done
+        }
+        fn of(done: &[RequestCompletion], request: u64) -> RequestCompletion {
+            *done
+                .iter()
+                .find(|completion| completion.request() == request)
+                .unwrap_or_else(|| panic!("no completion of {request} in {done:?}"))
+        }
+        let rio_udp = || {
+            let socket = rio::socket(Family::Ipv4, Type::Datagram, Protocol::Default).unwrap();
+            net::bind(&socket, &v4(0)).unwrap();
+            let addr = net::local_addr(&socket).unwrap();
+            (socket, addr)
+        };
+
+        assert_eq!(Group::new(0).unwrap_err().kind(), ErrorKind::InvalidInput);
+        let mut group = Group::new(8).unwrap();
+        assert!(format!("{group:?}").contains("Group"));
+        assert_eq!(
+            (group.capacity(), group.reserved(), group.in_flight()),
+            (8, 0, 0)
+        );
+        assert!(group.notification_id().is_none());
+        assert_eq!(
+            group.register(0, 64).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        let data = group.register(4, 64).unwrap();
+        let small = group.register(4, 32).unwrap();
+        assert_ne!(data, small);
+        let slot = |pool, index| Slot::new(pool, index);
+        assert_eq!(group.slot(slot(data, 0)).unwrap(), &[0u8; 64][..]);
+        assert!(group.slot(slot(data, 4)).is_none());
+        assert!(group.slot(slot(9, 0)).is_none());
+
+        // Two sockets on one completion queue, whose room they take.
+        let (a, a_addr) = rio_udp();
+        let (b, b_addr) = rio_udp();
+        let a = group.add_socket(a, 2, 2, 1).unwrap();
+        let b = group.add_socket(b, 2, 2, 1).unwrap();
+        assert_eq!(group.reserved(), 8);
+        assert_eq!(net::local_addr(&group.socket(a).unwrap()).unwrap(), a_addr);
+        let (c, _) = rio_udp();
+        assert_eq!(
+            group.add_socket(c, 1, 0, 1).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(group.resize(7).unwrap_err().kind(), ErrorKind::InvalidInput);
+        let resized = group.resize(16);
+        note!("a completion queue resized: {resized:?}");
+        resized.unwrap();
+        assert_eq!(group.capacity(), 16);
+
+        // A datagram from one to the other, with the forms with
+        // addresses: where it goes, where it came from.
+        let received = group
+            .recv(
+                a,
+                &[Part::new(slot(data, 0), 64)],
+                &MessageSlots::new().remote(slot(small, 0)),
+                RequestFlags::empty(),
+            )
+            .unwrap();
+        assert!(!group.is_free(slot(data, 0)) && !group.is_free(slot(small, 0)));
+        assert!(group.slot(slot(data, 0)).is_none() && group.slot_mut(slot(small, 0)).is_none());
+        assert!(group.address(slot(small, 0)).is_none());
+        // What is lent is lent once; what does not exist is refused.
+        let busy = group
+            .recv(
+                a,
+                &[Part::new(slot(data, 0), 8)],
+                &MessageSlots::new(),
+                RequestFlags::empty(),
+            )
+            .unwrap_err();
+        assert_eq!(busy.kind(), ErrorKind::ResourceBusy);
+        for (parts, slots) in [
+            (vec![Part::new(slot(data, 1), 65)], MessageSlots::new()),
+            (vec![Part::at(slot(data, 1), 60, 8)], MessageSlots::new()),
+            (vec![Part::new(slot(data, 9), 8)], MessageSlots::new()),
+            (
+                vec![Part::new(slot(data, 1), 8)],
+                MessageSlots::new().remote(slot(data, 1)),
+            ),
+            (
+                vec![Part::new(slot(data, 1), 8), Part::new(slot(data, 2), 8)],
+                MessageSlots::new(),
+            ),
+        ] {
+            let err = group
+                .send(b, &parts, &slots, RequestFlags::empty())
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{parts:?} {slots:?}");
+        }
+        assert_eq!(
+            group
+                .send(b, &[], &MessageSlots::new(), RequestFlags::WAITALL)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(group.in_flight(), 1);
+        group.slot_mut(slot(data, 1)).unwrap()[..5].copy_from_slice(b"group");
+        group.set_address(slot(small, 1), &a_addr).unwrap();
+        assert_eq!(group.address(slot(small, 1)).unwrap(), a_addr);
+        let sent = group
+            .send(
+                b,
+                &[Part::new(slot(data, 1), 5)],
+                &MessageSlots::new().remote(slot(small, 1)),
+                RequestFlags::empty(),
+            )
+            .unwrap();
+        assert_ne!(sent, received);
+        let done = complete(&mut group, 2);
+        let send = of(&done, sent);
+        assert_eq!((send.socket(), send.kind()), (b, CompletionKind::Send));
+        assert_eq!(send.result().unwrap(), 5);
+        let recv = of(&done, received);
+        assert_eq!((recv.socket(), recv.kind()), (a, CompletionKind::Receive));
+        assert_eq!(recv.result().unwrap(), 5);
+        assert_eq!(&group.slot(slot(data, 0)).unwrap()[..5], b"group");
+        assert_eq!(group.address(slot(small, 0)).unwrap(), b_addr);
+        assert_eq!(group.in_flight(), 0);
+
+        // Deferred, then started; and a receive that does not notify,
+        // which is found all the same.
+        let received = group
+            .recv(
+                a,
+                &[Part::new(slot(data, 0), 64)],
+                &MessageSlots::new(),
+                RequestFlags::DONT_NOTIFY,
+            )
+            .unwrap();
+        let sent = group
+            .send(
+                b,
+                &[Part::new(slot(data, 1), 5)],
+                &MessageSlots::new().remote(slot(small, 1)),
+                RequestFlags::DEFER,
+            )
+            .unwrap();
+        std::thread::sleep(QUIET);
+        let mut batch = [RequestCompletion::EMPTY; 4];
+        let early = group.take(&mut batch).unwrap();
+        note!("completions of a deferred send before it is committed: {early}");
+        group.commit(b).unwrap();
+        let done = complete(&mut group, 2 - early);
+        let done: Vec<_> = batch[..early].iter().copied().chain(done).collect();
+        assert_eq!(of(&done, sent).result().unwrap(), 5);
+        assert_eq!(of(&done, received).result().unwrap(), 5);
+
+        // A pool is not deregistered under a request.
+        let pending = group
+            .recv(
+                a,
+                &[Part::new(slot(data, 3), 64)],
+                &MessageSlots::new(),
+                RequestFlags::empty(),
+            )
+            .unwrap();
+        assert_eq!(
+            group.deregister(data).unwrap_err().kind(),
+            ErrorKind::ResourceBusy
+        );
+        // A socket of the group that is resized, then closed with the
+        // receive in flight, which ends it.
+        let resized = group.resize_socket(a, 3, 3);
+        note!("a request queue resized: {resized:?}");
+        if resized.is_ok() {
+            assert_eq!(group.reserved(), 10);
+            assert_eq!(
+                group.resize_socket(a, 0, 3).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+        }
+        assert_eq!(
+            group.resize_socket(a, 64, 64).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        let reserved = group.reserved();
+        group.close_socket(a).unwrap();
+        assert!(group.socket(a).is_none());
+        assert_eq!(
+            group.close_socket(a).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            group
+                .recv(a, &[], &MessageSlots::new(), RequestFlags::empty())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(group.reserved(), reserved);
+        let ended = of(&complete(&mut group, 1), pending);
+        note!("a receive whose socket was closed: {:?}", ended.result());
+        assert!(ended.result().is_err());
+        assert!(group.reserved() < reserved);
+        group.deregister(data).unwrap();
+        assert_eq!(
+            group.deregister(data).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert!(group.slot(slot(data, 0)).is_none());
+
+        // Control data, flags, and two parts to a request, on a socket
+        // that asks for packet information.
+        let data = group.register(4, 128).unwrap();
+        let (c, c_addr) = rio_udp();
+        net::windows::set_packet_info(&c, true).unwrap();
+        let c = match group.add_socket(c, 1, 1, 2) {
+            Ok(c) => c,
+            Err(error) => {
+                note!("a request queue of two parts to a request: {error:?}");
+                let (c, _) = rio_udp();
+                net::windows::set_packet_info(&c, true).unwrap();
+                group.add_socket(c, 1, 1, 1).unwrap()
+            }
+        };
+        let two = [Part::new(slot(data, 0), 4), Part::new(slot(data, 1), 64)];
+        let one = [Part::new(slot(data, 0), 64)];
+        let slots = MessageSlots::new()
+            .remote(slot(small, 0))
+            .control(slot(data, 2), 128)
+            .flags(slot(small, 2));
+        let received = match group.recv(c, &two, &slots, RequestFlags::empty()) {
+            Ok(request) => Some(request),
+            Err(error) => {
+                note!("a receive into two parts: {error:?}");
+                None
+            }
+        };
+        let received = match received {
+            Some(request) => request,
+            None => group.recv(c, &one, &slots, RequestFlags::empty()).unwrap(),
+        };
+        let (sender, sender_addr) = udp();
+        net::send_to(&sender, b"in two parts", &c_addr, SendFlags::empty()).unwrap();
+        let done = complete(&mut group, 1);
+        let outcome = of(&done, received).result();
+        note!("a receive with control data: {outcome:?}");
+        assert_eq!(outcome.unwrap(), 12);
+        let messages: Vec<_> = group.control_messages(slot(data, 2)).unwrap().collect();
+        note!("its control messages: {messages:?}");
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.packet_info().is_some()),
+            "{messages:?}"
+        );
+        note!("its flags: {:?}", group.message_flags(slot(small, 2)));
+        assert_eq!(group.address(slot(small, 0)).unwrap(), sender_addr);
+
+        // Dropped with a receive in flight.
+        group
+            .recv(c, &one, &MessageSlots::new(), RequestFlags::empty())
+            .unwrap();
+        let start = Instant::now();
+        drop(group);
+        assert!(start.elapsed() < Duration::from_secs(10));
+
+        // Completions told to a port.
+        let port = CompletionPort::new().unwrap();
+        let mut group = Group::with_port(4, &port, 77).unwrap();
+        let id = group.notification_id().unwrap();
+        let data = group.register(2, 64).unwrap();
+        let (d, d_addr) = rio_udp();
+        let d = group.add_socket(d, 1, 1, 1).unwrap();
+        let mut batch = [RequestCompletion::EMPTY; 4];
+        assert_eq!(
+            group.complete(&mut batch, None).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        let received = group
+            .recv(
+                d,
+                &[Part::new(slot(data, 0), 64)],
+                &MessageSlots::new(),
+                RequestFlags::empty(),
+            )
+            .unwrap();
+        group.notify().unwrap();
+        net::send_to(&sender, b"to a port", &d_addr, SendFlags::empty()).unwrap();
+        let packet = collect(&port, 1)[0];
+        assert_eq!((packet.key(), packet.id()), (77, id));
+        assert!(group.notified(&packet));
+        assert!(!group.notified(&Completion::EMPTY));
+        let mut taken = group.take(&mut batch).unwrap();
+        let deadline = Instant::now() + LONG;
+        while taken == 0 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+            taken = group.take(&mut batch).unwrap();
+        }
+        assert_eq!(batch[0].request(), received);
+        assert_eq!(batch[0].result().unwrap(), 9);
+        assert_eq!(&group.slot(slot(data, 0)).unwrap()[..9], b"to a port");
+        // Notified with nothing to tell: the packet comes with the next
+        // completion.
+        group.notify().unwrap();
+        assert_empty(&port);
+        drop(group);
+    }
+
+    #[test]
     fn unbuffered() {
         let dir = common::tmp_dir("io_windows_unbuffered");
         let path = dir.join("data");

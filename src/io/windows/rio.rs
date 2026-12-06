@@ -27,13 +27,40 @@
 //! which ends them, and takes their completions before it frees anything,
 //! or leaks the memory if they do not come.
 //!
-//! What is left out: the forms with addresses (`RIOReceiveEx`,
-//! `RIOSendEx`, whose addresses are parts of registered buffers too),
-//! several buffers to a request, the flags that defer and batch requests
-//! (`RIO_MSG_DEFER`, `RIO_MSG_COMMIT_ONLY`) or keep a completion from
-//! notifying, completions to an I/O completion port, queues shared by
-//! several sockets, and resizing them. Each would make the program
-//! answer for what the type now checks.
+//! # Groups
+//!
+//! A [`Group`] is the rest of it: several sockets whose request queues
+//! complete to one completion queue, several registered buffers
+//! (*pools*), the forms with addresses (`RIOReceiveEx`, `RIOSendEx`),
+//! several parts of data to a request, deferred requests and those that
+//! do not notify, completions told to an I/O completion port, and queues
+//! that are resized. What a looser interface would leave to the program,
+//! a group tracks:
+//!
+//! - **Every part of a buffer a request names is lent, slot by slot**:
+//!   the data, and the slots of the addresses, the control data and the
+//!   flags of the forms with addresses, which the system writes or reads
+//!   too. A slot lent is not the program's ([`Group::slot`] is `None`)
+//!   and is lent to no other request, until the completion of the
+//!   request is taken; a pool with a slot lent is not deregistered.
+//! - **The completion queue has room for every request that may
+//!   complete to it**: a socket is taken in only if the sums of the
+//!   receives and sends of every request queue fit
+//!   ([`Group::reserved`]), and neither queue is resized under what
+//!   that, or what is in flight, needs. A socket closed with requests in
+//!   flight keeps its room until their completions are taken.
+//! - **A request queue is used while its socket is open**, and the
+//!   group owns its sockets: closing one ([`Group::close_socket`]) is the
+//!   group's to do.
+//! - One thread at a time: everything that touches a queue takes
+//!   `&mut self`.
+//! - **The `OVERLAPPED` of the notifications to a port lives as long as
+//!   a packet that names it may be queued**: the group knows when the
+//!   program took it ([`Group::notified`]), and leaks it otherwise.
+//!
+//! Dropped, a group starts what was deferred, closes its sockets, which
+//! ends their requests, and takes their completions before it frees
+//! anything; or leaks it all if they do not come.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -43,8 +70,14 @@ use core::mem::ManuallyDrop;
 use core::ptr::{self, NonNull};
 use core::time::Duration;
 
-use crate::net::{AsSocket, BorrowedSocket, Family, OwnedSocket, Protocol, Type};
-use crate::sys::net::rio::{Rio, RioBuf, RioResult, WSA_FLAG_REGISTERED_IO};
+use super::{ControlMessages, MessageFlags};
+use crate::macros::flags;
+use crate::net::{Address, AsSocket, BorrowedSocket, Family, OwnedSocket, Protocol, RawAddr, Type};
+use crate::sys::io::Overlapped;
+use crate::sys::net::rio::{
+    self as rio_sys, Rio, RioBuf, RioExtra, RioResult, WSA_FLAG_REGISTERED_IO,
+};
+use crate::sys::net::{AF_INET, AF_INET6};
 use crate::sys::overlapped as sys;
 use crate::{Error, ErrorKind, OwnedHandle, Result};
 
@@ -123,7 +156,7 @@ impl Default for Completion {
 
 /// Whose a slot is.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Slot {
+enum Owner {
     Program,
     Receiving,
     Sending,
@@ -164,13 +197,13 @@ pub struct RegisteredSocket {
     completions: *mut c_void,
     /// Set by the completion queue when it was told to notify and has a
     /// completion.
-    event: OwnedHandle,
+    event: ManuallyDrop<OwnedHandle>,
     /// The registered memory: `slots * slot_size` bytes, allocated by
     /// `Box`, never moved and never referred to whole.
     memory: NonNull<u8>,
     buffer: *mut c_void,
     slot_size: u32,
-    slots: Vec<Slot>,
+    slots: Vec<Owner>,
     in_flight: usize,
 }
 
@@ -209,7 +242,7 @@ impl RegisteredSocket {
         states
             .try_reserve_exact(slots as usize)
             .map_err(|_| ErrorKind::OutOfMemory)?;
-        states.resize(slots as usize, Slot::Program);
+        states.resize(slots as usize, Owner::Program);
         let memory = Box::into_raw(memory.into_boxed_slice()).cast::<u8>();
         // SAFETY: from a `Box`, which is never null.
         let memory = unsafe { NonNull::new_unchecked(memory) };
@@ -254,7 +287,7 @@ impl RegisteredSocket {
             socket: ManuallyDrop::new(socket),
             requests,
             completions,
-            event,
+            event: ManuallyDrop::new(event),
             memory,
             buffer,
             slot_size,
@@ -291,7 +324,7 @@ impl RegisteredSocket {
     /// no request in flight.
     #[inline]
     pub fn is_free(&self, slot: u32) -> bool {
-        self.slots.get(slot as usize) == Some(&Slot::Program)
+        self.slots.get(slot as usize) == Some(&Owner::Program)
     }
 
     fn slot_ptr(&self, slot: u32) -> *mut u8 {
@@ -329,7 +362,7 @@ impl RegisteredSocket {
     fn post(&mut self, slot: u32, len: u32, send: bool) -> Result<()> {
         match self.slots.get(slot as usize) {
             None => return Err(ErrorKind::InvalidInput.into()),
-            Some(Slot::Program) => {}
+            Some(Owner::Program) => {}
             Some(_) => return Err(ErrorKind::ResourceBusy.into()),
         }
         if len > self.slot_size {
@@ -345,7 +378,11 @@ impl RegisteredSocket {
         // that is the system's from now until its completion is taken,
         // and there is room for the request: one per slot.
         unsafe { self.rio.post(self.requests, &buf, send, slot as usize) }?;
-        self.slots[slot as usize] = if send { Slot::Sending } else { Slot::Receiving };
+        self.slots[slot as usize] = if send {
+            Owner::Sending
+        } else {
+            Owner::Receiving
+        };
         self.in_flight += 1;
         Ok(())
     }
@@ -381,13 +418,13 @@ impl RegisteredSocket {
             for result in &results[..count] {
                 let slot = result.request_context as usize;
                 let kind = match self.slots.get(slot) {
-                    Some(Slot::Receiving) => CompletionKind::Receive,
-                    Some(Slot::Sending) => CompletionKind::Send,
+                    Some(Owner::Receiving) => CompletionKind::Receive,
+                    Some(Owner::Sending) => CompletionKind::Send,
                     // Not a request of this object: the queue is its own,
                     // so this does not happen.
                     _ => continue,
                 };
-                self.slots[slot] = Slot::Program;
+                self.slots[slot] = Owner::Program;
                 self.in_flight -= 1;
                 completions[taken] = Completion {
                     slot: slot as u32,
@@ -472,18 +509,21 @@ impl Drop for RegisteredSocket {
                 }
             }
             if self.in_flight > 0 {
-                // The system may still write the memory, and complete to
-                // the queue: both are its own from now on.
+                // The system may still write the memory, complete to the
+                // queue and set its event: all of it is its own from now
+                // on, the handle of the event too, whose number is not to
+                // be given to another.
                 return;
             }
         }
         let len = self.slots.len() * self.slot_size as usize;
-        // SAFETY: no request is in flight: the buffer and the completion
-        // queue are used by nothing, and the memory came from a boxed
-        // slice of `len` bytes.
+        // SAFETY: no request is in flight: the buffer, the completion
+        // queue and its event are used by nothing, and the memory came
+        // from a boxed slice of `len` bytes.
         unsafe {
             self.rio.deregister(self.buffer);
             self.rio.close_completion_queue(self.completions);
+            ManuallyDrop::drop(&mut self.event);
             drop(Box::from_raw(ptr::slice_from_raw_parts_mut(
                 self.memory.as_ptr(),
                 len,
@@ -505,6 +545,1243 @@ impl fmt::Debug for RegisteredSocket {
             .field("socket", &*self.socket)
             .field("slots", &self.slots.len())
             .field("slot_size", &self.slot_size)
+            .field("in_flight", &self.in_flight)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A part of a pool of a [`Group`]: the slot `index` of the pool `pool`
+/// (the number [`Group::register`] returned).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Slot {
+    /// The pool.
+    pub pool: u32,
+    /// The slot within it.
+    pub index: u32,
+}
+
+impl Slot {
+    /// The slot `index` of the pool `pool`.
+    #[inline]
+    pub const fn new(pool: u32, index: u32) -> Self {
+        Self { pool, index }
+    }
+}
+
+/// The bytes of a slot a request receives into or sends from: `len`
+/// bytes from `offset` in the slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Part {
+    slot: Slot,
+    offset: u32,
+    len: u32,
+}
+
+impl Part {
+    /// The first `len` bytes of `slot`.
+    #[inline]
+    pub const fn new(slot: Slot, len: u32) -> Self {
+        Self {
+            slot,
+            offset: 0,
+            len,
+        }
+    }
+
+    /// `len` bytes of `slot` from `offset`.
+    #[inline]
+    pub const fn at(slot: Slot, offset: u32, len: u32) -> Self {
+        Self { slot, offset, len }
+    }
+}
+
+/// What a request of a [`Group`] names besides its data, for the forms
+/// with addresses (`RIOReceiveEx`, `RIOSendEx`): slots where the local and
+/// the remote address of a datagram are read or written
+/// (`SOCKADDR_INET`, 28 bytes, at an offset that is a multiple of four),
+/// its control data (at a multiple of eight) and its flags (a `DWORD`).
+/// Each is lent with the request, as its data is.
+///
+/// A receive writes them: [`Group::address`], [`Group::control_messages`]
+/// and [`Group::message_flags`] read them once it is complete. A send
+/// reads the remote address, which [`Group::set_address`] writes, the
+/// local one, and control data a
+/// [`ControlBuilder`](super::ControlBuilder) wrote into the slot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct MessageSlots {
+    local: Option<Slot>,
+    remote: Option<Slot>,
+    control: Option<(Slot, u32)>,
+    flags: Option<Slot>,
+}
+
+impl MessageSlots {
+    /// Nothing besides the data: the plain forms (`RIOReceive`,
+    /// `RIOSend`).
+    pub const fn new() -> Self {
+        Self {
+            local: None,
+            remote: None,
+            control: None,
+            flags: None,
+        }
+    }
+
+    /// The local address of the datagram (`pLocalAddress`).
+    pub const fn local(mut self, slot: Slot) -> Self {
+        self.local = Some(slot);
+        self
+    }
+
+    /// The remote address of the datagram (`pRemoteAddress`): where a
+    /// receive writes the address of the sender, where a send finds the
+    /// address it sends to.
+    pub const fn remote(mut self, slot: Slot) -> Self {
+        self.remote = Some(slot);
+        self
+    }
+
+    /// `len` bytes of control data at the start of `slot`
+    /// (`pControlContext`): room for what a receive tells, or what a
+    /// send sends.
+    pub const fn control(mut self, slot: Slot, len: u32) -> Self {
+        self.control = Some((slot, len));
+        self
+    }
+
+    /// The flags of a received datagram (`pFlags`).
+    pub const fn flags(mut self, slot: Slot) -> Self {
+        self.flags = Some(slot);
+        self
+    }
+}
+
+flags! {
+    /// How a request of a [`Group`] is made (`RIO_MSG_*`).
+    pub struct RequestFlags: u32 {
+        /// Its completion does not set off a notification
+        /// (`RIO_MSG_DONT_NOTIFY`): [`Group::complete`] finds it by
+        /// looking, every millisecond, while such a request is in flight.
+        const DONT_NOTIFY = rio_sys::RIO_MSG_DONT_NOTIFY;
+        /// It is queued and not started, until a later request without
+        /// the flag or [`Group::commit`] (`RIO_MSG_DEFER`).
+        const DEFER = rio_sys::RIO_MSG_DEFER;
+        /// A receive completes when its parts are full, the connection
+        /// ends or fails (`RIO_MSG_WAITALL`). For receives on streams
+        /// alone.
+        const WAITALL = rio_sys::RIO_MSG_WAITALL;
+    }
+}
+
+/// A request of a [`Group`] that completed: see [`Group::take`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequestCompletion {
+    request: u64,
+    socket: u32,
+    kind: CompletionKind,
+    status: i32,
+    bytes: u32,
+}
+
+impl RequestCompletion {
+    /// A completion that says nothing, to make the buffer
+    /// [`Group::take`] fills.
+    pub const EMPTY: Self = Self {
+        request: 0,
+        socket: 0,
+        kind: CompletionKind::Receive,
+        status: 0,
+        bytes: 0,
+    };
+
+    /// The number [`Group::recv`] or [`Group::send`] returned for the
+    /// request; its slots are the program's again.
+    #[inline]
+    pub fn request(&self) -> u64 {
+        self.request
+    }
+
+    /// The socket of the request.
+    #[inline]
+    pub fn socket(&self) -> u32 {
+        self.socket
+    }
+
+    /// Whether it was a receive or a send.
+    #[inline]
+    pub fn kind(&self) -> CompletionKind {
+        self.kind
+    }
+
+    /// The count of bytes received or sent, 0 at the end of a stream; or
+    /// the error.
+    pub fn result(&self) -> Result<usize> {
+        if self.status == 0 {
+            Ok(self.bytes as usize)
+        } else {
+            Err(Error::from_raw_os_error(self.status))
+        }
+    }
+}
+
+impl Default for RequestCompletion {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+/// A registered buffer of a [`Group`], cut into slots.
+struct Pool {
+    /// `words` `u64`s from a boxed slice, never moved and never referred
+    /// to whole.
+    memory: NonNull<u64>,
+    words: usize,
+    id: *mut c_void,
+    slot_size: u32,
+    /// Whether each slot is lent to a request in flight.
+    lent: Vec<bool>,
+    lent_count: usize,
+}
+
+impl Pool {
+    fn slot_ptr(&self, index: u32) -> *mut u8 {
+        // SAFETY: within the memory, which holds every slot.
+        unsafe {
+            self.memory
+                .as_ptr()
+                .cast::<u8>()
+                .add(index as usize * self.slot_size as usize)
+        }
+    }
+
+    /// Frees the memory.
+    ///
+    /// # Safety
+    ///
+    /// Nothing uses it any more.
+    unsafe fn free(&self) {
+        // SAFETY: the memory came from a boxed slice of `words` `u64`s.
+        drop(unsafe {
+            Box::from_raw(ptr::slice_from_raw_parts_mut(
+                self.memory.as_ptr(),
+                self.words,
+            ))
+        });
+    }
+}
+
+/// A socket of a [`Group`] and its request queue.
+struct Member {
+    /// `None` once closed, while requests it had are still to complete.
+    socket: Option<OwnedSocket>,
+    requests: *mut c_void,
+    receives: u32,
+    sends: u32,
+    buffers: u32,
+    receiving: u32,
+    sending: u32,
+}
+
+/// A request in flight, and what it was lent.
+struct Request {
+    id: u64,
+    socket: u32,
+    kind: CompletionKind,
+    quiet: bool,
+    slots: Vec<Slot>,
+}
+
+/// How a completion queue tells that it has completions.
+enum Notice {
+    /// It sets an event of its own, which the group waits on.
+    Event(ManuallyDrop<OwnedHandle>),
+    /// It queues a packet to a port of the program's, with an
+    /// `OVERLAPPED` that lives until the packet was taken (`armed` false).
+    Port {
+        port: ManuallyDrop<OwnedHandle>,
+        overlapped: NonNull<Overlapped>,
+        armed: bool,
+    },
+}
+
+/// Registered I/O on several sockets that share one completion queue and
+/// several registered buffers, each of which is lent part by part to the
+/// requests that name it: the forms with addresses, several parts to a
+/// request, deferred requests, completions to a port and queues that
+/// grow. See the [module documentation](self#groups).
+///
+/// ```no_run
+/// # fn main() -> oscall::Result<()> {
+/// use oscall::io::windows::rio::{
+///     self, Group, MessageSlots, Part, RequestCompletion, RequestFlags, Slot,
+/// };
+/// use oscall::net::{self, Family, Protocol, Type};
+///
+/// let socket = rio::socket(Family::Ipv4, Type::Datagram, Protocol::Default)?;
+/// net::bind(&socket, &"127.0.0.1:5353".parse::<std::net::SocketAddr>().unwrap().into())?;
+/// let mut group = Group::new(64)?;
+/// let data = group.register(16, 1500)?;
+/// let addresses = group.register(16, 32)?;
+/// let socket = group.add_socket(socket, 8, 8, 1)?;
+/// // A datagram in, and where it came from.
+/// let request = group.recv(
+///     socket,
+///     &[Part::new(Slot::new(data, 0), 1500)],
+///     &MessageSlots::new().remote(Slot::new(addresses, 0)),
+///     RequestFlags::empty(),
+/// )?;
+/// let mut done = [RequestCompletion::EMPTY; 8];
+/// let count = group.complete(&mut done, None)?;
+/// for completion in &done[..count] {
+///     if completion.request() == request {
+///         let len = completion.result()?;
+///         let from = group.address(Slot::new(addresses, 0));
+///         println!("{len} bytes from {from:?}");
+///     }
+/// }
+/// # Ok(())
+/// # }
+/// ```
+pub struct Group {
+    rio: Rio,
+    completions: *mut c_void,
+    capacity: u32,
+    /// The entries the request queues of the sockets may fill: never
+    /// more than `capacity`.
+    reserved: u64,
+    notice: Notice,
+    pools: Vec<Option<Pool>>,
+    members: Vec<Option<Member>>,
+    /// Indexed by the context of a request.
+    requests: Vec<Option<Request>>,
+    /// The indexes of `requests` that are free.
+    free: Vec<usize>,
+    next_id: u64,
+    in_flight: usize,
+    /// The requests in flight that do not notify.
+    quiet: usize,
+}
+
+// SAFETY: the system does not care which thread uses the queues, and
+// `&mut self` lets one at a time; `&self` reads slots that are the
+// program's.
+unsafe impl Send for Group {}
+// SAFETY: as above.
+unsafe impl Sync for Group {}
+
+/// A socket made for registered I/O, to ask the provider for its table.
+fn table() -> Result<Rio> {
+    let socket = socket(Family::Ipv4, Type::Datagram, Protocol::Default)
+        .or_else(|_| socket(Family::Ipv6, Type::Datagram, Protocol::Default))?;
+    Rio::of(socket.as_raw())
+}
+
+impl Group {
+    /// Makes a group with a completion queue of `capacity` entries, which
+    /// sets an event of its own when it is told to notify: what
+    /// [`complete`](Self::complete) waits on. No pool, no socket.
+    ///
+    /// Fails with [`InvalidInput`](ErrorKind::InvalidInput) for no entry.
+    ///
+    /// `RIOCreateCompletionQueue`, with `RIO_EVENT_COMPLETION`.
+    pub fn new(capacity: u32) -> Result<Self> {
+        if capacity == 0 {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let rio = table()?;
+        let event = sys::event_new()?;
+        let completions = rio.create_completion_queue(capacity, event.as_raw())?;
+        Ok(Self::with(
+            rio,
+            completions,
+            capacity,
+            Notice::Event(ManuallyDrop::new(event)),
+        ))
+    }
+
+    /// Makes a group whose completion queue queues a packet to `port`
+    /// when it is told to notify ([`notify`](Self::notify)) and has
+    /// completions, with the key `key`; the packet's
+    /// [`id`](super::Completion::id) is
+    /// [`notification_id`](Self::notification_id). The program waits on
+    /// its port, and [`take`](Self::take)s the completions when the packet
+    /// comes; [`complete`](Self::complete), which would wait otherwise,
+    /// is refused. The group keeps a handle of the port of its own.
+    ///
+    /// `RIOCreateCompletionQueue`, with `RIO_IOCP_COMPLETION`.
+    pub fn with_port(capacity: u32, port: &super::CompletionPort, key: usize) -> Result<Self> {
+        if capacity == 0 {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let rio = table()?;
+        let port = crate::io::duplicate(port)?;
+        let overlapped = Box::new(Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            event: ptr::null_mut(),
+        });
+        let overlapped = NonNull::from(Box::leak(overlapped));
+        // SAFETY: the structure lives with the group, and longer if a
+        // packet that names it may still be queued.
+        let completions = unsafe {
+            rio.create_completion_queue_port(
+                capacity,
+                port.as_raw(),
+                key,
+                overlapped.as_ptr().cast(),
+            )
+        };
+        let completions = match completions {
+            Ok(completions) => completions,
+            Err(error) => {
+                // SAFETY: from `Box::leak`, and no packet names it.
+                drop(unsafe { Box::from_raw(overlapped.as_ptr()) });
+                return Err(error);
+            }
+        };
+        let notice = Notice::Port {
+            port: ManuallyDrop::new(port),
+            overlapped,
+            armed: false,
+        };
+        Ok(Self::with(rio, completions, capacity, notice))
+    }
+
+    fn with(rio: Rio, completions: *mut c_void, capacity: u32, notice: Notice) -> Self {
+        Self {
+            rio,
+            completions,
+            capacity,
+            reserved: 0,
+            notice,
+            pools: Vec::new(),
+            members: Vec::new(),
+            requests: Vec::new(),
+            free: Vec::new(),
+            next_id: 1,
+            in_flight: 0,
+            quiet: 0,
+        }
+    }
+
+    /// How many entries the completion queue has.
+    #[inline]
+    pub fn capacity(&self) -> u32 {
+        self.capacity
+    }
+
+    /// How many entries the sockets may fill: the sums of their receives
+    /// and sends, of the sockets closed with requests still in flight
+    /// too.
+    #[inline]
+    pub fn reserved(&self) -> u64 {
+        self.reserved
+    }
+
+    /// How many requests are in flight.
+    #[inline]
+    pub fn in_flight(&self) -> usize {
+        self.in_flight
+    }
+
+    /// Registers a pool of `slots` slots of `slot_size` bytes each,
+    /// zeroed, all the program's to begin with, and returns its number.
+    ///
+    /// Fails with [`InvalidInput`](ErrorKind::InvalidInput) for no slot,
+    /// slots of no byte or more than `u32::MAX` bytes in all.
+    ///
+    /// `RIORegisterBuffer`.
+    pub fn register(&mut self, slots: u32, slot_size: u32) -> Result<u32> {
+        let len = slots
+            .checked_mul(slot_size)
+            .filter(|&len| len != 0)
+            .ok_or(ErrorKind::InvalidInput)?;
+        let words = (len as usize).div_ceil(8);
+        let mut memory = Vec::new();
+        memory
+            .try_reserve_exact(words)
+            .map_err(|_| ErrorKind::OutOfMemory)?;
+        memory.resize(words, 0u64);
+        let mut lent = Vec::new();
+        lent.try_reserve_exact(slots as usize)
+            .map_err(|_| ErrorKind::OutOfMemory)?;
+        lent.resize(slots as usize, false);
+        self.pools
+            .try_reserve(1)
+            .map_err(|_| ErrorKind::OutOfMemory)?;
+        let memory = Box::into_raw(memory.into_boxed_slice()).cast::<u64>();
+        // SAFETY: from a `Box`, which is never null.
+        let memory = unsafe { NonNull::new_unchecked(memory) };
+        let mut pool = Pool {
+            memory,
+            words,
+            id: ptr::null_mut(),
+            slot_size,
+            lent,
+            lent_count: 0,
+        };
+        // SAFETY: the memory is the pool's until it is deregistered.
+        match unsafe { self.rio.register(memory.as_ptr().cast(), len) } {
+            Ok(id) => pool.id = id,
+            Err(error) => {
+                // SAFETY: nothing uses it.
+                unsafe { pool.free() };
+                return Err(error);
+            }
+        }
+        let index = match self.pools.iter().position(Option::is_none) {
+            Some(index) => {
+                self.pools[index] = Some(pool);
+                index
+            }
+            None => {
+                self.pools.push(Some(pool));
+                self.pools.len() - 1
+            }
+        };
+        Ok(index as u32)
+    }
+
+    /// Deregisters the pool `pool` and frees its memory; its number may
+    /// be given to another.
+    ///
+    /// Fails with [`InvalidInput`](ErrorKind::InvalidInput) for no such
+    /// pool, and with [`ResourceBusy`](ErrorKind::ResourceBusy) while a
+    /// request in flight names one of its slots.
+    ///
+    /// `RIODeregisterBuffer`.
+    pub fn deregister(&mut self, pool: u32) -> Result<()> {
+        let entry = self
+            .pools
+            .get_mut(pool as usize)
+            .ok_or(ErrorKind::InvalidInput)?;
+        match entry {
+            None => return Err(ErrorKind::InvalidInput.into()),
+            Some(pool) if pool.lent_count > 0 => return Err(ErrorKind::ResourceBusy.into()),
+            Some(_) => {}
+        }
+        let pool = entry.take().ok_or(ErrorKind::InvalidInput)?;
+        // SAFETY: no request in flight names the buffer, and none will.
+        unsafe {
+            self.rio.deregister(pool.id);
+            pool.free();
+        }
+        Ok(())
+    }
+
+    fn pool(&self, slot: Slot) -> Option<&Pool> {
+        self.pools.get(slot.pool as usize)?.as_ref()
+    }
+
+    /// Whether `slot` is the program's: of a pool, in range, and named
+    /// by no request in flight.
+    pub fn is_free(&self, slot: Slot) -> bool {
+        self.pool(slot)
+            .and_then(|pool| pool.lent.get(slot.index as usize))
+            == Some(&false)
+    }
+
+    /// The bytes of `slot`: `None` if it is not
+    /// [the program's](Self::is_free).
+    pub fn slot(&self, slot: Slot) -> Option<&[u8]> {
+        if !self.is_free(slot) {
+            return None;
+        }
+        let pool = self.pool(slot)?;
+        // SAFETY: the slot is the program's: the system does not touch
+        // it, and nothing writes it while `self` is borrowed.
+        Some(unsafe {
+            core::slice::from_raw_parts(pool.slot_ptr(slot.index), pool.slot_size as usize)
+        })
+    }
+
+    /// [`slot`](Self::slot), to write.
+    pub fn slot_mut(&mut self, slot: Slot) -> Option<&mut [u8]> {
+        if !self.is_free(slot) {
+            return None;
+        }
+        let pool = self.pool(slot)?;
+        // SAFETY: as in `slot`, and `self` is borrowed mutably.
+        Some(unsafe {
+            core::slice::from_raw_parts_mut(pool.slot_ptr(slot.index), pool.slot_size as usize)
+        })
+    }
+
+    /// Writes `addr`, an Internet address, into `slot` as a
+    /// `SOCKADDR_INET`: what a send to that address names
+    /// ([`MessageSlots::remote`]).
+    ///
+    /// Fails with [`InvalidInput`](ErrorKind::InvalidInput) for a slot
+    /// that is not the program's or has no room, and for another kind of
+    /// address.
+    pub fn set_address(&mut self, slot: Slot, addr: &Address) -> Result<()> {
+        if addr.as_ip().is_none() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let raw = RawAddr::encode(addr)?;
+        let bytes = self.slot_mut(slot).ok_or(ErrorKind::InvalidInput)?;
+        let room = bytes
+            .get_mut(..rio_sys::SOCKADDR_INET_LEN as usize)
+            .ok_or(ErrorKind::InvalidInput)?;
+        room.fill(0);
+        room[..raw.bytes().len()].copy_from_slice(raw.bytes());
+        Ok(())
+    }
+
+    /// The Internet address in `slot`, as a receive wrote it
+    /// (`SOCKADDR_INET`): `None` if the slot is not the program's, or
+    /// holds no such address.
+    pub fn address(&self, slot: Slot) -> Option<Address> {
+        let bytes = self
+            .slot(slot)?
+            .get(..rio_sys::SOCKADDR_INET_LEN as usize)?;
+        let mut raw = RawAddr::new();
+        // SAFETY: the address has room for more than 28 bytes, and the
+        // two do not overlap.
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), raw.as_mut_ptr(), bytes.len()) };
+        let len = match raw.family() {
+            AF_INET => 16,
+            AF_INET6 => 28,
+            _ => return None,
+        };
+        raw.set_len(len);
+        raw.decode()
+    }
+
+    /// The control messages in `slot`, as a receive wrote them: up to a
+    /// length that cannot be one (the slot is zeroed when it is lent to
+    /// a receive). `None` if the slot is not the program's.
+    pub fn control_messages(&self, slot: Slot) -> Option<ControlMessages<'_>> {
+        Some(ControlMessages::new(self.slot(slot)?))
+    }
+
+    /// The flags in `slot`, as a receive wrote them: `None` if the slot is
+    /// not the program's or has no room for them.
+    pub fn message_flags(&self, slot: Slot) -> Option<MessageFlags> {
+        let bytes = self.slot(slot)?.get(..4)?;
+        let raw = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        Some(super::message_flags(raw))
+    }
+
+    /// Takes `socket`, made by [`socket`] (and bound, connected or
+    /// accepted on as the program needs), into the group, with a request
+    /// queue of `receives` receives and `sends` sends in flight at most,
+    /// of up to `buffers` parts of data each; and returns its number.
+    ///
+    /// The completion queue must have room for every request of every
+    /// socket: fails with [`InvalidInput`](ErrorKind::InvalidInput) if
+    /// [`reserved`](Self::reserved) and these would be more than its
+    /// [`capacity`](Self::capacity) ([`resize`](Self::resize) first), or
+    /// for no buffer, and with what the system says (Microsoft's
+    /// documentation has one buffer to a request on Windows 8, and does
+    /// not say what later versions take). On a failure the socket is
+    /// closed.
+    ///
+    /// `RIOCreateRequestQueue`.
+    pub fn add_socket(
+        &mut self,
+        socket: OwnedSocket,
+        receives: u32,
+        sends: u32,
+        buffers: u32,
+    ) -> Result<u32> {
+        let entries = u64::from(receives) + u64::from(sends);
+        if buffers == 0 || self.reserved + entries > u64::from(self.capacity) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        self.members
+            .try_reserve(1)
+            .map_err(|_| ErrorKind::OutOfMemory)?;
+        let index = self
+            .members
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or(self.members.len());
+        let requests = self.rio.create_request_queue_with(
+            socket.as_raw(),
+            receives,
+            sends,
+            buffers,
+            self.completions,
+            index,
+        )?;
+        let member = Member {
+            socket: Some(socket),
+            requests,
+            receives,
+            sends,
+            buffers,
+            receiving: 0,
+            sending: 0,
+        };
+        if index == self.members.len() {
+            self.members.push(Some(member));
+        } else {
+            self.members[index] = Some(member);
+        }
+        self.reserved += entries;
+        Ok(index as u32)
+    }
+
+    fn member(&self, socket: u32) -> Option<&Member> {
+        self.members.get(socket as usize)?.as_ref()
+    }
+
+    /// The socket `socket`, to set options on or shut down: `None` for
+    /// no such socket, and once closed.
+    pub fn socket(&self, socket: u32) -> Option<BorrowedSocket<'_>> {
+        Some(self.member(socket)?.socket.as_ref()?.as_socket())
+    }
+
+    /// Closes the socket `socket`, and with it its request queue: its
+    /// requests in flight end (with `WSA_OPERATION_ABORTED`, by
+    /// Microsoft's documentation of `RIOReceive`), and their completions
+    /// still come, give their slots back and free the room the socket
+    /// had in the completion queue. Its number is then free.
+    ///
+    /// Fails with [`InvalidInput`](ErrorKind::InvalidInput) for no such
+    /// socket, or one closed already.
+    pub fn close_socket(&mut self, socket: u32) -> Result<()> {
+        let member = self
+            .members
+            .get_mut(socket as usize)
+            .and_then(Option::as_mut)
+            .ok_or(ErrorKind::InvalidInput)?;
+        // Closing it frees the request queue, which is not used again.
+        drop(member.socket.take().ok_or(ErrorKind::InvalidInput)?);
+        self.release(socket);
+        Ok(())
+    }
+
+    /// Forgets a closed socket once it has no request in flight, and the
+    /// room it had.
+    fn release(&mut self, socket: u32) {
+        let Some(slot) = self.members.get_mut(socket as usize) else {
+            return;
+        };
+        if let Some(member) = slot
+            && member.socket.is_none()
+            && member.receiving == 0
+            && member.sending == 0
+        {
+            self.reserved -= u64::from(member.receives) + u64::from(member.sends);
+            *slot = None;
+        }
+    }
+
+    /// Gives the completion queue `capacity` entries.
+    ///
+    /// Fails with [`InvalidInput`](ErrorKind::InvalidInput) for fewer than
+    /// [`reserved`](Self::reserved), which keeps the queue from ever being
+    /// too small, and with what the system says.
+    ///
+    /// `RIOResizeCompletionQueue`.
+    pub fn resize(&mut self, capacity: u32) -> Result<()> {
+        if capacity == 0 || u64::from(capacity) < self.reserved {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        // SAFETY: the queue is this object's, and the new size has room
+        // for every request that may complete to it.
+        unsafe { self.rio.resize_completion_queue(self.completions, capacity) }?;
+        self.capacity = capacity;
+        Ok(())
+    }
+
+    /// Gives the request queue of `socket` room for `receives` receives
+    /// and `sends` sends in flight.
+    ///
+    /// Fails with [`InvalidInput`](ErrorKind::InvalidInput) for no such
+    /// socket (or one closed), for fewer than are in flight either way,
+    /// or for more than the completion queue has room for.
+    ///
+    /// `RIOResizeRequestQueue`.
+    pub fn resize_socket(&mut self, socket: u32, receives: u32, sends: u32) -> Result<()> {
+        let capacity = u64::from(self.capacity);
+        let reserved = self.reserved;
+        let member = self
+            .members
+            .get_mut(socket as usize)
+            .and_then(Option::as_mut)
+            .filter(|member| member.socket.is_some())
+            .ok_or(ErrorKind::InvalidInput)?;
+        let old = u64::from(member.receives) + u64::from(member.sends);
+        let new = u64::from(receives) + u64::from(sends);
+        if receives < member.receiving || sends < member.sending || reserved - old + new > capacity
+        {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        // SAFETY: the queue lives with its socket, which is open; the
+        // completion queue has room, and the new counts are no fewer than
+        // the requests in flight.
+        unsafe {
+            self.rio
+                .resize_request_queue(member.requests, receives, sends)
+        }?;
+        member.receives = receives;
+        member.sends = sends;
+        self.reserved = reserved - old + new;
+        Ok(())
+    }
+
+    /// The part `part` as the system takes it, if its slot can be lent:
+    /// the program's, and the part within it at a multiple of `align`.
+    fn rio_buf(&self, slot: Slot, offset: u32, len: u32, align: u32) -> Result<RioBuf> {
+        let pool = self.pool(slot).ok_or(ErrorKind::InvalidInput)?;
+        match pool.lent.get(slot.index as usize) {
+            None => return Err(ErrorKind::InvalidInput.into()),
+            Some(true) => return Err(ErrorKind::ResourceBusy.into()),
+            Some(false) => {}
+        }
+        let end = offset.checked_add(len).ok_or(ErrorKind::InvalidInput)?;
+        let start = slot.index * pool.slot_size + offset;
+        if end > pool.slot_size || !start.is_multiple_of(align) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        Ok(RioBuf {
+            id: pool.id,
+            offset: start,
+            len,
+        })
+    }
+
+    fn post(
+        &mut self,
+        socket: u32,
+        data: &[Part],
+        slots: &MessageSlots,
+        flags: RequestFlags,
+        kind: CompletionKind,
+    ) -> Result<u64> {
+        const MAX_PARTS: usize = 16;
+        let member = self.member(socket).ok_or(ErrorKind::InvalidInput)?;
+        if member.socket.is_none() || data.len() > member.buffers as usize || data.len() > MAX_PARTS
+        {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let full = match kind {
+            CompletionKind::Receive => member.receiving >= member.receives,
+            CompletionKind::Send => member.sending >= member.sends,
+        };
+        if full {
+            return Err(ErrorKind::ResourceBusy.into());
+        }
+        if flags.contains(RequestFlags::WAITALL) && kind == CompletionKind::Send {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        // What the request is lent, which must be lent once.
+        let mut lent = Vec::new();
+        lent.try_reserve_exact(data.len() + 4)
+            .map_err(|_| ErrorKind::OutOfMemory)?;
+        let mut bufs = [RioBuf {
+            id: ptr::null_mut(),
+            offset: 0,
+            len: 0,
+        }; MAX_PARTS];
+        for (buf, part) in bufs.iter_mut().zip(data) {
+            *buf = self.rio_buf(part.slot, part.offset, part.len, 1)?;
+            lent.push(part.slot);
+        }
+        let address = rio_sys::SOCKADDR_INET_LEN;
+        let mut extra = RioExtra::default();
+        if let Some(slot) = slots.local {
+            extra.local = Some(self.rio_buf(slot, 0, address, 4)?);
+            lent.push(slot);
+        }
+        if let Some(slot) = slots.remote {
+            extra.remote = Some(self.rio_buf(slot, 0, address, 4)?);
+            lent.push(slot);
+        }
+        if let Some((slot, len)) = slots.control {
+            extra.control = Some(self.rio_buf(slot, 0, len, 8)?);
+            lent.push(slot);
+        }
+        if let Some(slot) = slots.flags {
+            extra.flags = Some(self.rio_buf(slot, 0, 4, 4)?);
+            lent.push(slot);
+        }
+        for (i, slot) in lent.iter().enumerate() {
+            if lent[..i].contains(slot) {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+        }
+        // A receive finds its control data and its flags zeroed.
+        if kind == CompletionKind::Receive {
+            for slot in [slots.control.map(|(slot, _)| slot), slots.flags]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(bytes) = self.slot_mut(slot) {
+                    bytes.fill(0);
+                }
+            }
+        }
+        self.requests
+            .try_reserve(1)
+            .map_err(|_| ErrorKind::OutOfMemory)?;
+        self.free
+            .try_reserve(1)
+            .map_err(|_| ErrorKind::OutOfMemory)?;
+        let index = self.free.pop().unwrap_or(self.requests.len());
+        let member = self.member(socket).ok_or(ErrorKind::InvalidInput)?;
+        // SAFETY: the request queue lives with the socket, which is open;
+        // every part is of a registered buffer, in a slot that is the
+        // system's from now until the completion is taken; there is room
+        // in the request queue (counted above) and in the completion
+        // queue (which has room for every request of every socket).
+        let posted = unsafe {
+            self.rio.post_with(
+                member.requests,
+                &bufs[..data.len()],
+                &extra,
+                kind == CompletionKind::Send,
+                flags.bits(),
+                index,
+            )
+        };
+        if let Err(error) = posted {
+            if index < self.requests.len() {
+                self.free.push(index);
+            }
+            return Err(error);
+        }
+        for slot in &lent {
+            if let Some(Some(pool)) = self.pools.get_mut(slot.pool as usize) {
+                pool.lent[slot.index as usize] = true;
+                pool.lent_count += 1;
+            }
+        }
+        if let Some(Some(member)) = self.members.get_mut(socket as usize) {
+            match kind {
+                CompletionKind::Receive => member.receiving += 1,
+                CompletionKind::Send => member.sending += 1,
+            }
+        }
+        let quiet = flags.contains(RequestFlags::DONT_NOTIFY);
+        let id = self.next_id;
+        self.next_id += 1;
+        let request = Request {
+            id,
+            socket,
+            kind,
+            quiet,
+            slots: lent,
+        };
+        if index == self.requests.len() {
+            self.requests.push(Some(request));
+        } else {
+            self.requests[index] = Some(request);
+        }
+        self.in_flight += 1;
+        self.quiet += usize::from(quiet);
+        Ok(id)
+    }
+
+    /// Asks for a receive on `socket` into `data`, the parts filled one
+    /// after the other, with what `slots` names for the forms with
+    /// addresses; returns the number of the request, which its
+    /// [completion](RequestCompletion::request) has. Every slot named is
+    /// the system's until then.
+    ///
+    /// Fails with [`InvalidInput`](ErrorKind::InvalidInput) for a socket
+    /// or a slot that does not exist, a part beyond its slot, more parts
+    /// than the socket was given (16 at most), a slot named twice, or one
+    /// for an address, control data or flags that is too small or
+    /// misaligned; with [`ResourceBusy`](ErrorKind::ResourceBusy) for a
+    /// slot a request in flight names, or a socket that has as many
+    /// receives in flight as its queue holds; with
+    /// [`Unsupported`](ErrorKind::Unsupported) for the forms with
+    /// addresses where the provider has none; and with what the system
+    /// says, which then started nothing.
+    ///
+    /// `RIOReceive`, or `RIOReceiveEx`.
+    pub fn recv(
+        &mut self,
+        socket: u32,
+        data: &[Part],
+        slots: &MessageSlots,
+        flags: RequestFlags,
+    ) -> Result<u64> {
+        self.post(socket, data, slots, flags, CompletionKind::Receive)
+    }
+
+    /// Asks for `data` to be sent on `socket`, the parts one after the
+    /// other, with what `slots` names: as [`recv`](Self::recv), and
+    /// [`InvalidInput`](ErrorKind::InvalidInput) for
+    /// [`WAITALL`](RequestFlags::WAITALL).
+    ///
+    /// `RIOSend`, or `RIOSendEx`.
+    pub fn send(
+        &mut self,
+        socket: u32,
+        data: &[Part],
+        slots: &MessageSlots,
+        flags: RequestFlags,
+    ) -> Result<u64> {
+        self.post(socket, data, slots, flags, CompletionKind::Send)
+    }
+
+    /// Starts the requests of `socket` that were
+    /// [deferred](RequestFlags::DEFER), both ways.
+    ///
+    /// `RIOReceive` and `RIOSend` with `RIO_MSG_COMMIT_ONLY`.
+    pub fn commit(&mut self, socket: u32) -> Result<()> {
+        let member = self
+            .member(socket)
+            .filter(|member| member.socket.is_some())
+            .ok_or(ErrorKind::InvalidInput)?;
+        let nothing = RioExtra::default();
+        for send in [false, true] {
+            // SAFETY: the request queue lives with the socket, which is
+            // open; nothing is lent.
+            unsafe {
+                self.rio.post_with(
+                    member.requests,
+                    &[],
+                    &nothing,
+                    send,
+                    rio_sys::RIO_MSG_COMMIT_ONLY,
+                    0,
+                )
+            }?;
+        }
+        Ok(())
+    }
+
+    /// Takes the completions that are there, without waiting, into
+    /// `completions`: their count. Each gives its slots back to the
+    /// program.
+    ///
+    /// `RIODequeueCompletion`.
+    pub fn take(&mut self, completions: &mut [RequestCompletion]) -> Result<usize> {
+        let mut results = [RioResult::EMPTY; 16];
+        let mut taken = 0;
+        while taken < completions.len() {
+            let room = (completions.len() - taken).min(results.len());
+            // SAFETY: the completion queue is this object's.
+            let count = unsafe { self.rio.dequeue(self.completions, &mut results[..room]) }?;
+            for result in &results[..count] {
+                let index = result.request_context as usize;
+                // Not a request of this object: the queue is its own, so
+                // this does not happen.
+                let Some(request) = self.requests.get_mut(index).and_then(Option::take) else {
+                    continue;
+                };
+                let _ = self.free.try_reserve(1);
+                self.free.push(index);
+                for slot in &request.slots {
+                    if let Some(Some(pool)) = self.pools.get_mut(slot.pool as usize) {
+                        pool.lent[slot.index as usize] = false;
+                        pool.lent_count -= 1;
+                    }
+                }
+                if let Some(Some(member)) = self.members.get_mut(request.socket as usize) {
+                    match request.kind {
+                        CompletionKind::Receive => member.receiving -= 1,
+                        CompletionKind::Send => member.sending -= 1,
+                    }
+                }
+                self.release(request.socket);
+                self.in_flight -= 1;
+                self.quiet -= usize::from(request.quiet);
+                completions[taken] = RequestCompletion {
+                    request: request.id,
+                    socket: request.socket,
+                    kind: request.kind,
+                    status: result.status,
+                    bytes: result.bytes,
+                };
+                taken += 1;
+            }
+            if count < room {
+                break;
+            }
+        }
+        Ok(taken)
+    }
+
+    /// Takes completions, waiting until there is one or `timeout` passes:
+    /// as [`RegisteredSocket::complete`]. A group whose completions go to
+    /// a port does not wait here
+    /// ([`InvalidInput`](ErrorKind::InvalidInput)): its program waits on
+    /// the port, and [`take`](Self::take)s.
+    ///
+    /// `RIODequeueCompletion`, and to wait `RIONotify` and the event of
+    /// the completion queue; while a request that does not notify is in
+    /// flight, a look every millisecond.
+    pub fn complete(
+        &mut self,
+        completions: &mut [RequestCompletion],
+        timeout: Option<Duration>,
+    ) -> Result<usize> {
+        let event = match &self.notice {
+            Notice::Event(event) => event.as_raw(),
+            Notice::Port { .. } => return Err(ErrorKind::InvalidInput.into()),
+        };
+        if completions.is_empty() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let deadline = timeout.map(|timeout| {
+            crate::sys::time::unbiased().saturating_add(crate::sys::time::to_units(timeout))
+        });
+        loop {
+            let taken = self.take(completions)?;
+            if taken > 0 || self.in_flight == 0 {
+                return Ok(taken);
+            }
+            let mut left = match deadline {
+                None => None,
+                Some(deadline) => {
+                    let left = deadline.saturating_sub(crate::sys::time::unbiased());
+                    if left == 0 {
+                        return Ok(0);
+                    }
+                    // Units of 100 ns.
+                    Some(Duration::from_nanos(left.saturating_mul(100)))
+                }
+            };
+            if self.quiet > 0 {
+                let tick = Duration::from_millis(1);
+                left = Some(left.map_or(tick, |left| left.min(tick)));
+            }
+            // SAFETY: the completion queue is this object's.
+            unsafe { self.rio.notify(self.completions) }?;
+            // A completion that came before the notification was asked
+            // for sets the event at once.
+            sys::wait_event(event, left);
+        }
+    }
+
+    /// Asks the completion queue to notify once it has a completion: to
+    /// set its event, or to queue its packet to the port of
+    /// [`with_port`](Self::with_port). One notification at a time:
+    /// asking again before it came does nothing more.
+    ///
+    /// `RIONotify`.
+    pub fn notify(&mut self) -> Result<()> {
+        // SAFETY: the completion queue is this object's.
+        unsafe { self.rio.notify(self.completions) }?;
+        if let Notice::Port { armed, .. } = &mut self.notice {
+            *armed = true;
+        }
+        Ok(())
+    }
+
+    /// The [`id`](super::Completion::id) of the packets the completion
+    /// queue of [`with_port`](Self::with_port) queues: the address of an
+    /// `OVERLAPPED` of the group's. `None` for a group that has no port.
+    pub fn notification_id(&self) -> Option<usize> {
+        match &self.notice {
+            Notice::Port { overlapped, .. } => Some(overlapped.as_ptr().addr()),
+            Notice::Event(_) => None,
+        }
+    }
+
+    /// Tells the group that the program took `completion` from the port,
+    /// which is its notification if [`notification_id`](Self::notification_id)
+    /// says so: then it returns `true`, and the `OVERLAPPED` of the
+    /// notification is free again. A group dropped while a notification
+    /// it asked for was not told of leaks that structure (32 bytes), as
+    /// the system may still name it.
+    pub fn notified(&mut self, completion: &super::Completion) -> bool {
+        if Some(completion.id()) != self.notification_id() {
+            return false;
+        }
+        if let Notice::Port { armed, .. } = &mut self.notice {
+            *armed = false;
+        }
+        true
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        // Deferred requests are started, so that closing their sockets
+        // ends them; then the sockets are closed, which ends every
+        // request.
+        for socket in 0..self.members.len() as u32 {
+            if self.socket(socket).is_some() {
+                let _ = self.commit(socket);
+                let _ = self.close_socket(socket);
+            }
+        }
+        let deadline =
+            crate::sys::time::unbiased().saturating_add(crate::sys::time::to_units(DROP_PATIENCE));
+        let mut completions = [RequestCompletion::EMPTY; 16];
+        while self.in_flight > 0 {
+            if crate::sys::time::unbiased() >= deadline {
+                break;
+            }
+            match self.take(&mut completions) {
+                Ok(0) => match &self.notice {
+                    Notice::Event(event) => {
+                        // SAFETY: the completion queue is this object's.
+                        let _ = unsafe { self.rio.notify(self.completions) };
+                        sys::wait_event(event.as_raw(), Some(Duration::from_millis(1)));
+                    }
+                    // Nothing to wait on but time: the packets are the
+                    // program's.
+                    // SAFETY: no memory is involved.
+                    Notice::Port { .. } => unsafe { crate::sys::io::Sleep(1) },
+                },
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        if self.in_flight > 0 {
+            // The system may still write the memory, complete to the
+            // queue and set its event or queue a packet: all of it is its
+            // own from now on.
+            return;
+        }
+        // SAFETY: no request is in flight: the buffers and the completion
+        // queue are used by nothing, and no request queue remains (every
+        // socket is closed).
+        unsafe {
+            for pool in self.pools.iter().flatten() {
+                self.rio.deregister(pool.id);
+                pool.free();
+            }
+            self.rio.close_completion_queue(self.completions);
+        }
+        match &mut self.notice {
+            // SAFETY: the queue that set it is closed.
+            Notice::Event(event) => unsafe { ManuallyDrop::drop(event) },
+            Notice::Port {
+                port,
+                overlapped,
+                armed,
+            } => {
+                // SAFETY: the queue that named them is closed; a packet
+                // that may still be queued names the structure, which is
+                // then left to it.
+                unsafe {
+                    ManuallyDrop::drop(port);
+                    if !*armed {
+                        drop(Box::from_raw(overlapped.as_ptr()));
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl fmt::Debug for Group {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Group")
+            .field("capacity", &self.capacity)
+            .field("reserved", &self.reserved)
+            .field("pools", &self.pools.iter().flatten().count())
+            .field(
+                "sockets",
+                &self
+                    .members
+                    .iter()
+                    .flatten()
+                    .filter(|m| m.socket.is_some())
+                    .count(),
+            )
             .field("in_flight", &self.in_flight)
             .finish_non_exhaustive()
     }
