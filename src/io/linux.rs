@@ -2492,6 +2492,23 @@ impl Setup {
         self.flags = set(self.flags, sys::IORING_SETUP_CQE32, enabled);
         self
     }
+
+    /// Asks for completions of 16 bytes and of 32 bytes in the same queue
+    /// (Linux 6.18: `IORING_SETUP_CQE_MIXED`): only those of operations
+    /// that answer in a second half take two places, and
+    /// [`Ring::pop_wide`] returns it. Not with [`cqe32`](Self::cqe32).
+    ///
+    /// The kernel counts the queue in places of 16 bytes:
+    /// [`Ring::cq_entries`], [`Ring::ready`] and the count
+    /// [`Ring::wait`] waits for are places, which a wide completion takes
+    /// two of. (When a wide one would not fit before the end of the queue,
+    /// the kernel fills the last place with an entry to skip, which
+    /// [`Ring::pop`] skips.)
+    #[inline]
+    pub const fn cqe_mixed(mut self, enabled: bool) -> Self {
+        self.flags = set(self.flags, sys::IORING_SETUP_CQE_MIXED, enabled);
+        self
+    }
 }
 
 const fn set(flags: u32, flag: u32, on: bool) -> u32 {
@@ -2576,6 +2593,8 @@ pub struct Ring {
     cq_entries: u32,
     /// 1 if the entries are 32 bytes.
     cqe_shift: u32,
+    /// Whether entries are of 16 bytes or of 32, each saying which.
+    cqe_mixed: bool,
     cqes: NonNull<Cqe>,
     features: Features,
     probe: Probe,
@@ -2782,6 +2801,7 @@ impl Ring {
             cq_mask: params.cq_entries - 1,
             cq_entries: params.cq_entries,
             cqe_shift,
+            cqe_mixed: setup.flags & sys::IORING_SETUP_CQE_MIXED != 0,
             cqes: queues.cqes,
             features: Features(params.features),
             probe: Probe {
@@ -3047,7 +3067,8 @@ impl Ring {
         }
     }
 
-    /// How many completions are in the queue, to [`pop`](Self::pop).
+    /// How many completions are in the queue, to [`pop`](Self::pop): on a
+    /// ring of [mixed sizes](Setup::cqe_mixed), how many places they take.
     #[inline]
     pub fn ready(&self) -> u32 {
         let tail = self.atomic(self.cq_tail).load(Ordering::Acquire);
@@ -3062,37 +3083,63 @@ impl Ring {
     }
 
     /// [`pop`](Self::pop), with the second half of a 32-byte completion
-    /// ([`Setup::cqe32`]): two numbers whose meaning is the operation's.
-    /// They are zeros on a ring of ordinary completions.
+    /// ([`Setup::cqe32`], or one of the wide ones of [`Setup::cqe_mixed`]):
+    /// two numbers whose meaning is the operation's. They are zeros for a
+    /// completion of 16 bytes.
     pub fn pop_wide(&mut self) -> Option<(Cqe, [u64; 2])> {
-        let head = self.atomic(self.cq_head).load(Ordering::Relaxed);
-        // `Acquire`: the entry the kernel wrote before it moved the tail
-        // is seen.
-        let tail = self.atomic(self.cq_tail).load(Ordering::Acquire);
-        if head == tail {
-            return None;
-        }
-        let place = ((head & self.cq_mask) as usize) << self.cqe_shift;
-        // SAFETY: the index is within the array (which has two places an
-        // entry when they are 32 bytes), and the kernel wrote the entry
-        // before publishing it; it does not write it again before the
-        // head has moved past it.
-        let (cqe, more) = unsafe {
-            let slot = self.cqes.add(place);
-            let more = if self.cqe_shift != 0 {
-                slot.add(1).cast::<[u64; 2]>().read()
+        loop {
+            let head = self.atomic(self.cq_head).load(Ordering::Relaxed);
+            // `Acquire`: the entry the kernel wrote before it moved the
+            // tail is seen.
+            let tail = self.atomic(self.cq_tail).load(Ordering::Acquire);
+            if head == tail {
+                return None;
+            }
+            let index = head & self.cq_mask;
+            let place = (index as usize) << self.cqe_shift;
+            // SAFETY: the index is within the array (which has two places
+            // an entry when they are 32 bytes), and the kernel wrote the
+            // entry before publishing it; it does not write it again
+            // before the head has moved past it.
+            let cqe = unsafe { self.cqes.add(place).read() };
+            let wide = if self.cqe_shift != 0 {
+                true
+            } else if self.cqe_mixed {
+                if cqe.flags & sys::IORING_CQE_F_SKIP != 0 {
+                    // A place left empty at the end of the queue.
+                    self.atomic(self.cq_head)
+                        .store(head.wrapping_add(1), Ordering::Release);
+                    continue;
+                }
+                let wide = cqe.flags & sys::IORING_CQE_F_32 != 0;
+                if wide && tail.wrapping_sub(head) < 2 {
+                    // The kernel publishes both halves at once: not yet.
+                    return None;
+                }
+                // It puts a wide one where both its places come before the
+                // end of the queue; the second half of one that would not
+                // is not read.
+                wide && index < self.cq_mask
+            } else {
+                false
+            };
+            let more = if wide {
+                // SAFETY: as above, for the place after the entry, which
+                // is within the array: two per entry, or (mixed) not the
+                // last place.
+                unsafe { self.cqes.add(place + 1).cast::<[u64; 2]>().read() }
             } else {
                 [0; 2]
             };
-            (slot.read(), more)
-        };
-        // `Release`: the kernel may reuse the slot once it sees this.
-        self.atomic(self.cq_head)
-            .store(head.wrapping_add(1), Ordering::Release);
-        if !cqe.has_more() {
-            self.completed += 1;
+            let step = if wide && self.cqe_mixed { 2 } else { 1 };
+            // `Release`: the kernel may reuse the places once it sees this.
+            self.atomic(self.cq_head)
+                .store(head.wrapping_add(step), Ordering::Release);
+            if !cqe.has_more() {
+                self.completed += 1;
+            }
+            return Some((cqe, more));
         }
-        Some((cqe, more))
     }
 
     /// How many entries the kernel has taken whose last completion has not

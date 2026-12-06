@@ -4324,3 +4324,74 @@ fn wait_region() {
     let err = ring.register_wait_region().unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
 }
+
+#[test]
+fn mixed_completions() {
+    // `IORING_NOP_CQE32`, as in `wide_entries`.
+    const NOP_CQE32: u32 = 1 << 5;
+    let echo = |user_data: u64| {
+        // SAFETY: the entry names no memory.
+        unsafe {
+            Sqe::from_raw(RawSqe {
+                op_flags: NOP_CQE32,
+                off: user_data * 3,
+                addr: !user_data,
+                user_data,
+                ..*Sqe::nop().as_raw()
+            })
+        }
+    };
+    let setup = Setup::new().cqe_mixed(true);
+    let Some(mut ring) = ring_since(4, &setup, "completions of mixed sizes", (6, 18)) else {
+        return;
+    };
+    assert_eq!((ring.sq_entries(), ring.cq_entries()), (4, 8));
+    // Not with completions that are all wide.
+    let err = Ring::with_setup(4, &setup.cqe32(true)).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    // Wide and narrow ones, in an order that makes the queue of eight
+    // places wrap where a wide one does not fit, again and again.
+    let mut user_data = 0;
+    for round in 0..12 {
+        let mut expected = Vec::new();
+        for i in 0..3 {
+            user_data += 1;
+            let wide = (round + i) % 3 != 0;
+            ring.push(if wide {
+                echo(user_data)
+            } else {
+                Sqe::nop().user_data(user_data)
+            })
+            .unwrap();
+            expected.push((user_data, wide));
+        }
+        ring.submit().unwrap();
+        let places: u32 = expected.iter().map(|(_, wide)| 1 + u32::from(*wide)).sum();
+        // The count waited for is of places; skipped ones count too.
+        ring.wait(places, None).unwrap();
+        assert!(ring.ready() >= places);
+        for (user_data, wide) in expected {
+            let (cqe, more) = ring.pop_wide().unwrap();
+            assert_eq!(cqe.user_data(), user_data);
+            cqe.result().unwrap();
+            if wide {
+                assert_eq!(more, [user_data * 3, !user_data]);
+            } else {
+                assert_eq!(more, [0, 0]);
+            }
+        }
+        assert!(ring.pop().is_none());
+        assert_eq!(ring.ready(), 0);
+    }
+    // `pop` drops the second half.
+    ring.push(echo(99)).unwrap();
+    ring.push(Sqe::nop().user_data(100)).unwrap();
+    assert_eq!(
+        reap(&mut ring, 2)
+            .iter()
+            .map(|cqe| cqe.user_data())
+            .collect::<Vec<_>>(),
+        [99, 100]
+    );
+    assert_eq!(ring.in_flight(), 0);
+}
