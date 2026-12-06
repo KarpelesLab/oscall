@@ -515,7 +515,7 @@ and disabling it).
   RFC 6724 (`dns::sort`, with `/etc/gai.conf` and the state of the
   addresses the kernel gives). `net::dns` has records of every type, EDNS,
   the options of `resolv.conf` with `sortlist`, `LOCALDOMAIN` and
-  `RES_OPTIONS`, a `Query` that does not block, IDNA
+  `RES_OPTIONS`, a `Query` that does not block, IDNA as UTS #46 has it
   (`to_ascii`, `to_unicode`) and a `Cache` the program keeps. Not there:
   - *DNSSEC validation, and DNS over TLS or HTTPS*: they need the
     cryptography of signatures and TLS, which a crate without
@@ -545,11 +545,16 @@ and disabling it).
     `sortlist`, `LOCALDOMAIN` and `RES_OPTIONS` are read; the variables
     from the environment the process was started with, which on Linux
     is all there is to read.
-  - *Of IDNA*: normalisation, the compatibility mappings of UTS #46 and
-    the contextual and bidirectional rules need tables of Unicode the
-    standard library does not have. `to_ascii` does the rest
-    (lowercasing, full width forms, dots, Punycode) and says so;
-    `net::resolve` still takes ASCII only, as the systems differ.
+  - *Of IDNA*: `to_ascii` and `to_unicode` are the ToASCII and
+    ToUnicode of UTS #46 (Unicode 16.0, nontransitional), with its
+    mapping, NFC, and the IDNA2008 checks on hyphens, leading marks,
+    joiners (CONTEXTJ) and the bidirectional rule of RFC 5893; Unicode's
+    conformance tests pass. The tables are generated from the Unicode
+    Character Database by `scripts/gen-idna.py` (169 KB of source, some
+    68 KB in a binary that uses them). Left out: the CONTEXTO rules,
+    which UTS #46 does not ask for, and the deprecated transitional
+    processing. `net::resolve` still takes ASCII only, as the systems
+    differ.
   - *A cache inside `net::resolve`*: there would be state kept between
     calls, which the crate has none of; `dns::Cache` is the program's.
   - *Services by name*, and a lookup that does not block through the
