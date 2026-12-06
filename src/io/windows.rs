@@ -821,8 +821,16 @@ pub fn pipe_server_with_security<P: AsPath + ?Sized>(
 /// users who have logged on, `OW` the owner) or a SID (`S-1-5-...`).
 /// `P` after `D:` keeps the list from inheriting entries. Microsoft's
 /// documentation has the whole of it. Or it is built from typed entries
-/// ([`from_entries`](Self::from_entries): [`AccessEntry`], [`Sid`],
-/// [`AccessRights`]), with no text in between.
+/// ([`from_entries`](Self::from_entries), and with an owner and a group
+/// [`from_parts`](Self::from_parts): [`AccessEntry`], [`Sid`],
+/// [`AccessRights`], [`Inheritance`]), with no text in between. What is
+/// built so has no system list (`S:`, auditing and labels of integrity)
+/// and no entries with conditions (`XA`, `XD`...): SDDL has them.
+///
+/// Its address is there for a call oscall does not make
+/// ([`as_raw`](Self::as_raw)): creating a directory or a key of the
+/// registry with it, whose entries are then inherited as their
+/// [`Inheritance`] says.
 ///
 /// It is the system's memory, freed when this is dropped (`LocalFree`).
 pub struct SecurityDescriptor(core::ptr::NonNull<core::ffi::c_void>);
@@ -886,21 +894,81 @@ impl SecurityDescriptor {
     /// the list after it) and is checked by the system
     /// (`IsValidSecurityDescriptor`).
     pub fn from_entries(entries: &[AccessEntry]) -> Result<Self> {
+        Self::from_parts(None, None, entries)
+    }
+
+    /// The descriptor of an access list made of `entries`, as
+    /// [`from_entries`](Self::from_entries) makes it, with `owner` for
+    /// its owner and `group` for its primary group; `None` leaves either
+    /// to the system, which takes it from the creator.
+    ///
+    /// ```no_run
+    /// # fn main() -> oscall::Result<()> {
+    /// use oscall::io::windows::{AccessEntry, AccessRights, Inheritance, SecurityDescriptor, Sid};
+    ///
+    /// // Owned by this user; everything for the user and the system, and
+    /// // for what is created inside (a directory created with it, say),
+    /// // reading for everyone, but only inside.
+    /// let me = Sid::current_user()?;
+    /// let inherited = Inheritance::OBJECT | Inheritance::CONTAINER;
+    /// let security = SecurityDescriptor::from_parts(
+    ///     Some(&me),
+    ///     None,
+    ///     &[
+    ///         AccessEntry::allow(me, AccessRights::GENERIC_ALL).inheritance(inherited),
+    ///         AccessEntry::allow(Sid::local_system(), AccessRights::GENERIC_ALL)
+    ///             .inheritance(inherited),
+    ///         AccessEntry::allow(Sid::everyone(), AccessRights::GENERIC_READ)
+    ///             .inheritance(inherited | Inheritance::INHERIT_ONLY),
+    ///     ],
+    /// )?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The system decides what owner it lets an object be given: by
+    /// Microsoft's documentation, the user of the creator, or a group of
+    /// its token that may own (the administrators, for an administrator
+    /// whose token is elevated), unless it holds `SeRestorePrivilege`;
+    /// another fails the creation, not this (`ERROR_INVALID_OWNER`, 1307).
+    ///
+    /// Fails as `from_entries` does.
+    pub fn from_parts(
+        owner: Option<&Sid>,
+        group: Option<&Sid>,
+        entries: &[AccessEntry],
+    ) -> Result<Self> {
         let list_len = entries.iter().try_fold(ACL_HEADER, |len: usize, entry| {
             len.checked_add(ACE_HEADER + entry.sid.len as usize)
         });
         let list_len = list_len
             .filter(|&len| len <= u16::MAX as usize && entries.len() <= u16::MAX as usize)
             .ok_or(ErrorKind::InvalidInput)?;
-        let len = DESCRIPTOR_LEN + list_len;
+        // The owner and the group after the header, then the list: a SID
+        // is a multiple of four bytes, which keeps the list aligned.
+        let owner = owner.map_or(&[][..], Sid::as_bytes);
+        let group = group.map_or(&[][..], Sid::as_bytes);
+        let owner_at = DESCRIPTOR_LEN;
+        let group_at = owner_at + owner.len();
+        let list_at = group_at + group.len();
+        let len = list_at + list_len;
         let memory = sys::local_alloc(len)?;
         // SAFETY: the memory is `len` bytes, zeroed, and this function's.
         let bytes = unsafe { core::slice::from_raw_parts_mut(memory.cast::<u8>(), len) };
         bytes[0] = SECURITY_DESCRIPTOR_REVISION;
         let control = SE_DACL_PRESENT | SE_DACL_PROTECTED | SE_SELF_RELATIVE;
         bytes[2..4].copy_from_slice(&control.to_le_bytes());
-        bytes[DACL_OFFSET..DACL_OFFSET + 4].copy_from_slice(&(DESCRIPTOR_LEN as u32).to_le_bytes());
-        let list = &mut bytes[DESCRIPTOR_LEN..];
+        for (offset, at, sid) in [
+            (OWNER_OFFSET, owner_at, owner),
+            (GROUP_OFFSET, group_at, group),
+        ] {
+            if !sid.is_empty() {
+                bytes[offset..offset + 4].copy_from_slice(&(at as u32).to_le_bytes());
+                bytes[at..at + sid.len()].copy_from_slice(sid);
+            }
+        }
+        bytes[DACL_OFFSET..DACL_OFFSET + 4].copy_from_slice(&(list_at as u32).to_le_bytes());
+        let list = &mut bytes[list_at..];
         list[0] = ACL_REVISION;
         list[2..4].copy_from_slice(&(list_len as u16).to_le_bytes());
         list[4..6].copy_from_slice(&(entries.len() as u16).to_le_bytes());
@@ -916,6 +984,7 @@ impl SecurityDescriptor {
             } else {
                 ACCESS_DENIED_ACE_TYPE
             };
+            ace[1] = entry.inheritance.bits();
             ace[2..4].copy_from_slice(&(ace_len as u16).to_le_bytes());
             ace[4..8].copy_from_slice(&entry.rights.0.to_le_bytes());
             ace[ACE_HEADER..].copy_from_slice(sid);
@@ -927,6 +996,15 @@ impl SecurityDescriptor {
             return Err(ErrorKind::InvalidInput.into());
         }
         Ok(descriptor)
+    }
+
+    /// The descriptor as the system has it, self-relative, for a call
+    /// oscall does not make (`SECURITY_ATTRIBUTES` of `CreateDirectoryW`,
+    /// `RegCreateKeyExW`...). It is valid for as long as `self` is, and
+    /// the system only reads it.
+    #[inline]
+    pub fn as_raw(&self) -> *mut core::ffi::c_void {
+        self.0.as_ptr()
     }
 }
 
@@ -967,11 +1045,14 @@ struct AceHeader {
 
 const DESCRIPTOR_LEN: usize = size_of::<DescriptorRelative>();
 const DACL_OFFSET: usize = core::mem::offset_of!(DescriptorRelative, dacl);
+const OWNER_OFFSET: usize = core::mem::offset_of!(DescriptorRelative, owner);
+const GROUP_OFFSET: usize = core::mem::offset_of!(DescriptorRelative, group);
 const ACL_HEADER: usize = size_of::<AclHeader>();
 const ACE_HEADER: usize = size_of::<AceHeader>();
 
 const _: () = {
     assert!(DESCRIPTOR_LEN == 20 && DACL_OFFSET == 16);
+    assert!(OWNER_OFFSET == 4 && GROUP_OFFSET == 8);
     assert!(core::mem::offset_of!(DescriptorRelative, control) == 2);
     assert!(ACL_HEADER == 8 && core::mem::offset_of!(AclHeader, count) == 4);
     assert!(ACE_HEADER == 8 && core::mem::offset_of!(AceHeader, mask) == 4);
@@ -1186,13 +1267,38 @@ impl AccessRights {
     }
 }
 
+flags! {
+    /// How an [`AccessEntry`] passes to what is created inside the object
+    /// it protects (the files and directories of a directory, the keys of
+    /// a key of the registry): the flags of its header (`AceFlags`).
+    /// Without any, it protects the object alone. An object that is no
+    /// container, as a pipe, has no use for them.
+    pub struct Inheritance: u8 {
+        /// The entry passes to the objects created inside that are not
+        /// containers, files (`OBJECT_INHERIT_ACE`, `OI` in SDDL).
+        const OBJECT = 0x01;
+        /// The entry passes to the containers created inside,
+        /// directories (`CONTAINER_INHERIT_ACE`, `CI`).
+        const CONTAINER = 0x02;
+        /// The entry passes to the objects created directly inside, and
+        /// no further: what they have of it does not pass on
+        /// (`NO_PROPAGATE_INHERIT_ACE`, `NP`).
+        const NO_PROPAGATE = 0x04;
+        /// The entry does not protect the object itself, only what
+        /// inherits it (`INHERIT_ONLY_ACE`, `IO`).
+        const INHERIT_ONLY = 0x08;
+    }
+}
+
 /// An entry of an access list: rights that one account or group is
-/// allowed, or denied. See [`SecurityDescriptor::from_entries`].
+/// allowed, or denied, and how it is inherited. See
+/// [`SecurityDescriptor::from_entries`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AccessEntry {
     allow: bool,
     sid: Sid,
     rights: AccessRights,
+    inheritance: Inheritance,
 }
 
 impl AccessEntry {
@@ -1203,6 +1309,7 @@ impl AccessEntry {
             allow: true,
             sid,
             rights,
+            inheritance: Inheritance::empty(),
         }
     }
 
@@ -1213,7 +1320,16 @@ impl AccessEntry {
             allow: false,
             sid,
             rights,
+            inheritance: Inheritance::empty(),
         }
+    }
+
+    /// The entry, inherited as `inheritance` says (in place of what it
+    /// had).
+    #[inline]
+    pub const fn inheritance(mut self, inheritance: Inheritance) -> Self {
+        self.inheritance = inheritance;
+        self
     }
 }
 
