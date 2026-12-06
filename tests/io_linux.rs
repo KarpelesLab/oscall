@@ -28,10 +28,10 @@ use oscall::event::{self, Interest};
 use oscall::fs::unix::XattrMode;
 use oscall::fs::{self, OpenOptions};
 use oscall::io::linux::{
-    Advice, BufRing, CURRENT_POSITION, DirectSlot, EpollEvent, EpollOp, FallocateMode, Features,
-    FileSlot, IncBufRing, MsgHdr, Opcode, OpenHow, RawSqe, RegisterOp, RenameFlags, ResolveFlags,
-    Restriction, Ring, Setup, SockAddr, SpliceFlags, Sqe, SqeFlags, Statx, SyncRangeFlags,
-    Timespec, WaitInfo,
+    Advice, BufRing, CURRENT_POSITION, Cancel, DirectSlot, EpollEvent, EpollOp, FallocateMode,
+    Features, FileSlot, FutexWaitv, IncBufRing, MsgHdr, Opcode, OpenHow, RawSqe, RecvMsgOut,
+    RegisterOp, RenameFlags, ResolveFlags, Restriction, Ring, Setup, SockAddr, SpliceFlags, Sqe,
+    SqeFlags, Statx, SyncRangeFlags, Timespec, WaitInfo,
 };
 use oscall::io::{self, IoSlice, IoSliceMut, SeekFrom};
 use oscall::net::{self, Address, Family, OwnedSocket, Protocol, RecvFlags, SendFlags, Type};
@@ -3995,4 +3995,332 @@ fn resizing() {
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
     assert_eq!(reap(&mut ring, 3).len(), 3);
     assert_eq!(ring.in_flight(), 0);
+}
+
+#[test]
+fn several_futexes() {
+    use std::sync::atomic::AtomicU32;
+    let Some(mut ring) = ring(8) else { return };
+    // Leaked: a wait is in flight on them while assertions may fail.
+    let futexes: &'static [AtomicU32; 3] = Box::leak(Box::new([
+        AtomicU32::new(1),
+        AtomicU32::new(2),
+        AtomicU32::new(3),
+    ]));
+    let waiters = |values: [u32; 3]| {
+        let mut waiters = [FutexWaitv::new(&futexes[0], 0); 3];
+        for (i, value) in values.into_iter().enumerate() {
+            waiters[i] = FutexWaitv::new(&futexes[i], value);
+        }
+        waiters
+    };
+    let expected = waiters([1, 2, 3]);
+    // SAFETY: the array lives until the entry is submitted (below, before
+    // it goes), the futexes for ever.
+    let wait = |waiters: &[FutexWaitv; 3]| unsafe { Sqe::futex_waitv(waiters.as_ptr(), 3) };
+    if !has(&ring, Opcode::FutexWaitv, (6, 7)) {
+        assert_eq!(
+            ring.push(wait(&expected)).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+        return;
+    }
+    // One of them holds another value: no wait.
+    let wrong = waiters([1, 5, 3]);
+    ring.push(wait(&wrong).user_data(1)).unwrap();
+    let err = reap(&mut ring, 1)[0].result().unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::WouldBlock);
+    // All as expected: in flight until one is woken, whose index the
+    // completion has.
+    ring.push(wait(&expected).user_data(2)).unwrap();
+    ring.submit().unwrap();
+    assert_eq!(ring.wait(0, None).unwrap(), 0);
+    assert_eq!(ring.ready(), 0);
+    oscall::sync::wake_one(&futexes[2]);
+    let cqe = reap(&mut ring, 1)[0];
+    assert_eq!((cqe.user_data(), cqe.result().unwrap()), (2, 2));
+    // Woken through the ring.
+    ring.push(wait(&expected).user_data(3)).unwrap();
+    ring.submit().unwrap();
+    ring.push(Sqe::futex_wake(&futexes[1], 1).user_data(4))
+        .unwrap();
+    let done = reap(&mut ring, 2);
+    assert_eq!(of(&done, 4).result().unwrap(), 1);
+    assert_eq!(of(&done, 3).result().unwrap(), 1);
+    // None, or too many: refused.
+    // SAFETY: nothing is read.
+    ring.push(unsafe { Sqe::futex_waitv(expected.as_ptr(), 0) })
+        .unwrap();
+    let err = reap(&mut ring, 1)[0].result().unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    // Cancelled as any other.
+    ring.push(wait(&expected).user_data(5)).unwrap();
+    ring.submit().unwrap();
+    ring.push(Sqe::cancel(5).user_data(6)).unwrap();
+    let done = reap(&mut ring, 2);
+    assert_eq!(
+        of(&done, 5).result().unwrap_err().kind(),
+        ErrorKind::Canceled
+    );
+    assert_eq!(ring.in_flight(), 0);
+}
+
+#[test]
+fn vectors_of_registered_buffers() {
+    let Some(mut ring) = ring(8) else { return };
+    let dir = common::tmp_dir("io_linux_vectored_fixed");
+    let path = dir.join("data");
+    std::fs::write(&path, b"0123456789abcdef").unwrap();
+    let file = fs::open(
+        path.to_str().unwrap(),
+        &OpenOptions::new().read(true).write(true),
+    )
+    .unwrap();
+    let mut memory = vec![0u8; 4096];
+    match ring.register_buffers(&[IoSliceMut::new(&mut memory)]) {
+        Ok(()) => {}
+        Err(error) if error.raw_os_error() == ENOMEM => {
+            note!("skipped: no memory may be locked for registered buffers: {error}");
+            return;
+        }
+        Err(error) => panic!("register_buffers: {error}"),
+    }
+    let base = memory.as_mut_ptr();
+    // Two pieces of the registered buffer, far apart.
+    // SAFETY: both are within `memory`, which outlives the completions.
+    let (first, second) = unsafe {
+        (
+            std::slice::from_raw_parts_mut(base.add(10), 4),
+            std::slice::from_raw_parts_mut(base.add(1000), 6),
+        )
+    };
+    let bufs = [IoSliceMut::new(first), IoSliceMut::new(second)];
+    // SAFETY: the array and the memory live, unused, until the completion
+    // is taken.
+    let read = unsafe { Sqe::readv_fixed(&file, bufs.as_ptr(), 2, 2, 0) };
+    if !has(&ring, Opcode::ReadvFixed, (6, 15)) {
+        assert_eq!(ring.push(read).unwrap_err().kind(), ErrorKind::Unsupported);
+        return;
+    }
+    ring.push(read).unwrap();
+    assert_eq!(reap(&mut ring, 1)[0].result().unwrap(), 10);
+    assert_eq!(&memory[10..14], b"2345");
+    assert_eq!(&memory[1000..1006], b"6789ab");
+    memory[2000..2003].copy_from_slice(b"XYZ");
+    memory[3000..3002].copy_from_slice(b"!?");
+    // SAFETY: within `memory`, read only.
+    let pieces = unsafe {
+        [
+            IoSlice::new(std::slice::from_raw_parts(memory.as_ptr().add(2000), 3)),
+            IoSlice::new(std::slice::from_raw_parts(memory.as_ptr().add(3000), 2)),
+        ]
+    };
+    // SAFETY: as above.
+    ring.push(unsafe { Sqe::writev_fixed(&file, pieces.as_ptr(), 2, 1, 0) })
+        .unwrap();
+    assert_eq!(reap(&mut ring, 1)[0].result().unwrap(), 5);
+    assert_eq!(std::fs::read(&path).unwrap(), b"0XYZ!?6789abcdef");
+    // A buffer that is not within the registered one is refused.
+    let mut outside = [0u8; 4];
+    let bufs = [IoSliceMut::new(&mut outside)];
+    // SAFETY: nothing is transferred.
+    ring.push(unsafe { Sqe::readv_fixed(&file, bufs.as_ptr(), 1, 0, 0) })
+        .unwrap();
+    assert!(reap(&mut ring, 1)[0].result().is_err());
+    ring.unregister_buffers().unwrap();
+}
+
+#[test]
+fn multishot_messages() {
+    const GROUP: u16 = 5;
+    let Some(mut ring) = ring(8) else { return };
+    let mut bufs = match BufRing::new(&ring, GROUP, 4, 128) {
+        Ok(bufs) => bufs,
+        Err(error) if too_old("rings of buffers", (5, 19), &error) => return,
+        Err(error) => panic!("BufRing::new: {error}"),
+    };
+    let udp = || net::socket(Family::Ipv4, Type::Datagram, Protocol::Default).unwrap();
+    let (near, far) = (udp(), udp());
+    net::bind(&near, &v4(0)).unwrap();
+    net::bind(&far, &v4(0)).unwrap();
+    let to = net::local_addr(&near).unwrap();
+    let from = net::local_addr(&far).unwrap();
+    // Room for an IPv4 address, and for no control message.
+    let msg = MsgHdr {
+        name_len: 16,
+        ..MsgHdr::new()
+    };
+    // SAFETY: `msg` and `bufs` outlive the last completion, taken below.
+    let entry = unsafe { Sqe::recvmsg_multishot(&near, &msg, GROUP, RecvFlags::empty()) };
+    ring.push(entry.user_data(1)).unwrap();
+    ring.submit().unwrap();
+    for round in 0..6u8 {
+        let data = vec![b'a' + round; 10 + usize::from(round)];
+        net::send_to(&far, &data, &to, SendFlags::empty()).unwrap();
+        let cqe = reap(&mut ring, 1)[0];
+        let count = match cqe.result() {
+            Ok(count) => count as usize,
+            Err(error) if round == 0 && too_old("multishot recvmsg", (6, 0), &error) => return,
+            Err(error) => panic!("recvmsg: {error}"),
+        };
+        assert!(cqe.has_more());
+        // The header, the room for the address, the data.
+        assert_eq!(count, 16 + 16 + data.len());
+        // SAFETY: the completion is of an entry that selected from `bufs`.
+        let buf = unsafe { bufs.take(&cqe) }.unwrap();
+        let out = RecvMsgOut::parse(bufs.bytes(&buf), &msg).unwrap();
+        assert_eq!(out.payload(), data);
+        assert!(!out.truncated() && !out.name_truncated() && !out.control_truncated());
+        assert_eq!(out.address(), Some(from.clone()));
+        assert!(out.control().is_empty());
+        bufs.give_back(buf);
+    }
+    // A datagram longer than the buffer: what fits, and said.
+    net::send_to(&far, &[9; 200], &to, SendFlags::empty()).unwrap();
+    let cqe = reap(&mut ring, 1)[0];
+    assert_eq!(cqe.result().unwrap(), 128);
+    // SAFETY: as above.
+    let buf = unsafe { bufs.take(&cqe) }.unwrap();
+    let out = RecvMsgOut::parse(bufs.bytes(&buf), &msg).unwrap();
+    assert_eq!(out.payload(), [9; 128 - 32]);
+    assert!(out.truncated());
+    // Read with more room than the entry had: nothing makes sense, but
+    // nothing is read out of the buffer either.
+    let bigger = MsgHdr {
+        name_len: 16,
+        control_len: 200,
+        ..MsgHdr::new()
+    };
+    assert!(RecvMsgOut::parse(bufs.bytes(&buf), &bigger).is_none());
+    assert!(RecvMsgOut::parse(&[0; 15], &MsgHdr::new()).is_none());
+    bufs.give_back(buf);
+    ring.push(Sqe::cancel(1)).unwrap();
+    let done = reap(&mut ring, 2);
+    assert!(!of(&done, 1).has_more());
+    assert_eq!(ring.in_flight(), 0);
+
+    // Less room for the address than it takes: cut, and said.
+    let small = MsgHdr {
+        name_len: 4,
+        ..MsgHdr::new()
+    };
+    // SAFETY: as above.
+    let entry = unsafe { Sqe::recvmsg_multishot(&near, &small, GROUP, RecvFlags::empty()) };
+    ring.push(entry.user_data(2)).unwrap();
+    ring.submit().unwrap();
+    net::send_to(&far, b"short", &to, SendFlags::empty()).unwrap();
+    let cqe = reap(&mut ring, 1)[0];
+    assert_eq!(cqe.result().unwrap(), 16 + 4 + 5);
+    // SAFETY: as above.
+    let buf = unsafe { bufs.take(&cqe) }.unwrap();
+    let out = RecvMsgOut::parse(bufs.bytes(&buf), &small).unwrap();
+    assert!(out.name_truncated());
+    assert_eq!(out.name().len(), 4);
+    assert_eq!(out.address(), None);
+    assert_eq!(out.payload(), b"short");
+    bufs.give_back(buf);
+    ring.push(Sqe::cancel(2)).unwrap();
+    reap(&mut ring, 2);
+    assert_eq!(ring.in_flight(), 0);
+}
+
+#[test]
+fn cancelling_synchronously() {
+    let Some(mut ring) = ring(8) else { return };
+    let long = Timespec::from(LONG);
+    // SAFETY: `long` outlives the completions, all taken below.
+    let timeout = |user_data| unsafe { Sqe::timeout(&long, 0) }.user_data(user_data);
+    ring.push(timeout(1)).unwrap();
+    ring.submit().unwrap();
+    match ring.cancel_sync(Cancel::UserData(1), None) {
+        Ok(found) => assert_eq!(found, 0),
+        Err(error) if too_old("cancelling synchronously", (6, 0), &error) => {
+            ring.push(Sqe::cancel(1)).unwrap();
+            reap(&mut ring, 2);
+            return;
+        }
+        Err(error) => panic!("cancel_sync: {error}"),
+    }
+    // The completion is in the queue as soon as the call returns.
+    let cqe = ring.pop().unwrap();
+    assert_eq!(cqe.user_data(), 1);
+    assert_eq!(cqe.result().unwrap_err().kind(), ErrorKind::Canceled);
+    // Nothing of that user data any more.
+    let err = ring.cancel_sync(Cancel::UserData(1), None).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::NotFound);
+    // Several at once: how many.
+    for _ in 0..3 {
+        ring.push(timeout(2)).unwrap();
+    }
+    ring.push(timeout(3)).unwrap();
+    ring.submit().unwrap();
+    assert_eq!(ring.cancel_sync(Cancel::AllUserData(2), None).unwrap(), 3);
+    assert_eq!(ring.cancel_sync(Cancel::AllUserData(2), None).unwrap(), 0);
+    assert_eq!(reap(&mut ring, 3).len(), 3);
+    assert_eq!(ring.cancel_sync(Cancel::Any, None).unwrap(), 1);
+    reap(&mut ring, 1);
+    // By handle; and one a worker of the kernel is running, which the call
+    // waits for.
+    let (near, _far) = stream_pair();
+    let mut buf = [0u8; 8];
+    // SAFETY: `buf` lives, unused, until the completion is taken.
+    let recv = unsafe { Sqe::recv(&near, buf.as_mut_ptr(), 8, RecvFlags::empty()) };
+    ring.push(recv.user_data(4)).unwrap();
+    let (pipe_read, _pipe_write) = io::pipe().unwrap();
+    let mut other = [0u8; 8];
+    // SAFETY: as above.
+    let read = unsafe { Sqe::read(&pipe_read, other.as_mut_ptr(), 8, CURRENT_POSITION) };
+    ring.push(read.flags(SqeFlags::ASYNC).user_data(5)).unwrap();
+    ring.submit().unwrap();
+    assert_eq!(
+        ring.cancel_sync(Cancel::Handle(near.as_handle()), None)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        ring.cancel_sync(Cancel::UserData(5), Some(LONG)).unwrap(),
+        0
+    );
+    let done = reap(&mut ring, 2);
+    assert_eq!(
+        of(&done, 4).result().unwrap_err().kind(),
+        ErrorKind::Canceled
+    );
+    assert!(of(&done, 5).result().is_err());
+    assert_eq!(ring.in_flight(), 0);
+}
+
+#[test]
+fn wait_region() {
+    // A ring that is enabled cannot have one.
+    let Some(mut ring) = ring(4) else { return };
+    let err = ring.register_wait_region().unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    let Some(mut ring) = ring_with(4, &Setup::new().disabled(true)) else {
+        return;
+    };
+    match ring.register_wait_region() {
+        Ok(()) => {}
+        Err(error) if too_old("regions of memory", (6, 13), &error) => return,
+        Err(error) => panic!("register_wait_region: {error}"),
+    }
+    let err = ring.register_wait_region().unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::ResourceBusy);
+    ring.enable().unwrap();
+    // Waits read their timeout from the region.
+    let start = Instant::now();
+    assert_eq!(ring.wait(1, Some(Duration::from_millis(20))).unwrap(), 0);
+    assert!(start.elapsed() >= Duration::from_millis(20));
+    assert!(ring.pop().is_none());
+    for user_data in 0..3 {
+        ring.push(Sqe::nop().user_data(user_data)).unwrap();
+        assert_eq!(ring.wait(1, Some(LONG)).unwrap(), 1);
+        assert_eq!(ring.pop().unwrap().user_data(), user_data);
+    }
+    // And with no timeout, as ever.
+    ring.push(Sqe::nop().user_data(9)).unwrap();
+    ring.wait(1, None).unwrap();
+    assert_eq!(ring.pop().unwrap().user_data(), 9);
+    let err = ring.register_wait_region().unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
 }

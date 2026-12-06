@@ -286,7 +286,7 @@ use core::ffi::{CStr, c_void};
 use core::fmt;
 use core::marker::PhantomData;
 use core::ptr::{self, NonNull};
-use core::sync::atomic::{AtomicU32, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering, fence};
 use core::time::Duration;
 
 use crate::event::{Interest, Readiness};
@@ -304,8 +304,11 @@ mod ops;
 mod register;
 
 pub use bufs::{Buf, BufRing, Bundle, BundleBytes, IncBufRing, Piece};
+pub use register::Cancel;
 
-pub use ops::{DirectSlot, EpollEvent, EpollOp, OpenHow, ResolveFlags, SyncRangeFlags};
+pub use ops::{
+    DirectSlot, EpollEvent, EpollOp, FutexWaitv, OpenHow, RecvMsgOut, ResolveFlags, SyncRangeFlags,
+};
 
 // ---------------------------------------------------------------------------
 // Entries
@@ -781,6 +784,13 @@ pub enum RegisterOp {
     CloneBuffers = 30,
     /// [`Ring::resize`].
     ResizeRings = 33,
+    /// [`Ring::cancel_sync`].
+    SyncCancel = 24,
+    /// Asking where the kernel is in a ring of buffers, which a
+    /// [`SendBufRing`] does.
+    PbufStatus = 26,
+    /// [`Ring::register_wait_region`].
+    MemRegion = 34,
 }
 
 /// One thing a ring is allowed once it is
@@ -871,7 +881,7 @@ pub enum Opcode {
     SyncFileRange = 8,
     /// [`Sqe::sendmsg`].
     Sendmsg = 9,
-    /// [`Sqe::recvmsg`].
+    /// [`Sqe::recvmsg`], [`Sqe::recvmsg_multishot`].
     Recvmsg = 10,
     /// [`Sqe::timeout`], [`Sqe::timeout_multishot`].
     Timeout = 11,
@@ -956,6 +966,8 @@ pub enum Opcode {
     FutexWait = 51,
     /// [`Sqe::futex_wake`] (Linux 6.7).
     FutexWake = 52,
+    /// [`Sqe::futex_waitv`] (Linux 6.7).
+    FutexWaitv = 53,
     /// [`Sqe::fixed_fd_install`] (Linux 6.8).
     FixedFdInstall = 54,
     /// [`Sqe::ftruncate`] (Linux 6.9).
@@ -966,6 +978,10 @@ pub enum Opcode {
     Listen = 57,
     /// [`Sqe::epoll_wait`] (Linux 6.15).
     EpollWait = 59,
+    /// [`Sqe::readv_fixed`] (Linux 6.15).
+    ReadvFixed = 60,
+    /// [`Sqe::writev_fixed`] (Linux 6.15).
+    WritevFixed = 61,
     /// [`Sqe::pipe`], [`Sqe::pipe_direct`] (Linux 6.16).
     Pipe = 62,
 }
@@ -2573,11 +2589,17 @@ pub struct Ring {
     /// Entries pushed, and final completions taken.
     pushed: u64,
     completed: u64,
+    /// Whether the ring was made disabled and is not enabled yet.
+    disabled: AtomicBool,
+    /// The registered region [`wait`](Self::wait) reads its arguments
+    /// from, if there is one.
+    wait_region: Option<NonNull<sys::RegWait>>,
     // Dropped in this order: the descriptor, then what it mapped.
     fd: OwnedHandle,
     _sq_map: Map,
     _cq_map: Option<Map>,
     _sqes_map: Map,
+    _wait_map: Option<Map>,
 }
 
 // SAFETY: the pointers are into mappings the ring owns, which are shared
@@ -2771,10 +2793,13 @@ impl Ring {
             ring_index: None,
             pushed: 0,
             completed: 0,
+            disabled: AtomicBool::new(setup.flags & sys::IORING_SETUP_R_DISABLED != 0),
+            wait_region: None,
             fd,
             _sq_map: queues.sq_map,
             _cq_map: queues.cq_map,
             _sqes_map: queues.sqes_map,
+            _wait_map: None,
         };
         ring.probe = ring.ask_probe()?;
         Ok(ring)
@@ -2889,7 +2914,13 @@ impl Ring {
         self.atomic(self.sq_flags).load(Ordering::Relaxed) & sys::IORING_SQ_NEED_WAKEUP != 0
     }
 
-    fn enter(&mut self, want: u32, mut flags: u32, arg: *const sys::GeteventsArg) -> Result<usize> {
+    fn enter(
+        &mut self,
+        want: u32,
+        mut flags: u32,
+        arg: *const c_void,
+        size: usize,
+    ) -> Result<usize> {
         let to_submit = self.unsubmitted();
         if self.sqpoll && self.needs_wakeup() {
             flags |= sys::IORING_ENTER_SQ_WAKEUP;
@@ -2901,9 +2932,10 @@ impl Ring {
             }
             None => self.fd.as_raw(),
         };
-        // SAFETY: `arg` is null or what the flags say, from `wait`; what
-        // the entries name is their makers' promise.
-        unsafe { sys::enter(fd, to_submit, want, flags, arg) }
+        // SAFETY: `arg` and `size` are null and the size of a signal set,
+        // or what the flags say, from `wait`; what the entries name is
+        // their makers' promise.
+        unsafe { sys::enter(fd, to_submit, want, flags, arg, size) }
     }
 
     /// Hands the entries of the submission queue to the kernel, and
@@ -2929,7 +2961,7 @@ impl Ring {
         if pending == 0 || (self.sqpoll && !self.needs_wakeup()) {
             return Ok(pending as usize);
         }
-        self.enter(0, 0, ptr::null())
+        self.enter(0, 0, ptr::null(), sys::SIGSET_SIZE)
     }
 
     /// Waits until the submission queue has room, on a ring with a
@@ -2942,7 +2974,7 @@ impl Ring {
         if !self.sqpoll {
             return self.submit().map(drop);
         }
-        self.enter(0, sys::IORING_ENTER_SQ_WAIT, ptr::null())
+        self.enter(0, sys::IORING_ENTER_SQ_WAIT, ptr::null(), sys::SIGSET_SIZE)
             .map(drop)
     }
 
@@ -2965,12 +2997,41 @@ impl Ring {
     /// submitted, whose count is then returned.
     pub fn wait(&mut self, want: u32, timeout: Option<Duration>) -> Result<usize> {
         let Some(timeout) = timeout else {
-            return self.enter(want, sys::IORING_ENTER_GETEVENTS, ptr::null());
+            return self.enter(
+                want,
+                sys::IORING_ENTER_GETEVENTS,
+                ptr::null(),
+                sys::SIGSET_SIZE,
+            );
         };
         if !self.features.contains(Features::EXT_ARG) {
             return Err(ErrorKind::Unsupported.into());
         }
         let time = Timespec::from(timeout);
+        if let Some(region) = self.wait_region {
+            let arg = sys::RegWait {
+                ts_sec: time.sec,
+                ts_nsec: time.nsec,
+                min_wait_usec: 0,
+                flags: sys::IORING_REG_WAIT_TS,
+                sigmask: 0,
+                sigmask_sz: 0,
+                pad: [0; 3],
+                pad2: [0; 2],
+            };
+            // SAFETY: the region has room for one at its start, and the
+            // kernel reads it only while the ring is entered, which takes
+            // `&mut self`.
+            unsafe { region.write(arg) };
+            let flags = sys::IORING_ENTER_GETEVENTS
+                | sys::IORING_ENTER_EXT_ARG
+                | sys::IORING_ENTER_EXT_ARG_REG;
+            // The argument is the offset of the one in the region: 0.
+            return match self.enter(want, flags, ptr::null(), size_of::<sys::RegWait>()) {
+                Err(error) if error.raw_os_error() == crate::sys::errno::ETIME => Ok(0),
+                result => result,
+            };
+        }
         let arg = sys::GeteventsArg {
             sigmask: 0,
             sigmask_sz: 0,
@@ -2978,7 +3039,7 @@ impl Ring {
             ts: (&raw const time).addr() as u64,
         };
         let flags = sys::IORING_ENTER_GETEVENTS | sys::IORING_ENTER_EXT_ARG;
-        match self.enter(want, flags, &raw const arg) {
+        match self.enter(want, flags, (&raw const arg).cast(), size_of_val(&arg)) {
             // The time passed, and nothing was submitted (the kernel
             // returns the count rather than this when something was).
             Err(error) if error.raw_os_error() == crate::sys::errno::ETIME => Ok(0),
@@ -3129,7 +3190,9 @@ impl Ring {
     /// works already.
     pub fn enable(&self) -> Result<()> {
         // SAFETY: the operation takes no argument.
-        unsafe { self.register(sys::IORING_REGISTER_ENABLE_RINGS, ptr::null(), 0) }.map(drop)
+        unsafe { self.register(sys::IORING_REGISTER_ENABLE_RINGS, ptr::null(), 0) }?;
+        self.disabled.store(false, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Restricts what the ring will do once it is

@@ -172,7 +172,70 @@ pub(crate) struct CloneBuffers {
     pub(crate) pad: [u32; 3],
 }
 
+/// `struct io_uring_sync_cancel_reg`: what `IORING_REGISTER_SYNC_CANCEL`
+/// takes. The timeout is a `struct __kernel_timespec`, all ones for none.
+#[repr(C)]
+pub(crate) struct SyncCancelReg {
+    pub(crate) addr: u64,
+    pub(crate) fd: i32,
+    pub(crate) flags: u32,
+    pub(crate) timeout_sec: i64,
+    pub(crate) timeout_nsec: i64,
+    pub(crate) opcode: u8,
+    pub(crate) pad: [u8; 7],
+    pub(crate) pad2: [u64; 3],
+}
+
+/// `struct io_uring_buf_status`: what `IORING_REGISTER_PBUF_STATUS` reads
+/// the number of a group from and writes its head to.
+#[repr(C)]
+pub(crate) struct BufStatus {
+    pub(crate) buf_group: u32,
+    pub(crate) head: u32,
+    pub(crate) resv: [u32; 8],
+}
+
+/// `struct io_uring_region_desc`.
+#[repr(C)]
+pub(crate) struct RegionDesc {
+    pub(crate) user_addr: u64,
+    pub(crate) size: u64,
+    pub(crate) flags: u32,
+    pub(crate) id: u32,
+    pub(crate) mmap_offset: u64,
+    pub(crate) resv: [u64; 4],
+}
+
+/// `struct io_uring_mem_region_reg`: what `IORING_REGISTER_MEM_REGION`
+/// takes.
+#[repr(C)]
+pub(crate) struct MemRegionReg {
+    pub(crate) region_uptr: u64,
+    pub(crate) flags: u64,
+    pub(crate) resv: [u64; 2],
+}
+
+/// `struct io_uring_reg_wait`: the arguments of a wait, read from a
+/// registered region with `IORING_ENTER_EXT_ARG_REG`. The timeout is a
+/// `struct __kernel_timespec`.
+#[repr(C)]
+pub(crate) struct RegWait {
+    pub(crate) ts_sec: i64,
+    pub(crate) ts_nsec: i64,
+    pub(crate) min_wait_usec: u32,
+    pub(crate) flags: u32,
+    pub(crate) sigmask: u64,
+    pub(crate) sigmask_sz: u32,
+    pub(crate) pad: [u32; 3],
+    pub(crate) pad2: [u64; 2],
+}
+
 const _: () = {
+    assert!(size_of::<SyncCancelReg>() == 64);
+    assert!(size_of::<BufStatus>() == 40);
+    assert!(size_of::<RegionDesc>() == 64);
+    assert!(size_of::<MemRegionReg>() == 32);
+    assert!(size_of::<RegWait>() == 64);
     assert!(size_of::<FileIndexRange>() == 16);
     assert!(size_of::<Napi>() == 16);
     assert!(size_of::<ClockRegister>() == 16);
@@ -203,6 +266,7 @@ pub(crate) const IORING_SETUP_CQE32: u32 = 1 << 11;
 pub(crate) const IORING_SETUP_SINGLE_ISSUER: u32 = 1 << 12;
 pub(crate) const IORING_SETUP_DEFER_TASKRUN: u32 = 1 << 13;
 pub(crate) const IORING_SETUP_NO_SQARRAY: u32 = 1 << 16;
+pub(crate) const IORING_SETUP_CQE_MIXED: u32 = 1 << 18;
 
 pub(crate) const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
 
@@ -218,6 +282,7 @@ pub(crate) const IORING_ENTER_SQ_WAKEUP: u32 = 1 << 1;
 pub(crate) const IORING_ENTER_SQ_WAIT: u32 = 1 << 2;
 pub(crate) const IORING_ENTER_EXT_ARG: u32 = 1 << 3;
 pub(crate) const IORING_ENTER_REGISTERED_RING: u32 = 1 << 4;
+pub(crate) const IORING_ENTER_EXT_ARG_REG: u32 = 1 << 6;
 
 pub(crate) const IORING_REGISTER_BUFFERS: u32 = 0;
 pub(crate) const IORING_UNREGISTER_BUFFERS: u32 = 1;
@@ -237,6 +302,8 @@ pub(crate) const IORING_REGISTER_RING_FDS: u32 = 20;
 pub(crate) const IORING_UNREGISTER_RING_FDS: u32 = 21;
 pub(crate) const IORING_REGISTER_PBUF_RING: u32 = 22;
 pub(crate) const IORING_UNREGISTER_PBUF_RING: u32 = 23;
+pub(crate) const IORING_REGISTER_SYNC_CANCEL: u32 = 24;
+pub(crate) const IORING_REGISTER_PBUF_STATUS: u32 = 26;
 pub(crate) const IORING_REGISTER_PERSONALITY: u32 = 9;
 pub(crate) const IORING_UNREGISTER_PERSONALITY: u32 = 10;
 pub(crate) const IORING_REGISTER_FILE_ALLOC_RANGE: u32 = 25;
@@ -245,6 +312,11 @@ pub(crate) const IORING_UNREGISTER_NAPI: u32 = 28;
 pub(crate) const IORING_REGISTER_CLOCK: u32 = 29;
 pub(crate) const IORING_REGISTER_CLONE_BUFFERS: u32 = 30;
 pub(crate) const IORING_REGISTER_RESIZE_RINGS: u32 = 33;
+pub(crate) const IORING_REGISTER_MEM_REGION: u32 = 34;
+
+pub(crate) const IORING_MEM_REGION_TYPE_USER: u32 = 1;
+pub(crate) const IORING_MEM_REGION_REG_WAIT_ARG: u64 = 1;
+pub(crate) const IORING_REG_WAIT_TS: u32 = 1 << 0;
 
 pub(crate) const IORING_RSRC_REGISTER_SPARSE: u32 = 1 << 0;
 
@@ -262,6 +334,8 @@ pub(crate) const IORING_CQE_F_BUFFER: u32 = 1 << 0;
 pub(crate) const IORING_CQE_F_MORE: u32 = 1 << 1;
 pub(crate) const IORING_CQE_F_SOCK_NONEMPTY: u32 = 1 << 2;
 pub(crate) const IORING_CQE_F_NOTIF: u32 = 1 << 3;
+pub(crate) const IORING_CQE_F_SKIP: u32 = 1 << 5;
+pub(crate) const IORING_CQE_F_32: u32 = 1 << 15;
 pub(crate) const IORING_CQE_BUFFER_SHIFT: u32 = 16;
 
 pub(crate) const IORING_FSYNC_DATASYNC: u32 = 1 << 0;
@@ -300,7 +374,7 @@ pub(crate) const FUTEX_BITSET_MATCH_ANY: u64 = 0xffff_ffff;
 
 /// The size of the kernel's signal set, which `io_uring_enter` wants to be
 /// told even when it is given no set.
-const SIGSET_SIZE: usize = 8;
+pub(crate) const SIGSET_SIZE: usize = 8;
 
 /// `io_uring_setup`: a ring of `entries` submissions, as `params` asks; the
 /// kernel fills in the rest of `params`. The descriptor is close-on-exec
@@ -316,22 +390,20 @@ pub(crate) fn setup(entries: u32, params: &mut Params) -> Result<OwnedHandle> {
 ///
 /// # Safety
 ///
-/// `arg` must be what `flags` says: null, or with `IORING_ENTER_EXT_ARG` a
-/// [`GeteventsArg`] that points to a valid timeout or to none. The
-/// submissions the kernel takes from the ring must be the caller's to
-/// make: see `io::linux::Sqe`.
+/// `arg` and `size` must be what `flags` says: null and [`SIGSET_SIZE`];
+/// with `IORING_ENTER_EXT_ARG`, a [`GeteventsArg`] that points to a valid
+/// timeout or to none, and its size; with `IORING_ENTER_EXT_ARG_REG` as
+/// well, the offset of a [`RegWait`] in the registered region, and its
+/// size. The submissions the kernel takes from the ring must be the
+/// caller's to make: see `io::linux::Sqe`.
 pub(crate) unsafe fn enter(
     fd: i32,
     to_submit: u32,
     min_complete: u32,
     flags: u32,
-    arg: *const GeteventsArg,
+    arg: *const c_void,
+    size: usize,
 ) -> Result<usize> {
-    let size = if arg.is_null() {
-        SIGSET_SIZE
-    } else {
-        size_of::<GeteventsArg>()
-    };
     // SAFETY: the caller's contract.
     unsafe {
         syscall!(

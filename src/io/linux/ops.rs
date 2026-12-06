@@ -1,18 +1,22 @@
 //! The operations of io_uring that came after the common ones: `openat2`,
 //! epoll, extended attributes, `sync_file_range`, `ftruncate`, `bind`,
-//! `listen`, `pipe`, updating a timeout or a poll, and the forms of
-//! accept, open, socket and pipe that make a
-//! [direct descriptor](super#direct-descriptors).
+//! `listen`, `pipe`, updating a timeout or a poll, the forms of accept,
+//! open, socket and pipe that make a
+//! [direct descriptor](super#direct-descriptors), waiting on several
+//! futexes, vectors of registered buffers, and `recvmsg` as a multishot.
 
 use core::ffi::c_char;
 use core::fmt;
+use core::ptr;
+use core::sync::atomic::AtomicU32;
 
-use super::{Opcode, SockAddr, Sqe, Timespec, fd, socket_fd};
+use super::{MsgHdr, Opcode, SockAddr, Sqe, Timespec, fd, socket_fd};
 use crate::event::{Interest, Readiness};
 use crate::fs::OpenOptions;
 use crate::fs::unix::XattrMode;
+use crate::io::{IoSlice, IoSliceMut};
 use crate::macros::flags;
-use crate::net::{AsSocket, Family, Protocol, Type};
+use crate::net::{Address, AsSocket, Family, Protocol, RawAddr, RecvFlags, Type};
 use crate::sys::uring as sys;
 use crate::{AsHandle, BorrowedHandle};
 
@@ -677,5 +681,263 @@ impl Sqe {
         let mut raw = Self::op(Opcode::FixedFdInstall, index as i32);
         raw.flags = sys::IOSQE_FIXED_FILE;
         Self(raw)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Several futexes, vectors of registered buffers, messages as a multishot
+// ---------------------------------------------------------------------------
+
+/// One futex of [`Sqe::futex_waitv`]: `struct futex_waitv`, a 32-bit futex
+/// of this process and the value it is expected to have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct FutexWaitv {
+    val: u64,
+    uaddr: u64,
+    flags: u32,
+    reserved: u32,
+}
+
+impl FutexWaitv {
+    /// The futex at `addr`, which is expected to hold `expected`. The
+    /// address is kept as a number: it is [`Sqe::futex_waitv`] that says
+    /// how long it must stay valid.
+    #[inline]
+    pub fn new(addr: *const AtomicU32, expected: u32) -> Self {
+        Self {
+            val: u64::from(expected),
+            uaddr: addr.addr() as u64,
+            flags: sys::FUTEX2_U32_PRIVATE as u32,
+            reserved: 0,
+        }
+    }
+}
+
+const _: () = assert!(size_of::<FutexWaitv>() == 24);
+
+/// What the kernel put in a buffer filled by [`Sqe::recvmsg_multishot`]:
+/// `struct io_uring_recvmsg_out`, then the address of the sender, the
+/// control messages and the data, each in the room the [`MsgHdr`] of the
+/// entry reserved. [`parse`](Self::parse) reads it, and checks every
+/// length against the buffer.
+#[derive(Clone, Copy)]
+pub struct RecvMsgOut<'a> {
+    name: &'a [u8],
+    name_len: u32,
+    control: &'a [u8],
+    payload: &'a [u8],
+    payload_len: u32,
+    flags: i32,
+}
+
+/// The size of `struct io_uring_recvmsg_out`.
+const RECVMSG_OUT: usize = 16;
+/// `MSG_CTRUNC` and `MSG_TRUNC`.
+const MSG_CTRUNC: i32 = 0x08;
+const MSG_TRUNC: i32 = 0x20;
+
+impl<'a> RecvMsgOut<'a> {
+    /// Reads `buf`, the bytes of a buffer a completion of
+    /// [`Sqe::recvmsg_multishot`] named
+    /// ([`BufRing::bytes`](super::BufRing::bytes)), as the kernel laid
+    /// them out for `msg`, the header the entry was made with: the room it
+    /// gives the address ([`name_len`](MsgHdr::name_len)) and the control
+    /// messages ([`control_len`](MsgHdr::control_len)) is reserved in
+    /// every buffer, whatever was received. `None` if the buffer is
+    /// shorter than its header and that room.
+    pub fn parse(buf: &'a [u8], msg: &MsgHdr) -> Option<Self> {
+        let field = |at: usize| -> Option<u32> {
+            let bytes = buf.get(at..at + 4)?;
+            Some(u32::from_ne_bytes(bytes.try_into().ok()?))
+        };
+        let (name_len, control_len) = (field(0)?, field(4)?);
+        let (payload_len, flags) = (field(8)?, field(12)?);
+        let control_at = RECVMSG_OUT.checked_add(msg.name_len as usize)?;
+        let payload_at = control_at.checked_add(msg.control_len)?;
+        let payload = buf.get(payload_at..)?;
+        let name = &buf[RECVMSG_OUT..control_at];
+        let control = &buf[control_at..payload_at];
+        Some(Self {
+            name: &name[..(name_len as usize).min(name.len())],
+            name_len,
+            control: &control[..(control_len as usize).min(control.len())],
+            payload: &payload[..(payload_len as usize).min(payload.len())],
+            payload_len,
+            flags: flags as i32,
+        })
+    }
+
+    /// The address of the sender, as the kernel wrote it: as much of it as
+    /// there was room for.
+    #[inline]
+    pub fn name(&self) -> &'a [u8] {
+        self.name
+    }
+
+    /// The address of the sender, if there was room for all of it and it
+    /// is of a family oscall has a type for.
+    pub fn address(&self) -> Option<Address> {
+        if self.name_truncated() {
+            return None;
+        }
+        let mut raw = RawAddr::new();
+        let len = self.name.len().min(RawAddr::CAPACITY);
+        // SAFETY: `raw` has room for `CAPACITY` bytes, and `len` is no
+        // more; the two do not overlap.
+        unsafe { ptr::copy_nonoverlapping(self.name.as_ptr(), raw.as_mut_ptr(), len) };
+        raw.set_len(len);
+        raw.decode()
+    }
+
+    /// Whether the address was longer than the room for it.
+    #[inline]
+    pub fn name_truncated(&self) -> bool {
+        self.name_len as usize > self.name.len()
+    }
+
+    /// The control messages (`cmsg(3)`), as the kernel wrote them.
+    #[inline]
+    pub fn control(&self) -> &'a [u8] {
+        self.control
+    }
+
+    /// Whether control messages were lost for want of room (`MSG_CTRUNC`).
+    #[inline]
+    pub fn control_truncated(&self) -> bool {
+        self.flags & MSG_CTRUNC != 0
+    }
+
+    /// The data received: as much of it as the buffer had room for.
+    #[inline]
+    pub fn payload(&self) -> &'a [u8] {
+        self.payload
+    }
+
+    /// Whether the data was longer than what [`payload`](Self::payload)
+    /// has: a datagram whose end did not fit in the buffer, and is lost.
+    #[inline]
+    pub fn truncated(&self) -> bool {
+        self.payload_len as usize > self.payload.len() || self.flags & MSG_TRUNC != 0
+    }
+
+    /// The flags of the message, as the kernel gave them (`MSG_*`).
+    #[inline]
+    pub fn flags(&self) -> i32 {
+        self.flags
+    }
+}
+
+impl fmt::Debug for RecvMsgOut<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecvMsgOut")
+            .field("name_len", &self.name_len)
+            .field("control", &self.control.len())
+            .field("payload", &self.payload.len())
+            .field("payload_len", &self.payload_len)
+            .field("flags", &self.flags)
+            .finish()
+    }
+}
+
+impl Sqe {
+    /// Waits on several 32-bit futexes at once, as
+    /// [`futex_wait`](Self::futex_wait) waits on one (Linux 6.7:
+    /// `IORING_OP_FUTEX_WAITV`): `count` of them, from 1 to 128, at
+    /// `futexes`. If one does not hold the value it is expected to, the
+    /// completion is [`WouldBlock`](crate::ErrorKind::WouldBlock);
+    /// otherwise it comes when one of them is woken, and has its index.
+    ///
+    /// # Safety
+    ///
+    /// `futexes` must point to `count` [`FutexWaitv`] until the entry has
+    /// been submitted, when the kernel copies them; the futexes they name
+    /// must be valid for reads until the completion of the entry has been
+    /// taken.
+    #[inline]
+    pub unsafe fn futex_waitv(futexes: *const FutexWaitv, count: u32) -> Self {
+        let mut raw = Self::op(Opcode::FutexWaitv, 0);
+        raw.addr = futexes.addr() as u64;
+        raw.len = count;
+        Self(raw)
+    }
+
+    /// [`readv`](Self::readv) into memory of the
+    /// [registered buffer](super::Ring::register_buffers) at `index`, in
+    /// which each of the `count` buffers at `bufs` must lie (Linux 6.15:
+    /// `IORING_OP_READV_FIXED`).
+    ///
+    /// # Safety
+    ///
+    /// As [`readv`](Self::readv). The array is copied when the entry is
+    /// submitted; a buffer beyond the registered one fails the operation.
+    #[inline]
+    pub unsafe fn readv_fixed(
+        handle: impl AsHandle,
+        bufs: *const IoSliceMut<'_>,
+        count: u32,
+        offset: u64,
+        index: u16,
+    ) -> Self {
+        let mut raw = Self::op(Opcode::ReadvFixed, fd(handle));
+        raw.addr = bufs.addr() as u64;
+        raw.len = count;
+        raw.off = offset;
+        raw.buf_index = index;
+        Self(raw)
+    }
+
+    /// [`writev`](Self::writev) from memory of the
+    /// [registered buffer](super::Ring::register_buffers) at `index`
+    /// (Linux 6.15: `IORING_OP_WRITEV_FIXED`).
+    ///
+    /// # Safety
+    ///
+    /// As [`readv_fixed`](Self::readv_fixed); the buffers are read.
+    #[inline]
+    pub unsafe fn writev_fixed(
+        handle: impl AsHandle,
+        bufs: *const IoSlice<'_>,
+        count: u32,
+        offset: u64,
+        index: u16,
+    ) -> Self {
+        let mut raw = Self::op(Opcode::WritevFixed, fd(handle));
+        raw.addr = bufs.addr() as u64;
+        raw.len = count;
+        raw.off = offset;
+        raw.buf_index = index;
+        Self(raw)
+    }
+
+    /// Receives messages on `socket` again and again, each into a buffer
+    /// the kernel picks from the group `group`, as
+    /// [`recv_multishot`](Self::recv_multishot) receives (Linux 6.0:
+    /// `IORING_OP_RECVMSG` with `IORING_RECV_MULTISHOT`). Of `*msg` only
+    /// the lengths of the address and of the control messages count: each
+    /// buffer starts with a header of the kernel's, then that much room for
+    /// each, then the data, and [`RecvMsgOut::parse`] reads it given the
+    /// same `msg`. Each completion has the count of bytes used, all of
+    /// that included. [`RecvFlags::WAIT_ALL`] is refused.
+    ///
+    /// # Safety
+    ///
+    /// As [`buffer_select`](Self::buffer_select); `msg` must point to a
+    /// [`MsgHdr`] until the entry has been submitted, when the kernel
+    /// copies it.
+    #[inline]
+    pub unsafe fn recvmsg_multishot(
+        socket: impl AsSocket,
+        msg: *const MsgHdr,
+        group: u16,
+        flags: RecvFlags,
+    ) -> Self {
+        let mut raw = Self::op(Opcode::Recvmsg, socket_fd(socket));
+        raw.addr = msg.addr() as u64;
+        raw.len = 1;
+        raw.op_flags = crate::sys::net::recv_flags(flags) as u32;
+        raw.ioprio = sys::IORING_RECV_MULTISHOT;
+        // SAFETY: the caller's contract.
+        unsafe { Self(raw).buffer_select(group) }
     }
 }

@@ -1,15 +1,35 @@
 //! The registrations of io_uring that came after the common ones:
 //! personalities, the range direct descriptors are allocated from, busy
 //! polling (NAPI), the clock of waits, buffers cloned from another ring,
-//! and new sizes for the queues.
+//! new sizes for the queues, cancelling in the calling thread, and the
+//! region a wait reads its arguments from.
 
 use core::ptr;
+use core::sync::atomic::Ordering;
 use core::time::Duration;
 
-use super::{Features, Opcode, Queues, Ring};
+use super::{Features, Map, Opcode, Queues, Ring};
 use crate::sys::uring as sys;
 use crate::time::Clock;
-use crate::{AsHandle, Error, ErrorKind, Result};
+use crate::{AsHandle, BorrowedHandle, Error, ErrorKind, Result};
+
+/// What [`Ring::cancel_sync`] cancels: the operations an entry made by
+/// [`Sqe::cancel`](super::Sqe::cancel),
+/// [`Sqe::cancel_all`](super::Sqe::cancel_all),
+/// [`Sqe::cancel_fd`](super::Sqe::cancel_fd) or
+/// [`Sqe::cancel_any`](super::Sqe::cancel_any) would.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub enum Cancel<'a> {
+    /// The first operation found whose user data is this.
+    UserData(u64),
+    /// Every operation whose user data is this.
+    AllUserData(u64),
+    /// Every operation on the file of this handle.
+    Handle(BorrowedHandle<'a>),
+    /// Every operation in flight.
+    Any,
+}
 
 /// `CLOCK_MONOTONIC` and `CLOCK_BOOTTIME`.
 const CLOCK_MONOTONIC: u32 = 1;
@@ -119,6 +139,127 @@ impl Ring {
         unsafe { self.register(sys::IORING_UNREGISTER_NAPI, ptr::null(), 1) }
             .map(drop)
             .map_err(|error| self.napi_unsupported(error))
+    }
+
+    /// Cancels operations in flight as [`Sqe::cancel`](super::Sqe::cancel)
+    /// and its kin do, but in the calling thread, and waits for it
+    /// (`IORING_REGISTER_SYNC_CANCEL`, Linux 6.0;
+    /// [`Unsupported`](ErrorKind::Unsupported) before): no entry, no
+    /// completion of its own, and no room needed in either queue, which is
+    /// what a program that winds down with full queues lacks.
+    ///
+    /// For one operation ([`Cancel::UserData`]), the call returns once it
+    /// is cancelled, or once it has completed if it was running already,
+    /// with 0; or fails with [`TimedOut`](ErrorKind::TimedOut) when
+    /// `timeout` has passed first, and with
+    /// [`NotFound`](ErrorKind::NotFound) if there is no such operation.
+    /// For several, it returns how many it found, 0 included, without
+    /// waiting for those that were running. Either way, what was cancelled
+    /// still completes in the queue as usual
+    /// ([`Canceled`](ErrorKind::Canceled)), and its memory is in use until
+    /// that completion is taken.
+    pub fn cancel_sync(&self, what: Cancel<'_>, timeout: Option<Duration>) -> Result<u32> {
+        let (addr, fd, flags) = match what {
+            Cancel::UserData(user_data) => (user_data, 0, 0),
+            Cancel::AllUserData(user_data) => (user_data, 0, sys::IORING_ASYNC_CANCEL_ALL),
+            Cancel::Handle(handle) => (
+                0,
+                handle.as_raw(),
+                sys::IORING_ASYNC_CANCEL_FD | sys::IORING_ASYNC_CANCEL_ALL,
+            ),
+            Cancel::Any => (
+                0,
+                0,
+                sys::IORING_ASYNC_CANCEL_ANY | sys::IORING_ASYNC_CANCEL_ALL,
+            ),
+        };
+        // All ones: no timeout.
+        let (timeout_sec, timeout_nsec) = match timeout {
+            Some(timeout) => {
+                let time = super::Timespec::from(timeout);
+                (time.sec, time.nsec)
+            }
+            None => (-1, -1),
+        };
+        let cancel = sys::SyncCancelReg {
+            addr,
+            fd,
+            flags,
+            timeout_sec,
+            timeout_nsec,
+            opcode: 0,
+            pad: [0; 7],
+            pad2: [0; 3],
+        };
+        // SAFETY: the operation reads one structure.
+        let found = unsafe {
+            self.register(
+                sys::IORING_REGISTER_SYNC_CANCEL,
+                (&raw const cancel).cast(),
+                1,
+            )
+        }
+        .map_err(|error| self.or_unsupported(error, Opcode::SendZc))?;
+        Ok(found as u32)
+    }
+
+    /// Gives the ring a page of memory, registered with the kernel, that
+    /// [`wait`](Self::wait) writes its timeout to and the kernel reads it
+    /// from, instead of copying it in at each call
+    /// (`IORING_REGISTER_MEM_REGION` with memory of the program's and
+    /// `IORING_MEM_REGION_REG_WAIT_ARG`, then `IORING_ENTER_EXT_ARG_REG`;
+    /// Linux 6.13, [`Unsupported`](ErrorKind::Unsupported) before). The
+    /// ring owns the page, which the kernel keeps pinned, for the rest of
+    /// its life: there is no taking it back.
+    ///
+    /// The ring must have started [disabled](super::Setup::disabled) and
+    /// not be [enabled](Self::enable) yet: the kernel will not change where
+    /// a wait reads from while one may be waiting.
+    /// [`InvalidInput`](ErrorKind::InvalidInput) otherwise, and
+    /// [`ResourceBusy`](ErrorKind::ResourceBusy) for a ring that has a
+    /// region already. The page counts against the locked memory limit of
+    /// the user on the kernels that count it
+    /// ([`OutOfMemory`](ErrorKind::OutOfMemory)).
+    pub fn register_wait_region(&mut self) -> Result<()> {
+        if !self.disabled.load(Ordering::Relaxed) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        if self.wait_region.is_some() {
+            return Err(ErrorKind::ResourceBusy.into());
+        }
+        let size = crate::sys::mem::page_size();
+        let map = Map::anonymous(size)?;
+        let region = map.at::<sys::RegWait>(0, 1)?;
+        let mut desc = sys::RegionDesc {
+            user_addr: map.ptr.addr().get() as u64,
+            size: size as u64,
+            flags: sys::IORING_MEM_REGION_TYPE_USER,
+            id: 0,
+            mmap_offset: 0,
+            resv: [0; 4],
+        };
+        let reg = sys::MemRegionReg {
+            region_uptr: (&raw mut desc).addr() as u64,
+            flags: sys::IORING_MEM_REGION_REG_WAIT_ARG,
+            resv: [0; 2],
+        };
+        // SAFETY: the operation reads the structure, and the description
+        // it points to, which it writes back; the memory described is a
+        // mapping the ring keeps for the rest of its life (the kernel pins
+        // its pages besides).
+        unsafe { self.register(sys::IORING_REGISTER_MEM_REGION, (&raw const reg).cast(), 1) }
+            .map_err(|error| {
+                // The ring is disabled: `EINVAL` is a kernel that has no such
+                // registration.
+                if error.raw_os_error() == crate::sys::errno::EINVAL {
+                    ErrorKind::Unsupported.into()
+                } else {
+                    error
+                }
+            })?;
+        self.wait_region = Some(region);
+        self._wait_map = Some(map);
+        Ok(())
     }
 
     /// `EINVAL` from a kernel older than Linux 6.9, and `EOPNOTSUPP` from
