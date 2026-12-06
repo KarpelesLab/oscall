@@ -1,7 +1,7 @@
 //! What is mounted: `statmount` and `listmount`.
 
 use super::{MountAttributes, MountFlags, Propagation};
-use crate::{AsPath, BorrowedHandle, ErrorKind, Result, sys};
+use crate::{AsHandle, AsPath, BorrowedHandle, ErrorKind, OwnedHandle, Result, sys};
 
 /// What stands for the root of the mount namespace of the caller where
 /// the identifier of a mount is asked for (`LSMT_ROOT`): [`listmount`]
@@ -241,7 +241,79 @@ fn string_at(strings: &[u8], offset: u32) -> &[u8] {
 /// [`Unsupported`](crate::ErrorKind::Unsupported) before Linux 6.8, and
 /// under an emulator that lacks the call.
 pub fn statmount(id: u64, fields: StatMountFields, buf: &mut [u8]) -> Result<MountInfo<'_>> {
-    let (stat, strings) = sys::fs::mount::statmount(id, fields, buf)?;
+    statmount_in(MountNamespace::Own, id, fields, buf)
+}
+
+/// A mount namespace, for [`statmount_in`], [`listmount_in`] and
+/// [`mounts_in`] to look at the mounts of.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub enum MountNamespace<'a> {
+    /// The mount namespace of the caller: what [`statmount`] and
+    /// [`listmount`] look at.
+    Own,
+    /// The mount namespace of this identifier (`mnt_ns_id`, Linux 6.11):
+    /// what
+    /// [`process::linux::mount_namespace_id`](crate::process::linux::mount_namespace_id)
+    /// returns for a handle of it, and what [`MountInfo::namespace_id`]
+    /// says of a mount.
+    Id(u64),
+    /// The mount namespace of this handle (`mnt_ns_fd`, Linux 6.18): the
+    /// file `/proc/<pid>/ns/mnt`, or what
+    /// [`process::linux::pidfd_mount_namespace`](crate::process::linux::pidfd_mount_namespace)
+    /// returns. The handle 0 cannot be passed: the kernel takes 0 for
+    /// none ([`InvalidInput`](crate::ErrorKind::InvalidInput)).
+    Handle(BorrowedHandle<'a>),
+}
+
+impl MountNamespace<'_> {
+    fn raw(self) -> Result<sys::fs::mount::Namespace> {
+        let (id, fd) = match self {
+            Self::Own => (0, 0),
+            // 0 names no namespace: the kernel would take it for none.
+            Self::Id(0) => return Err(ErrorKind::InvalidInput.into()),
+            Self::Id(id) => (id, 0),
+            Self::Handle(handle) => match u32::try_from(handle.as_raw()) {
+                Ok(fd) if fd != 0 => (0, fd),
+                _ => return Err(ErrorKind::InvalidInput.into()),
+            },
+        };
+        Ok(sys::fs::mount::Namespace { id, fd })
+    }
+}
+
+/// [`statmount`] for a mount of the mount namespace `namespace`, which may
+/// be another than the caller's: `statmount` with `mnt_ns_id` (Linux
+/// 6.11) or `mnt_ns_fd` (Linux 6.18). In another namespace,
+/// [`point`](MountInfo::point) is from the first mount on its root
+/// mount: its `/`, as a process there that has not changed its root
+/// directory sees it.
+///
+/// The mounts of another namespace are what a container is made of: its
+/// supervisor reads them without entering it.
+///
+/// # Errors
+///
+/// Those of [`statmount`], and:
+/// [`PermissionDenied`](crate::ErrorKind::PermissionDenied) for another
+/// namespace than the caller's, named by its identifier, without
+/// `CAP_SYS_ADMIN` in the user namespace that owns it (which the creator
+/// of that user namespace has, from the one above it);
+/// [`NotFound`](crate::ErrorKind::NotFound) for an identifier that names
+/// no namespace, or one that is gone;
+/// [`InvalidInput`](crate::ErrorKind::InvalidInput) for a handle of
+/// something else than a mount namespace, and for any handle on Linux
+/// 6.11 to 6.17, which have no member for it;
+/// [`Unsupported`](crate::ErrorKind::Unsupported) for any namespace but
+/// the caller's before Linux 6.11 (`E2BIG`: the request is longer than
+/// the kernel knows).
+pub fn statmount_in<'b>(
+    namespace: MountNamespace<'_>,
+    id: u64,
+    fields: StatMountFields,
+    buf: &'b mut [u8],
+) -> Result<MountInfo<'b>> {
+    let (stat, strings) = sys::fs::mount::statmount(namespace.raw()?, id, fields, buf)?;
     let written = StatMountFields(stat.mask & StatMountFields::ALL.0);
     let has = |field: StatMountFields| written.contains(field);
     let string = |field: StatMountFields, offset: u32| {
@@ -354,7 +426,26 @@ crate::macros::flags! {
 /// `after` that is no unique identifier, and for
 /// [`ListMountFlags::REVERSE`] on a kernel older than it.
 pub fn listmount(parent: u64, after: u64, flags: ListMountFlags, ids: &mut [u64]) -> Result<usize> {
-    let count = sys::fs::mount::listmount(parent, after, flags, ids)?;
+    listmount_in(MountNamespace::Own, parent, after, flags, ids)
+}
+
+/// [`listmount`] in the mount namespace `namespace`, which may be another
+/// than the caller's: `listmount` with `mnt_ns_id` (Linux 6.11) or
+/// `mnt_ns_fd` (Linux 6.18). [`ROOT_MOUNT`] for `parent` lists every
+/// mount of that namespace.
+///
+/// # Errors
+///
+/// Those of [`listmount`], and those [`statmount_in`] has for the
+/// namespace.
+pub fn listmount_in(
+    namespace: MountNamespace<'_>,
+    parent: u64,
+    after: u64,
+    flags: ListMountFlags,
+    ids: &mut [u64],
+) -> Result<usize> {
+    let count = sys::fs::mount::listmount(namespace.raw()?, parent, after, flags, ids)?;
     if count > ids.len() {
         return Err(ErrorKind::Other.into());
     }
@@ -366,6 +457,7 @@ pub fn listmount(parent: u64, after: u64, flags: ListMountFlags, ids: &mut [u64]
 /// time and holds nothing of the system.
 #[derive(Clone, Debug)]
 pub struct Mounts {
+    namespace: u64,
     parent: u64,
     ids: [u64; 32],
     at: usize,
@@ -396,7 +488,15 @@ pub struct Mounts {
 /// # Ok::<(), oscall::Error>(())
 /// ```
 pub fn mounts(parent: u64) -> Mounts {
+    mounts_in(0, parent)
+}
+
+/// [`mounts`] of the mount namespace of the identifier `namespace`
+/// ([`MountNamespace::Id`], Linux 6.11), or of the caller's for 0. The
+/// errors of [`listmount_in`] are those of the iterator.
+pub fn mounts_in(namespace: u64, parent: u64) -> Mounts {
     Mounts {
+        namespace,
         parent,
         ids: [0; 32],
         at: 0,
@@ -415,7 +515,11 @@ impl Iterator for Mounts {
                 return None;
             }
             let flags = ListMountFlags::empty();
-            match listmount(self.parent, self.last, flags, &mut self.ids) {
+            let namespace = match self.namespace {
+                0 => MountNamespace::Own,
+                id => MountNamespace::Id(id),
+            };
+            match listmount_in(namespace, self.parent, self.last, flags, &mut self.ids) {
                 Ok(count) => {
                     self.at = 0;
                     self.len = count;
@@ -456,4 +560,173 @@ pub fn mount_id<P: AsPath + ?Sized>(
     follow: bool,
 ) -> Result<u64> {
     sys::fs::mount::mount_id(dir, path.as_path_bytes(), follow)
+}
+
+crate::macros::flags! {
+    /// What [`watch_mounts`] reports, and what a [`MountEvent`] is.
+    pub struct MountEvents: u32 {
+        /// A mount was attached in the namespace: mounted, bound, moved
+        /// there, or arrived by propagation (`FAN_MNT_ATTACH`).
+        const ATTACH = 1;
+        /// A mount was detached from the namespace: unmounted, moved
+        /// away, or gone with what it was on (`FAN_MNT_DETACH`). A mount
+        /// that moved within the namespace is both, in one event.
+        const DETACH = 1 << 1;
+        /// More happened than the kernel keeps for a reader
+        /// (`FAN_Q_OVERFLOW`): events were lost, and the mounts are to
+        /// be listed again ([`mounts`]). Never asked for: it comes.
+        const OVERFLOW = 1 << 2;
+    }
+}
+
+/// One event of a [`watch_mounts`] handle: what [`read_mount_events`]
+/// gives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct MountEvent {
+    /// What happened: [`MountEvents::ATTACH`], [`DETACH`](MountEvents::DETACH),
+    /// both, or [`OVERFLOW`](MountEvents::OVERFLOW) alone.
+    pub events: MountEvents,
+    /// The unique identifier of the mount, as [`statmount`] and
+    /// [`mount_id`] have it; 0 for an overflow. A mount that was detached
+    /// may be gone by the time the event is read: [`statmount`] then
+    /// finds nothing.
+    pub mount: u64,
+}
+
+impl MountEvent {
+    /// The least [`read_mount_events`] takes for a buffer: the size of one
+    /// event, with its identifier. The kernel refuses a read that has no
+    /// room for the first event
+    /// ([`InvalidInput`](crate::ErrorKind::InvalidInput)).
+    pub const MIN_BUFFER: usize = sys::fs::mount::FAN_EVENT_METADATA_LEN + 16;
+}
+
+/// Asks to be told when mounts are attached to the mount namespace
+/// `namespace` or detached from it: `fanotify_init` with `FAN_REPORT_MNT`
+/// and `fanotify_mark` with `FAN_MARK_MNTNS` (Linux 6.15). `namespace` is
+/// a handle of the namespace: `/proc/self/ns/mnt` for the caller's, or
+/// what
+/// [`process::linux::pidfd_mount_namespace`](crate::process::linux::pidfd_mount_namespace)
+/// returns.
+///
+/// The handle returned is read with [`read_mount_events`], and is
+/// readable for [`event`](crate::event) when events wait. With
+/// `nonblocking`, a read that finds none fails with
+/// [`WouldBlock`](crate::ErrorKind::WouldBlock) rather than wait.
+///
+/// The events say *which* mount: what it is, [`statmount`] says, as long
+/// as it is there. Before Linux 6.15, [`wait_mountinfo`] says *that*
+/// something changed.
+///
+/// # Errors
+///
+/// [`PermissionDenied`](crate::ErrorKind::PermissionDenied) without
+/// `CAP_SYS_ADMIN` in the user namespace of the caller, and in the one
+/// that owns the mount namespace: root of a user namespace of its own
+/// watches the mount namespaces created there, and no others;
+/// [`InvalidInput`](crate::ErrorKind::InvalidInput) for a handle that is
+/// no mount namespace, for no events, and before Linux 6.15, where
+/// `FAN_REPORT_MNT` is unknown; [`Unsupported`](crate::ErrorKind::Unsupported)
+/// for a kernel built without `fanotify`.
+pub fn watch_mounts<H: AsHandle + ?Sized>(
+    namespace: &H,
+    events: MountEvents,
+    nonblocking: bool,
+) -> Result<OwnedHandle> {
+    let mut mask = 0;
+    if events.contains(MountEvents::ATTACH) {
+        mask |= sys::fs::mount::FAN_MNT_ATTACH;
+    }
+    if events.contains(MountEvents::DETACH) {
+        mask |= sys::fs::mount::FAN_MNT_DETACH;
+    }
+    if mask == 0 {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    sys::fs::mount::watch_mounts(namespace.as_handle().as_raw(), mask, nonblocking)
+}
+
+/// The events of a read of a [`watch_mounts`] handle: what
+/// [`read_mount_events`] returns, an iterator over them.
+#[derive(Clone, Debug)]
+pub struct MountEventRecords<'a> {
+    data: &'a [u8],
+}
+
+impl Iterator for MountEventRecords<'_> {
+    type Item = MountEvent;
+
+    fn next(&mut self) -> Option<MountEvent> {
+        // Every record was checked when the buffer was read.
+        let (mask, mount, len) = sys::fs::mount::mount_event(self.data)?;
+        self.data = &self.data[len..];
+        let mut events = MountEvents::empty();
+        for (bit, flag) in [
+            (sys::fs::mount::FAN_MNT_ATTACH, MountEvents::ATTACH),
+            (sys::fs::mount::FAN_MNT_DETACH, MountEvents::DETACH),
+            (sys::fs::mount::FAN_Q_OVERFLOW, MountEvents::OVERFLOW),
+        ] {
+            if mask & bit != 0 {
+                events |= flag;
+            }
+        }
+        Some(MountEvent { events, mount })
+    }
+}
+
+/// Reads the events a [`watch_mounts`] handle has for the caller, as many
+/// as fit in `buf`, which is at least [`MountEvent::MIN_BUFFER`] bytes:
+/// `read`, and the records the kernel wrote, checked one by one and
+/// given as [`MountEvent`]s. Waits for one if there is none, unless the
+/// handle was made `nonblocking`.
+///
+/// # Errors
+///
+/// Those of [`io::read`](crate::io::read):
+/// [`WouldBlock`](crate::ErrorKind::WouldBlock) with nothing to read on a
+/// handle that does not wait, and
+/// [`InvalidInput`](crate::ErrorKind::InvalidInput) for a buffer too
+/// small for the first event; [`Other`](crate::ErrorKind::Other) for
+/// records that are not what the kernel is known to write.
+pub fn read_mount_events<'b, H: AsHandle + ?Sized>(
+    watch: &H,
+    buf: &'b mut [u8],
+) -> Result<MountEventRecords<'b>> {
+    let read = crate::io::read(watch.as_handle(), buf)?;
+    let data = buf.get(..read).ok_or(ErrorKind::Other)?;
+    let mut rest = data;
+    while !rest.is_empty() {
+        let (_, _, len) = sys::fs::mount::mount_event(rest).ok_or(ErrorKind::Other)?;
+        rest = &rest[len..];
+    }
+    Ok(MountEventRecords { data })
+}
+
+/// Waits until the mounts of the mount namespace of an open
+/// `/proc/<pid>/mountinfo` (or `mounts`, or `mountstats`) have changed
+/// since the file was opened or this last said so: `ppoll` for
+/// `POLLPRI`, which the file has on every kernel. `true` if they did,
+/// `false` once `timeout` has passed first; `None` waits for as long as it
+/// takes.
+///
+/// This says *that* something was mounted, unmounted or changed, and not
+/// what: the file is read again (from its start) for that, or the mounts
+/// listed ([`mounts`]). [`watch_mounts`] says which mount, since Linux
+/// 6.15, with a privilege this does not need.
+///
+/// The handle is also readable for [`event`](crate::event) in that case,
+/// as an error ([`Readiness::ERROR`](crate::event::Readiness::ERROR)).
+///
+/// # Errors
+///
+/// [`Interrupted`](crate::ErrorKind::Interrupted) when a signal handler
+/// runs during the wait; [`BadHandle`](crate::ErrorKind::BadHandle) for
+/// a handle that is not open. A handle of another file never has the
+/// event, and the wait lasts until `timeout`.
+pub fn wait_mountinfo<H: AsHandle + ?Sized>(
+    mountinfo: &H,
+    timeout: Option<core::time::Duration>,
+) -> Result<bool> {
+    sys::fs::mount::wait_mountinfo(mountinfo.as_handle().as_raw(), timeout)
 }

@@ -450,6 +450,9 @@ fn helper_child_process() {
     } else if let Some(root) = mode.strip_prefix("api:") {
         container::helper_api(std::path::Path::new(root));
         oscall::process::exit(0);
+    } else if let Some(root) = mode.strip_prefix("watch:") {
+        container::helper_watch(std::path::Path::new(root));
+        oscall::process::exit(0);
     }
     if mode == "wait" {
         // Until the other end of its input is closed.
@@ -1106,6 +1109,93 @@ mod container {
         assert_eq!(error.kind(), ErrorKind::NotFound, "{error:?}");
     }
 
+    /// Run in a new mount namespace, with `CAP_SYS_ADMIN` there: watches
+    /// it while it mounts and unmounts under `root`.
+    pub(super) fn helper_watch(root: &Path) {
+        use oscall::fs::linux::*;
+        use oscall::process::linux::mount_namespace_id;
+
+        if let Err(error) = mounts::set_propagation("/", Propagation::Private, true) {
+            assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error:?}");
+            skip!(
+                "(watch) no use of capabilities in the user namespace ({})",
+                common::confinement()
+            );
+            return;
+        }
+        let target = root.join("watched");
+        std::fs::create_dir(&target).unwrap();
+        let target = target.to_str().unwrap();
+        let namespace = std::fs::File::open("/proc/self/ns/mnt").unwrap();
+        let namespace = common::handle_of(&namespace);
+        let mountinfo = std::fs::File::open("/proc/self/mountinfo").unwrap();
+        let mountinfo = common::handle_of(&mountinfo);
+        let now = Some(Duration::ZERO);
+        let soon = Some(Duration::from_secs(10));
+        // Nothing changed since the file was opened.
+        assert!(!wait_mountinfo(&mountinfo, now).unwrap());
+
+        let both = MountEvents::ATTACH | MountEvents::DETACH;
+        let watch = match watch_mounts(&namespace, both, true) {
+            Ok(watch) => Some(watch),
+            Err(error) if kernel_before(6, 15) => {
+                assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+                common::note("skipped: no fanotify mount events before Linux 6.15");
+                None
+            }
+            Err(error) => panic!("watch_mounts: {error:?}"),
+        };
+        let mut buf = [0u8; 4096];
+        if let Some(watch) = &watch {
+            let error = read_mount_events(watch, &mut buf).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::WouldBlock, "{error:?}");
+            let error = watch_mounts(&namespace, MountEvents::empty(), true).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+            // A handle of something else than a mount namespace.
+            let error = watch_mounts(&mountinfo, both, true).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+        }
+
+        mounts::mount("oscall-watched", target, "tmpfs", MountFlags::empty(), "").unwrap();
+        assert!(wait_mountinfo(&mountinfo, soon).unwrap());
+        // Said once.
+        assert!(!wait_mountinfo(&mountinfo, now).unwrap());
+        let Some(watch) = &watch else {
+            mounts::unmount(target, UnmountFlags::empty()).unwrap();
+            return;
+        };
+        let id = mount_id(None, target, true).unwrap();
+        let events: Vec<MountEvent> = read_mount_events(watch, &mut buf).unwrap().collect();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(
+            (events[0].events, events[0].mount),
+            (MountEvents::ATTACH, id)
+        );
+        let mut info = [0u8; 4096];
+        let mount = statmount(id, StatMountFields::FS_TYPE, &mut info).unwrap();
+        assert_eq!(mount.fs_type, Some(&b"tmpfs"[..]));
+
+        mounts::unmount(target, UnmountFlags::empty()).unwrap();
+        assert!(wait_mountinfo(&mountinfo, soon).unwrap());
+        // The buffer must hold an event.
+        let small = &mut buf[..MountEvent::MIN_BUFFER - 1];
+        let error = read_mount_events(watch, small).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+        let exact = &mut buf[..MountEvent::MIN_BUFFER];
+        let events: Vec<MountEvent> = read_mount_events(watch, exact).unwrap().collect();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(
+            (events[0].events, events[0].mount),
+            (MountEvents::DETACH, id)
+        );
+
+        // The namespace watched is this one.
+        let own = mount_namespace_id(&namespace).unwrap();
+        let root_mount = mount_id(None, "/", true).unwrap();
+        let mount = statmount(root_mount, StatMountFields::NAMESPACE_ID, &mut info).unwrap();
+        assert_eq!(mount.namespace_id, own);
+    }
+
     /// A process that waits, in a user namespace whose maps are `uid` and
     /// `gid`, and what keeps it waiting.
     fn in_user_namespace(maps: &[IdMap; 1]) -> (oscall::process::Child, oscall::OwnedHandle) {
@@ -1557,6 +1647,164 @@ mod container {
     #[test]
     fn mount_handles() {
         mounting("fs_linux_api", "api", Namespaces::empty());
+    }
+
+    /// Mounts watched as they come and go, by a child with the capability
+    /// for mounting.
+    #[test]
+    fn mount_watch() {
+        mounting("fs_linux_watch", "watch", Namespaces::empty());
+    }
+    /// The mounts of another mount namespace, looked at from this one: a
+    /// child that waits in a namespace of its own, a copy of this one.
+    #[test]
+    fn other_namespace() {
+        use oscall::AsHandle as _;
+        use oscall::fs::linux::*;
+
+        let exe = std::env::current_exe().unwrap();
+        let env = helper_env("wait");
+        let (input, hold) = oscall::io::pipe().unwrap();
+        let map = |outside| {
+            [IdMap {
+                inside: 0,
+                outside,
+                count: 1,
+            }]
+        };
+        let ids = (
+            map(linux::effective_user_id()),
+            map(linux::effective_group_id()),
+        );
+        let mut command = Command::new(exe.as_os_str().as_encoded_bytes())
+            .args(&["--exact", "--nocapture", "helper_child_process"])
+            .env(&env)
+            .stdin(Stdio::Handle(input.as_handle()))
+            .stdout(Stdio::Null);
+        command = if linux::effective_user_id() == 0 {
+            command.namespaces(Namespaces::MOUNT)
+        } else {
+            command
+                .namespaces(Namespaces::USER | Namespaces::MOUNT)
+                .uid_map(&ids.0)
+                .gid_map(&ids.1)
+                .deny_setgroups()
+        };
+        let child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) if error.raw_os_error() == ENOEXEC => {
+                skip!("the system cannot execute {}", exe.display());
+                return;
+            }
+            Err(error) => match common::namespace_refusal(&error) {
+                Some(reason) => {
+                    skip!("{reason}: {error}");
+                    return;
+                }
+                None => panic!("spawn: {error:?}"),
+            },
+        };
+        drop(input);
+        let finish = |mut child: oscall::process::Child, hold| {
+            drop(hold);
+            assert!(child.wait().unwrap().success());
+        };
+
+        let theirs_file = std::fs::File::open(format!("/proc/{}/ns/mnt", child.id())).unwrap();
+        let theirs_handle = common::handle_of(&theirs_file);
+        let ours_file = std::fs::File::open("/proc/self/ns/mnt").unwrap();
+        let theirs = match linux::mount_namespace_id(&theirs_handle) {
+            Ok(id) => id,
+            Err(error) if kernel_before(6, 11) => {
+                common::note(&format!(
+                    "skipped: no identifier of a mount namespace before Linux 6.11: {error}"
+                ));
+                finish(child, hold);
+                return;
+            }
+            Err(error) => panic!("mount_namespace_id: {error:?}"),
+        };
+        let ours = linux::mount_namespace_id(&common::handle_of(&ours_file)).unwrap();
+        assert_ne!(theirs, ours);
+        // The same, from a pidfd.
+        let pidfd = linux::pidfd_open(child.id()).unwrap();
+        let by_pidfd = linux::pidfd_mount_namespace(&pidfd).unwrap();
+        assert_eq!(linux::mount_namespace_id(&by_pidfd).unwrap(), theirs);
+        match linux::namespace_id(&theirs_handle) {
+            Ok(id) => assert_eq!(id, theirs),
+            Err(error) => assert!(kernel_before(6, 18), "{error:?}"),
+        }
+        // A namespace of another kind has no mount namespace identifier.
+        let user = std::fs::File::open("/proc/self/ns/user").unwrap();
+        let error = linux::mount_namespace_id(&common::handle_of(&user)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+
+        // A copy: the same mount points, under other identifiers.
+        let mut buf = [0u8; 8192];
+        let mut points = |namespace: MountNamespace<'_>, list: &[u64]| {
+            let mut points: Vec<Vec<u8>> = list
+                .iter()
+                .map(|&id| {
+                    let fields = StatMountFields::POINT | StatMountFields::NAMESPACE_ID;
+                    let mount = statmount_in(namespace, id, fields, &mut buf).unwrap();
+                    if let MountNamespace::Id(expected) = namespace {
+                        assert_eq!(mount.namespace_id, expected, "{mount:?}");
+                    }
+                    mount.point.unwrap().to_vec()
+                })
+                .collect();
+            points.sort();
+            points
+        };
+        let their_mounts: Vec<u64> = mounts_in(theirs, ROOT_MOUNT).map(Result::unwrap).collect();
+        let our_mounts: Vec<u64> = mounts(ROOT_MOUNT).map(Result::unwrap).collect();
+        assert!(!their_mounts.is_empty());
+        assert!(their_mounts.iter().all(|id| !our_mounts.contains(id)));
+        let their_points = points(MountNamespace::Id(theirs), &their_mounts);
+        let our_points = points(MountNamespace::Own, &our_mounts);
+        assert_eq!(their_points, our_points);
+        assert!(their_points.contains(&b"/".to_vec()));
+        // Not found in the other namespace, mounts of one are not found in
+        // the other.
+        let error = statmount_in(
+            MountNamespace::Id(theirs),
+            our_mounts[0],
+            StatMountFields::MOUNT,
+            &mut buf,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound, "{error:?}");
+        let error = statmount(their_mounts[0], StatMountFields::MOUNT, &mut buf).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound, "{error:?}");
+        // No namespace by those numbers.
+        let mut one = [0u64; 1];
+        let none = ListMountFlags::empty();
+        let error = listmount_in(MountNamespace::Id(0), ROOT_MOUNT, 0, none, &mut one).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+        let error = listmount_in(MountNamespace::Id(1), ROOT_MOUNT, 0, none, &mut one).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound, "{error:?}");
+
+        // By a handle of the namespace.
+        let mut listed = [0u64; 256];
+        let by_handle = MountNamespace::Handle(theirs_handle.as_handle());
+        match listmount_in(by_handle, ROOT_MOUNT, 0, none, &mut listed) {
+            Ok(count) => {
+                assert_eq!(&listed[..count], their_mounts.as_slice());
+                let mount =
+                    statmount_in(by_handle, listed[0], StatMountFields::MOUNT, &mut buf).unwrap();
+                assert_eq!(mount.id, listed[0]);
+                // A handle of something else.
+                let user = MountNamespace::Handle(common::handle_of(&user));
+                let error = listmount_in(user, ROOT_MOUNT, 0, none, &mut one).unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+            }
+            Err(error) if kernel_before(6, 18) => {
+                assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+                common::note("skipped: no mount namespace by handle before Linux 6.18");
+            }
+            Err(error) => panic!("listmount_in: {error:?}"),
+        }
+        finish(child, hold);
     }
 
     /// Runs the helper `mode` on the directory `root` of a new directory

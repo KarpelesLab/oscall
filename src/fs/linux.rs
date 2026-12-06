@@ -113,6 +113,23 @@
 //! [`Unsupported`](crate::ErrorKind::Unsupported), and the file is what
 //! there is: [`fs`](crate::fs) reads it.
 //!
+//! The mounts of *another* mount namespace, that of a container, are read
+//! the same way from outside it: [`statmount_in`], [`listmount_in`] and
+//! [`mounts_in`] take the namespace by its identifier (Linux 6.11:
+//! [`process::linux::mount_namespace_id`](crate::process::linux::mount_namespace_id)
+//! of a handle of it) or by a handle (Linux 6.18), with `CAP_SYS_ADMIN`
+//! over it, which the creator of a user namespace has over the mount
+//! namespaces made there.
+//!
+//! # Being told when mounts change
+//!
+//! [`watch_mounts`] (Linux 6.15, `fanotify`) gives a handle that reports
+//! each mount attached to a mount namespace or detached from it, by its
+//! identifier: [`read_mount_events`]. It needs `CAP_SYS_ADMIN` over the
+//! namespace. On every kernel and without privilege, [`wait_mountinfo`]
+//! waits on an open `/proc/self/mountinfo` until something in the
+//! namespace changed, without saying what.
+//!
 //! # Handles of a path
 //!
 //! [`OpenOptionsExt::path_only`] opens a handle that names a place in the
@@ -172,10 +189,10 @@
 //!
 //! # Not covered
 //!
-//! The mounts of another mount namespace (`statmount` and `listmount`
-//! take the identifier of one since Linux 6.11, or a handle of one), and
-//! being told when what is mounted changes (`fanotify`):
-//! [`raw::linux`](crate::raw::linux) makes those calls.
+//! `fanotify` beyond mounts (the events of files and filesystems, and the
+//! permission events), and `statmount` of a mount by a handle of it
+//! (`STATMOUNT_BY_FD`, after Linux 6.18): [`raw::linux`](crate::raw::linux)
+//! makes those calls.
 
 mod list;
 

@@ -512,6 +512,55 @@ pub fn pidfd_try_wait<H: AsHandle + ?Sized>(pidfd: &H) -> Result<Option<ExitStat
     Ok(sys::process::wait_pidfd(pidfd.as_handle().as_raw(), false)?.map(|(status, _)| status))
 }
 
+/// The identifier of a mount namespace, given a handle of it (the file
+/// `/proc/<pid>/ns/mnt`, or what [`pidfd_mount_namespace`] returns):
+/// `ioctl(NS_GET_MNTNS_ID)` (Linux 6.11). It is unique since the system
+/// started and never given to another namespace, and it is what
+/// [`fs::linux::statmount_in`](crate::fs::linux::statmount_in) and
+/// [`fs::linux::listmount_in`](crate::fs::linux::listmount_in) take to
+/// look at the mounts of a namespace that is not the caller's, and what
+/// [`MountInfo::namespace_id`](crate::fs::linux::MountInfo::namespace_id)
+/// says.
+///
+/// # Errors
+///
+/// [`InvalidInput`](crate::ErrorKind::InvalidInput) for a namespace of
+/// another kind; `ENOTTY` for a handle that is no namespace, and on a
+/// kernel older than the request.
+pub fn mount_namespace_id<H: AsHandle + ?Sized>(namespace: &H) -> Result<u64> {
+    sys::process::contain::namespace_id(namespace.as_handle().as_raw(), true)
+}
+
+/// The identifier of a namespace of any kind, given a handle of it (a
+/// file of `/proc/<pid>/ns`): `ioctl(NS_GET_ID)` (Linux 6.18). Unique
+/// since the system started, among the namespaces of every kind; for a
+/// mount namespace, the same number as [`mount_namespace_id`].
+///
+/// # Errors
+///
+/// `ENOTTY` for a handle that is no namespace, and on a kernel older than
+/// the request.
+pub fn namespace_id<H: AsHandle + ?Sized>(namespace: &H) -> Result<u64> {
+    sys::process::contain::namespace_id(namespace.as_handle().as_raw(), false)
+}
+
+/// Opens the mount namespace of the process of a pidfd, as
+/// `/proc/<pid>/ns/mnt` would be opened: `ioctl(PIDFD_GET_MNT_NAMESPACE)`
+/// (Linux 6.11). For [`setns`], [`mount_namespace_id`], and
+/// [`fs::linux::watch_mounts`](crate::fs::linux::watch_mounts); it needs
+/// no `/proc`.
+///
+/// # Errors
+///
+/// [`PermissionDenied`](crate::ErrorKind::PermissionDenied) when the
+/// caller may not inspect that process (what [`ptrace::seize`] would
+/// need, in its reading form); [`NoSuchProcess`](crate::ErrorKind::NoSuchProcess)
+/// once it has exited; `ENOTTY` for a handle that is no pidfd, and on a
+/// kernel older than the request.
+pub fn pidfd_mount_namespace<H: AsHandle + ?Sized>(pidfd: &H) -> Result<crate::OwnedHandle> {
+    sys::process::contain::pidfd_mount_namespace(pidfd.as_handle().as_raw())
+}
+
 /// Forbids the calling **thread** to gain privileges by running a program:
 /// `prctl(PR_SET_NO_NEW_PRIVS)`. From then on set-user-ID and set-group-ID
 /// bits and file capabilities are ignored by `execve`. It cannot be

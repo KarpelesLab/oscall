@@ -512,10 +512,13 @@ const LISTMOUNT_REVERSE: usize = 1;
 /// `MNT_ID_REQ_SIZE_VER0`: the request without a mount namespace, which
 /// is the one every kernel that has the calls takes.
 const MNT_ID_REQ_SIZE_VER0: u32 = 24;
+/// `MNT_ID_REQ_SIZE_VER1`: with `mnt_ns_id` (Linux 6.11).
+const MNT_ID_REQ_SIZE_VER1: u32 = 32;
 
 const STATX_MNT_ID_UNIQUE: u32 = 0x4000;
 
-/// `struct mnt_id_req`.
+/// `struct mnt_id_req`. `mnt_ns_fd` was `spare`, which had to be 0,
+/// before Linux 6.18.
 #[repr(C)]
 struct MntIdReq {
     size: u32,
@@ -523,6 +526,44 @@ struct MntIdReq {
     mnt_id: u64,
     param: u64,
     mnt_ns_id: u64,
+}
+
+/// The namespace a request is about: an identifier, a handle, or neither
+/// for the caller's.
+#[derive(Clone, Copy)]
+pub(crate) struct Namespace {
+    pub(crate) id: u64,
+    pub(crate) fd: u32,
+}
+
+impl Namespace {
+    /// The request for `mnt_id` and `param` in this namespace: of the
+    /// first size, which every kernel takes, for the caller's.
+    fn request(self, mnt_id: u64, param: u64) -> MntIdReq {
+        let size = if self.id == 0 && self.fd == 0 {
+            MNT_ID_REQ_SIZE_VER0
+        } else {
+            MNT_ID_REQ_SIZE_VER1
+        };
+        MntIdReq {
+            size,
+            mnt_ns_fd: self.fd,
+            mnt_id,
+            param,
+            mnt_ns_id: self.id,
+        }
+    }
+}
+
+/// What a kernel that does not know the larger request says of it
+/// (`E2BIG`: a member it has not, that is not zero) is that it lacks the
+/// feature.
+fn unknown_request(error: crate::Error) -> crate::Error {
+    if error.raw_os_error() == crate::sys::errno::E2BIG {
+        ErrorKind::Unsupported.into()
+    } else {
+        error
+    }
 }
 
 /// `struct statmount`, without the strings that follow it. Every 64-bit
@@ -568,6 +609,7 @@ pub(crate) struct StatMount {
 const _: () = assert!(
     size_of::<MntIdReq>() == 32
         && core::mem::offset_of!(MntIdReq, mnt_ns_id) == MNT_ID_REQ_SIZE_VER0 as usize
+        && size_of::<MntIdReq>() == MNT_ID_REQ_SIZE_VER1 as usize
         && size_of::<StatMount>() == 512
         && core::mem::offset_of!(StatMount, mnt_id) == 40
         && core::mem::offset_of!(StatMount, mnt_ns_id) == 112
@@ -580,6 +622,7 @@ pub(crate) const STATMOUNT_SIZE: usize = size_of::<StatMount>();
 
 /// `statmount`: the structure, and the strings its offsets are in.
 pub(crate) fn statmount(
+    namespace: Namespace,
     id: u64,
     fields: StatMountFields,
     buf: &mut [u8],
@@ -588,13 +631,7 @@ pub(crate) fn statmount(
     if buf.len() < STATMOUNT_SIZE {
         return Err(ErrorKind::BufferTooSmall.into());
     }
-    let request = MntIdReq {
-        size: MNT_ID_REQ_SIZE_VER0,
-        mnt_ns_fd: 0,
-        mnt_id: id,
-        param: fields.bits(),
-        mnt_ns_id: 0,
-    };
+    let request = namespace.request(id, fields.bits());
     let (request, out, len) = (&raw const request, buf.as_mut_ptr(), buf.len());
     // SAFETY: the kernel reads `size` bytes of the request and writes at
     // most `len` bytes, at any alignment.
@@ -603,7 +640,7 @@ pub(crate) fn statmount(
         if error.raw_os_error() == crate::sys::errno::EOVERFLOW {
             ErrorKind::BufferTooSmall.into()
         } else {
-            error
+            unknown_request(error)
         }
     })?;
     // SAFETY: the buffer holds that many bytes, and any bytes are a
@@ -614,18 +651,13 @@ pub(crate) fn statmount(
 }
 
 pub(crate) fn listmount(
+    namespace: Namespace,
     parent: u64,
     after: u64,
     flags: ListMountFlags,
     ids: &mut [u64],
 ) -> Result<usize> {
-    let request = MntIdReq {
-        size: MNT_ID_REQ_SIZE_VER0,
-        mnt_ns_fd: 0,
-        mnt_id: parent,
-        param: after,
-        mnt_ns_id: 0,
-    };
+    let request = namespace.request(parent, after);
     let flags = if flags.contains(ListMountFlags::REVERSE) {
         LISTMOUNT_REVERSE
     } else {
@@ -634,7 +666,7 @@ pub(crate) fn listmount(
     let (request, out, len) = (&raw const request, ids.as_mut_ptr(), ids.len());
     // SAFETY: the kernel reads `size` bytes of the request and writes at
     // most `len` numbers of 64 bits.
-    unsafe { syscall!(LISTMOUNT, request, out, len, flags) }
+    unsafe { syscall!(LISTMOUNT, request, out, len, flags) }.map_err(unknown_request)
 }
 
 /// The unique identifier of the mount a path is on: `statx` with
@@ -719,4 +751,160 @@ pub(crate) fn propagation_from(bits: u64) -> Propagation {
     } else {
         Propagation::Private
     }
+}
+
+// Being told when mounts change: `fanotify` with `FAN_REPORT_MNT` (Linux
+// 6.15), and `poll` on `/proc/self/mountinfo`. The constants are those of
+// `include/uapi/linux/fanotify.h` and `include/uapi/asm-generic/poll.h`.
+
+const FAN_CLOEXEC: usize = 0x0000_0001;
+const FAN_NONBLOCK: usize = 0x0000_0002;
+const FAN_REPORT_MNT: usize = 0x0000_4000;
+const FAN_MARK_ADD: usize = 0x0000_0001;
+const FAN_MARK_MNTNS: usize = 0x0000_0110;
+pub(crate) const FAN_MNT_ATTACH: u64 = 0x0100_0000;
+pub(crate) const FAN_MNT_DETACH: u64 = 0x0200_0000;
+pub(crate) const FAN_Q_OVERFLOW: u64 = 0x0000_4000;
+/// `FANOTIFY_METADATA_VERSION`.
+const FANOTIFY_METADATA_VERSION: u8 = 3;
+const FAN_EVENT_INFO_TYPE_MNT: u8 = 7;
+
+/// `struct fanotify_event_metadata`: `mask` is `__aligned_u64`, so the
+/// layout is one on the six architectures.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FanotifyEventMetadata {
+    event_len: u32,
+    vers: u8,
+    reserved: u8,
+    metadata_len: u16,
+    mask: u64,
+    fd: i32,
+    pid: i32,
+}
+
+const _: () = assert!(size_of::<FanotifyEventMetadata>() == 24);
+
+/// The size of the header of a record.
+pub(crate) const FAN_EVENT_METADATA_LEN: usize = size_of::<FanotifyEventMetadata>();
+
+/// `fanotify_init` and `fanotify_mark`: a group that reports the mounts
+/// attached to and detached from the mount namespace `namespace`.
+pub(crate) fn watch_mounts(namespace: i32, mask: u64, nonblocking: bool) -> Result<OwnedHandle> {
+    let mut flags = FAN_CLOEXEC | FAN_REPORT_MNT;
+    if nonblocking {
+        flags |= FAN_NONBLOCK;
+    }
+    // SAFETY: no memory is involved; the events carry no descriptor to
+    // open, and `O_RDONLY` (0) is what they would be opened with.
+    let group = new_handle(unsafe { syscall!(FANOTIFY_INIT, flags, 0usize) }?);
+    let (fd, mark) = (group.as_raw(), FAN_MARK_ADD | FAN_MARK_MNTNS);
+    let path = core::ptr::null::<c_char>();
+    // The mask is 64 bits: one register on a 64-bit architecture, two on
+    // a 32-bit one, the low half first (`SC_ARG64`), in the third and
+    // fourth, which no architecture has to align.
+    // SAFETY: a null path makes the kernel take the object from the
+    // descriptor alone, and read no memory.
+    #[cfg(target_pointer_width = "64")]
+    unsafe { syscall!(FANOTIFY_MARK, fd, mark, mask, namespace, path) }?;
+    // SAFETY: as above.
+    #[cfg(target_pointer_width = "32")]
+    unsafe {
+        syscall!(
+            FANOTIFY_MARK,
+            fd,
+            mark,
+            mask as u32,
+            (mask >> 32) as u32,
+            namespace,
+            path
+        )
+    }?;
+    Ok(group)
+}
+
+/// The first event of the records a group of [`watch_mounts`] gave: its
+/// mask, the mount it is about (0 for none), and how many bytes it took.
+/// `None` for what the kernel does not write.
+pub(crate) fn mount_event(records: &[u8]) -> Option<(u64, u64, usize)> {
+    let header = records.get(..FAN_EVENT_METADATA_LEN)?;
+    // SAFETY: the slice holds that many bytes, and any bytes are a value
+    // of the structure.
+    let meta = unsafe {
+        header
+            .as_ptr()
+            .cast::<FanotifyEventMetadata>()
+            .read_unaligned()
+    };
+    let (len, start) = (meta.event_len as usize, meta.metadata_len as usize);
+    if meta.vers != FANOTIFY_METADATA_VERSION
+        || start < FAN_EVENT_METADATA_LEN
+        || len < start
+        || len > records.len()
+    {
+        return None;
+    }
+    // The records of information that follow, each with its type and its
+    // length first.
+    let mut mount = 0;
+    let mut info = &records[start..len];
+    while !info.is_empty() {
+        let kind = *info.first()?;
+        let size = usize::from(u16::from_ne_bytes([*info.get(2)?, *info.get(3)?]));
+        if size < 4 || size > info.len() {
+            return None;
+        }
+        // `struct fanotify_event_info_mnt`: the header, then the
+        // identifier, which ends the record: at 8 where a 64-bit number
+        // is aligned to 8, at 4 for an x86 kernel of 32 bits.
+        if kind == FAN_EVENT_INFO_TYPE_MNT && size >= 12 {
+            let id = info.get(size - 8..size)?;
+            mount = u64::from_ne_bytes(id.try_into().ok()?);
+        }
+        info = &info[size..];
+    }
+    Some((meta.mask, mount, len))
+}
+
+const POLLPRI: i16 = 0x0002;
+const POLLERR: i16 = 0x0008;
+const POLLNVAL: i16 = 0x0020;
+
+/// `struct pollfd`.
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+/// `ppoll` for `POLLPRI` on an open `mountinfo`, which the kernel answers
+/// with `POLLPRI | POLLERR` once the namespace changed since the file was
+/// opened or last answered so. Whether it was.
+pub(crate) fn wait_mountinfo(file: i32, timeout: Option<core::time::Duration>) -> Result<bool> {
+    use crate::sys::time::Timespec;
+    // The kernel's signal set: 64 signals on every architecture.
+    const SIGSET_SIZE: usize = 8;
+    let mut entry = PollFd {
+        fd: file,
+        events: POLLPRI,
+        revents: 0,
+    };
+    let mut timeout = timeout.map(Timespec::from_duration);
+    let timeout = timeout
+        .as_mut()
+        .map_or(core::ptr::null_mut(), core::ptr::from_mut);
+    let entry_ptr = &raw mut entry;
+    // SAFETY: the kernel reads and writes one entry, and one
+    // `__kernel_timespec` if the pointer is not null; no signal mask.
+    #[cfg(target_pointer_width = "32")]
+    let ready = unsafe { syscall!(PPOLL_TIME64, entry_ptr, 1, timeout, 0, SIGSET_SIZE) }?;
+    // SAFETY: as above; `timespec` has that layout on 64-bit
+    // architectures.
+    #[cfg(target_pointer_width = "64")]
+    let ready = unsafe { syscall!(PPOLL, entry_ptr, 1, timeout, 0, SIGSET_SIZE) }?;
+    if entry.revents & POLLNVAL != 0 {
+        return Err(ErrorKind::BadHandle.into());
+    }
+    Ok(ready > 0 && entry.revents & (POLLPRI | POLLERR) != 0)
 }

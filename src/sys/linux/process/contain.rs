@@ -61,6 +61,35 @@ pub(crate) fn setns(fd: i32, namespaces: Namespaces) -> Result<()> {
     unsafe { syscall!(SETNS, fd, clone_flags(namespaces)) }.map(drop)
 }
 
+// include/uapi/linux/nsfs.h: `_IOR(NSIO, nr, __u64)`, NSIO being 0xb7.
+// The encoding of `_IOR` is the same on the six architectures.
+const NS_GET_MNTNS_ID: usize = 0x8008_b705;
+const NS_GET_ID: usize = 0x8008_b70d;
+// include/uapi/linux/pidfd.h: `_IO(0xff, 3)`.
+const PIDFD_GET_MNT_NAMESPACE: usize = 0xff03;
+
+/// `NS_GET_MNTNS_ID`, or `NS_GET_ID` for a namespace of any kind.
+pub(crate) fn namespace_id(fd: i32, mount_only: bool) -> Result<u64> {
+    let request = if mount_only {
+        NS_GET_MNTNS_ID
+    } else {
+        NS_GET_ID
+    };
+    let mut id = 0u64;
+    // SAFETY: the kernel writes one `__u64`.
+    unsafe { syscall!(IOCTL, fd, request, &raw mut id) }?;
+    Ok(id)
+}
+
+/// `PIDFD_GET_MNT_NAMESPACE`: a handle of the mount namespace of the
+/// process of a pidfd.
+pub(crate) fn pidfd_mount_namespace(pidfd: i32) -> Result<OwnedHandle> {
+    // SAFETY: no memory is involved.
+    let fd = unsafe { syscall!(IOCTL, pidfd, PIDFD_GET_MNT_NAMESPACE, 0usize) }?;
+    // SAFETY: the descriptor was just created, close-on-exec.
+    Ok(unsafe { OwnedHandle::from_raw(fd as i32) })
+}
+
 pub(crate) fn set_host_name(name: &[u8]) -> Result<()> {
     // SAFETY: the kernel reads `name.len()` bytes at `name`.
     unsafe { syscall!(SETHOSTNAME, name.as_ptr(), name.len()) }.map(drop)
