@@ -86,6 +86,12 @@ pub struct OpenOptions {
     /// Set by `windows::OpenOptionsExt`.
     #[cfg(windows)]
     pub(crate) execute: bool,
+    /// Set by `linux::OpenOptionsExt`.
+    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+    pub(crate) path_only: bool,
+    /// Set by `linux::OpenOptionsExt`.
+    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+    pub(crate) tmpfile: bool,
 }
 
 impl OpenOptions {
@@ -105,6 +111,10 @@ impl OpenOptions {
             mode: 0o666,
             #[cfg(windows)]
             execute: false,
+            #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+            path_only: false,
+            #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+            tmpfile: false,
         }
     }
 
@@ -202,6 +212,10 @@ impl OpenOptions {
     pub(crate) fn check(&self) -> Result<()> {
         let writes = self.write || self.append;
         let truncate = self.truncate && !self.create_new;
+        #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+        if self.path_only || self.tmpfile {
+            return linux::check(self);
+        }
         let valid = if self.directory {
             self.read && !writes && !self.create && !self.create_new && !self.truncate
         } else {

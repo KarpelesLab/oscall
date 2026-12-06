@@ -22,6 +22,7 @@ const O_EXCL: usize = 0o200;
 const O_TRUNC: usize = 0o1000;
 const O_APPEND: usize = 0o2000;
 const O_CLOEXEC: usize = 0o2000000;
+const O_PATH: usize = 0o10000000;
 
 // Those that arm and aarch64 define differently
 // (arch/arm/include/uapi/asm/fcntl.h, arch/arm64/include/uapi/asm/fcntl.h).
@@ -39,6 +40,10 @@ mod arch_flags {
 }
 use arch_flags::*;
 
+/// `__O_TMPFILE | O_DIRECTORY`: a file without a name, in the directory
+/// the path names.
+const O_TMPFILE: usize = 0o20000000 | O_DIRECTORY;
+
 /// What every open needs: private to the process and, on 32-bit targets,
 /// allowed to go past 2 GiB (64-bit kernels imply it).
 const O_BASE: usize = if cfg!(target_pointer_width = "32") {
@@ -50,6 +55,7 @@ const O_BASE: usize = if cfg!(target_pointer_width = "32") {
 pub(crate) const AT_FDCWD: i32 = -100;
 pub(crate) const AT_SYMLINK_NOFOLLOW: usize = 0x100;
 pub(crate) const AT_REMOVEDIR: usize = 0x200;
+const AT_SYMLINK_FOLLOW: usize = 0x400;
 const AT_EMPTY_PATH: usize = 0x1000;
 
 const STATX_BASIC_STATS: u32 = 0x7ff;
@@ -134,6 +140,21 @@ pub(crate) fn open_at(
 /// The flags of `openat` for `options`: always close-on-exec.
 pub(crate) fn open_flags(options: &OpenOptions) -> usize {
     let mut flags = O_BASE;
+    if options.path_only {
+        // The kernel ignores every other flag but these, the access mode
+        // included.
+        flags |= O_PATH;
+        if options.no_follow {
+            flags |= O_NOFOLLOW;
+        }
+        if options.directory {
+            flags |= O_DIRECTORY;
+        }
+        return flags;
+    }
+    if options.tmpfile {
+        flags |= O_TMPFILE;
+    }
     flags |= match (options.read, options.write || options.append) {
         (_, false) => 0, // O_RDONLY
         (false, true) => O_WRONLY,
@@ -743,6 +764,73 @@ pub(crate) fn hard_link_at(
     link_in(original_dir.as_raw(), original, link_dir.as_raw(), link)
 }
 
+/// Gives the file `handle` is open on the name `link`, relative to
+/// `link_dir`: `linkat` with `AT_EMPTY_PATH`, and, when the kernel refuses
+/// that for want of `CAP_DAC_READ_SEARCH` (`ENOENT`), `linkat` with
+/// `AT_SYMLINK_FOLLOW` on the handle's entry of `/proc/self/fd`.
+pub(crate) fn link_handle(
+    handle: BorrowedHandle<'_>,
+    link_dir: BorrowedHandle<'_>,
+    link: &[u8],
+) -> Result<()> {
+    with_cstr(link, |link| {
+        // SAFETY: both paths are NUL-terminated strings.
+        let direct = unsafe {
+            syscall!(
+                LINKAT,
+                handle.as_raw(),
+                c"".as_ptr(),
+                link_dir.as_raw(),
+                link.as_ptr(),
+                AT_EMPTY_PATH
+            )
+        };
+        match direct {
+            Err(error) if error.raw_os_error() == errno::ENOENT => {}
+            other => return other.map(drop),
+        }
+        let mut proc = [0u8; 32];
+        let path = proc_fd_path(handle.as_raw(), &mut proc);
+        // SAFETY: both paths are NUL-terminated strings.
+        unsafe {
+            syscall!(
+                LINKAT,
+                AT_FDCWD,
+                path.as_ptr(),
+                link_dir.as_raw(),
+                link.as_ptr(),
+                AT_SYMLINK_FOLLOW
+            )
+        }?;
+        Ok(())
+    })
+}
+
+/// `/proc/self/fd/<fd>`, NUL-terminated, in `buf`.
+fn proc_fd_path(fd: i32, buf: &mut [u8; 32]) -> &CStr {
+    const PREFIX: &[u8] = b"/proc/self/fd/";
+    buf[..PREFIX.len()].copy_from_slice(PREFIX);
+    let mut digits = [0u8; 10];
+    let mut n = fd.unsigned_abs();
+    let mut count = 0;
+    loop {
+        digits[count] = b'0' + (n % 10) as u8;
+        count += 1;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let mut end = PREFIX.len();
+    for &digit in digits[..count].iter().rev() {
+        buf[end] = digit;
+        end += 1;
+    }
+    buf[end] = 0;
+    // The buffer holds one NUL, which ends what was written.
+    CStr::from_bytes_until_nul(&buf[..]).unwrap_or(c"")
+}
+
 fn link_in(original_dir: i32, original: &[u8], link_dir: i32, link: &[u8]) -> Result<()> {
     with_cstr(original, |original| {
         with_cstr(link, |link| {
@@ -804,6 +892,12 @@ pub(crate) fn read_link(path: &[u8], buf: &mut [u8]) -> Result<usize> {
 
 pub(crate) fn read_link_at(dir: BorrowedHandle<'_>, path: &[u8], buf: &mut [u8]) -> Result<usize> {
     read_link_in(dir.as_raw(), path, buf)
+}
+
+pub(crate) fn read_link_handle(handle: BorrowedHandle<'_>, buf: &mut [u8]) -> Result<usize> {
+    // An empty path names the handle itself, for one opened with `O_PATH`
+    // and `O_NOFOLLOW` on a link: Linux 2.6.39.
+    read_link_in(handle.as_raw(), b"", buf)
 }
 
 fn read_link_in(dirfd: i32, path: &[u8], buf: &mut [u8]) -> Result<usize> {

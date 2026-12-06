@@ -1,0 +1,290 @@
+//! Tests of the handles of a path alone (`O_PATH`) and of files without a
+//! name (`O_TMPFILE`): `oscall::fs::linux::OpenOptionsExt`, and what works
+//! on such a handle.
+#![cfg(any(target_os = "linux", target_os = "fullrust"))]
+
+mod common;
+
+use oscall::ErrorKind;
+use oscall::fs::linux::{self, OpenOptionsExt};
+use oscall::fs::{self, FileTimes, FileType, OpenOptions};
+use oscall::time::Timestamp;
+use std::path::Path;
+
+fn s(path: &Path) -> &str {
+    path.to_str().unwrap()
+}
+
+/// The options of a handle of a path alone.
+fn path() -> OpenOptions {
+    OpenOptions::new().path_only(true)
+}
+
+#[test]
+fn options() {
+    let dir = common::tmp_dir("fs_linux_path_options");
+    let invalid = [
+        path().write(true),
+        path().append(true),
+        path().create(true),
+        path().create_new(true),
+        path().truncate(true),
+        path().tmpfile(true),
+        OpenOptions::new().read(true).tmpfile(true),
+        OpenOptions::new().write(true).tmpfile(true).create(true),
+        OpenOptions::new()
+            .write(true)
+            .tmpfile(true)
+            .create_new(true),
+        OpenOptions::new().write(true).tmpfile(true).truncate(true),
+        OpenOptions::new().write(true).tmpfile(true).directory(true),
+    ];
+    for options in invalid {
+        let error = fs::open(s(&dir), &options).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{options:?}");
+    }
+    // Neither read nor anything else is needed; read is ignored.
+    drop(fs::open(s(&dir), &path()).unwrap());
+    drop(fs::open(s(&dir), &path().read(true)).unwrap());
+    // The other options are as they were.
+    assert_eq!(
+        OpenOptions::new().path_only(false).tmpfile(false),
+        OpenOptions::new()
+    );
+}
+
+#[test]
+fn path_handles() {
+    let dir = common::tmp_dir("fs_linux_path_handles");
+    std::fs::write(dir.join("file"), b"data").unwrap();
+    std::os::unix::fs::symlink("file", dir.join("link")).unwrap();
+    std::fs::create_dir(dir.join("sub")).unwrap();
+
+    let file = fs::open(s(&dir.join("file")), &path()).unwrap();
+    let link = fs::open(s(&dir.join("link")), &path().no_follow(true)).unwrap();
+    let followed = fs::open(s(&dir.join("link")), &path()).unwrap();
+    let sub = fs::open(s(&dir.join("sub")), &path().directory(true)).unwrap();
+
+    assert_eq!(
+        fs::handle_metadata(&file).unwrap().file_type(),
+        FileType::File
+    );
+    assert_eq!(fs::handle_metadata(&file).unwrap().len(), 4);
+    assert_eq!(
+        fs::handle_metadata(&link).unwrap().file_type(),
+        FileType::Symlink
+    );
+    assert_eq!(
+        fs::handle_metadata(&followed).unwrap().file_type(),
+        FileType::File
+    );
+    assert_eq!(
+        fs::handle_metadata(&sub).unwrap().file_type(),
+        FileType::Directory
+    );
+    assert!(fs::handle_space(&file).is_ok());
+    fs::unix::fchown(&file, None, None).unwrap();
+
+    // The target of the link, through its handle.
+    let mut buf = [0; 64];
+    let len = linux::read_link_handle(&link, &mut buf).unwrap();
+    assert_eq!(&buf[..len], b"file");
+    assert_eq!(
+        linux::read_link_handle(&link, &mut [0; 4])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::BufferTooSmall
+    );
+    #[cfg(feature = "alloc")]
+    assert_eq!(linux::read_link_handle_vec(&link).unwrap(), b"file");
+    for other in [&file, &sub, &followed] {
+        let error = linux::read_link_handle(other, &mut buf).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+    }
+
+    // A directory asked for, and a link found: as without `O_PATH`.
+    let error = fs::open(
+        s(&dir.join("link")),
+        &path().no_follow(true).directory(true),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::FilesystemLoop);
+    let error = fs::open(s(&dir.join("file")), &path().directory(true)).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NotADirectory);
+
+    // What reads, writes or changes the file through the handle.
+    let bad = |result: oscall::Result<()>| {
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::BadHandle);
+    };
+    let permissions = fs::handle_metadata(&file).unwrap().permissions();
+    bad(oscall::io::read(&file, &mut buf).map(drop));
+    bad(oscall::io::write(&file, b"x").map(drop));
+    bad(fs::set_len(&file, 0));
+    bad(fs::set_handle_permissions(&file, permissions));
+    bad(fs::set_handle_times(
+        &file,
+        FileTimes::new().modified(Timestamp::UNIX_EPOCH),
+    ));
+    bad(fs::sync_all(&file));
+    bad(fs::try_lock(&file, fs::LockKind::Shared).map(drop));
+    bad(fs::unix::fget_xattr(&file, "user.oscall", &mut buf).map(drop));
+    let mut list =
+        fs::Dir::from_handle(fs::open(s(&dir.join("sub")), &path().directory(true)).unwrap());
+    bad(list.next().map(drop));
+    assert_eq!(std::fs::read(dir.join("file")).unwrap(), b"data");
+}
+
+#[test]
+fn path_handle_as_directory() {
+    let dir = common::tmp_dir("fs_linux_path_directory");
+    let sub = fs::open(s(&dir), &path().directory(true)).unwrap();
+    let write = OpenOptions::new().write(true).create_new(true);
+
+    oscall::io::write(fs::open_at(&sub, "file", &write).unwrap(), b"data").unwrap();
+    assert_eq!(fs::metadata_at(&sub, "file").unwrap().len(), 4);
+    fs::create_dir_at(&sub, "dir").unwrap();
+    fs::symlink_at("file", &sub, "link").unwrap();
+    let mut buf = [0; 16];
+    let len = fs::read_link_at(&sub, "link", &mut buf).unwrap();
+    assert_eq!(&buf[..len], b"file");
+    assert_eq!(
+        fs::symlink_metadata_at(&sub, "link").unwrap().file_type(),
+        FileType::Symlink
+    );
+    fs::rename_at(&sub, "file", &sub, "renamed").unwrap();
+    fs::hard_link_at(&sub, "renamed", &sub, "second").unwrap();
+    let permissions = fs::metadata_at(&sub, "second").unwrap().permissions();
+    fs::set_permissions_at(&sub, "second", permissions).unwrap();
+    let epoch = FileTimes::new().modified(Timestamp::UNIX_EPOCH);
+    fs::set_times_at(&sub, "second", epoch).unwrap();
+    assert_eq!(
+        fs::metadata_at(&sub, "renamed").unwrap().modified(),
+        Timestamp::UNIX_EPOCH
+    );
+    fs::remove_file_at(&sub, "second").unwrap();
+    fs::remove_dir_at(&sub, "dir").unwrap();
+    // A handle of a path opened through another.
+    let again = fs::open_at(&sub, "renamed", &path()).unwrap();
+    assert_eq!(fs::handle_metadata(&again).unwrap().len(), 4);
+    assert_eq!(std::fs::read(dir.join("renamed")).unwrap(), b"data");
+}
+
+#[test]
+fn link_handle() {
+    let dir = common::tmp_dir("fs_linux_path_link");
+    let handle = fs::open(s(&dir), &path().directory(true)).unwrap();
+    std::fs::write(dir.join("file"), b"data").unwrap();
+    std::os::unix::fs::symlink("file", dir.join("link")).unwrap();
+
+    let file = fs::open(s(&dir.join("file")), &path()).unwrap();
+    let link = fs::open(s(&dir.join("link")), &path().no_follow(true)).unwrap();
+    linux::link_handle(&file, &handle, "file2").unwrap();
+    assert_eq!(std::fs::read(dir.join("file2")).unwrap(), b"data");
+    // The link itself gets the name.
+    linux::link_handle(&link, &handle, "link2").unwrap();
+    assert_eq!(
+        std::fs::read_link(dir.join("link2")).unwrap().as_os_str(),
+        "file"
+    );
+    // A name removed is given back, while the file has another one.
+    std::fs::remove_file(dir.join("file")).unwrap();
+    linux::link_handle(&file, &handle, "back").unwrap();
+    assert_eq!(std::fs::read(dir.join("back")).unwrap(), b"data");
+
+    let error = linux::link_handle(&file, &handle, "back").unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+    let error = linux::link_handle(&handle, &handle, "dir").unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+    for (path, kind) in [
+        ("/abs", ErrorKind::InvalidInput),
+        ("../up", ErrorKind::InvalidInput),
+        ("", ErrorKind::NotFound),
+    ] {
+        let error = linux::link_handle(&file, &handle, path).unwrap_err();
+        assert_eq!(error.kind(), kind, "{path:?}");
+    }
+    // Not once its last name is gone: only a file without a name from
+    // the start is linked so.
+    std::fs::remove_file(dir.join("back")).unwrap();
+    std::fs::remove_file(dir.join("file2")).unwrap();
+    let error = linux::link_handle(&file, &handle, "again").unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NotFound);
+}
+
+/// `linkat` with `AT_EMPTY_PATH` refused, as it is to a thread whose
+/// credentials are not those the handle was opened with: the name comes
+/// from `/proc/self/fd`.
+#[test]
+fn link_handle_through_proc() {
+    use oscall::process::linux::{capabilities, set_capabilities};
+
+    let dir = common::tmp_dir("fs_linux_path_link_proc");
+    let handle = fs::open(s(&dir), &path().directory(true)).unwrap();
+    std::fs::write(dir.join("file"), b"data").unwrap();
+    std::os::unix::fs::symlink("file", dir.join("link")).unwrap();
+    let file = fs::open(s(&dir.join("file")), &path()).unwrap();
+    let link = fs::open(s(&dir.join("link")), &path().no_follow(true)).unwrap();
+    let tmp = fs::open(s(&dir), &OpenOptions::new().write(true).tmpfile(true));
+
+    // The test runs on a thread of its own: only its credentials change.
+    // A `capset` that changes nothing still makes them new ones.
+    if let Err(error) = capabilities().and_then(|caps| set_capabilities(&caps)) {
+        common::note(&format!("skipped: capset: {error}"));
+        return;
+    }
+    linux::link_handle(&file, &handle, "file2").unwrap();
+    assert_eq!(std::fs::read(dir.join("file2")).unwrap(), b"data");
+    linux::link_handle(&link, &handle, "link2").unwrap();
+    let found = fs::symlink_metadata(s(&dir.join("link2"))).unwrap();
+    assert_eq!(found.file_type(), FileType::Symlink);
+    match tmp {
+        Ok(tmp) => {
+            oscall::io::write(&tmp, b"tmp").unwrap();
+            linux::link_handle(&tmp, &handle, "tmp").unwrap();
+            assert_eq!(std::fs::read(dir.join("tmp")).unwrap(), b"tmp");
+        }
+        Err(error) => common::note(&format!("no O_TMPFILE here: {error}")),
+    }
+}
+
+#[test]
+fn tmpfile() {
+    use oscall::fs::unix::MetadataExt;
+
+    let dir = common::tmp_dir("fs_linux_path_tmpfile");
+    let handle = fs::open(s(&dir), &path().directory(true)).unwrap();
+    let options = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .tmpfile(true)
+        .mode(0o640);
+    let tmp = match fs::open(s(&dir), &options) {
+        Ok(tmp) => tmp,
+        Err(error) if error.kind() == ErrorKind::Unsupported => {
+            common::note(&format!(
+                "skipped: no O_TMPFILE on this filesystem: {error}"
+            ));
+            return;
+        }
+        Err(error) => panic!("{error}"),
+    };
+    // Nothing shows in the directory.
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    let metadata = fs::handle_metadata(&tmp).unwrap();
+    assert_eq!(metadata.file_type(), FileType::File);
+    assert_eq!(metadata.links(), 0);
+    oscall::io::write(&tmp, b"complete").unwrap();
+    linux::link_handle(&tmp, &handle, "named").unwrap();
+    assert_eq!(std::fs::read(dir.join("named")).unwrap(), b"complete");
+    let metadata = fs::metadata(s(&dir.join("named"))).unwrap();
+    assert_eq!(metadata.raw_mode() & 0o777 & !0o640, 0);
+    assert_eq!(fs::handle_metadata(&tmp).unwrap().links(), 1);
+
+    // Through an `_at` open, and gone with its handle when never named.
+    let tmp = fs::open_at(&handle, ".", &options).unwrap();
+    drop(tmp);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+    let error = fs::open(s(&dir.join("named")), &options).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NotADirectory);
+}

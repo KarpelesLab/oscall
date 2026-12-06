@@ -1,7 +1,8 @@
 //! What only Linux has: mounting filesystems, and changing the root
 //! directory. With the namespaces of
 //! [`process::linux`](crate::process::linux), this is what the root of a
-//! container is built from.
+//! container is built from. And handles of a path alone, and files without
+//! a name ([`OpenOptionsExt`]).
 //!
 //! # Mounts
 //!
@@ -112,12 +113,63 @@
 //! [`Unsupported`](crate::ErrorKind::Unsupported), and the file is what
 //! there is: [`fs`](crate::fs) reads it.
 //!
+//! # Handles of a path
+//!
+//! [`OpenOptionsExt::path_only`] opens a handle that names a place in the
+//! tree and gives no access to what is there (`O_PATH`): opening one needs
+//! no permission on the file, only on the directories leading to it, and
+//! with [`OpenOptions::no_follow`](crate::fs::OpenOptions::no_follow) it
+//! is the handle of a symbolic link itself. What works with one, as
+//! measured on Linux 6.18:
+//!
+//! - [`handle_metadata`](crate::fs::handle_metadata) (`statx` with
+//!   `AT_EMPTY_PATH`), [`handle_space`](crate::fs::handle_space)
+//!   (`fstatfs`) and [`unix::fchown`](crate::fs::unix::fchown) (`fchownat`
+//!   with `AT_EMPTY_PATH`).
+//! - The handle of a directory as the directory of every `_at` function of
+//!   [`fs`](crate::fs): [`open_at`](crate::fs::open_at),
+//!   [`metadata_at`](crate::fs::metadata_at),
+//!   [`create_dir_at`](crate::fs::create_dir_at),
+//!   [`rename_at`](crate::fs::rename_at),
+//!   [`hard_link_at`](crate::fs::hard_link_at),
+//!   [`set_times_at`](crate::fs::set_times_at)... A path is looked up from
+//!   it as from any directory handle.
+//! - [`read_link_handle`] (`readlinkat` with an empty path), for the
+//!   handle of a link.
+//! - [`link_handle`] (`linkat` with `AT_EMPTY_PATH`), which gives the
+//!   file another name.
+//! - Mounting calls that take a handle and `EMPTY_PATH`
+//!   ([`open_tree`], [`move_mount_at`], [`mount_setattr`]...), and passing
+//!   the handle to another process.
+//!
+//! What reads, writes, or changes the file through the handle itself
+//! fails with [`BadHandle`](crate::ErrorKind::BadHandle) (`EBADF`):
+//! [`io::read`](crate::io::read) and [`io::write`](crate::io::write),
+//! [`set_len`](crate::fs::set_len),
+//! [`set_handle_permissions`](crate::fs::set_handle_permissions)
+//! (`fchmod`), [`set_handle_times`](crate::fs::set_handle_times)
+//! (`utimensat` without a path), [`sync_all`](crate::fs::sync_all),
+//! the locks, [`unix::fget_xattr`](crate::fs::unix::fget_xattr) and the
+//! other calls on the attributes of a handle, and listing a directory
+//! ([`Dir::from_handle`](crate::fs::Dir::from_handle)). The file is
+//! opened again for those: [`open_at`](crate::fs::open_at) through the
+//! directory it is in, or `/proc/self/fd/<handle>`, which opens what the
+//! handle names.
+//!
+//! [`OpenOptionsExt::tmpfile`] creates a regular file that has no name
+//! (`O_TMPFILE`): it is filled through its handle, and [`link_handle`]
+//! puts it in the tree complete, where nothing saw it before; it goes away
+//! with its handle otherwise, without anything to clean up.
+//!
 //! # Not covered
 //!
 //! The mounts of another mount namespace (`statmount` and `listmount`
 //! take the identifier of one since Linux 6.11, or a handle of one), and
 //! being told when what is mounted changes (`fanotify`):
-//! [`raw::linux`](crate::raw::linux) makes those calls.
+//! [`raw::linux`](crate::raw::linux) makes those calls. So do changing the
+//! current directory to a handle (`fchdir`, which takes a handle of a path),
+//! and the forms of `fchmodat2` (Linux 6.6) and `utimensat` that change a
+//! handle of a path or a link itself.
 
 mod list;
 
@@ -858,4 +910,168 @@ where
 /// `CAP_SYS_CHROOT` in the user namespace of the caller.
 pub fn chroot<P: AsPath + ?Sized>(path: &P) -> Result<()> {
     sys::fs::mount::chroot(path.as_path_bytes())
+}
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for crate::fs::OpenOptions {}
+}
+
+/// The options of [`open`](crate::fs::open) and
+/// [`open_at`](crate::fs::open_at) that only Linux has: a handle of a path
+/// alone, and a file without a name (see the
+/// [module documentation](self#handles-of-a-path)).
+///
+/// It is implemented for [`OpenOptions`](crate::fs::OpenOptions) and for
+/// nothing else: methods may be added to it.
+///
+/// ```no_run
+/// # #[cfg(any(target_os = "linux", target_os = "fullrust"))] {
+/// use oscall::fs::{self, OpenOptions};
+/// use oscall::fs::linux::{self, OpenOptionsExt};
+///
+/// // The link itself, not what it points to.
+/// const LINK: OpenOptions = OpenOptions::new().no_follow(true);
+/// let link = fs::open("/proc/self/exe", &LINK.path_only(true))?;
+/// let mut target = [0; 4096];
+/// let len = linux::read_link_handle(&link, &mut target)?;
+/// # let _ = len;
+/// # }
+/// # Ok::<(), oscall::Error>(())
+/// ```
+pub trait OpenOptionsExt: sealed::Sealed + Sized {
+    /// Opens a handle of the path alone, not of the file for reading or
+    /// writing: `O_PATH`. It names a place in the tree as a directory
+    /// handle does, and needs no permission on the file itself (only to
+    /// search the directories on the way).
+    ///
+    /// Read, write, append, create and truncate may not be asked for
+    /// with it ([`InvalidInput`](crate::ErrorKind::InvalidInput)); read
+    /// is ignored. [`OpenOptions::directory`](crate::fs::OpenOptions::directory)
+    /// still fails for anything else than a directory, and
+    /// [`OpenOptions::no_follow`](crate::fs::OpenOptions::no_follow)
+    /// changes meaning: a symbolic link in the last component is opened
+    /// itself, instead of being refused. A handle of a link is how to
+    /// read it ([`read_link_handle`]) or ask what it is
+    /// ([`handle_metadata`](crate::fs::handle_metadata)) without its name
+    /// being looked up again.
+    ///
+    /// What the handle is good for is in the
+    /// [module documentation](self#handles-of-a-path); what reads,
+    /// writes, or changes the file through it fails with
+    /// [`BadHandle`](crate::ErrorKind::BadHandle) (`EBADF`).
+    fn path_only(self, path_only: bool) -> Self;
+
+    /// Creates a regular file without a name in the directory the path
+    /// names: `O_TMPFILE` (Linux 3.11, and a filesystem that has it:
+    /// ext4, xfs, btrfs, tmpfs...). It is written and read as any file,
+    /// goes away with its last handle, and can be given a name later
+    /// with [`link_handle`], which nothing else sees before.
+    ///
+    /// Write access must be asked for; create, create-new and truncate
+    /// may not ([`InvalidInput`](crate::ErrorKind::InvalidInput)), nor
+    /// [`OpenOptions::directory`](crate::fs::OpenOptions::directory). The
+    /// file has the permissions of
+    /// [`OpenOptions::mode`](crate::fs::OpenOptions::mode), which a
+    /// [`link_handle`] keeps.
+    ///
+    /// # Errors
+    ///
+    /// [`Unsupported`](crate::ErrorKind::Unsupported) (`EOPNOTSUPP`) for
+    /// a filesystem without it; [`NotADirectory`](crate::ErrorKind::NotADirectory)
+    /// for a path that names no directory; `EISDIR` on a kernel older
+    /// than 3.11, which takes the flag for `O_DIRECTORY` alone.
+    fn tmpfile(self, tmpfile: bool) -> Self;
+}
+
+impl OpenOptionsExt for crate::fs::OpenOptions {
+    #[inline]
+    fn path_only(mut self, path_only: bool) -> Self {
+        self.path_only = path_only;
+        self
+    }
+
+    #[inline]
+    fn tmpfile(mut self, tmpfile: bool) -> Self {
+        self.tmpfile = tmpfile;
+        self
+    }
+}
+
+/// The checks of [`OpenOptions`](crate::fs::OpenOptions) with one of the
+/// options of [`OpenOptionsExt`] set.
+pub(crate) fn check(options: &crate::fs::OpenOptions) -> Result<()> {
+    let writes = options.write || options.append;
+    let valid = if options.path_only {
+        !options.tmpfile && !writes && !options.create && !options.create_new && !options.truncate
+    } else {
+        writes && !options.create && !options.create_new && !options.truncate && !options.directory
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(crate::ErrorKind::InvalidInput.into())
+    }
+}
+
+/// Writes the target of the symbolic link `handle` is open on into `buf`,
+/// and returns its length: `readlinkat` with an empty path (Linux
+/// 2.6.39). The handle is one opened with [`OpenOptionsExt::path_only`]
+/// and [`OpenOptions::no_follow`](crate::fs::OpenOptions::no_follow).
+///
+/// # Errors
+///
+/// [`NotFound`](crate::ErrorKind::NotFound) for a handle of anything else
+/// than a link, where [`read_link`](crate::fs::read_link) says
+/// [`InvalidInput`](crate::ErrorKind::InvalidInput): the kernel looks the
+/// empty path up as a name that is not there.
+/// [`BufferTooSmall`](crate::ErrorKind::BufferTooSmall) as
+/// [`read_link`](crate::fs::read_link).
+#[inline]
+pub fn read_link_handle(handle: impl AsHandle, buf: &mut [u8]) -> Result<usize> {
+    sys::fs::read_link_handle(handle.as_handle(), buf)
+}
+
+/// As [`read_link_handle`], returning the target in a `Vec`.
+#[cfg(feature = "alloc")]
+pub fn read_link_handle_vec(handle: impl AsHandle) -> Result<alloc::vec::Vec<u8>> {
+    let handle = handle.as_handle();
+    crate::fs::to_vec(|buf| read_link_handle(handle, buf))
+}
+
+/// Gives the file `handle` is open on one more name, `link`, relative to
+/// the open directory `dir` (see
+/// [`fs`](crate::fs#working-under-a-directory) for what the path may be):
+/// what [`hard_link_at`](crate::fs::hard_link_at) does, for a file named
+/// by its handle instead of a path. This is how a file opened with
+/// [`OpenOptionsExt::tmpfile`] gets its first name, once it is complete,
+/// and how a file is given a name again through its handle (one of
+/// [`OpenOptionsExt::path_only`] included), whatever was renamed since,
+/// while it has one left: a file whose last name was removed is not
+/// linked again.
+///
+/// `linkat` with `AT_EMPTY_PATH`. The kernel refuses that (`ENOENT`)
+/// without `CAP_DAC_READ_SEARCH`, unless, since Linux 6.10, the handle
+/// was opened by the same credentials as the caller's (a thread whose
+/// credentials changed since is refused, if only by a `capset` that
+/// changed nothing); then `linkat` with `AT_SYMLINK_FOLLOW` on
+/// `/proc/self/fd/<handle>`, which needs no privilege, and needs `/proc`.
+/// The handle of a symbolic link links the link, not its target, either
+/// way.
+///
+/// # Errors
+///
+/// [`NotFound`](crate::ErrorKind::NotFound) for a file that has no name
+/// left and was not created by [`OpenOptionsExt::tmpfile`], for an empty
+/// `link`, and when the call needs `/proc` and it is not mounted; [`AlreadyExists`](crate::ErrorKind::AlreadyExists)
+/// if `link` exists; `EXDEV` for a directory of another filesystem;
+/// [`PermissionDenied`](crate::ErrorKind::PermissionDenied) for a
+/// directory handle, which is never linked.
+pub fn link_handle<P: AsPath + ?Sized>(
+    handle: impl AsHandle,
+    dir: impl AsHandle,
+    link: &P,
+) -> Result<()> {
+    let link = crate::fs::relative(link.as_path_bytes())?;
+    sys::fs::link_handle(handle.as_handle(), dir.as_handle(), link)
 }
