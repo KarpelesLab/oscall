@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4](https://github.com/KarpelesLab/oscall/compare/v0.1.3...v0.1.4) - 2026-12-06
+
+### Other
+
+- the size of a terminal, and ioctl on Linux and macOS; fs: a block device opened exclusively
+
 ## [0.1.3](https://github.com/KarpelesLab/oscall/compare/v0.1.2...v0.1.3) - 2026-12-06
 
 ### Other
