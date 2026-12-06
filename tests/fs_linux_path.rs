@@ -38,6 +38,12 @@ fn options() {
             .create_new(true),
         OpenOptions::new().write(true).tmpfile(true).truncate(true),
         OpenOptions::new().write(true).tmpfile(true).directory(true),
+        path().tmpfile_no_link(true),
+        OpenOptions::new().read(true).tmpfile_no_link(true),
+        OpenOptions::new()
+            .write(true)
+            .tmpfile_no_link(true)
+            .create(true),
     ];
     for options in invalid {
         let error = fs::open(s(&dir), &options).unwrap_err();
@@ -48,7 +54,10 @@ fn options() {
     drop(fs::open(s(&dir), &path().read(true)).unwrap());
     // The other options are as they were.
     assert_eq!(
-        OpenOptions::new().path_only(false).tmpfile(false),
+        OpenOptions::new()
+            .path_only(false)
+            .tmpfile(false)
+            .tmpfile_no_link(false),
         OpenOptions::new()
     );
 }
@@ -283,4 +292,46 @@ fn tmpfile() {
 
     let error = fs::open(s(&dir.join("named")), &options).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::NotADirectory);
+}
+
+#[test]
+fn tmpfile_no_link() {
+    let dir = common::tmp_dir("fs_linux_path_tmpfile_no_link");
+    let handle = fs::open(s(&dir), &path().directory(true)).unwrap();
+    let options = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .tmpfile_no_link(true);
+    let tmp = match fs::open(s(&dir), &options) {
+        Ok(tmp) => tmp,
+        Err(error) if error.kind() == ErrorKind::Unsupported => {
+            common::note(&format!(
+                "skipped: no O_TMPFILE on this filesystem: {error}"
+            ));
+            return;
+        }
+        Err(error) => panic!("{error}"),
+    };
+    assert_eq!(fs::handle_metadata(&tmp).unwrap().links(), 0);
+    oscall::io::write(&tmp, b"secret").unwrap();
+    // Read back through its handle, and never given a name: not directly,
+    // and not through `/proc` either, which `link_handle` tries when the
+    // first call says `ENOENT`.
+    let mut buf = [0; 6];
+    oscall::io::read_at(&tmp, &mut buf, 0).unwrap();
+    assert_eq!(&buf, b"secret");
+    let error = linux::link_handle(&tmp, &handle, "named").unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NotFound);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+    // `tmpfile(false)` leaves it set; `tmpfile_no_link(false)` does not.
+    let tmp = fs::open(s(&dir), &options.tmpfile(false)).unwrap();
+    assert_eq!(
+        linux::link_handle(&tmp, &handle, "named")
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+    let tmp = fs::open(s(&dir), &options.tmpfile(true).tmpfile_no_link(false)).unwrap();
+    linux::link_handle(&tmp, &handle, "named").unwrap();
 }

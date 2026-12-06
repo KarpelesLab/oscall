@@ -160,6 +160,8 @@
 //! (`O_TMPFILE`): it is filled through its handle, and [`link_handle`]
 //! puts it in the tree complete, where nothing saw it before; it goes away
 //! with its handle otherwise, without anything to clean up.
+//! [`OpenOptionsExt::tmpfile_no_link`] creates one that can never be given
+//! a name (`O_TMPFILE` with `O_EXCL`).
 //!
 //! # Not covered
 //!
@@ -982,6 +984,17 @@ pub trait OpenOptionsExt: sealed::Sealed + Sized {
     /// for a path that names no directory; `EISDIR` on a kernel older
     /// than 3.11, which takes the flag for `O_DIRECTORY` alone.
     fn tmpfile(self, tmpfile: bool) -> Self;
+
+    /// As [`tmpfile`](Self::tmpfile), of a file that can never be given a
+    /// name: `O_TMPFILE` with `O_EXCL`. [`link_handle`] fails on it with
+    /// [`NotFound`](crate::ErrorKind::NotFound), through `/proc` as well,
+    /// for whoever asks: what is written to it is never seen anywhere
+    /// else than through its handles.
+    ///
+    /// It implies [`tmpfile`](Self::tmpfile), which `tmpfile(false)` does
+    /// not undo: `tmpfile_no_link(false)` does. The rules and errors are
+    /// those of [`tmpfile`](Self::tmpfile).
+    fn tmpfile_no_link(self, no_link: bool) -> Self;
 }
 
 impl OpenOptionsExt for crate::fs::OpenOptions {
@@ -996,6 +1009,12 @@ impl OpenOptionsExt for crate::fs::OpenOptions {
         self.tmpfile = tmpfile;
         self
     }
+
+    #[inline]
+    fn tmpfile_no_link(mut self, no_link: bool) -> Self {
+        self.tmpfile_no_link = no_link;
+        self
+    }
 }
 
 /// The checks of [`OpenOptions`](crate::fs::OpenOptions) with one of the
@@ -1003,7 +1022,12 @@ impl OpenOptionsExt for crate::fs::OpenOptions {
 pub(crate) fn check(options: &crate::fs::OpenOptions) -> Result<()> {
     let writes = options.write || options.append;
     let valid = if options.path_only {
-        !options.tmpfile && !writes && !options.create && !options.create_new && !options.truncate
+        !options.tmpfile
+            && !options.tmpfile_no_link
+            && !writes
+            && !options.create
+            && !options.create_new
+            && !options.truncate
     } else {
         writes && !options.create && !options.create_new && !options.truncate && !options.directory
     };
@@ -1062,7 +1086,8 @@ pub fn read_link_handle_vec(handle: impl AsHandle) -> Result<alloc::vec::Vec<u8>
 /// # Errors
 ///
 /// [`NotFound`](crate::ErrorKind::NotFound) for a file that has no name
-/// left and was not created by [`OpenOptionsExt::tmpfile`], for an empty
+/// left and was not created by [`OpenOptionsExt::tmpfile`] (one of
+/// [`OpenOptionsExt::tmpfile_no_link`] included), for an empty
 /// `link`, and when the call needs `/proc` and it is not mounted; [`AlreadyExists`](crate::ErrorKind::AlreadyExists)
 /// if `link` exists; `EXDEV` for a directory of another filesystem;
 /// [`PermissionDenied`](crate::ErrorKind::PermissionDenied) for a

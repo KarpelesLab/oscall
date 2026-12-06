@@ -103,6 +103,9 @@ pub struct OpenOptions {
     /// Set by `linux::OpenOptionsExt`.
     #[cfg(any(target_os = "linux", target_os = "fullrust"))]
     pub(crate) tmpfile: bool,
+    /// Set by `linux::OpenOptionsExt`.
+    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+    pub(crate) tmpfile_no_link: bool,
 }
 
 impl OpenOptions {
@@ -126,6 +129,8 @@ impl OpenOptions {
             path_only: false,
             #[cfg(any(target_os = "linux", target_os = "fullrust"))]
             tmpfile: false,
+            #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+            tmpfile_no_link: false,
         }
     }
 
@@ -224,7 +229,7 @@ impl OpenOptions {
         let writes = self.write || self.append;
         let truncate = self.truncate && !self.create_new;
         #[cfg(any(target_os = "linux", target_os = "fullrust"))]
-        if self.path_only || self.tmpfile {
+        if self.path_only || self.tmpfile || self.tmpfile_no_link {
             return linux::check(self);
         }
         let valid = if self.directory {

@@ -153,8 +153,12 @@ pub(crate) fn open_flags(options: &OpenOptions) -> usize {
         }
         return flags;
     }
-    if options.tmpfile {
+    if options.tmpfile || options.tmpfile_no_link {
         flags |= O_TMPFILE;
+    }
+    if options.tmpfile_no_link {
+        // With `O_TMPFILE`, the file is never to be linked.
+        flags |= O_EXCL;
     }
     flags |= match (options.read, options.write || options.append) {
         (_, false) => 0, // O_RDONLY
