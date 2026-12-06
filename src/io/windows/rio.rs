@@ -1333,8 +1333,19 @@ impl Group {
     /// The control messages in `slot`, as a receive wrote them: up to a
     /// length that cannot be one (the slot is zeroed when it is lent to
     /// a receive). `None` if the slot is not the program's.
+    ///
+    /// A receive writes a `RIO_CMSG_BUFFER` there: a length (a `ULONG`),
+    /// then the messages, from the first offset aligned as a `WSACMSGHDR`
+    /// is (`RIO_CMSG_BASE_SIZE`: 8 in 64-bit code, 4 in 32-bit; measured
+    /// on the CI runners, where the messages read from the start of the
+    /// slot were 8 bytes off). The length is not relied on: the messages
+    /// end where the zeroes start.
     pub fn control_messages(&self, slot: Slot) -> Option<ControlMessages<'_>> {
-        Some(ControlMessages::new(self.slot(slot)?))
+        // `WSA_CMSGHDR_ALIGN(sizeof(RIO_CMSG_BUFFER))`: a `WSACMSGHDR`
+        // starts with a `SIZE_T`.
+        const BASE: usize = 4usize.next_multiple_of(core::mem::align_of::<usize>());
+        let bytes = self.slot(slot)?;
+        Some(ControlMessages::new(bytes.get(BASE..).unwrap_or(&[])))
     }
 
     /// The flags in `slot`, as a receive wrote them: `None` if the slot is
