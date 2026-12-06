@@ -1148,6 +1148,169 @@ mod more {
     }
 
     #[test]
+    fn messages_with_control_data() {
+        use std::net::{IpAddr, Ipv6Addr};
+
+        use oscall::io::windows::{MessageFlags, PacketInfo};
+
+        // A receiver bound to every address, told where each datagram
+        // went.
+        let receiver = net::socket(Family::Ipv4, Type::Datagram, Protocol::Default).unwrap();
+        let any = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
+        net::bind(&receiver, &any.into()).unwrap();
+        let number = net::local_addr(&receiver).unwrap().as_ip().unwrap().port();
+        let to = v4(number);
+        assert!(!net::windows::packet_info(&receiver).unwrap());
+        net::windows::set_packet_info(&receiver, true).unwrap();
+        assert!(net::windows::packet_info(&receiver).unwrap());
+        let (sender, from) = udp();
+        let mut recv = Operation::new().unwrap();
+        let mut send = Operation::new().unwrap();
+        assert!(recv.control_messages().is_none());
+        assert!(recv.message_flags().is_none());
+        assert!(recv.packet_info().is_none());
+
+        recv.recv_msg(
+            &receiver,
+            vec![Vec::with_capacity(4), Vec::with_capacity(64)],
+            256,
+            RecvFlags::empty(),
+        )
+        .unwrap();
+        assert!(recv.control_messages().is_none());
+        let parts = vec![b"with ".to_vec(), b"control".to_vec()];
+        send.send_msg(&sender, parts.clone(), Some(&to), None, SendFlags::empty())
+            .unwrap();
+        assert_eq!(finish(&send).unwrap(), 12);
+        assert_eq!(send.take_buffers().unwrap(), parts);
+        // A send has no control data to tell.
+        assert!(send.control_messages().is_none());
+        assert!(send.message_flags().is_none());
+        assert_eq!(finish(&recv).unwrap(), 12);
+        assert_eq!(
+            recv.take_buffers().unwrap(),
+            [b"with".to_vec(), b" control".to_vec()]
+        );
+        assert_eq!(recv.source().unwrap(), from);
+        assert_eq!(recv.message_flags().unwrap(), MessageFlags::empty());
+        let messages: Vec<_> = recv.control_messages().unwrap().collect();
+        note!("the control data of a datagram: {messages:?}");
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.level() == 0 && message.kind() == 19),
+            "{messages:?}"
+        );
+        let info = recv.packet_info().expect("the socket tells where");
+        assert_eq!(info.addr, IpAddr::V4(Ipv4Addr::LOCALHOST));
+        note!(
+            "a datagram to 127.0.0.1 came in by the interface {}",
+            info.interface
+        );
+
+        // From a source and by an interface the sender names.
+        let source = PacketInfo::new(Ipv4Addr::LOCALHOST.into(), 0);
+        recv.recv_msg(
+            &receiver,
+            vec![Vec::with_capacity(64)],
+            256,
+            RecvFlags::empty(),
+        )
+        .unwrap();
+        send.send_msg(
+            &sender,
+            vec![b"from where".to_vec()],
+            Some(&to),
+            Some(&source),
+            SendFlags::empty(),
+        )
+        .unwrap();
+        assert_eq!(finish(&send).unwrap(), 10);
+        assert_eq!(finish(&recv).unwrap(), 10);
+        assert_eq!(recv.take_buffers().unwrap(), [b"from where".to_vec()]);
+        assert_eq!(recv.source().unwrap(), from);
+        assert_eq!(recv.packet_info().unwrap().addr, info.addr);
+
+        // Longer than the buffers, and with no room for the control data:
+        // the start of it, and what the system says of it.
+        recv.recv_msg(
+            &receiver,
+            vec![Vec::with_capacity(4)],
+            0,
+            RecvFlags::empty(),
+        )
+        .unwrap();
+        net::send_to(&sender, b"too long for it", &to, SendFlags::empty()).unwrap();
+        assert_eq!(finish(&recv).unwrap(), 4);
+        assert_eq!(recv.take_buffers().unwrap(), [b"too ".to_vec()]);
+        let flags = recv.message_flags().unwrap();
+        note!("a datagram cut, with no room for its control data: {flags:?}");
+        assert_eq!(recv.control_messages().unwrap().count(), 0);
+        assert!(recv.packet_info().is_none());
+
+        // In flight, cancelled.
+        recv.recv_msg(
+            &receiver,
+            vec![Vec::with_capacity(4)],
+            64,
+            RecvFlags::empty(),
+        )
+        .unwrap();
+        assert!(recv.cancel().unwrap());
+        assert_eq!(finish(&recv).unwrap_err().kind(), ErrorKind::Canceled);
+        assert!(recv.control_messages().is_none());
+
+        // A stream has no messages.
+        let (client, _server) = tcp_pair();
+        match recv.recv_msg(&client, vec![Vec::with_capacity(4)], 64, RecvFlags::empty()) {
+            Err(error) => note!("WSARecvMsg on a stream: {error:?}"),
+            Ok(()) => {
+                let outcome = finish(&recv);
+                note!("WSARecvMsg on a stream, started: {outcome:?}");
+                assert!(outcome.is_err());
+            }
+        }
+
+        // IPv6, where the machine has it.
+        let Ok(receiver) = net::socket(Family::Ipv6, Type::Datagram, Protocol::Default) else {
+            note!("no IPv6 sockets");
+            return;
+        };
+        let loopback = Address::from(SocketAddr::from((Ipv6Addr::LOCALHOST, 0)));
+        if let Err(error) = net::bind(&receiver, &loopback) {
+            note!("no IPv6 loopback: {error:?}");
+            return;
+        }
+        net::windows::set_packet_info(&receiver, true).unwrap();
+        let to = net::local_addr(&receiver).unwrap();
+        let sender = net::socket(Family::Ipv6, Type::Datagram, Protocol::Default).unwrap();
+        net::bind(&sender, &loopback).unwrap();
+        recv.recv_msg(
+            &receiver,
+            vec![Vec::with_capacity(16)],
+            256,
+            RecvFlags::empty(),
+        )
+        .unwrap();
+        let source = PacketInfo::new(Ipv6Addr::LOCALHOST.into(), 0);
+        send.send_msg(
+            &sender,
+            vec![b"v6".to_vec()],
+            Some(&to),
+            Some(&source),
+            SendFlags::empty(),
+        )
+        .unwrap();
+        assert_eq!(finish(&send).unwrap(), 2);
+        assert_eq!(finish(&recv).unwrap(), 2);
+        assert_eq!(recv.source().unwrap(), net::local_addr(&sender).unwrap());
+        assert_eq!(
+            recv.packet_info().unwrap().addr,
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
+        );
+    }
+
+    #[test]
     fn datagrams() {
         let (receiver, to) = udp();
         let (sender, from) = udp();

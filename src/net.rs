@@ -2256,6 +2256,26 @@ pub mod windows {
     pub fn reuse_addr<S: AsSocket + ?Sized>(socket: &S) -> Result<bool> {
         Ok(sys::net::get_ext_opt(raw(socket), sys::net::ExtOpt::ReuseAddr)? != 0)
     }
+
+    /// Makes a datagram socket tell, with each datagram it receives, the
+    /// address the datagram was sent to and the interface it came in by
+    /// (`IP_PKTINFO`; on an IPv6 socket `IPV6_PKTINFO`, and `IP_PKTINFO`
+    /// as well unless it is [IPv6 only](super::set_only_v6), for the
+    /// IPv4 datagrams it receives).
+    ///
+    /// That is control data, which only a receive that takes it sees:
+    /// [`Operation::recv_msg`](crate::io::windows::Operation::recv_msg)
+    /// and [`PacketInfo`](crate::io::windows::PacketInfo). The other
+    /// receives of `net` drop it.
+    pub fn set_packet_info<S: AsSocket + ?Sized>(socket: &S, enabled: bool) -> Result<()> {
+        sys::net::set_packet_info(raw(socket), enabled)
+    }
+
+    /// Whether [`set_packet_info`] is in effect (for an IPv6 socket, the
+    /// IPv6 option).
+    pub fn packet_info<S: AsSocket + ?Sized>(socket: &S) -> Result<bool> {
+        sys::net::packet_info(raw(socket))
+    }
 }
 
 #[cfg(test)]

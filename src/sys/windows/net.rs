@@ -211,6 +211,16 @@ mod ws2 {
             len: *mut i32,
         ) -> i32;
         pub(super) fn ioctlsocket(socket: usize, command: i32, arg: *mut u32) -> i32;
+        // The message is a `WSAMSG`.
+        #[cfg(feature = "alloc")]
+        pub(super) fn WSASendMsg(
+            socket: usize,
+            msg: *const c_void,
+            flags: u32,
+            sent: *mut u32,
+            overlapped: *mut c_void,
+            completion: *const c_void,
+        ) -> i32;
         #[cfg(feature = "alloc")]
         pub(super) fn WSAIoctl(
             socket: usize,
@@ -716,6 +726,44 @@ fn is_v6(socket: RawSocket) -> Result<bool> {
         AF_INET6 => Ok(true),
         _ => Err(ErrorKind::InvalidInput.into()),
     }
+}
+
+const IP_PKTINFO: i32 = 19;
+const IPV6_PKTINFO: i32 = 19;
+
+/// The levels and types of the control messages of packet information
+/// (`IN_PKTINFO`, `IN6_PKTINFO`).
+pub(crate) const PKTINFO_V4: (i32, i32) = (IPPROTO_IP, IP_PKTINFO);
+pub(crate) const PKTINFO_V6: (i32, i32) = (IPPROTO_IPV6, IPV6_PKTINFO);
+
+/// `IP_PKTINFO`; on an IPv6 socket `IPV6_PKTINFO`, and `IP_PKTINFO` too
+/// unless it is IPv6 only, for the IPv4 datagrams of a dual-stack socket,
+/// which are told by that one.
+pub(crate) fn set_packet_info(socket: RawSocket, on: bool) -> Result<()> {
+    let value = i32::from(on);
+    if !is_v6(socket)? {
+        // SAFETY: the option is a BOOL.
+        return unsafe { setsockopt(socket, IPPROTO_IP, IP_PKTINFO, &value) };
+    }
+    // SAFETY: the options are BOOLs.
+    unsafe {
+        setsockopt(socket, IPPROTO_IPV6, IPV6_PKTINFO, &value)?;
+        if getsockopt(socket, IPPROTO_IPV6, IPV6_V6ONLY, 0i32)? == 0 {
+            setsockopt(socket, IPPROTO_IP, IP_PKTINFO, &value)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether `IP_PKTINFO`, or `IPV6_PKTINFO` on an IPv6 socket, is set.
+pub(crate) fn packet_info(socket: RawSocket) -> Result<bool> {
+    let (level, name) = if is_v6(socket)? {
+        (IPPROTO_IPV6, IPV6_PKTINFO)
+    } else {
+        (IPPROTO_IP, IP_PKTINFO)
+    };
+    // SAFETY: the option is a BOOL.
+    Ok(unsafe { getsockopt(socket, level, name, 0i32) }? != 0)
 }
 
 pub(crate) fn bind_interface(socket: RawSocket, index: u32) -> Result<()> {
@@ -1267,6 +1315,116 @@ mod overlapped {
                     ptr::null(),
                 ),
             }
+        };
+        started(ret == 0)
+    }
+
+    /// `WSAMSG`. The control data is a `WSABUF` of its own, aligned as a
+    /// pointer.
+    #[repr(C)]
+    pub(crate) struct WsaMsg {
+        pub(crate) name: *mut u8,
+        pub(crate) name_len: i32,
+        pub(crate) bufs: *mut RawIoSlice,
+        pub(crate) count: u32,
+        pub(crate) control: RawIoSlice,
+        pub(crate) flags: u32,
+    }
+
+    impl WsaMsg {
+        pub(crate) const EMPTY: Self = Self {
+            name: ptr::null_mut(),
+            name_len: 0,
+            bufs: ptr::null_mut(),
+            count: 0,
+            control: RawIoSlice::EMPTY,
+            flags: 0,
+        };
+    }
+
+    const _: () = {
+        #[cfg(target_pointer_width = "64")]
+        assert!(size_of::<WsaMsg>() == 56 && core::mem::offset_of!(WsaMsg, control) == 32);
+        #[cfg(target_pointer_width = "32")]
+        assert!(size_of::<WsaMsg>() == 28 && core::mem::offset_of!(WsaMsg, control) == 16);
+    };
+
+    /// What `WSARecvMsg` says of a message in the flags of the `WSAMSG`.
+    pub(crate) const MSG_TRUNC: u32 = 0x0100;
+    pub(crate) const MSG_CTRUNC: u32 = 0x0200;
+    pub(crate) const MSG_BCAST: u32 = 0x0400;
+    pub(crate) const MSG_MCAST: u32 = 0x0800;
+
+    /// `WSAID_WSARECVMSG`: {f689d7c8-6f1f-436b-8a53-e54fe351c322}.
+    static WSAID_WSARECVMSG: Guid = Guid(
+        0xf689_d7c8,
+        0x6f1f,
+        0x436b,
+        [0x8a, 0x53, 0xe5, 0x4f, 0xe3, 0x51, 0xc3, 0x22],
+    );
+
+    /// `LPFN_WSARECVMSG`.
+    type WsaRecvMsg = unsafe extern "system" fn(
+        socket: usize,
+        msg: *mut WsaMsg,
+        received: *mut u32,
+        overlapped: *mut c_void,
+        completion: *const c_void,
+    ) -> i32;
+
+    /// `WSARecvMsg`, overlapped: a datagram into the buffers of `msg`,
+    /// with its address and its control data. `flags` are put in the
+    /// message, where the system writes its own when the operation
+    /// completes.
+    ///
+    /// # Safety
+    ///
+    /// `overlapped` must point to an `OVERLAPPED` that lives, with `msg`,
+    /// the array of buffers and the memory it names, until the operation
+    /// is complete.
+    pub(crate) unsafe fn recv_msg_overlapped(
+        socket: RawSocket,
+        msg: *mut WsaMsg,
+        flags: RecvFlags,
+        overlapped: *mut c_void,
+    ) -> Result<bool> {
+        let function = extension(socket, &WSAID_WSARECVMSG)?;
+        // SAFETY: the function the provider gave for that GUID, which has
+        // this type.
+        let recv_msg = unsafe { core::mem::transmute::<*mut c_void, WsaRecvMsg>(function) };
+        // SAFETY: the caller's contract. No count is asked for: the
+        // operation reports it.
+        let ret = unsafe {
+            (*msg).flags = recv_flags(flags) as u32;
+            recv_msg(socket, msg, ptr::null_mut(), overlapped, ptr::null())
+        };
+        // SAFETY: the structure is the one the call was given.
+        unsafe { started_receive(ret == 0, overlapped) }
+    }
+
+    /// `WSASendMsg`, overlapped: the buffers of `msg`, to its address if
+    /// it has one, with its control data.
+    ///
+    /// # Safety
+    ///
+    /// As [`recv_msg_overlapped`]; the memory is read.
+    pub(crate) unsafe fn send_msg_overlapped(
+        socket: RawSocket,
+        msg: *const WsaMsg,
+        flags: SendFlags,
+        overlapped: *mut c_void,
+    ) -> Result<bool> {
+        let flags = send_flags(flags) as u32;
+        // SAFETY: the caller's contract.
+        let ret = unsafe {
+            ws2::WSASendMsg(
+                socket,
+                msg.cast(),
+                flags,
+                ptr::null_mut(),
+                overlapped,
+                ptr::null(),
+            )
         };
         started(ret == 0)
     }

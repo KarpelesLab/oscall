@@ -202,6 +202,12 @@ pub(crate) struct RawIoSlice {
 }
 
 impl RawIoSlice {
+    #[allow(dead_code)] // `io::windows` alone
+    pub(crate) const EMPTY: Self = Self {
+        len: 0,
+        base: ptr::null_mut(),
+    };
+
     #[inline]
     pub(crate) fn new(base: *mut u8, len: usize) -> Self {
         Self {

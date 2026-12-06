@@ -255,12 +255,14 @@
 //! say where it reads or writes. A pipe has none to say.
 
 use core::fmt;
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core::time::Duration;
 
 use crate::fs::OpenOptions;
 use crate::macros::flags;
 use crate::net::AsSocket;
 use crate::sys::io::OverlappedEntry;
+use crate::sys::net as sys_net;
 use crate::sys::overlapped as sys;
 use crate::{AsHandle, AsPath, BorrowedHandle, ErrorKind, OwnedHandle, Result};
 
@@ -958,6 +960,196 @@ impl<'a> Iterator for Changes<'a> {
     }
 }
 
+flags! {
+    /// What the system says of a datagram that
+    /// `Operation::recv_msg` received: see `Operation::message_flags`.
+    pub struct MessageFlags: u32 {
+        /// The datagram was longer than the buffers, and its end was
+        /// lost (`MSG_TRUNC`).
+        const TRUNCATED = 1;
+        /// The control data was longer than its buffer, and its end was
+        /// lost (`MSG_CTRUNC`).
+        const CONTROL_TRUNCATED = 2;
+        /// The datagram was sent to a broadcast address (`MSG_BCAST`).
+        const BROADCAST = 4;
+        /// The datagram was sent to a multicast group (`MSG_MCAST`).
+        const MULTICAST = 8;
+    }
+}
+
+/// Where a datagram arrived, or where one is to leave from: an address of
+/// the machine and the index of an interface (`IN_PKTINFO`,
+/// `IN6_PKTINFO`).
+///
+/// Received, it is the address the datagram was sent to, which tells
+/// which of the machine's addresses a socket bound to the unspecified
+/// address was reached on, and the interface it came in by. A socket tells
+/// it once [`net::windows::set_packet_info`](crate::net::windows::set_packet_info)
+/// is set, to a receive that takes control data (`Operation::recv_msg`).
+///
+/// Given to `Operation::send_msg`, it is the source address of the
+/// datagram, and the interface it leaves by; the unspecified address and
+/// the interface 0 leave each to the system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct PacketInfo {
+    /// The address of the machine.
+    pub addr: IpAddr,
+    /// The index of the interface ([`net::interfaces`](crate::net::interfaces)).
+    pub interface: u32,
+}
+
+impl PacketInfo {
+    /// The address `addr` on the interface `interface`.
+    #[inline]
+    pub const fn new(addr: IpAddr, interface: u32) -> Self {
+        Self { addr, interface }
+    }
+}
+
+/// The alignment of control messages and of their data (`WSACMSGHDR`,
+/// `MAX_NATURAL_ALIGNMENT`): that of a pointer.
+const CMSG_ALIGN: usize = size_of::<usize>();
+/// The size of `WSACMSGHDR`: the length, the level and the type. The data
+/// follows it, as it is a multiple of the alignment.
+const CMSG_HEADER: usize = CMSG_ALIGN + 8;
+/// The length of `IN_PKTINFO` and of `IN6_PKTINFO`.
+const PKTINFO_V4_LEN: usize = 8;
+const PKTINFO_V6_LEN: usize = 20;
+
+const fn cmsg_align(len: usize) -> usize {
+    (len + CMSG_ALIGN - 1) & !(CMSG_ALIGN - 1)
+}
+
+fn read_u32(bytes: &[u8], at: usize) -> u32 {
+    let mut word = [0; 4];
+    word.copy_from_slice(&bytes[at..at + 4]);
+    u32::from_ne_bytes(word)
+}
+
+/// Writes the control message of `info` at the start of `buf` and returns
+/// its length, room for its alignment included; `buf` holds enough
+/// ([`PACKET_INFO_SPACE`]).
+#[cfg(feature = "alloc")]
+fn put_packet_info(info: &PacketInfo, buf: &mut [u8]) -> usize {
+    let ((level, kind), data_len) = match info.addr {
+        IpAddr::V4(_) => (sys_net::PKTINFO_V4, PKTINFO_V4_LEN),
+        IpAddr::V6(_) => (sys_net::PKTINFO_V6, PKTINFO_V6_LEN),
+    };
+    let len = CMSG_HEADER + data_len;
+    buf[..CMSG_ALIGN].copy_from_slice(&len.to_ne_bytes());
+    buf[CMSG_ALIGN..CMSG_ALIGN + 4].copy_from_slice(&level.to_ne_bytes());
+    buf[CMSG_ALIGN + 4..CMSG_HEADER].copy_from_slice(&kind.to_ne_bytes());
+    let data = &mut buf[CMSG_HEADER..len];
+    match info.addr {
+        IpAddr::V4(addr) => data[..4].copy_from_slice(&addr.octets()),
+        IpAddr::V6(addr) => data[..16].copy_from_slice(&addr.octets()),
+    }
+    data[data_len - 4..].copy_from_slice(&info.interface.to_ne_bytes());
+    cmsg_align(len)
+}
+
+/// The most [`put_packet_info`] writes.
+#[cfg(feature = "alloc")]
+const PACKET_INFO_SPACE: usize = cmsg_align(CMSG_HEADER + PKTINFO_V6_LEN);
+
+/// One control message of a received datagram: see
+/// `Operation::control_messages`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ControlMessage<'a> {
+    level: i32,
+    kind: i32,
+    data: &'a [u8],
+}
+
+impl<'a> ControlMessage<'a> {
+    /// The protocol it is of (`cmsg_level`): `IPPROTO_IP` (0),
+    /// `IPPROTO_IPV6` (41)...
+    #[inline]
+    pub fn level(&self) -> i32 {
+        self.level
+    }
+
+    /// What it is, within its protocol (`cmsg_type`): `IP_PKTINFO`
+    /// (19)...
+    #[inline]
+    pub fn kind(&self) -> i32 {
+        self.kind
+    }
+
+    /// Its data, as the system wrote it; shorter than the system said if
+    /// the control data was cut.
+    #[inline]
+    pub fn data(&self) -> &'a [u8] {
+        self.data
+    }
+
+    /// The message as packet information (`IP_PKTINFO`, `IPV6_PKTINFO`),
+    /// if it is one.
+    pub fn packet_info(&self) -> Option<PacketInfo> {
+        let (level, kind) = (self.level, self.kind);
+        if (level, kind) == sys_net::PKTINFO_V4 && self.data.len() >= PKTINFO_V4_LEN {
+            let mut addr = [0; 4];
+            addr.copy_from_slice(&self.data[..4]);
+            let interface = read_u32(self.data, 4);
+            Some(PacketInfo::new(Ipv4Addr::from(addr).into(), interface))
+        } else if (level, kind) == sys_net::PKTINFO_V6 && self.data.len() >= PKTINFO_V6_LEN {
+            let mut addr = [0; 16];
+            addr.copy_from_slice(&self.data[..16]);
+            let interface = read_u32(self.data, 16);
+            Some(PacketInfo::new(Ipv6Addr::from(addr).into(), interface))
+        } else {
+            None
+        }
+    }
+}
+
+impl fmt::Debug for ControlMessage<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ControlMessage")
+            .field("level", &self.level)
+            .field("kind", &self.kind)
+            .field("data", &self.data)
+            .finish()
+    }
+}
+
+/// The control messages of a received datagram, in the order the system
+/// wrote them: see `Operation::control_messages`.
+#[derive(Clone, Debug)]
+pub struct ControlMessages<'a> {
+    data: &'a [u8],
+    /// Where the next message starts; past the end when there is none.
+    next: usize,
+}
+
+impl<'a> Iterator for ControlMessages<'a> {
+    type Item = ControlMessage<'a>;
+
+    fn next(&mut self) -> Option<ControlMessage<'a>> {
+        let start = self.next;
+        if start.checked_add(CMSG_HEADER)? > self.data.len() {
+            return None;
+        }
+        let message = &self.data[start..];
+        let mut len = [0; CMSG_ALIGN];
+        len.copy_from_slice(&message[..CMSG_ALIGN]);
+        let len = usize::from_ne_bytes(len);
+        if len < CMSG_HEADER {
+            self.next = usize::MAX;
+            return None;
+        }
+        // A message cut by the system says its full length.
+        let end = len.min(message.len());
+        self.next = start.saturating_add(cmsg_align(len.min(usize::MAX - CMSG_ALIGN)));
+        Some(ControlMessage {
+            level: read_u32(message, CMSG_ALIGN) as i32,
+            kind: read_u32(message, CMSG_ALIGN + 4) as i32,
+            data: &message[CMSG_HEADER..end],
+        })
+    }
+}
+
 #[cfg(feature = "alloc")]
 pub use operation::{Operation, Packet};
 
@@ -971,7 +1163,7 @@ mod operation {
     use core::ptr::{self, NonNull};
     use core::time::Duration;
 
-    use super::{Changes, Watch, outcome, sys};
+    use super::{Changes, ControlMessages, MessageFlags, PacketInfo, Watch, outcome, sys};
     use crate::io::{IoSlice, IoSliceMut};
     use crate::net::{Address, AsSocket, OwnedSocket, RawAddr, RecvFlags, SendFlags, UnixAddr};
     use crate::sys::io::{Overlapped, RawIoSlice, STATUS_PENDING};
@@ -995,6 +1187,8 @@ mod operation {
         Connect,
         /// The records of the changes in a directory are to be read.
         Watch,
+        /// A datagram was received with its control data.
+        Message,
     }
 
     /// The memory an operation is given to keep.
@@ -1059,6 +1253,14 @@ mod operation {
         file_buffers: sys_net::TransmitBuffers,
         /// The elements `TransmitPackets` sends.
         packets: Vec<sys_net::PacketElement>,
+        /// The message of `WSARecvMsg` or `WSASendMsg`, where the system
+        /// writes the length of the address, of the control data and the
+        /// flags when a receive completes.
+        msg: sys_net::WsaMsg,
+        /// The array of buffers the message names.
+        slices: Vec<RawIoSlice>,
+        /// The control data of a message, aligned as the system wants it.
+        control: Vec<usize>,
     }
 
     /// The memory of one overlapped operation at a time, and the means to
@@ -1123,6 +1325,9 @@ mod operation {
                 records: Vec::new(),
                 file_buffers: sys_net::TransmitBuffers::NONE,
                 packets: Vec::new(),
+                msg: sys_net::WsaMsg::EMPTY,
+                slices: Vec::new(),
+                control: Vec::new(),
             });
             Ok(Self(NonNull::from(Box::leak(inner))))
         }
@@ -1732,9 +1937,9 @@ mod operation {
             self.receive_vectored(socket, bufs, flags, true)
         }
 
-        /// The address the datagram of a [`recv_from`](Self::recv_from)
-        /// or a [`recv_from_vectored`](Self::recv_from_vectored) came
-        /// from: `None` while the operation is in flight, if it failed or
+        /// The address the datagram of a [`recv_from`](Self::recv_from),
+        /// a [`recv_from_vectored`](Self::recv_from_vectored) or a
+        /// [`recv_msg`](Self::recv_msg) came from: `None` while the operation is in flight, if it failed or
         /// was another kind of operation, and for a socket that is
         /// connected, whose datagrams the system gives no address.
         pub fn source(&self) -> Option<Address> {
@@ -1748,8 +1953,205 @@ mod operation {
                     return None;
                 }
                 let addr: &RawAddr = &(*inner).addr;
-                addr.decode()
+                if (*inner).kind != Kind::Message {
+                    return addr.decode();
+                }
+                // The length is in the message.
+                let mut copy = RawAddr::new();
+                ptr::copy_nonoverlapping(addr.as_ptr(), copy.as_mut_ptr(), RawAddr::CAPACITY);
+                copy.set_len((*inner).msg.name_len.max(0) as usize);
+                copy.decode()
             }
+        }
+
+        /// Starts receiving a datagram from `socket` into `bufs`, as
+        /// [`recv_from_vectored`](Self::recv_from_vectored) does, with
+        /// its *control data*: what the system tells of the datagram
+        /// besides its content, in a buffer of `control` bytes that the
+        /// operation makes and keeps.
+        ///
+        /// Once the operation is complete,
+        /// [`control_messages`](Self::control_messages) has the control
+        /// data, [`message_flags`](Self::message_flags) what the system
+        /// says of the datagram, [`source`](Self::source) the address it
+        /// came from and [`take_buffers`](Self::take_buffers) the
+        /// buffers. What a socket tells is what it was asked to: the
+        /// address a datagram was sent to and its interface
+        /// ([`net::windows::set_packet_info`](crate::net::windows::set_packet_info)),
+        /// or what [`raw`](crate::raw) options ask for. `PacketInfo`'s
+        /// two take 32 bytes (28 in 32-bit code) for IPv4, 40 (32) for
+        /// IPv6.
+        ///
+        /// The socket is one of datagrams, or a raw one: a stream is
+        /// refused (by Microsoft's documentation). Fails with
+        /// [`InvalidInput`](ErrorKind::InvalidInput) for `control` beyond
+        /// `u32::MAX`.
+        ///
+        /// `WSARecvMsg`, which the socket's provider is asked for
+        /// (`SIO_GET_EXTENSION_FUNCTION_POINTER`).
+        pub fn recv_msg(
+            &mut self,
+            socket: impl AsSocket,
+            mut bufs: Vec<Vec<u8>>,
+            control: usize,
+            flags: RecvFlags,
+        ) -> Result<()> {
+            let socket = socket.as_socket().as_raw();
+            let words = control.div_ceil(size_of::<usize>());
+            let control_len = words
+                .checked_mul(size_of::<usize>())
+                .and_then(|len| u32::try_from(len).ok())
+                .ok_or(ErrorKind::InvalidInput)?;
+            bufs.iter_mut().for_each(Vec::clear);
+            let inner = self.prepare(socket as *mut c_void, Memory::Many(bufs))?;
+            inner.fills = true;
+            inner.has_source = true;
+            inner.addr = RawAddr::new();
+            inner.control.clear();
+            inner
+                .control
+                .try_reserve_exact(words)
+                .map_err(|_| ErrorKind::OutOfMemory)?;
+            inner.control.resize(words, 0);
+            inner.slices = Self::slices(&mut inner.bufs, true)?;
+            inner.msg = sys_net::WsaMsg {
+                name: inner.addr.as_mut_ptr(),
+                name_len: RawAddr::CAPACITY as i32,
+                bufs: inner.slices.as_mut_ptr(),
+                count: len32(inner.slices.len()),
+                control: RawIoSlice::new(inner.control.as_mut_ptr().cast(), control_len as usize),
+                flags: 0,
+            };
+            let msg = &raw mut inner.msg;
+            // SAFETY: the structure, the message, the array of buffers,
+            // the buffers, the address and the control data are owned by
+            // the allocation, which lives until the operation is
+            // complete.
+            let started = unsafe {
+                sys_net::recv_msg_overlapped(socket, msg, flags, self.overlapped().cast())
+            };
+            self.started(Kind::Message, started)
+        }
+
+        /// The control messages of the datagram a
+        /// [`recv_msg`](Self::recv_msg) received: `None` while it is in
+        /// flight, if it failed, and for another kind of operation.
+        pub fn control_messages(&self) -> Option<ControlMessages<'_>> {
+            if self.kind() != Kind::Message {
+                return None;
+            }
+            self.result()?.ok()?;
+            // SAFETY: the allocation lives, and the operation is complete:
+            // the system writes nothing any more, and nothing else does
+            // while `self` is borrowed. `usize`s are bytes, and the system
+            // wrote no more than the buffer holds.
+            let data = unsafe {
+                let inner = self.0.as_ptr();
+                let control: &Vec<usize> = &(*inner).control;
+                let len = (*inner).msg.control.len();
+                let bytes = control.len() * size_of::<usize>();
+                core::slice::from_raw_parts(control.as_ptr().cast::<u8>(), len.min(bytes))
+            };
+            Some(ControlMessages { data, next: 0 })
+        }
+
+        /// The address the datagram of a [`recv_msg`](Self::recv_msg)
+        /// was sent to and the interface it came in by, from its control
+        /// messages: `None` as for
+        /// [`control_messages`](Self::control_messages), and when the
+        /// socket did not tell them.
+        pub fn packet_info(&self) -> Option<PacketInfo> {
+            self.control_messages()?
+                .find_map(|message| message.packet_info())
+        }
+
+        /// What the system says of the datagram a
+        /// [`recv_msg`](Self::recv_msg) received: `None` as for
+        /// [`control_messages`](Self::control_messages).
+        pub fn message_flags(&self) -> Option<MessageFlags> {
+            if self.kind() != Kind::Message {
+                return None;
+            }
+            self.result()?.ok()?;
+            // SAFETY: as in `control_messages`.
+            let raw = unsafe { (*self.0.as_ptr()).msg.flags };
+            let mut flags = MessageFlags::empty();
+            for (bit, flag) in [
+                (sys_net::MSG_TRUNC, MessageFlags::TRUNCATED),
+                (sys_net::MSG_CTRUNC, MessageFlags::CONTROL_TRUNCATED),
+                (sys_net::MSG_BCAST, MessageFlags::BROADCAST),
+                (sys_net::MSG_MCAST, MessageFlags::MULTICAST),
+            ] {
+                if raw & bit != 0 {
+                    flags |= flag;
+                }
+            }
+            Some(flags)
+        }
+
+        /// Starts sending the content of `bufs` as one datagram, to
+        /// `addr` or, with `None`, to the peer of a connected socket, as
+        /// [`send_to_vectored`](Self::send_to_vectored) does; with
+        /// `source`, from that address of the machine and by that
+        /// interface ([`PacketInfo`]): the way to answer a datagram from
+        /// the address it was sent to, on a socket bound to the
+        /// unspecified address. A `source` of IPv4 on an IPv6 socket is
+        /// sent as `IP_PKTINFO`, for a peer that is an IPv4 address of
+        /// a dual-stack socket.
+        ///
+        /// [`take_buffers`](Self::take_buffers) hands the buffers back.
+        ///
+        /// `WSASendMsg`.
+        pub fn send_msg(
+            &mut self,
+            socket: impl AsSocket,
+            bufs: Vec<Vec<u8>>,
+            addr: Option<&Address>,
+            source: Option<&PacketInfo>,
+            flags: SendFlags,
+        ) -> Result<()> {
+            let socket = socket.as_socket().as_raw();
+            let addr = addr.map(RawAddr::encode).transpose()?;
+            let inner = self.prepare(socket as *mut c_void, Memory::Many(bufs))?;
+            inner.slices = Self::slices(&mut inner.bufs, false)?;
+            let (name, name_len) = match addr {
+                Some(addr) => {
+                    inner.addr = addr;
+                    (inner.addr.as_mut_ptr(), inner.addr.len() as i32)
+                }
+                None => (ptr::null_mut(), 0),
+            };
+            inner.control.clear();
+            let control = match source {
+                Some(source) => {
+                    let words = super::PACKET_INFO_SPACE / size_of::<usize>();
+                    inner
+                        .control
+                        .try_reserve_exact(words)
+                        .map_err(|_| ErrorKind::OutOfMemory)?;
+                    inner.control.resize(words, 0);
+                    let data = inner.control.as_mut_ptr().cast::<u8>();
+                    // SAFETY: the words are bytes, which any value is.
+                    let bytes =
+                        unsafe { core::slice::from_raw_parts_mut(data, super::PACKET_INFO_SPACE) };
+                    RawIoSlice::new(data, super::put_packet_info(source, bytes))
+                }
+                None => RawIoSlice::EMPTY,
+            };
+            inner.msg = sys_net::WsaMsg {
+                name,
+                name_len,
+                bufs: inner.slices.as_mut_ptr(),
+                count: len32(inner.slices.len()),
+                control,
+                flags: 0,
+            };
+            let msg = &raw const inner.msg;
+            // SAFETY: as in `recv_msg`; the memory is read.
+            let started = unsafe {
+                sys_net::send_msg_overlapped(socket, msg, flags, self.overlapped().cast())
+            };
+            self.started(Kind::Transfer, started)
         }
 
         /// Starts sending `buf` on `socket`, as
