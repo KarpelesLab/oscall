@@ -838,8 +838,10 @@ numbers.
   reads the `hosts` line of `/etc/nsswitch.conf` (`net/dns/conf.rs`
   parses it, actions included) and asks its sources in order: `files`
   (`/etc/hosts`), `dns` (`net::dns` with the servers of
-  `/etc/resolv.conf`), `myhostname` (`uname` and the interface
-  addresses), `resolve` (`net/dns/varlink.rs`: `systemd-resolved` on its
+  `/etc/resolv.conf`, and `LOCALDOMAIN` and `RES_OPTIONS` read from
+  `/proc/self/environ` unless `AT_SECURE`), `myhostname` (`uname`, the
+  interface addresses, and the default routes of `sys/linux/route.rs`
+  for `_gateway` and `_outbound`), `resolve` (`net/dns/varlink.rs`: `systemd-resolved` on its
   Unix socket, JSON ended by a NUL). Each source gives a status
   (`SUCCESS`, `NOTFOUND`, `UNAVAIL`, `TRYAGAIN`) as glibc's modules do,
   and a source oscall does not know is `UNAVAIL`. The files are read a

@@ -524,9 +524,10 @@ and disabling it).
     `trust-ad`, and that is all.
   - *The other sources of `nsswitch.conf`* (`mdns4_minimal`, `mymachines`,
     `ldap`, `wins`...) are taken as not installed: each is a protocol or
-    a service of its own. `myhostname` does not know `_gateway` and
-    `_outbound`, which need the routing table; `systemd-resolved` is not
-    asked over D-Bus.
+    a service of its own. `systemd-resolved` is not asked over D-Bus:
+    varlink is its interface for name lookups (what `nss-resolve` itself
+    uses), it answers the same, and D-Bus would be a second protocol,
+    with its own authentication and message format, for nothing more.
   - *Of RFC 6724*, on macOS and Windows, rules 3, 4 and 7 (deprecated
     addresses, home addresses, native transport) and the policy of the
     system: their resolvers apply them to what they return, and

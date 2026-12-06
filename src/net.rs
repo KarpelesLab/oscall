@@ -788,7 +788,10 @@ pub enum IpVersion {
 ///   ([`dns::Config`], which says exactly what is done with them), asked
 ///   every time; `myhostname` the name of the machine (`uname`), which
 ///   has the addresses of its interfaces but those of the loopback and
-///   of a link, or `127.0.0.2` and `::1`; `resolve` is
+///   of a link, or `127.0.0.2` and `::1`, and as `systemd`'s module
+///   `_gateway` (the gateways of the default routes), `_outbound` (the
+///   addresses the machine sends to them from), `_localdnsstub` and
+///   `_localdnsproxy` (`127.0.0.53` and `127.0.0.54`); `resolve` is
 ///   `systemd-resolved`, asked over varlink on its socket, and not
 ///   available where the socket is not. The other sources (multicast DNS,
 ///   LDAP, the machines of `systemd-machined`...) are taken as not
@@ -868,8 +871,8 @@ pub fn resolve_vec(
 /// `/etc/nsswitch.conf` in their order: in `/etc/hosts` the name is the
 /// first of the address's line, the name servers are asked for it
 /// ([`dns::Config::reverse`]), `systemd-resolved` gives its first that
-/// is a host name, and `myhostname` calls the loopback `localhost` and
-/// the machine's own addresses by its name. For this machine's own addresses the
+/// is a host name, and `myhostname` calls the loopback `localhost`, the
+/// machine's own addresses by its name and a gateway `_gateway`. For this machine's own addresses the
 /// systems do not agree either: `127.0.0.1` is `localhost` where
 /// `/etc/hosts` says so, and the name of the computer on Windows.
 ///

@@ -272,24 +272,93 @@ fn own(addr: &IpAddr) -> bool {
     !addr.is_loopback() && !link_local(addr)
 }
 
-/// What `nss-myhostname` says of `name`: the name of the machine has its
-/// addresses, or `127.0.0.2` and `::1` when it has none. (`localhost` is
-/// answered before any source; `_gateway` and `_outbound`, which need
-/// the routes, are not known.)
-fn myhostname(name: &[u8], found: &mut Found<'_>) -> Said {
-    let mut buf = [0u8; 65];
-    match hostname(&mut buf) {
-        Some(host) if conf::same_host(host, name) => {}
-        _ => return (Status::NotFound, None),
-    }
-    let _ = crate::net::interface_addrs(|interface| {
-        if own(&interface.addr()) {
-            found.push(interface.addr(), interface.interface());
+/// The addresses of `systemd-resolved`'s stub and of its proxy, which
+/// `myhostname` names whether it runs or not.
+const LOCAL_DNS_STUB: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 53);
+const LOCAL_DNS_PROXY: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 54);
+
+/// The most gateways `_gateway` and `_outbound` give.
+const MAX_GATEWAYS: usize = 16;
+
+/// The gateways of the default routes, as `nss-myhostname` has them: by
+/// metric, then by interface, each once. Calls `f` with each.
+fn gateways(mut f: impl FnMut(route::Gateway)) {
+    let none = route::Gateway {
+        addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        interface: 0,
+        metric: 0,
+    };
+    let mut list = [none; MAX_GATEWAYS];
+    let mut count = 0;
+    let _ = route::gateways(&mut |gateway| {
+        let known = list[..count]
+            .iter()
+            .any(|seen| seen.addr == gateway.addr && seen.interface == gateway.interface);
+        if !known && let Some(slot) = list.get_mut(count) {
+            *slot = gateway;
+            count += 1;
         }
     });
-    if !found.known {
-        found.push(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 0);
-        found.push(IpAddr::V6(Ipv6Addr::LOCALHOST), 0);
+    let list = &mut list[..count];
+    // An insertion: the order of the kernel among equals.
+    for i in 1..list.len() {
+        let mut j = i;
+        let key = |gateway: &route::Gateway| (gateway.metric, gateway.interface);
+        while j > 0 && key(&list[j]) < key(&list[j - 1]) {
+            list.swap(j, j - 1);
+            j -= 1;
+        }
+    }
+    list.iter().copied().for_each(&mut f);
+}
+
+/// What `nss-myhostname` says of `name`: the name of the machine has its
+/// addresses, or `127.0.0.2` and `::1` when it has none; `_gateway` the
+/// gateways of the default routes; `_outbound` the addresses the machine
+/// sends to them from; `_localdnsstub` and `_localdnsproxy` the addresses
+/// of `systemd-resolved`'s stub and proxy. (`localhost` is answered
+/// before any source.)
+fn myhostname(name: &[u8], found: &mut Found<'_>) -> Said {
+    let mut buf = [0u8; 65];
+    if conf::same_host(name, b"_gateway") {
+        gateways(|gateway| found.push(gateway.addr, gateway.interface));
+    } else if conf::same_host(name, b"_outbound") {
+        let mut seen = [IpAddr::V4(Ipv4Addr::UNSPECIFIED); MAX_GATEWAYS];
+        let mut count = 0;
+        gateways(|gateway| {
+            let to = match gateway.addr {
+                IpAddr::V6(addr) => {
+                    SocketAddr::V6(SocketAddrV6::new(addr, 53, 0, gateway.interface))
+                }
+                addr => SocketAddr::new(addr, 53),
+            };
+            if let Some(local) = dns::sort::source(&to)
+                && !seen[..count].contains(&local)
+                && let Some(slot) = seen.get_mut(count)
+            {
+                *slot = local;
+                count += 1;
+                found.push(local, gateway.interface);
+            }
+        });
+    } else if conf::same_host(name, b"_localdnsstub") {
+        found.push(IpAddr::V4(LOCAL_DNS_STUB), 0);
+    } else if conf::same_host(name, b"_localdnsproxy") {
+        found.push(IpAddr::V4(LOCAL_DNS_PROXY), 0);
+    } else {
+        match hostname(&mut buf) {
+            Some(host) if conf::same_host(host, name) => {}
+            _ => return (Status::NotFound, None),
+        }
+        let _ = crate::net::interface_addrs(|interface| {
+            if own(&interface.addr()) {
+                found.push(interface.addr(), interface.interface());
+            }
+        });
+        if !found.known {
+            found.push(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 0);
+            found.push(IpAddr::V6(Ipv6Addr::LOCALHOST), 0);
+        }
     }
     if found.known {
         (Status::Success, None)
@@ -393,19 +462,31 @@ fn files_reverse(addr: IpAddr, buf: &mut [u8]) -> Option<Result<usize>> {
     found
 }
 
-/// What `nss-myhostname` says of `addr`: the loopback is `localhost`, and
-/// the machine's own addresses and `127.0.0.2` are its name.
+/// What `nss-myhostname` says of `addr`: the loopback is `localhost`, the
+/// machine's own addresses and `127.0.0.2` are its name, a gateway of a
+/// default route is `_gateway`, and the stub and the proxy of
+/// `systemd-resolved` are `_localdnsstub` and `_localdnsproxy`.
 fn myhostname_reverse(addr: IpAddr, buf: &mut [u8]) -> Option<Result<usize>> {
     if addr == Ipv4Addr::LOCALHOST || addr == Ipv6Addr::LOCALHOST {
         return Some(copy(b"localhost", buf));
+    }
+    if addr == LOCAL_DNS_STUB {
+        return Some(copy(b"_localdnsstub", buf));
+    }
+    if addr == LOCAL_DNS_PROXY {
+        return Some(copy(b"_localdnsproxy", buf));
     }
     let mut mine = addr == Ipv4Addr::new(127, 0, 0, 2);
     if !mine && own(&addr) {
         let _ = crate::net::interface_addrs(|interface| mine |= interface.addr() == addr);
     }
     let mut name = [0u8; 65];
-    let host = hostname(&mut name).filter(|_| mine)?;
-    Some(copy(host, buf))
+    if let Some(host) = hostname(&mut name).filter(|_| mine) {
+        return Some(copy(host, buf));
+    }
+    let mut gateway = false;
+    gateways(|found| gateway |= found.addr == addr);
+    gateway.then(|| copy(b"_gateway", buf))
 }
 
 pub(crate) fn reverse(addr: IpAddr, buf: &mut [u8]) -> Result<usize> {
@@ -450,5 +531,72 @@ pub(crate) fn reverse(addr: IpAddr, buf: &mut [u8]) -> Result<usize> {
     match said {
         (status, Some(error)) if status != Status::NotFound => Err(error),
         _ => Err(ErrorKind::NotFound.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    extern crate std;
+    use std::vec::Vec;
+
+    const NONE: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+
+    /// What `myhostname` says of `name`, whatever `nsswitch.conf` names.
+    fn ask(name: &str) -> (Status, Vec<SocketAddr>) {
+        let mut addrs = [NONE; 32];
+        let mut found = Found {
+            addrs: &mut addrs,
+            count: 0,
+            known: false,
+            port: 7,
+            version: IpVersion::Any,
+        };
+        let (status, _) = myhostname(name.as_bytes(), &mut found);
+        let count = found.count;
+        (status, addrs[..count].to_vec())
+    }
+
+    #[test]
+    fn special_names() {
+        let stub = SocketAddr::from(([127, 0, 0, 53], 7));
+        assert_eq!(ask("_localdnsstub"), (Status::Success, [stub].to_vec()));
+        let proxy = SocketAddr::from(([127, 0, 0, 54], 7));
+        assert_eq!(ask("_LocalDnsProxy."), (Status::Success, [proxy].to_vec()));
+        assert_eq!(ask("_nothing").0, Status::NotFound);
+
+        let mut buf = [0u8; 64];
+        let len = myhostname_reverse(stub.ip(), &mut buf).unwrap().unwrap();
+        assert_eq!(&buf[..len], b"_localdnsstub");
+
+        // The gateways, as the kernel has them, each once.
+        let mut expected = Vec::new();
+        gateways(|gateway| expected.push(gateway));
+        let (status, found) = ask("_gateway");
+        assert_eq!(status == Status::Success, !expected.is_empty());
+        assert_eq!(found.len(), expected.len());
+        for (found, gateway) in found.iter().zip(&expected) {
+            assert_eq!(found.ip(), gateway.addr);
+            if let SocketAddr::V6(found) = found
+                && link_local(&gateway.addr)
+            {
+                assert_eq!(found.scope_id(), gateway.interface);
+            }
+        }
+        if let Some(gateway) = expected.first() {
+            let len = myhostname_reverse(gateway.addr, &mut buf).unwrap().unwrap();
+            assert_eq!(&buf[..len], b"_gateway");
+        }
+
+        // The addresses the machine sends to them from are its own.
+        let (status, outbound) = ask("_outbound");
+        if status == Status::Success {
+            let mut own = Vec::new();
+            crate::net::interface_addrs(|interface| own.push(interface.addr())).unwrap();
+            for addr in &outbound {
+                assert!(own.contains(&addr.ip()), "{addr}");
+            }
+        }
     }
 }
