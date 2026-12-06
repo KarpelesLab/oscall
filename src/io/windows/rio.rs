@@ -27,6 +27,21 @@
 //! which ends them, and takes their completions before it frees anything,
 //! or leaks the memory if they do not come.
 //!
+//! # Memory of the program's
+//!
+//! The registered memory may also be the program's (memory of large
+//! pages, a mapping, a part of something larger):
+//! [`RegisteredSocket::with_memory`] and [`Group::register_memory`]
+//! register what they are given, and the program reaches it as it reaches
+//! any slot, while the slot is its own. Those are `unsafe`, as the forms
+//! of [`Operation`](super::Operation) on memory the caller keeps are: the
+//! program answers for the memory being there, and used by nothing else,
+//! until it is given back. Dropped, the object that has such memory waits
+//! for the requests that name it for as long as it takes, as a
+//! [`PinnedOperation`](super::PinnedOperation) does, rather than leak
+//! what is not its own; but an object that is forgotten never gives the
+//! memory back.
+//!
 //! # Groups
 //!
 //! A [`Group`] is the rest of it: several sockets whose request queues
@@ -60,7 +75,8 @@
 //!
 //! Dropped, a group starts what was deferred, closes its sockets, which
 //! ends their requests, and takes their completions before it frees
-//! anything; or leaks it all if they do not come.
+//! anything; or leaks it all if they do not come, but for the pools of
+//! the program's, whose requests it waits for as long as it takes.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -199,8 +215,10 @@ pub struct RegisteredSocket {
     /// completion.
     event: ManuallyDrop<OwnedHandle>,
     /// The registered memory: `slots * slot_size` bytes, allocated by
-    /// `Box`, never moved and never referred to whole.
+    /// `Box` if `owned`, the program's otherwise; never moved and never
+    /// referred to whole.
     memory: NonNull<u8>,
+    owned: bool,
     buffer: *mut c_void,
     slot_size: u32,
     slots: Vec<Owner>,
@@ -231,42 +249,96 @@ impl RegisteredSocket {
             .checked_mul(slot_size)
             .filter(|&len| len != 0)
             .ok_or(ErrorKind::InvalidInput)?;
-        let rio = Rio::of(socket.as_raw())?;
-        let event = sys::event_new()?;
         let mut memory = Vec::new();
         memory
             .try_reserve_exact(len as usize)
             .map_err(|_| ErrorKind::OutOfMemory)?;
         memory.resize(len as usize, 0u8);
-        let mut states = Vec::new();
-        states
-            .try_reserve_exact(slots as usize)
-            .map_err(|_| ErrorKind::OutOfMemory)?;
-        states.resize(slots as usize, Owner::Program);
         let memory = Box::into_raw(memory.into_boxed_slice()).cast::<u8>();
         // SAFETY: from a `Box`, which is never null.
         let memory = unsafe { NonNull::new_unchecked(memory) };
-        let free_memory = || {
+        // SAFETY: the memory is this object's until it deregisters it.
+        let made = unsafe { Self::with(socket, memory, true, slots, slot_size) };
+        if made.is_err() {
             // SAFETY: the memory came from a boxed slice of `len` bytes,
             // which nothing uses any more.
             drop(unsafe {
                 Box::from_raw(ptr::slice_from_raw_parts_mut(memory.as_ptr(), len as usize))
             });
-        };
-        // SAFETY: the memory is this object's until it deregisters it.
-        let buffer = match unsafe { rio.register(memory.as_ptr(), len) } {
-            Ok(buffer) => buffer,
-            Err(error) => {
-                free_memory();
-                return Err(error);
-            }
-        };
+        }
+        made
+    }
+
+    /// [`new`](Self::new), on memory the program brings rather than
+    /// memory of this object's: the `slots * slot_size` bytes at
+    /// `memory` (of large pages, of a mapping...), registered as they
+    /// are, not zeroed. The program reaches them as it reaches the slots
+    /// of [`new`](Self::new): those that are its own, through
+    /// [`slot`](Self::slot) and [`slot_mut`](Self::slot_mut).
+    ///
+    /// Fails as [`new`](Self::new) does, and with
+    /// [`InvalidInput`](ErrorKind::InvalidInput) for a null address. On a
+    /// failure the socket is closed, and the memory is the program's
+    /// again.
+    ///
+    /// `RIORegisterBuffer`, `RIOCreateCompletionQueue` (with an event)
+    /// and `RIOCreateRequestQueue`.
+    ///
+    /// # Safety
+    ///
+    /// The `slots * slot_size` bytes at `memory` must be readable and
+    /// writable, and nothing but this object may read or write them, from
+    /// this call until it is dropped, and for ever if it never is
+    /// (forgotten, leaked): the system writes and reads them while the
+    /// requests that name them are in flight, and Microsoft's
+    /// documentation makes undefined a buffer freed or deregistered under
+    /// a request. Dropping this waits for that, for as long as it takes:
+    /// it closes the socket, which ends the requests, and gives the
+    /// memory back once their completions came.
+    pub unsafe fn with_memory(
+        socket: OwnedSocket,
+        memory: *mut u8,
+        slots: u32,
+        slot_size: u32,
+    ) -> Result<Self> {
+        let memory = NonNull::new(memory).ok_or(ErrorKind::InvalidInput)?;
+        // SAFETY: the caller's contract.
+        unsafe { Self::with(socket, memory, false, slots, slot_size) }
+    }
+
+    /// Registers `memory` and makes the queues.
+    ///
+    /// # Safety
+    ///
+    /// As [`with_memory`](Self::with_memory) for memory of the program's
+    /// (`owned` false). Memory of this object's is freed by its drop, or
+    /// by the caller if this fails.
+    unsafe fn with(
+        socket: OwnedSocket,
+        memory: NonNull<u8>,
+        owned: bool,
+        slots: u32,
+        slot_size: u32,
+    ) -> Result<Self> {
+        let len = slots
+            .checked_mul(slot_size)
+            .filter(|&len| len != 0)
+            .ok_or(ErrorKind::InvalidInput)?;
+        let rio = Rio::of(socket.as_raw())?;
+        let event = sys::event_new()?;
+        let mut states = Vec::new();
+        states
+            .try_reserve_exact(slots as usize)
+            .map_err(|_| ErrorKind::OutOfMemory)?;
+        states.resize(slots as usize, Owner::Program);
+        // SAFETY: the memory is this object's until it deregisters it, by
+        // the caller's contract.
+        let buffer = unsafe { rio.register(memory.as_ptr(), len) }?;
         let completions = match rio.create_completion_queue(slots, event.as_raw()) {
             Ok(queue) => queue,
             Err(error) => {
                 // SAFETY: no request was made.
                 unsafe { rio.deregister(buffer) };
-                free_memory();
                 return Err(error);
             }
         };
@@ -278,7 +350,6 @@ impl RegisteredSocket {
                     rio.close_completion_queue(completions);
                     rio.deregister(buffer);
                 }
-                free_memory();
                 return Err(error);
             }
         };
@@ -289,6 +360,7 @@ impl RegisteredSocket {
             completions,
             event: ManuallyDrop::new(event),
             memory,
+            owned,
             buffer,
             slot_size,
             slots: states,
@@ -496,16 +568,29 @@ impl Drop for RegisteredSocket {
         unsafe { ManuallyDrop::drop(&mut self.socket) };
         if self.in_flight > 0 {
             let mut completions = [Completion::EMPTY; 16];
-            let deadline = crate::sys::time::unbiased()
-                .saturating_add(crate::sys::time::to_units(DROP_PATIENCE));
+            // Memory of the program's is waited for as long as it takes:
+            // it is not this object's to leak.
+            let deadline = self.owned.then(|| {
+                crate::sys::time::unbiased()
+                    .saturating_add(crate::sys::time::to_units(DROP_PATIENCE))
+            });
             while self.in_flight > 0 {
-                let left = deadline.saturating_sub(crate::sys::time::unbiased());
-                if left == 0 {
-                    break;
-                }
-                let wait = Some(Duration::from_nanos(left.saturating_mul(100)));
+                let wait = match deadline {
+                    None => None,
+                    Some(deadline) => {
+                        let left = deadline.saturating_sub(crate::sys::time::unbiased());
+                        if left == 0 {
+                            break;
+                        }
+                        Some(Duration::from_nanos(left.saturating_mul(100)))
+                    }
+                };
                 if self.complete(&mut completions, wait).is_err() {
-                    break;
+                    if self.owned {
+                        break;
+                    }
+                    // SAFETY: no memory is involved.
+                    unsafe { crate::sys::io::Sleep(1) };
                 }
             }
             if self.in_flight > 0 {
@@ -518,16 +603,18 @@ impl Drop for RegisteredSocket {
         }
         let len = self.slots.len() * self.slot_size as usize;
         // SAFETY: no request is in flight: the buffer, the completion
-        // queue and its event are used by nothing, and the memory came
-        // from a boxed slice of `len` bytes.
+        // queue and its event are used by nothing, and memory of this
+        // object's came from a boxed slice of `len` bytes.
         unsafe {
             self.rio.deregister(self.buffer);
             self.rio.close_completion_queue(self.completions);
             ManuallyDrop::drop(&mut self.event);
-            drop(Box::from_raw(ptr::slice_from_raw_parts_mut(
-                self.memory.as_ptr(),
-                len,
-            )));
+            if self.owned {
+                drop(Box::from_raw(ptr::slice_from_raw_parts_mut(
+                    self.memory.as_ptr(),
+                    len,
+                )));
+            }
         }
     }
 }
@@ -732,10 +819,11 @@ impl Default for RequestCompletion {
 
 /// A registered buffer of a [`Group`], cut into slots.
 struct Pool {
-    /// `words` `u64`s from a boxed slice, never moved and never referred
-    /// to whole.
-    memory: NonNull<u64>,
+    /// `words` `u64`s from a boxed slice if `owned`, the program's
+    /// otherwise: never moved and never referred to whole.
+    memory: NonNull<u8>,
     words: usize,
+    owned: bool,
     id: *mut c_void,
     slot_size: u32,
     /// Whether each slot is lent to a request in flight.
@@ -749,21 +837,24 @@ impl Pool {
         unsafe {
             self.memory
                 .as_ptr()
-                .cast::<u8>()
                 .add(index as usize * self.slot_size as usize)
         }
     }
 
-    /// Frees the memory.
+    /// Frees the memory if it is the pool's; the program's is the
+    /// program's again.
     ///
     /// # Safety
     ///
     /// Nothing uses it any more.
     unsafe fn free(&self) {
+        if !self.owned {
+            return;
+        }
         // SAFETY: the memory came from a boxed slice of `words` `u64`s.
         drop(unsafe {
             Box::from_raw(ptr::slice_from_raw_parts_mut(
-                self.memory.as_ptr(),
+                self.memory.as_ptr().cast::<u64>(),
                 self.words,
             ))
         });
@@ -1004,26 +1095,106 @@ impl Group {
             .try_reserve_exact(words)
             .map_err(|_| ErrorKind::OutOfMemory)?;
         memory.resize(words, 0u64);
-        let mut lent = Vec::new();
-        lent.try_reserve_exact(slots as usize)
-            .map_err(|_| ErrorKind::OutOfMemory)?;
-        lent.resize(slots as usize, false);
-        self.pools
-            .try_reserve(1)
-            .map_err(|_| ErrorKind::OutOfMemory)?;
-        let memory = Box::into_raw(memory.into_boxed_slice()).cast::<u64>();
+        let memory = Box::into_raw(memory.into_boxed_slice()).cast::<u8>();
         // SAFETY: from a `Box`, which is never null.
         let memory = unsafe { NonNull::new_unchecked(memory) };
+        // SAFETY: the memory is the pool's until it is deregistered.
+        unsafe { self.add_pool(memory, words, true, slots, slot_size) }
+    }
+
+    /// [`register`](Self::register), on memory the program brings rather
+    /// than memory of the group's: the `slots * slot_size` bytes at
+    /// `memory` (of large pages, of a mapping...), at an address that is
+    /// a multiple of eight, registered as they are, not zeroed. The
+    /// program reaches them as it reaches the slots of any pool: those
+    /// that are its own, through [`slot`](Self::slot) and
+    /// [`slot_mut`](Self::slot_mut).
+    ///
+    /// Fails as [`register`](Self::register) does, and with
+    /// [`InvalidInput`](ErrorKind::InvalidInput) for a null address or
+    /// one that is not a multiple of eight (the slots of addresses,
+    /// control data and flags are aligned within the memory, as the
+    /// system wants them). On a failure the memory is the program's
+    /// again.
+    ///
+    /// `RIORegisterBuffer`.
+    ///
+    /// # Safety
+    ///
+    /// The `slots * slot_size` bytes at `memory` must be readable and
+    /// writable, and nothing but the group may read or write them, from
+    /// this call until the pool is deregistered
+    /// ([`deregister`](Self::deregister), when it succeeds) or the group
+    /// dropped, and for ever if neither happens (the group forgotten,
+    /// leaked): the system writes and reads them while the requests that
+    /// name them are in flight, and Microsoft's documentation makes
+    /// undefined a buffer freed or deregistered under a request. A pool
+    /// with a slot lent is not deregistered, and dropping the group waits
+    /// for the requests that name memory of the program's for as long as
+    /// it takes.
+    pub unsafe fn register_memory(
+        &mut self,
+        memory: *mut u8,
+        slots: u32,
+        slot_size: u32,
+    ) -> Result<u32> {
+        let memory = NonNull::new(memory)
+            .filter(|memory| memory.as_ptr().addr().is_multiple_of(8))
+            .ok_or(ErrorKind::InvalidInput)?;
+        // SAFETY: the caller's contract.
+        unsafe { self.add_pool(memory, 0, false, slots, slot_size) }
+    }
+
+    /// Registers `memory` as a pool, and returns its number.
+    ///
+    /// # Safety
+    ///
+    /// As [`register_memory`](Self::register_memory) for memory of the
+    /// program's (`owned` false). Memory of the group's, `words` `u64`s
+    /// from a boxed slice, is the pool's: freed with it, and here if this
+    /// fails.
+    unsafe fn add_pool(
+        &mut self,
+        memory: NonNull<u8>,
+        words: usize,
+        owned: bool,
+        slots: u32,
+        slot_size: u32,
+    ) -> Result<u32> {
         let mut pool = Pool {
             memory,
             words,
+            owned,
             id: ptr::null_mut(),
             slot_size,
-            lent,
+            lent: Vec::new(),
             lent_count: 0,
         };
-        // SAFETY: the memory is the pool's until it is deregistered.
-        match unsafe { self.rio.register(memory.as_ptr().cast(), len) } {
+        let len = slots
+            .checked_mul(slot_size)
+            .filter(|&len| len != 0)
+            .ok_or(ErrorKind::InvalidInput);
+        let reserved = len.and_then(|len| {
+            pool.lent
+                .try_reserve_exact(slots as usize)
+                .map_err(|_| ErrorKind::OutOfMemory)?;
+            self.pools
+                .try_reserve(1)
+                .map_err(|_| ErrorKind::OutOfMemory)?;
+            Ok(len)
+        });
+        let len = match reserved {
+            Ok(len) => len,
+            Err(kind) => {
+                // SAFETY: nothing uses it.
+                unsafe { pool.free() };
+                return Err(kind.into());
+            }
+        };
+        pool.lent.resize(slots as usize, false);
+        // SAFETY: the memory is the pool's until it is deregistered, by
+        // the caller's contract.
+        match unsafe { self.rio.register(memory.as_ptr(), len) } {
             Ok(id) => pool.id = id,
             Err(error) => {
                 // SAFETY: nothing uses it.
@@ -1710,7 +1881,14 @@ impl Drop for Group {
             crate::sys::time::unbiased().saturating_add(crate::sys::time::to_units(DROP_PATIENCE));
         let mut completions = [RequestCompletion::EMPTY; 16];
         while self.in_flight > 0 {
-            if crate::sys::time::unbiased() >= deadline {
+            // Memory of the program's is waited for as long as it takes:
+            // it is not the group's to leak.
+            let program = self
+                .pools
+                .iter()
+                .flatten()
+                .any(|pool| !pool.owned && pool.lent_count > 0);
+            if !program && crate::sys::time::unbiased() >= deadline {
                 break;
             }
             match self.take(&mut completions) {
@@ -1726,13 +1904,21 @@ impl Drop for Group {
                     Notice::Port { .. } => unsafe { crate::sys::io::Sleep(1) },
                 },
                 Ok(_) => {}
+                // SAFETY: no memory is involved.
+                Err(_) if program => unsafe { crate::sys::io::Sleep(1) },
                 Err(_) => break,
             }
         }
         if self.in_flight > 0 {
-            // The system may still write the memory, complete to the
-            // queue and set its event or queue a packet: all of it is its
-            // own from now on.
+            // The pools of the program's have no slot lent: they are
+            // deregistered, and theirs again.
+            for pool in self.pools.iter().flatten().filter(|pool| !pool.owned) {
+                // SAFETY: no request in flight names the buffer.
+                unsafe { self.rio.deregister(pool.id) };
+            }
+            // The system may still write the rest of the memory, complete
+            // to the queue and set its event or queue a packet: all of it
+            // is its own from now on.
             return;
         }
         // SAFETY: no request is in flight: the buffers and the completion
