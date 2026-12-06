@@ -71,6 +71,21 @@ pub(crate) fn resolv_line(line: &[u8], config: &mut Config) {
                     *config = config.clone().with_timeout(Duration::from_secs(seconds));
                 } else if let Some(attempts) = option(word, b"attempts:") {
                     *config = config.clone().with_attempts(attempts);
+                } else {
+                    let set = |config: &mut Config, with: fn(Config, bool) -> Config| {
+                        *config = with(config.clone(), true);
+                    };
+                    match word {
+                        b"rotate" => set(config, Config::with_rotate),
+                        b"edns0" => set(config, Config::with_edns),
+                        b"single-request" | b"single-request-reopen" => {
+                            set(config, Config::with_single_request);
+                        }
+                        b"use-vc" => set(config, Config::with_use_tcp),
+                        b"no-aaaa" => set(config, Config::with_no_aaaa),
+                        b"trust-ad" => set(config, Config::with_trust_ad),
+                        _ => {}
+                    }
                 }
             }
         }
@@ -151,8 +166,38 @@ mod tests {
         assert_eq!(config.ndots(), 2);
         assert_eq!(config.timeout(), Duration::from_secs(3));
         assert_eq!(config.attempts(), 4);
+        assert!(config.rotate() && config.edns());
+        assert!(!config.single_request() && !config.use_tcp());
+        assert!(!config.no_aaaa() && !config.trust_ad());
         let text = std::format!("{config:?}");
         assert!(text.contains("192.0.2.1:53") && text.contains("sub.example.org"));
+
+        // The other options, each on its own.
+        for (option, set) in [
+            (
+                "single-request",
+                Config::single_request as fn(&Config) -> bool,
+            ),
+            ("single-request-reopen", Config::single_request),
+            ("use-vc", Config::use_tcp),
+            ("no-aaaa", Config::no_aaaa),
+            ("trust-ad", Config::trust_ad),
+            ("rotate", Config::rotate),
+            ("edns0", Config::edns),
+        ] {
+            let text = std::format!("options inet6 {option} no-tld-query\n");
+            let config = Config::from_resolv_conf(text.as_bytes());
+            assert!(set(&config), "{option}");
+            let others = [
+                config.single_request(),
+                config.use_tcp(),
+                config.no_aaaa(),
+                config.trust_ad(),
+                config.rotate(),
+                config.edns(),
+            ];
+            assert_eq!(others.iter().filter(|&&on| on).count(), 1, "{option}");
+        }
 
         // Nothing: the defaults, and the server of the machine itself.
         for text in [&b""[..], b"\n\n# nameserver 192.0.2.1\n", b"nameserver\n"] {

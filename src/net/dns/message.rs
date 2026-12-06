@@ -12,14 +12,25 @@ use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 /// length, and the empty label of the root.
 pub(crate) const MAX_NAME: usize = 255;
 const MAX_LABEL: usize = 63;
-/// The longest message without EDNS, which is not used.
+/// The longest message without EDNS, and the room for a query.
 pub(crate) const MAX_UDP: usize = 512;
 const HEADER: usize = 12;
+/// The size of datagram said to be welcome with EDNS: the one the DNS
+/// flag day of 2020 settled on, which crosses the paths of IPv6 without
+/// fragments.
+pub(crate) const EDNS_PAYLOAD: u16 = 1232;
 
 pub(crate) const TYPE_A: u16 = 1;
+pub(crate) const TYPE_NS: u16 = 2;
 pub(crate) const TYPE_CNAME: u16 = 5;
+pub(crate) const TYPE_SOA: u16 = 6;
 pub(crate) const TYPE_PTR: u16 = 12;
+pub(crate) const TYPE_MX: u16 = 15;
+pub(crate) const TYPE_TXT: u16 = 16;
 pub(crate) const TYPE_AAAA: u16 = 28;
+pub(crate) const TYPE_SRV: u16 = 33;
+pub(crate) const TYPE_OPT: u16 = 41;
+pub(crate) const TYPE_CAA: u16 = 257;
 const CLASS_IN: u16 = 1;
 
 /// How many aliases are followed inside one response. A response holds
@@ -31,8 +42,14 @@ const MAX_ALIASES: usize = 16;
 /// label is a pointer to a pointer: nobody writes those.
 const MAX_JUMPS: usize = 127;
 
-pub(crate) const RCODE_OK: u8 = 0;
-pub(crate) const RCODE_NAME_ERROR: u8 = 3;
+pub(crate) const RCODE_OK: u16 = 0;
+pub(crate) const RCODE_FORMAT_ERROR: u16 = 1;
+pub(crate) const RCODE_NAME_ERROR: u16 = 3;
+
+const FLAG_RESPONSE: u16 = 0x8000;
+const FLAG_TRUNCATED: u16 = 0x0200;
+const FLAG_RECURSION: u16 = 0x0100;
+const FLAG_AUTHENTIC: u16 = 0x0020;
 
 /// A domain name as it travels, without compression.
 #[derive(Clone)]
@@ -41,8 +58,13 @@ pub(crate) struct Name {
     len: usize,
 }
 
+/// Whether a byte is one of a host name: a letter, a digit, `-` or `_`.
+pub(crate) fn host_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
+}
+
 impl Name {
-    const fn root() -> Self {
+    pub(crate) const fn root() -> Self {
         let mut bytes = [0; MAX_NAME];
         bytes[0] = 0;
         Self { bytes, len: 1 }
@@ -53,7 +75,7 @@ impl Name {
     }
 
     /// Adds a label before the root, which stays the last byte.
-    fn push_label(&mut self, label: &[u8]) -> Option<()> {
+    pub(crate) fn push_label(&mut self, label: &[u8]) -> Option<()> {
         if label.is_empty() || label.len() > MAX_LABEL {
             return None;
         }
@@ -78,10 +100,7 @@ impl Name {
             return None;
         }
         for label in text.split(|&byte| byte == b'.') {
-            if !label
-                .iter()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-            {
+            if !label.iter().all(|&byte| host_byte(byte)) {
                 return None;
             }
             self.push_label(label)?;
@@ -139,21 +158,24 @@ impl Name {
         self.as_bytes().eq_ignore_ascii_case(other.as_bytes())
     }
 
+    /// The labels, from the first to the last before the root.
+    pub(crate) fn labels(&self) -> impl Iterator<Item = &[u8]> {
+        let mut rest = self.as_bytes();
+        core::iter::from_fn(move || {
+            let (&count, tail) = rest.split_first()?;
+            let (label, tail) = tail.split_at_checked(usize::from(count))?;
+            rest = tail;
+            (count != 0).then_some(label)
+        })
+    }
+
     /// Writes the name with dots into `out`, without a last dot, and
     /// returns its length. `None` if it does not fit, is the root, or has
     /// a byte no host name has: what a server says is not printed blindly.
     pub(crate) fn to_text(&self, out: &mut [u8]) -> Option<usize> {
         let mut len = 0;
-        let mut rest = self.as_bytes();
-        while let [count, tail @ ..] = rest {
-            if *count == 0 {
-                break;
-            }
-            let (label, tail) = tail.split_at_checked(usize::from(*count))?;
-            if !label
-                .iter()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-            {
+        for label in self.labels() {
+            if !label.iter().all(|&byte| host_byte(byte)) {
                 return None;
             }
             if len != 0 {
@@ -162,7 +184,6 @@ impl Name {
             }
             out.get_mut(len..len + label.len())?.copy_from_slice(label);
             len += label.len();
-            rest = tail;
         }
         (len != 0).then_some(len)
     }
@@ -170,7 +191,7 @@ impl Name {
     /// Reads the name that starts at `pos` of `msg`, following the
     /// pointers that compress it, and returns it with the position after
     /// it in the place it started at.
-    fn read(msg: &[u8], pos: usize) -> Option<(Self, usize)> {
+    pub(crate) fn read(msg: &[u8], pos: usize) -> Option<(Self, usize)> {
         let mut name = Self::root();
         let mut at = pos;
         // Where the name ends where it started: after its first pointer.
@@ -209,19 +230,62 @@ impl core::fmt::Debug for Name {
     }
 }
 
+/// How a query is written.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct QueryFlags {
+    /// With an `OPT` record (EDNS, RFC 6891), which says that datagrams
+    /// of [`EDNS_PAYLOAD`] bytes are welcome.
+    pub(crate) edns: bool,
+    /// With the `AD` bit, which asks the server to say whether it
+    /// validated the answer (RFC 6840, section 5.7).
+    pub(crate) authentic: bool,
+}
+
 /// Writes a query for the records of type `qtype` of `name` to `buf`:
 /// one question, recursion desired. Returns its length.
-pub(crate) fn write_query(buf: &mut [u8; MAX_UDP], id: u16, name: &Name, qtype: u16) -> usize {
+pub(crate) fn write_query(
+    buf: &mut [u8; MAX_UDP],
+    id: u16,
+    name: &Name,
+    qtype: u16,
+    flags: QueryFlags,
+) -> usize {
     let name = name.as_bytes();
-    let len = HEADER + name.len() + 4;
+    let mut len = HEADER + name.len() + 4;
     buf[..2].copy_from_slice(&id.to_be_bytes());
     // A standard query (`QR` 0, `OPCODE` 0), `RD` set.
-    buf[2..4].copy_from_slice(&[0x01, 0x00]);
-    // One question, and nothing else.
-    buf[4..HEADER].copy_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]);
+    let mut bits = FLAG_RECURSION;
+    if flags.authentic {
+        bits |= FLAG_AUTHENTIC;
+    }
+    buf[2..4].copy_from_slice(&bits.to_be_bytes());
+    // One question, and an additional record for EDNS.
+    let additional = u8::from(flags.edns);
+    buf[4..HEADER].copy_from_slice(&[0, 1, 0, 0, 0, 0, 0, additional]);
     buf[HEADER..HEADER + name.len()].copy_from_slice(name);
     buf[HEADER + name.len()..len - 2].copy_from_slice(&qtype.to_be_bytes());
     buf[len - 2..len].copy_from_slice(&CLASS_IN.to_be_bytes());
+    if flags.edns {
+        // The root, `OPT`, the size of datagram in place of the class, a
+        // time to live of zeros (no extended code, version 0, no `DO`),
+        // and no data.
+        let payload = EDNS_PAYLOAD.to_be_bytes();
+        let opt = [
+            0,
+            0,
+            TYPE_OPT as u8,
+            payload[0],
+            payload[1],
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        buf[len..len + opt.len()].copy_from_slice(&opt);
+        len += opt.len();
+    }
     len
 }
 
@@ -230,15 +294,38 @@ fn u16_at(msg: &[u8], pos: usize) -> Option<u16> {
     Some(u16::from_be_bytes([bytes[0], bytes[1]]))
 }
 
+fn u32_at(msg: &[u8], pos: usize) -> Option<u32> {
+    let bytes = msg.get(pos..pos + 4)?;
+    Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
 /// What the header and the question of a response say.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Header {
-    pub(crate) rcode: u8,
+    /// With the high bits an `OPT` record gives, once [`check`] has read
+    /// it.
+    pub(crate) rcode: u16,
     /// The message was cut to fit a datagram.
     pub(crate) truncated: bool,
-    answers: u16,
-    /// Where the answers start.
-    start: usize,
+    /// The server says it validated the answer (`AD`).
+    pub(crate) authentic: bool,
+    /// Whether the response has an `OPT` record: known once [`check`]
+    /// has read it.
+    pub(crate) edns: bool,
+    /// The number of records of each section: answer, authority and
+    /// additional.
+    counts: [u16; 3],
+    /// Where each section starts: that of the answers when the header is
+    /// read, the others once [`check`] has read the message.
+    starts: [usize; 3],
+}
+
+impl Header {
+    /// Forgets the records the message has, for a message that is not to
+    /// be read further.
+    pub(crate) fn forget_records(&mut self) {
+        self.counts = [0; 3];
+    }
 }
 
 /// Reads the header of `msg` as the response to the query `id` for the
@@ -250,69 +337,213 @@ pub(crate) fn parse_header(msg: &[u8], id: u16, name: &Name, qtype: u16) -> Opti
     }
     let flags = u16_at(msg, 2)?;
     // `QR` must say response, and `OPCODE` standard query.
-    if flags & 0x8000 == 0 || flags & 0x7800 != 0 {
+    if flags & FLAG_RESPONSE == 0 || flags & 0x7800 != 0 {
         return None;
     }
     if u16_at(msg, 4)? != 1 {
         return None;
     }
-    let answers = u16_at(msg, 6)?;
-    // The other two counts, at 8 and 10, are of sections that are not
-    // read; they must be there all the same.
-    msg.get(..HEADER)?;
+    let counts = [u16_at(msg, 6)?, u16_at(msg, 8)?, u16_at(msg, 10)?];
     let (question, pos) = Name::read(msg, HEADER)?;
     if !question.matches(name) || u16_at(msg, pos)? != qtype || u16_at(msg, pos + 2)? != CLASS_IN {
         return None;
     }
     Some(Header {
-        rcode: (flags & 0xf) as u8,
-        truncated: flags & 0x0200 != 0,
-        answers,
-        start: pos + 4,
+        rcode: flags & 0xf,
+        truncated: flags & FLAG_TRUNCATED != 0,
+        authentic: flags & FLAG_AUTHENTIC != 0,
+        edns: false,
+        counts,
+        starts: [pos + 4; 3],
     })
 }
 
-/// A record of the answer section.
-struct Record<'a> {
-    name: Name,
-    rtype: u16,
-    class: u16,
-    /// Where its data starts in the message, for the names in it.
-    data_at: usize,
-    data: &'a [u8],
+/// Reads the whole of a response whose header is read: every record of
+/// every section is where its lengths say, the data of every record of a
+/// type [`Data`] knows is what the type says, and an `OPT` record gives
+/// the code its high bits. `None` if the message is malformed: a response
+/// that cannot be read whole is not believed in part.
+///
+/// A message may end with bytes no count speaks of: they are not read.
+pub(crate) fn check(msg: &[u8], header: &mut Header) -> Option<()> {
+    let mut pos = header.starts[0];
+    for section in 0..3 {
+        header.starts[section] = pos;
+        for _ in 0..header.counts[section] {
+            let (name, at) = Name::read(msg, pos)?;
+            let record = record_at(msg, name, at)?;
+            pos = record.data_at + record.data.len();
+            if record.rtype == TYPE_OPT {
+                // One, of the root, among the additional records
+                // (RFC 6891, section 6.1.1).
+                if section != 2 || header.edns || record.name.as_bytes() != [0] {
+                    return None;
+                }
+                header.edns = true;
+                header.rcode |= ((record.ttl >> 24) as u16) << 4;
+                continue;
+            }
+            if record.class == CLASS_IN {
+                Data::parse(msg, record.rtype, record.data_at, record.data)?;
+            }
+        }
+    }
+    Some(())
 }
 
-/// The records of the answer section, until the count or the message runs
-/// out. An item is `None` when the message is malformed from there on.
-fn records<'a>(msg: &'a [u8], header: &Header) -> impl Iterator<Item = Option<Record<'a>>> {
-    let mut pos = header.start;
-    let mut left = header.answers;
+/// A record of a section.
+pub(crate) struct Record<'a> {
+    pub(crate) name: Name,
+    pub(crate) rtype: u16,
+    pub(crate) class: u16,
+    pub(crate) ttl: u32,
+    /// Where its data starts in the message, for the names in it.
+    pub(crate) data_at: usize,
+    pub(crate) data: &'a [u8],
+}
+
+/// The record whose name is `name` and whose type follows at `at`.
+fn record_at(msg: &[u8], name: Name, at: usize) -> Option<Record<'_>> {
+    let rtype = u16_at(msg, at)?;
+    let class = u16_at(msg, at + 2)?;
+    let ttl = u32_at(msg, at + 4)?;
+    let len = usize::from(u16_at(msg, at + 8)?);
+    let data_at = at + 10;
+    let data = msg.get(data_at..data_at + len)?;
+    Some(Record {
+        name,
+        rtype,
+        class,
+        ttl,
+        data_at,
+        data,
+    })
+}
+
+/// The sections of a message whose records are read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Section {
+    Answer = 0,
+    Authority = 1,
+}
+
+/// The records of a section, until the count or the message runs out: of
+/// the answers always, of the authority section once [`check`] has found
+/// where it starts. An item is `None` when the message is malformed from
+/// there on.
+pub(crate) fn section<'a>(
+    msg: &'a [u8],
+    header: &Header,
+    section: Section,
+) -> impl Iterator<Item = Option<Record<'a>>> + use<'a> {
+    let mut pos = header.starts[section as usize];
+    let mut left = header.counts[section as usize];
     let mut broken = false;
     core::iter::from_fn(move || {
         if left == 0 || broken {
             return None;
         }
         left -= 1;
-        let record = (|| {
-            let (name, at) = Name::read(msg, pos)?;
-            let rtype = u16_at(msg, at)?;
-            let class = u16_at(msg, at + 2)?;
-            // Four bytes of time to live, which is not used.
-            let len = usize::from(u16_at(msg, at + 8)?);
-            let data_at = at + 10;
-            let data = msg.get(data_at..data_at + len)?;
-            pos = data_at + len;
-            Some(Record {
-                name,
-                rtype,
-                class,
-                data_at,
-                data,
-            })
-        })();
-        broken = record.is_none();
+        let record = Name::read(msg, pos).and_then(|(name, at)| record_at(msg, name, at));
+        match &record {
+            Some(record) => pos = record.data_at + record.data.len(),
+            None => broken = true,
+        }
         Some(record)
     })
+}
+
+/// The data of a record, read. (Names are held whole, on the stack.)
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum Data<'a> {
+    A(Ipv4Addr),
+    Aaaa(Ipv6Addr),
+    /// `CNAME`, `NS` and `PTR`: a name.
+    Name(Name),
+    Mx(u16, Name),
+    /// Priority, weight and port, and the target.
+    Srv([u16; 3], Name),
+    /// The primary server, the mailbox, and the five numbers.
+    Soa(Name, Name, [u32; 5]),
+    /// `TXT`: one string or more, each after its length.
+    Txt(&'a [u8]),
+    /// Flags, tag and value.
+    Caa(u8, &'a [u8], &'a [u8]),
+    Other(&'a [u8]),
+}
+
+impl<'a> Data<'a> {
+    /// Reads the data of a record of type `rtype`, which is `data`, at
+    /// `at` in `msg` (where the names it has may point). `None` if it is
+    /// not what the type says.
+    pub(crate) fn parse(msg: &'a [u8], rtype: u16, at: usize, data: &'a [u8]) -> Option<Self> {
+        let end = at + data.len();
+        // A name of the data, at `pos`: it must end inside the data.
+        let name = |pos: usize| -> Option<(Name, usize)> {
+            if pos >= end {
+                return None;
+            }
+            let (name, after) = Name::read(msg, pos)?;
+            (after <= end).then_some((name, after))
+        };
+        Some(match rtype {
+            TYPE_A => Self::A(Ipv4Addr::from(<[u8; 4]>::try_from(data).ok()?)),
+            TYPE_AAAA => Self::Aaaa(Ipv6Addr::from(<[u8; 16]>::try_from(data).ok()?)),
+            TYPE_CNAME | TYPE_NS | TYPE_PTR => {
+                // The name must be the whole of the data.
+                let (to, after) = name(at)?;
+                (after == end).then_some(Self::Name(to))?
+            }
+            TYPE_MX => {
+                let (to, after) = name(at + 2)?;
+                (after == end).then_some(Self::Mx(u16_at(data, 0)?, to))?
+            }
+            TYPE_SRV => {
+                let (to, after) = name(at + 6)?;
+                let numbers = [u16_at(data, 0)?, u16_at(data, 2)?, u16_at(data, 4)?];
+                (after == end).then_some(Self::Srv(numbers, to))?
+            }
+            TYPE_SOA => {
+                let (primary, after) = name(at)?;
+                let (mailbox, after) = name(after)?;
+                // Five numbers of four bytes, and nothing after.
+                if end.checked_sub(after)? != 20 {
+                    return None;
+                }
+                let numbers = msg.get(after..end)?;
+                let mut values = [0; 5];
+                for (i, value) in values.iter_mut().enumerate() {
+                    *value = u32_at(numbers, 4 * i)?;
+                }
+                Self::Soa(primary, mailbox, values)
+            }
+            TYPE_TXT => {
+                // One string or more, each after its length, to the end
+                // exactly.
+                if data.is_empty() {
+                    return None;
+                }
+                let mut rest = data;
+                while let [len, tail @ ..] = rest {
+                    rest = tail.get(usize::from(*len)..)?;
+                }
+                Self::Txt(data)
+            }
+            TYPE_CAA => {
+                // Flags, the length of the tag, the tag (letters and
+                // digits, not empty: RFC 8659), and the value to the end.
+                let (&flags, rest) = data.split_first()?;
+                let (&len, rest) = rest.split_first()?;
+                let (tag, value) = rest.split_at_checked(usize::from(len))?;
+                if tag.is_empty() || !tag.iter().all(u8::is_ascii_alphanumeric) {
+                    return None;
+                }
+                Self::Caa(flags, tag, value)
+            }
+            _ => Self::Other(data),
+        })
+    }
 }
 
 /// What a response holds for a question.
@@ -325,34 +556,33 @@ pub(crate) enum Answer {
 }
 
 /// Finds in the answers of `msg` the records `qtype` of `name`, following
-/// the aliases (`CNAME`) the same message resolves, and gives the data of
-/// each to `found`, with where it starts in the message. `None` if the
-/// message is malformed.
-fn walk(
+/// the aliases (`CNAME`) the same message resolves, and gives each to
+/// `found`. Returns what was found, and the name the records found are of:
+/// `name`, or where its aliases lead. `None` if the message is malformed.
+pub(crate) fn walk(
     msg: &[u8],
     header: &Header,
     name: &Name,
     qtype: u16,
-    mut found: impl FnMut(&[u8], usize) -> Option<()>,
-) -> Option<Answer> {
+    mut found: impl FnMut(&Record<'_>) -> Option<()>,
+) -> Option<(Answer, Name)> {
     let mut target = name.clone();
     let mut count = 0;
     for _ in 0..MAX_ALIASES {
         let mut alias = None;
-        for record in records(msg, header) {
+        for record in section(msg, header, Section::Answer) {
             let record = record?;
             if record.class != CLASS_IN || !record.name.matches(&target) {
                 continue;
             }
             if record.rtype == qtype {
-                found(record.data, record.data_at)?;
+                found(&record)?;
                 count += 1;
             } else if record.rtype == TYPE_CNAME && alias.is_none() {
-                let (to, end) = Name::read(msg, record.data_at)?;
-                // The name must be the whole of the data.
-                if end != record.data_at + record.data.len() {
+                let Data::Name(to) = Data::parse(msg, TYPE_CNAME, record.data_at, record.data)?
+                else {
                     return None;
-                }
+                };
                 alias = Some(to);
             }
         }
@@ -361,11 +591,12 @@ fn walk(
             _ => break,
         }
     }
-    Some(if count == 0 {
+    let answer = if count == 0 {
         Answer::Nothing
     } else {
         Answer::Found(count)
-    })
+    };
+    Some((answer, target))
 }
 
 /// Gives `found` the addresses `msg` has for `name`: its `A` records or
@@ -378,25 +609,27 @@ pub(crate) fn addresses(
     qtype: u16,
     mut found: impl FnMut(IpAddr),
 ) -> Option<Answer> {
-    walk(msg, header, name, qtype, |data, _| {
-        found(match qtype {
-            TYPE_A => IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(data).ok()?)),
-            TYPE_AAAA => IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(data).ok()?)),
-            _ => return None,
-        });
+    let (answer, _) = walk(msg, header, name, qtype, |record| {
+        found(
+            match Data::parse(msg, qtype, record.data_at, record.data)? {
+                Data::A(addr) => IpAddr::V4(addr),
+                Data::Aaaa(addr) => IpAddr::V6(addr),
+                _ => return None,
+            },
+        );
         Some(())
-    })
+    })?;
+    Some(answer)
 }
 
 /// The first name `msg` gives as what `name`, a name of
 /// [`Name::reverse`], points to. `None` if the message is malformed.
 pub(crate) fn pointer(msg: &[u8], header: &Header, name: &Name) -> Option<Option<Name>> {
     let mut first = None;
-    walk(msg, header, name, TYPE_PTR, |data, at| {
-        let (to, end) = Name::read(msg, at)?;
-        if end != at + data.len() {
+    walk(msg, header, name, TYPE_PTR, |record| {
+        let Data::Name(to) = Data::parse(msg, TYPE_PTR, record.data_at, record.data)? else {
             return None;
-        }
+        };
         first.get_or_insert(to);
         Some(())
     })?;
@@ -452,9 +685,26 @@ pub(crate) mod tests {
             self.0.extend_from_slice(data);
             self
         }
+
+        /// Says how many records of the answer, authority and additional
+        /// sections follow the question.
+        pub(crate) fn counts(mut self, counts: [u16; 3]) -> Self {
+            for (i, count) in counts.iter().enumerate() {
+                self.0[6 + 2 * i..8 + 2 * i].copy_from_slice(&count.to_be_bytes());
+            }
+            self
+        }
+
+        /// Appends bytes as they are.
+        pub(crate) fn raw(mut self, bytes: &[u8]) -> Self {
+            self.0.extend_from_slice(bytes);
+            self
+        }
     }
 
     const RESPONSE: u16 = 0x8180;
+    /// An `OPT` record, as a response to a query with one has it.
+    pub(crate) const OPT_RECORD: [u8; 11] = [0, 0, 41, 4, 0xd0, 0, 0, 0, 0, 0, 0];
 
     fn collect(msg: &[u8], id: u16, question: &Name, qtype: u16) -> Option<(Answer, Vec<IpAddr>)> {
         let header = parse_header(msg, id, question, qtype)?;
@@ -520,7 +770,7 @@ pub(crate) mod tests {
     fn queries() {
         let mut buf = [0u8; MAX_UDP];
         let host = name("example.com");
-        let len = write_query(&mut buf, 0xbeef, &host, TYPE_AAAA);
+        let len = write_query(&mut buf, 0xbeef, &host, TYPE_AAAA, QueryFlags::default());
         assert_eq!(
             buf[..len],
             *b"\xbe\xef\x01\x00\0\x01\0\0\0\0\0\0\x07example\x03com\0\0\x1c\0\x01"
@@ -534,7 +784,10 @@ pub(crate) mod tests {
         long.push_label(&label[..61]).unwrap();
         assert_eq!(long.as_bytes().len(), MAX_NAME);
         assert!(long.push_label(b"a").is_none());
-        assert_eq!(write_query(&mut buf, 1, &long, TYPE_A), 12 + 255 + 4);
+        assert_eq!(
+            write_query(&mut buf, 1, &long, TYPE_A, QueryFlags::default()),
+            12 + 255 + 4
+        );
         // A query is not its own response.
         assert_eq!(parse_header(&buf[..len], 0xbeef, &host, TYPE_AAAA), None);
     }
@@ -813,6 +1066,158 @@ pub(crate) mod tests {
             if let Some(header) = parse_header(&msg, 7, &host, TYPE_PTR) {
                 let _ = pointer(&msg, &header, &host);
             }
+            // Every type of data, read from wherever.
+            if let Some(mut header) = parse_header(&msg, 7, &host, TYPE_A) {
+                let _ = check(&msg, &mut header);
+            }
+            let at = (next() % msg.len().max(1) as u64) as usize;
+            let len = (next() % 40) as usize;
+            if let Some(data) = msg.get(at..at + len) {
+                for rtype in [
+                    TYPE_A, TYPE_NS, TYPE_CNAME, TYPE_SOA, TYPE_PTR, TYPE_MX, TYPE_TXT, TYPE_AAAA,
+                    TYPE_SRV, TYPE_CAA, 99,
+                ] {
+                    let _ = Data::parse(&msg, rtype, at, data);
+                }
+            }
         }
+    }
+
+    #[test]
+    fn edns_queries() {
+        let mut buf = [0u8; MAX_UDP];
+        let host = name("example.com");
+        let flags = QueryFlags {
+            edns: true,
+            authentic: true,
+        };
+        let len = write_query(&mut buf, 0xbeef, &host, TYPE_TXT, flags);
+        assert_eq!(
+            buf[..len],
+            *b"\xbe\xef\x01\x20\0\x01\0\0\0\0\0\x01\x07example\x03com\0\0\x10\0\x01\
+               \0\0\x29\x04\xd0\0\0\0\0\0\0"
+        );
+        assert_eq!(buf[len - 11..len], OPT_RECORD);
+    }
+
+    /// The whole message is read: the sections after the answers, and an
+    /// `OPT` record.
+    #[test]
+    fn checks() {
+        let host = name("www.example.com");
+        let good = || {
+            Builder::new(7, RESPONSE | 0x0020, &host, TYPE_A, 1)
+                .pointed(12, TYPE_A, &[192, 0, 2, 1])
+                .pointed(12, TYPE_NS, name("ns.example.com").as_bytes())
+                .raw(&OPT_RECORD)
+                .counts([1, 1, 1])
+        };
+        let msg = good().0;
+        let mut header = parse_header(&msg, 7, &host, TYPE_A).unwrap();
+        assert!(header.authentic && !header.edns);
+        check(&msg, &mut header).unwrap();
+        assert!(header.edns);
+        assert_eq!(header.rcode, RCODE_OK);
+        let authority: Vec<_> = section(&msg, &header, Section::Authority)
+            .map(|record| record.unwrap().rtype)
+            .collect();
+        assert_eq!(authority, [TYPE_NS]);
+
+        // An extended code: `BADVERS`, 16, is 1 in the high bits.
+        let mut msg = good().0;
+        let ttl = msg.len() - 6;
+        msg[ttl] = 1;
+        let mut header = parse_header(&msg, 7, &host, TYPE_A).unwrap();
+        check(&msg, &mut header).unwrap();
+        assert_eq!(header.rcode, 16);
+
+        // Cut anywhere after the question, it is malformed.
+        let msg = good().0;
+        for len in 33..msg.len() {
+            let mut header = parse_header(&msg[..len], 7, &host, TYPE_A).unwrap();
+            assert!(check(&msg[..len], &mut header).is_none(), "{len}");
+        }
+        // Two `OPT` records, one among the answers, one with a name.
+        for msg in [
+            good().raw(&OPT_RECORD).counts([1, 1, 2]).0,
+            Builder::new(7, RESPONSE, &host, TYPE_A, 1)
+                .raw(&OPT_RECORD)
+                .0,
+            good().pointed(12, TYPE_OPT, &[]).counts([1, 1, 2]).0,
+        ] {
+            let mut header = parse_header(&msg, 7, &host, TYPE_A).unwrap();
+            assert!(check(&msg, &mut header).is_none());
+        }
+        // Data of a known type that is not what the type says, in the
+        // authority section; the same of another class is not read.
+        let bad = |class: u16| {
+            let mut msg = Builder::new(7, RESPONSE, &host, TYPE_A, 0)
+                .pointed(12, TYPE_MX, &[0])
+                .counts([0, 1, 0])
+                .0;
+            let at = msg.len() - 1 - 8;
+            msg[at..at + 2].copy_from_slice(&class.to_be_bytes());
+            let mut header = parse_header(&msg, 7, &host, TYPE_A).unwrap();
+            check(&msg, &mut header)
+        };
+        assert!(bad(CLASS_IN).is_none());
+        assert!(bad(3).is_some());
+    }
+
+    /// The data of each type, well formed and not.
+    #[test]
+    fn data() {
+        let parse = |rtype: u16, data: &[u8]| -> Option<std::string::String> {
+            // The data after a header and the name `a.b`, which the data
+            // may point to at 12.
+            let mut msg = std::vec![0u8; 12];
+            msg.extend_from_slice(b"\x01a\x01b\0");
+            let at = msg.len();
+            msg.extend_from_slice(data);
+            Data::parse(&msg, rtype, at, &msg[at..]).map(|data| std::format!("{data:?}"))
+        };
+        let ab = b"\xc0\x0c";
+        assert_eq!(parse(TYPE_A, &[192, 0, 2, 1]).unwrap(), "A(192.0.2.1)");
+        assert!(parse(TYPE_A, &[192, 0, 2]).is_none());
+        assert!(parse(TYPE_AAAA, &[0; 15]).is_none());
+        assert!(parse(TYPE_AAAA, &[0; 16]).is_some());
+        for rtype in [TYPE_CNAME, TYPE_NS, TYPE_PTR] {
+            assert!(parse(rtype, ab).is_some());
+            assert!(parse(rtype, b"\x01c\0").is_some());
+            assert!(parse(rtype, b"\x01c\0\0").is_none());
+            assert!(parse(rtype, b"\x01c").is_none());
+            assert!(parse(rtype, b"").is_none());
+        }
+        let mx = parse(TYPE_MX, b"\0\x0a\xc0\x0c").unwrap();
+        assert!(mx.starts_with("Mx(10, "), "{mx}");
+        assert!(parse(TYPE_MX, b"\0\x0a").is_none());
+        assert!(parse(TYPE_MX, b"\0").is_none());
+        assert!(parse(TYPE_MX, b"\0\x0a\xc0\x0c\0").is_none());
+        let srv = parse(TYPE_SRV, b"\0\x01\0\x02\x01\xbb\xc0\x0c").unwrap();
+        assert!(srv.starts_with("Srv([1, 2, 443], "), "{srv}");
+        assert!(parse(TYPE_SRV, b"\0\x01\0\x02\x01\xbb").is_none());
+        assert!(parse(TYPE_SRV, b"\0\x01\0\x02\xc0\x0c").is_none());
+        let mut soa = ab.to_vec();
+        soa.extend_from_slice(b"\x01h\xc0\x0c");
+        soa.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 5]);
+        let text = parse(TYPE_SOA, &soa).unwrap();
+        assert!(text.ends_with("[1, 2, 3, 4, 5])"), "{text}");
+        assert!(parse(TYPE_SOA, &soa[..soa.len() - 1]).is_none());
+        soa.push(0);
+        assert!(parse(TYPE_SOA, &soa).is_none());
+        assert!(parse(TYPE_TXT, b"\x02hi\0\x03you").is_some());
+        assert!(parse(TYPE_TXT, b"\0").is_some());
+        assert!(parse(TYPE_TXT, b"").is_none());
+        assert!(parse(TYPE_TXT, b"\x03hi").is_none());
+        assert_eq!(
+            parse(TYPE_CAA, b"\x80\x05issueca.example").unwrap(),
+            "Caa(128, [105, 115, 115, 117, 101], [99, 97, 46, 101, 120, 97, 109, 112, 108, 101])"
+        );
+        assert!(parse(TYPE_CAA, b"\0\x00x").is_none());
+        assert!(parse(TYPE_CAA, b"\0\x05iss").is_none());
+        assert!(parse(TYPE_CAA, b"\0\x02i-").is_none());
+        assert!(parse(TYPE_CAA, b"\0").is_none());
+        assert_eq!(parse(99, b"\x01\x02").unwrap(), "Other([1, 2])");
+        assert_eq!(parse(99, b"").unwrap(), "Other([])");
     }
 }

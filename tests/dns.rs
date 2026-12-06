@@ -272,19 +272,27 @@ mod client {
 
     use core::net::Ipv6Addr;
 
-    use oscall::net::dns::Config;
+    use oscall::net::dns::{Config, Query, RecordData, RecordType};
 
     use super::*;
 
     const A: u16 = 1;
+    const NS: u16 = 2;
     const CNAME: u16 = 5;
+    const SOA: u16 = 6;
     const PTR: u16 = 12;
+    const MX: u16 = 15;
+    const TXT: u16 = 16;
     const AAAA: u16 = 28;
+    const SRV: u16 = 33;
+    const CAA: u16 = 257;
 
     const OK: u16 = 0;
+    const FORMAT_ERROR: u16 = 1;
     const SERVER_FAILURE: u16 = 2;
     const NAME_ERROR: u16 = 3;
     const TRUNCATED: u16 = 0x0200;
+    const AUTHENTIC: u16 = 0x0020;
 
     /// A name as it travels.
     fn wire(name: &str) -> Vec<u8> {
@@ -297,23 +305,35 @@ mod client {
         out
     }
 
+    /// A record: a name, a type and data.
+    type Rr = (Vec<u8>, u16, Vec<u8>);
+
     /// A response to `query`: its identifier and its question, `flags`
     /// (the response code, and `TRUNCATED`), and `records`, each a name,
     /// a type and data.
-    fn response(
+    fn response(query: &[u8], question_len: usize, flags: u16, records: &[Rr]) -> Vec<u8> {
+        response_with(query, question_len, flags, records, &[], false)
+    }
+
+    /// The same, with records in the authority section, and an `OPT`
+    /// record.
+    fn response_with(
         query: &[u8],
         question_len: usize,
         flags: u16,
-        records: &[(Vec<u8>, u16, Vec<u8>)],
+        records: &[Rr],
+        authority: &[Rr],
+        opt: bool,
     ) -> Vec<u8> {
         let mut msg = Vec::new();
         msg.extend_from_slice(&query[..2]);
         msg.extend_from_slice(&(0x8180 | flags).to_be_bytes());
         msg.extend_from_slice(&1u16.to_be_bytes());
         msg.extend_from_slice(&(records.len() as u16).to_be_bytes());
-        msg.extend_from_slice(&[0; 4]);
+        msg.extend_from_slice(&(authority.len() as u16).to_be_bytes());
+        msg.extend_from_slice(&u16::from(opt).to_be_bytes());
         msg.extend_from_slice(&query[12..12 + question_len]);
-        for (name, rtype, data) in records {
+        for (name, rtype, data) in records.iter().chain(authority) {
             msg.extend_from_slice(name);
             msg.extend_from_slice(&rtype.to_be_bytes());
             msg.extend_from_slice(&1u16.to_be_bytes());
@@ -321,12 +341,28 @@ mod client {
             msg.extend_from_slice(&(data.len() as u16).to_be_bytes());
             msg.extend_from_slice(data);
         }
+        if opt {
+            msg.extend_from_slice(&[0, 0, 41, 4, 0xd0, 0, 0, 0, 0, 0, 0]);
+        }
         msg
     }
 
+    /// What the server was asked: the name, the type, whether with the
+    /// `AD` bit and with an `OPT` record, and when.
+    #[derive(Clone, Debug)]
+    struct Asked {
+        name: String,
+        qtype: u16,
+        ad: bool,
+        edns: bool,
+        at: Instant,
+    }
+
+    type Log = Mutex<(Vec<(String, u16, bool)>, Vec<Asked>)>;
+
     /// What the server sends for a question: over UDP every message of
     /// the list, over TCP the last one; an empty list is silence.
-    fn zone(query: &[u8], tcp: bool, log: &Mutex<Vec<(String, u16, bool)>>) -> Vec<Vec<u8>> {
+    fn zone(query: &[u8], tcp: bool, log: &Log) -> Vec<Vec<u8>> {
         // The question: labels, then a type and a class.
         let mut name = String::new();
         let mut at = 12;
@@ -341,7 +377,19 @@ mod client {
         }
         let question_len = at + 1 + 4 - 12;
         let qtype = u16::from_be_bytes([query[at + 1], query[at + 2]]);
-        log.lock().unwrap().push((name.clone(), qtype, tcp));
+        let ad = query[3] & 0x20 != 0;
+        let edns = query[11] == 1 && query.get(at + 5..at + 8) == Some(&[0, 0, 41][..]);
+        {
+            let mut log = log.lock().unwrap();
+            log.0.push((name.clone(), qtype, tcp));
+            log.1.push(Asked {
+                name: name.clone(),
+                qtype,
+                ad,
+                edns,
+                at: Instant::now(),
+            });
+        }
 
         // The name of a record: a pointer to the question's.
         let same = vec![0xc0, 12];
@@ -351,10 +399,22 @@ mod client {
             addr[15] = last;
             (same.clone(), AAAA, addr.to_vec())
         };
-        let reply = |flags: u16, records: &[(Vec<u8>, u16, Vec<u8>)]| {
-            vec![response(query, question_len, flags, records)]
+        let reply =
+            |flags: u16, records: &[Rr]| vec![response(query, question_len, flags, records)];
+        let soa = || {
+            let mut data = wire("ns1.test");
+            data.extend_from_slice(&wire("admin.test"));
+            for value in [2026u32, 3600, 600, 86400, 300] {
+                data.extend_from_slice(&value.to_be_bytes());
+            }
+            (wire("test"), SOA, data)
         };
-        let many = |count: u16| -> Vec<(Vec<u8>, u16, Vec<u8>)> {
+        let mx = |preference: u16, host: &str| {
+            let mut data = preference.to_be_bytes().to_vec();
+            data.extend_from_slice(&wire(host));
+            data
+        };
+        let many = |count: u16| -> Vec<Rr> {
             (0..count)
                 .map(|i| (same.clone(), A, vec![198, 51, (i >> 8) as u8, i as u8]))
                 .collect()
@@ -443,17 +503,91 @@ mod client {
             ("1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa.", PTR) => {
                 reply(OK, &[(same.clone(), PTR, wire("six.test"))])
             }
+            // Records of other types.
+            ("mx.test.", MX) => reply(
+                OK,
+                &[
+                    (same.clone(), MX, mx(20, "mail2.test")),
+                    (same.clone(), MX, mx(10, "mail1.test")),
+                ],
+            ),
+            ("mxalias.test.", MX) => reply(
+                OK,
+                &[
+                    (same.clone(), CNAME, wire("mx.test")),
+                    (wire("mx.test"), MX, mx(10, "mail1.test")),
+                    (wire("other.test"), MX, mx(5, "nobody.test")),
+                ],
+            ),
+            ("txt.test.", TXT) => reply(
+                OK,
+                &[
+                    (same.clone(), TXT, b"\x0bv=spf1 -all".to_vec()),
+                    (same.clone(), TXT, b"\x03one\x00\x03two".to_vec()),
+                ],
+            ),
+            ("short.sub.test.", TXT) => reply(OK, &[(same.clone(), TXT, b"\x05found".to_vec())]),
+            ("_sip._tcp.test.", SRV) => {
+                let mut data = [0, 1, 0, 2, 0x13, 0xc4].to_vec();
+                data.extend_from_slice(&wire("sip.test"));
+                reply(OK, &[(same.clone(), SRV, data)])
+            }
+            ("caa.test.", CAA) => reply(
+                OK,
+                &[(same.clone(), CAA, b"\x80\x05issueca.example".to_vec())],
+            ),
+            ("test.", NS) => reply(OK, &[(same.clone(), NS, wire("ns1.test"))]),
+            ("test.", SOA) => reply(OK, &[soa()]),
+            // A name with no record of the type: the zone's `SOA` says
+            // for how long.
+            ("nodata.test.", _) => {
+                vec![response_with(query, question_len, OK, &[], &[soa()], false)]
+            }
+            // A record of a type the client does not know.
+            ("unknown.test.", 99) => reply(OK, &[(same.clone(), 99, vec![1, 2, 3])]),
+            // An `MX` whose name runs past its data.
+            ("badmx.test.", MX) => reply(OK, &[(same.clone(), MX, vec![0, 10, 4, b'm'])]),
+            // With EDNS, 40 addresses fit in a datagram; without, they are
+            // cut.
+            ("edns.test.", A) if tcp => reply(OK, &many(40)),
+            ("edns.test.", A) if edns => {
+                vec![response_with(query, question_len, OK, &many(40), &[], true)]
+            }
+            ("edns.test.", A) => reply(TRUNCATED, &[]),
+            // A server that does not know EDNS, and says so.
+            ("old.test.", A) if edns => reply(FORMAT_ERROR, &[]),
+            ("old.test.", A) => reply(OK, &[v4(5)]),
+            // An answer the server says it validated.
+            ("secure.test.", A) => reply(AUTHENTIC, &[v4(3)]),
+            // `AAAA` answered late (see `late`).
+            ("slow.test.", AAAA) => vec![],
+            ("slow.test.", A) => reply(OK, &[v4(6)]),
             _ => reply(NAME_ERROR, &[]),
         }
     }
+
+    /// The answer to the `AAAA` question of `slow.test`, which the server
+    /// sends after [`SLOW`].
+    fn late(query: &[u8]) -> Option<Vec<u8>> {
+        let name = wire("slow.test");
+        let question = query.get(12..12 + name.len() + 4)?;
+        let aaaa = AAAA.to_be_bytes();
+        if question[..name.len()] != name[..] || question[name.len()..name.len() + 2] != aaaa {
+            return None;
+        }
+        Some(response(query, name.len() + 4, OK, &[]))
+    }
+
+    /// How late `slow.test` is answered.
+    const SLOW: Duration = Duration::from_millis(300);
 
     /// A name server on a loopback address, on the same port for UDP and
     /// TCP, for as long as the value lives.
     struct Server {
         addr: SocketAddr,
         /// The questions it was asked: the name, the type, and whether
-        /// over TCP.
-        log: Arc<Mutex<Vec<(String, u16, bool)>>>,
+        /// over TCP; and more of each.
+        log: Arc<Log>,
         stop: Arc<AtomicBool>,
         threads: Vec<std::thread::JoinHandle<()>>,
     }
@@ -470,7 +604,7 @@ mod client {
                 Some((listener, udp))
             })?;
             let addr = listener.local_addr().unwrap();
-            let log = Arc::new(Mutex::new(Vec::new()));
+            let log = Arc::new(Mutex::new((Vec::new(), Vec::new())));
             let stop = Arc::new(AtomicBool::new(false));
             // Not a receive with a timeout: Windows documents the state of
             // a socket as indeterminate after one that timed out, and a
@@ -493,6 +627,13 @@ mod client {
                         }
                         for msg in zone(&buf[..len], false, &log) {
                             let _ = udp.send_to(&msg, from);
+                        }
+                        if let Some(msg) = late(&buf[..len]) {
+                            let udp = udp.try_clone().unwrap();
+                            std::thread::spawn(move || {
+                                std::thread::sleep(SLOW);
+                                let _ = udp.send_to(&msg, from);
+                            });
                         }
                     }
                 })
@@ -548,7 +689,16 @@ mod client {
 
         /// The questions asked since the last call.
         fn asked(&self) -> Vec<(String, u16, bool)> {
-            std::mem::take(&mut *self.log.lock().unwrap())
+            let mut log = self.log.lock().unwrap();
+            log.1.clear();
+            std::mem::take(&mut log.0)
+        }
+
+        /// The same, with more of each question.
+        fn asked_in_full(&self) -> Vec<Asked> {
+            let mut log = self.log.lock().unwrap();
+            log.0.clear();
+            std::mem::take(&mut log.1)
         }
     }
 
@@ -970,5 +1120,398 @@ mod client {
                 });
             }
         });
+    }
+
+    /// The records of a response, by type.
+    #[test]
+    fn records() {
+        let server = server();
+        let config = server.config();
+
+        let response = config.query("mx.test", RecordType::MX).unwrap();
+        assert_eq!(response.record_type(), RecordType::MX);
+        assert_eq!(response.name().to_string(), "mx.test");
+        assert!(!response.authenticated());
+        let found: Vec<(u16, String)> = response
+            .answers()
+            .map(|record| {
+                assert_eq!(record.ttl(), 60);
+                assert_eq!(record.record_type(), RecordType::MX);
+                assert_eq!(record.name().to_string(), "mx.test");
+                match record.data() {
+                    RecordData::Mx {
+                        preference,
+                        exchange,
+                    } => (*preference, exchange.to_string()),
+                    other => panic!("{other:?}"),
+                }
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [(20, "mail2.test".to_owned()), (10, "mail1.test".to_owned())]
+        );
+        assert!(format!("{response:?}").contains("mail1.test"));
+
+        // Through an alias: the answers are those of where it leads, and
+        // the answer section has the rest.
+        let response = config.query("mxalias.test", RecordType::MX).unwrap();
+        let answers: Vec<String> = response
+            .answers()
+            .map(|record| format!("{} {:?}", record.name(), record.data()))
+            .collect();
+        assert_eq!(
+            answers,
+            [r#"mx.test Mx { preference: 10, exchange: "mail1.test" }"#]
+        );
+        assert_eq!(response.answer_section().count(), 3);
+
+        let response = config.query("txt.test", RecordType::TXT).unwrap();
+        let texts: Vec<Vec<Vec<u8>>> = response
+            .answers()
+            .map(|record| match record.data() {
+                RecordData::Txt(text) => text.strings().map(<[u8]>::to_vec).collect(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                vec![b"v=spf1 -all".to_vec()],
+                vec![b"one".to_vec(), b"".to_vec(), b"two".to_vec()]
+            ]
+        );
+
+        let response = config.query("_sip._tcp.test", RecordType::SRV).unwrap();
+        let srv = response.answers().next().unwrap();
+        match srv.data() {
+            RecordData::Srv {
+                priority,
+                weight,
+                port,
+                target,
+            } => {
+                assert_eq!((*priority, *weight, *port), (1, 2, 5060));
+                assert_eq!(target.to_string(), "sip.test");
+                assert!(target.is_host_name());
+                assert_eq!(
+                    target.labels().collect::<Vec<_>>(),
+                    [&b"sip"[..], &b"test"[..]]
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let response = config.query("caa.test", RecordType::CAA).unwrap();
+        assert_eq!(
+            *response.answers().next().unwrap().data(),
+            RecordData::Caa {
+                flags: 128,
+                tag: b"issue",
+                value: b"ca.example"
+            }
+        );
+        let response = config.query("test", RecordType::NS).unwrap();
+        assert!(matches!(
+            response.answers().next().unwrap().data(),
+            RecordData::Ns(name) if name.to_string() == "ns1.test"
+        ));
+        let response = config.query("test.", RecordType::SOA).unwrap();
+        match response.answers().next().unwrap().data() {
+            RecordData::Soa(soa) => {
+                assert_eq!(soa.primary.to_string(), "ns1.test");
+                assert_eq!(soa.mailbox.to_string(), "admin.test");
+                assert_eq!(
+                    (soa.serial, soa.refresh, soa.retry, soa.expire, soa.minimum),
+                    (2026, 3600, 600, 86400, 300)
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        let response = config.query("unknown.test", RecordType::new(99)).unwrap();
+        assert_eq!(format!("{:?}", response.record_type()), "TYPE99");
+        assert_eq!(
+            *response.answers().next().unwrap().data(),
+            RecordData::Other(&[1, 2, 3])
+        );
+        // The message as it came.
+        assert_eq!(response.as_bytes()[2] & 0x80, 0x80);
+
+        // The search list, for any type.
+        let with_search = config.clone().with_search(&["sub.test"]).unwrap();
+        server.asked();
+        let response = with_search.query("short", RecordType::TXT).unwrap();
+        assert_eq!(response.name().to_string(), "short.sub.test");
+        assert_eq!(names(&server.asked()), ["short.sub.test."]);
+
+        // No such name, no record of the type, and a record that is not
+        // what its type says.
+        for (name, rtype) in [
+            ("missing.test", RecordType::MX),
+            ("mx.test", RecordType::TXT),
+            ("nodata.test", RecordType::MX),
+        ] {
+            let error = config.query(name, rtype).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::NotFound, "{name}");
+        }
+        let config = config.with_attempts(1);
+        let error = config.query("badmx.test", RecordType::MX).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Other);
+        let error = config.query("not a name", RecordType::MX).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+
+    /// EDNS: a longer datagram, and a server that does not know it.
+    #[test]
+    fn edns() {
+        let server = server();
+        let config = server.config();
+        // Without, cut and asked again over TCP.
+        assert_eq!(
+            lookup(&config, "edns.test", IpVersion::V4).unwrap().len(),
+            40
+        );
+        assert_eq!(
+            server.asked(),
+            [
+                ("edns.test.".to_owned(), A, false),
+                ("edns.test.".to_owned(), A, true)
+            ]
+        );
+        // With, the datagram holds it all.
+        let config = config.with_edns(true);
+        assert_eq!(
+            lookup(&config, "edns.test", IpVersion::V4).unwrap().len(),
+            40
+        );
+        let asked = server.asked_in_full();
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].edns && !asked[0].ad);
+        // A server that answers that it does not understand is asked
+        // without.
+        assert_eq!(
+            lookup(&config, "old.test", IpVersion::V4).unwrap(),
+            [ip("192.0.2.5")]
+        );
+        let asked: Vec<bool> = server
+            .asked_in_full()
+            .iter()
+            .map(|asked| asked.edns)
+            .collect();
+        assert_eq!(asked, [true, false]);
+    }
+
+    /// The `AD` bit: asked for, and believed, with `trust_ad` only.
+    #[test]
+    fn trust_ad() {
+        let server = server();
+        let config = server.config();
+        let response = config.query("secure.test", RecordType::A).unwrap();
+        assert!(!response.authenticated());
+        assert!(!server.asked_in_full()[0].ad);
+        let config = config.with_trust_ad(true);
+        let response = config.query("secure.test", RecordType::A).unwrap();
+        assert!(response.authenticated());
+        assert!(server.asked_in_full()[0].ad);
+        let response = config.query("host.test", RecordType::A).unwrap();
+        assert!(!response.authenticated());
+    }
+
+    /// `use-vc`, `no-aaaa`, `single-request`, `rotate`.
+    #[test]
+    fn options() {
+        let server = server();
+        let config = server.config();
+
+        let tcp = config.clone().with_use_tcp(true);
+        assert_eq!(lookup(&tcp, "host.test", IpVersion::Any).unwrap().len(), 3);
+        let mut asked = server.asked();
+        asked.sort();
+        assert_eq!(
+            asked,
+            [
+                ("host.test.".to_owned(), A, true),
+                ("host.test.".to_owned(), AAAA, true)
+            ]
+        );
+        assert_eq!(tcp.reverse(ip("192.0.2.1"), &mut [0; 64]), Ok("host.test"));
+        assert_eq!(server.asked().len(), 1);
+
+        let no_aaaa = config.clone().with_no_aaaa(true);
+        assert_eq!(
+            lookup(&no_aaaa, "host.test", IpVersion::Any).unwrap(),
+            [ip("192.0.2.1"), ip("192.0.2.2")]
+        );
+        assert_eq!(server.asked(), [("host.test.".to_owned(), A, false)]);
+        assert_eq!(
+            kind(lookup(&no_aaaa, "host.test", IpVersion::V6)),
+            ErrorKind::NotFound
+        );
+        assert!(server.asked().is_empty());
+        // A query asks what it is asked.
+        assert!(no_aaaa.query("host.test", RecordType::AAAA).is_ok());
+        server.asked();
+
+        // One question after the other: `A` once `AAAA` has its answer,
+        // which comes late.
+        let single = config.clone().with_single_request(true);
+        assert_eq!(
+            lookup(&single, "slow.test", IpVersion::Any).unwrap(),
+            [ip("192.0.2.6")]
+        );
+        let asked = server.asked_in_full();
+        assert_eq!(asked.len(), 2);
+        assert_eq!((asked[0].qtype, asked[1].qtype), (AAAA, A));
+        assert!(asked.iter().all(|asked| asked.name == "slow.test."));
+        assert!(asked[1].at - asked[0].at >= SLOW);
+        // Together, the answer of `A` waits for that of `AAAA` all the
+        // same.
+        assert_eq!(
+            lookup(&config, "slow.test", IpVersion::Any).unwrap(),
+            [ip("192.0.2.6")]
+        );
+        assert_eq!(server.asked().len(), 2);
+
+        // Each lookup starts with a server drawn at random.
+        let other = self::server();
+        let rotate = Config::new(&[server.addr, other.addr])
+            .unwrap()
+            .with_timeout(Duration::from_secs(20))
+            .with_rotate(true);
+        for _ in 0..64 {
+            lookup(&rotate, "host.test", IpVersion::V4).unwrap();
+        }
+        let (first, second) = (server.asked().len(), other.asked().len());
+        assert_eq!(first + second, 64);
+        assert!(first > 0 && second > 0, "{first} {second}");
+        let fixed = rotate.with_rotate(false);
+        lookup(&fixed, "host.test", IpVersion::V4).unwrap();
+        assert_eq!((server.asked().len(), other.asked().len()), (1, 0));
+    }
+
+    /// A query that does not block, waited for with `poll`: through a
+    /// server that is not there, and over TCP.
+    #[test]
+    fn query_without_waiting() {
+        use oscall::event::{self, PollEntry};
+        use oscall::time::Clock;
+
+        let server = server();
+        let closed = UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let config = Config::new(&[closed, server.addr])
+            .unwrap()
+            .with_timeout(Duration::from_secs(5));
+        let mut query = Query::new(&config, "big.test", RecordType::A).unwrap();
+        assert!(query.socket().is_none() && query.deadline().is_none());
+        assert!(format!("{query:?}").contains("big.test"));
+        let mut sockets = 0;
+        let response = loop {
+            if let Some(response) = query.advance().unwrap() {
+                break response;
+            }
+            sockets += usize::from(query.previous_socket().is_some());
+            let socket = query.socket().unwrap();
+            let left = query
+                .deadline()
+                .unwrap()
+                .saturating_sub(Clock::Monotonic.now().unwrap());
+            event::poll(&mut [PollEntry::new(&socket, query.interest())], Some(left)).unwrap();
+        };
+        assert_eq!(response.answers().count(), 40);
+        // The datagram to the first server, then the second's, then TCP.
+        assert!(sockets >= 1, "{sockets}");
+        assert_eq!(query.advance().unwrap_err().kind(), ErrorKind::InvalidInput);
+        assert!(query.socket().is_none());
+
+        let mut query = Query::new(&server.config(), "missing.test", RecordType::A).unwrap();
+        let error = loop {
+            match query.advance() {
+                Ok(Some(response)) => panic!("{response:?}"),
+                Ok(None) => {
+                    let socket = query.socket().unwrap();
+                    event::poll(&mut [PollEntry::new(&socket, query.interest())], None).unwrap();
+                }
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+        assert!(Query::new(&config, "not a name", RecordType::A).is_err());
+    }
+
+    /// Several queries in one poller, each socket deregistered before the
+    /// query closes it.
+    #[test]
+    #[cfg(feature = "alloc")]
+    fn queries_in_a_poller() {
+        use oscall::event::{Event, Mode, Poller};
+
+        let server = server();
+        let config = server.config().with_search(&["sub.test"]).unwrap();
+        let poller = Poller::new().unwrap();
+        let mut queries: Vec<Option<Query>> = [
+            ("host.test", RecordType::AAAA),
+            ("big.test", RecordType::A),
+            ("mx.test", RecordType::MX),
+            ("short", RecordType::A),
+        ]
+        .iter()
+        .map(|(name, rtype)| Some(Query::new(&config, name, *rtype).unwrap()))
+        .collect();
+        let mut answers = vec![0; queries.len()];
+        let mut left = queries.len();
+        // Each query is advanced once, to start.
+        let mut ready: Vec<usize> = (0..queries.len()).collect();
+        let mut events = [Event::EMPTY; 8];
+        while left > 0 {
+            for token in ready.drain(..) {
+                let Some(query) = queries[token].as_mut() else {
+                    continue;
+                };
+                let registered = query.socket().map(|socket| socket.as_raw());
+                let result = query.advance().unwrap();
+                match query.previous_socket() {
+                    Some(previous) => {
+                        assert_eq!(Some(previous.as_raw()), registered);
+                        poller.deregister(&previous).unwrap();
+                    }
+                    // A socket is never closed while registered.
+                    None => assert!(registered.is_none() || query.socket().is_some()),
+                }
+                match result {
+                    Some(response) => {
+                        answers[token] = response.answers().count();
+                        queries[token] = None;
+                        left -= 1;
+                    }
+                    None => {
+                        let socket = query.socket().unwrap();
+                        let interest = query.interest();
+                        if query.previous_socket().is_none() && registered.is_some() {
+                            poller
+                                .modify(&socket, token, interest, Mode::LEVEL)
+                                .unwrap();
+                        } else {
+                            poller
+                                .register(&socket, token, interest, Mode::LEVEL)
+                                .unwrap();
+                        }
+                    }
+                }
+            }
+            if left == 0 {
+                break;
+            }
+            let count = poller
+                .wait(&mut events, Some(Duration::from_secs(20)))
+                .unwrap();
+            assert!(count > 0, "nothing answered");
+            ready.extend(events[..count].iter().map(Event::token));
+            ready.sort();
+            ready.dedup();
+        }
+        assert_eq!(answers, [1, 40, 2, 1]);
     }
 }

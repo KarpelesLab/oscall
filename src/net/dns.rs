@@ -1,10 +1,11 @@
-//! A DNS client: asking name servers for the addresses of a name, and for
-//! the name of an address.
+//! A DNS client: asking name servers for the addresses of a name, the
+//! name of an address, and the records of any type.
 //!
 //! This is the same code on every system, written on the sockets of this
 //! crate: what it does on one it does on all. A [`Config`] says which
-//! servers to ask and how; [`Config::resolve`] and [`Config::reverse`]
-//! ask them. Nothing is read from the system here: a `Config` is made
+//! servers to ask and how; [`Config::resolve`], [`Config::reverse`] and
+//! [`Config::query`] ask them, and wait, and a [`Query`] asks without
+//! waiting. Nothing is read from the system here: a `Config` is made
 //! from addresses ([`Config::new`]) or from the text of a `resolv.conf`
 //! ([`Config::from_resolv_conf`]), and [`resolve`](super::resolve) is the
 //! function that asks the way the system is set up to.
@@ -22,6 +23,15 @@
 //!     // connect...
 //! #   let _ = addr;
 //! }
+//!
+//! // Records of other types.
+//! let response = config.query("example.com", dns::RecordType::MX)?;
+//! for record in response.answers() {
+//!     if let dns::RecordData::Mx { preference, exchange } = record.data() {
+//!         // `exchange` takes the mail, in the order of `preference`...
+//! #       let _ = (preference, exchange);
+//!     }
+//! }
 //! # Ok(())
 //! # }
 //! ```
@@ -33,21 +43,30 @@
 //! - A question goes out as a datagram (UDP), from a socket of its own and
 //!   so from a port the system picked, with an identifier from the
 //!   system's random generator. An answer is taken only from the address
-//!   that was asked, with that identifier and that question.
+//!   that was asked, with that identifier and that question, and only
+//!   once the whole message is read: a response whose records are not
+//!   what their types say is a server that failed.
 //! - A response the server had to cut to fit a datagram is asked again
-//!   over TCP, of the same server.
+//!   over TCP, of the same server; [`Config::use_tcp`] asks over TCP
+//!   from the start.
+//! - With [`Config::edns`], the query says that datagrams of 1232 bytes
+//!   are welcome (EDNS, RFC 6891), which keeps most answers off TCP; a
+//!   server that does not know EDNS is asked again without it.
 //! - For [`IpVersion::Any`] the two questions (`AAAA` and `A`) are sent
-//!   together and their answers awaited together.
+//!   together and their answers awaited together, unless
+//!   [`Config::single_request`] says one after the other.
 //! - The servers are asked in turn, each for [`Config::timeout`]; a server
 //!   that does not answer, answers that it failed (`SERVFAIL`, `REFUSED`
 //!   and the like), or sends something malformed, gives its turn to the
-//!   next, and the list is gone through [`Config::attempts`] times.
+//!   next, and the list is gone through [`Config::attempts`] times. With
+//!   [`Config::rotate`] each question starts with a server picked at
+//!   random.
 //! - A name is completed from the search list as the C libraries do: a
 //!   name with fewer dots than [`Config::ndots`] is tried with each domain
 //!   of the list first and alone last, one with as many is tried alone
 //!   first, and one that ends with a dot is tried alone and that is all.
-//!   The first that has addresses wins. A lookup that fails for want of an
-//!   answer is not continued with the next domain.
+//!   The first that has records of the type asked for wins. A lookup that
+//!   fails for want of an answer is not continued with the next domain.
 //! - Aliases (`CNAME`) are followed within the response, which is where a
 //!   recursive server puts the whole chain.
 //! - No memory is allocated. A response is read into 4 KiB on the stack,
@@ -55,25 +74,37 @@
 //!   memory from the heap with the `alloc` feature, and fails with
 //!   [`MessageTooLong`](ErrorKind::MessageTooLong) without it.
 //!
+//! # Without waiting
+//!
+//! A [`Query`] is a question in progress: it says which socket to wait
+//! on, for what and until when, and [`Query::advance`] does what can be
+//! done without waiting. The program waits how it likes:
+//! [`event::poll`](crate::event::poll), or a
+//! [`Poller`](crate::event::Poller) among its other sockets.
+//!
 //! # What it does not do
 //!
 //! - **Validate** (DNSSEC): it believes the server, as every stub does.
 //!   What protects an answer is the unpredictable port and identifier,
-//!   and the path to the server.
-//! - **Encrypt**: no DNS over TLS or HTTPS.
-//! - **EDNS**: a response is at most 512 bytes over UDP, and longer ones
-//!   come over TCP.
+//!   and the path to the server. Validating needs the cryptography of
+//!   signatures, which a crate without dependencies would have to carry
+//!   itself. What a server says of its own validation (the `AD` bit) is
+//!   only passed on when [`Config::trust_ad`] says the path to it is
+//!   trusted.
+//! - **Encrypt**: no DNS over TLS or HTTPS, which need TLS, for the same
+//!   reason.
+//! - **Cache**: every call asks. A [`Cache`] (with the `alloc` feature)
+//!   is one a program keeps and passes.
 //! - **Internationalised names** (IDNA): a name is letters, digits, `-`
-//!   and `_` between dots. Converting a name in another script to its
-//!   `xn--` form is the caller's business.
-//! - **Cache**: every call asks.
+//!   and `_` between dots. [`to_ascii`] converts a name in another script
+//!   to its `xn--` form, within the limits it states.
 //! - **Other name services**: multicast DNS (`.local`), LLMNR, NetBIOS.
 //!   See [`resolve`](super::resolve) for what that means on Linux.
-//! - Of `resolv.conf`: the options other than `ndots`, `timeout` and
-//!   `attempts` (`rotate`, `edns0`, `use-vc`, `single-request`...), the
-//!   `sortlist` line, the variables `LOCALDOMAIN` and `RES_OPTIONS`, and
-//!   name servers given with the name of an interface (`fe80::1%eth0`; a
-//!   number, `fe80::1%2`, is taken).
+//! - Of `resolv.conf`: the options other than those [`Config`] has
+//!   (`inet6`, `no-tld-query`, `no-reload`...), the `sortlist` line, the
+//!   variables `LOCALDOMAIN` and `RES_OPTIONS`, and name servers given
+//!   with the name of an interface (`fe80::1%eth0`; a number, `fe80::1%2`,
+//!   is taken).
 //!
 //! # Errors
 //!
@@ -91,17 +122,20 @@
 //!   create a socket.
 
 pub(crate) mod conf;
+mod exchange;
 pub(crate) mod message;
+mod record;
 mod sort;
 
 use core::net::{IpAddr, SocketAddr};
 use core::time::Duration;
 
-use self::message::{Answer, Header, MAX_UDP, Name, TYPE_A, TYPE_AAAA, TYPE_PTR};
-use super::{Family, IpVersion, OwnedSocket, Protocol, RecvFlags, SendFlags, Type};
+use self::exchange::{Buf, Exchange, Retired};
+use self::message::{Answer, Name, TYPE_A, TYPE_AAAA, TYPE_PTR};
+pub use self::record::{DomainName, Record, RecordData, RecordType, Response, Soa, Txt};
+use super::{BorrowedSocket, IpVersion};
 use crate::event::{Interest, PollEntry};
-use crate::time::Clock;
-use crate::{Error, ErrorKind, Result};
+use crate::{ErrorKind, Result};
 
 /// The most name servers a [`Config`] holds: what the C libraries read of
 /// a `resolv.conf`.
@@ -109,8 +143,6 @@ pub const MAX_SERVERS: usize = 3;
 /// The most domains of a search list, and the room for their text.
 const MAX_SEARCH: usize = 6;
 const SEARCH_TEXT: usize = 256;
-/// What is read on the stack.
-const BUFFER: usize = 4096;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_TIMEOUT: Duration = Duration::from_secs(30);
@@ -118,6 +150,14 @@ const DEFAULT_ATTEMPTS: u8 = 2;
 const MAX_ATTEMPTS: u8 = 5;
 const DEFAULT_NDOTS: u8 = 1;
 const MAX_NDOTS: u8 = 15;
+
+/// The options of a [`Config`] that are on or off.
+const ROTATE: u8 = 1;
+const EDNS: u8 = 2;
+const SINGLE_REQUEST: u8 = 4;
+const USE_TCP: u8 = 8;
+const NO_AAAA: u8 = 16;
+const TRUST_AD: u8 = 32;
 
 /// Which name servers to ask, and how: see [the module](self).
 #[derive(Clone)]
@@ -130,6 +170,7 @@ pub struct Config {
     ndots: u8,
     attempts: u8,
     timeout: Duration,
+    options: u8,
 }
 
 impl Config {
@@ -143,6 +184,7 @@ impl Config {
             ndots: DEFAULT_NDOTS,
             attempts: DEFAULT_ATTEMPTS,
             timeout: DEFAULT_TIMEOUT,
+            options: 0,
         }
     }
 
@@ -150,7 +192,7 @@ impl Config {
     /// [`MAX_SERVERS`] addresses, each with its port (53 is where name
     /// servers listen). No search list, and the defaults a `resolv.conf`
     /// has: 5 seconds for each server, the list gone through twice, one
-    /// dot.
+    /// dot, and every option off.
     ///
     /// Fails with [`InvalidInput`](ErrorKind::InvalidInput) for no server
     /// or too many.
@@ -168,9 +210,11 @@ impl Config {
     /// `resolv.conf(5)` has it: its `nameserver` lines (the first three,
     /// on port 53), its last `search` or `domain` line (six domains and
     /// 255 characters at most; what is beyond is left out), and of its
-    /// `options` lines `ndots` (15 at most), `timeout` (30 at most) and
-    /// `attempts` (5 at most). Anything else is ignored, as is a line
-    /// that cannot be read.
+    /// `options` lines `ndots` (15 at most), `timeout` (30 at most),
+    /// `attempts` (5 at most), `rotate`, `edns0`, `single-request` and
+    /// `single-request-reopen`, `use-vc`, `no-aaaa` and `trust-ad`, which
+    /// set what the methods of the same names say. Anything else is
+    /// ignored, as is a line that cannot be read.
     ///
     /// A text that names no server gives one that asks `127.0.0.1`, which
     /// is what the C libraries do with a file that is empty or missing.
@@ -296,10 +340,119 @@ impl Config {
         self
     }
 
+    fn option(&self, bit: u8) -> bool {
+        self.options & bit != 0
+    }
+
+    fn with_option(mut self, bit: u8, on: bool) -> Self {
+        if on {
+            self.options |= bit;
+        } else {
+            self.options &= !bit;
+        }
+        self
+    }
+
+    /// Whether each question starts with a server picked at random rather
+    /// than with the first (`options rotate`), which spreads the load
+    /// over the servers. The C libraries go round the list from one
+    /// lookup to the next, which is state kept between calls: oscall
+    /// keeps none, and draws.
+    #[must_use]
+    pub fn rotate(&self) -> bool {
+        self.option(ROTATE)
+    }
+
+    /// Sets [`rotate`](Self::rotate).
+    #[must_use]
+    pub fn with_rotate(self, rotate: bool) -> Self {
+        self.with_option(ROTATE, rotate)
+    }
+
+    /// Whether queries say that datagrams of 1232 bytes are welcome (EDNS,
+    /// `options edns0`), where 512 is the limit without, past which an
+    /// answer comes over TCP. A server that answers that it does not
+    /// understand the query, without saying it knows EDNS, is asked again
+    /// without it.
+    #[must_use]
+    pub fn edns(&self) -> bool {
+        self.option(EDNS)
+    }
+
+    /// Sets [`edns`](Self::edns).
+    #[must_use]
+    pub fn with_edns(self, edns: bool) -> Self {
+        self.with_option(EDNS, edns)
+    }
+
+    /// Whether the two questions of [`IpVersion::Any`] are asked one after
+    /// the other, the second once the first has its answer, rather than
+    /// together (`options single-request`, for the firewalls and the
+    /// routers that lose one of two datagrams sent at once from one
+    /// port). Each question has a socket of its own anyway, which is what
+    /// `single-request-reopen` asks for: the option sets this too.
+    #[must_use]
+    pub fn single_request(&self) -> bool {
+        self.option(SINGLE_REQUEST)
+    }
+
+    /// Sets [`single_request`](Self::single_request).
+    #[must_use]
+    pub fn with_single_request(self, single: bool) -> Self {
+        self.with_option(SINGLE_REQUEST, single)
+    }
+
+    /// Whether questions are asked over TCP from the start (`options
+    /// use-vc`), rather than as datagrams.
+    #[must_use]
+    pub fn use_tcp(&self) -> bool {
+        self.option(USE_TCP)
+    }
+
+    /// Sets [`use_tcp`](Self::use_tcp).
+    #[must_use]
+    pub fn with_use_tcp(self, tcp: bool) -> Self {
+        self.with_option(USE_TCP, tcp)
+    }
+
+    /// Whether [`resolve`](Self::resolve) leaves IPv6 out (`options
+    /// no-aaaa`): no `AAAA` question is asked, [`IpVersion::Any`] is
+    /// [`IpVersion::V4`], and [`IpVersion::V6`] finds nothing. A
+    /// [`query`](Self::query) asks what it is asked.
+    #[must_use]
+    pub fn no_aaaa(&self) -> bool {
+        self.option(NO_AAAA)
+    }
+
+    /// Sets [`no_aaaa`](Self::no_aaaa).
+    #[must_use]
+    pub fn with_no_aaaa(self, no_aaaa: bool) -> Self {
+        self.with_option(NO_AAAA, no_aaaa)
+    }
+
+    /// Whether the servers are trusted to validate (`options trust-ad`):
+    /// queries then carry the `AD` bit, which asks the server to say
+    /// whether it validated the answer with DNSSEC, and
+    /// [`Response::authenticated`] passes on what it says. Without it,
+    /// that is always `false`: the bit means something only when the
+    /// server, and the path to it, are trusted (a server on the machine,
+    /// or a network that is).
+    #[must_use]
+    pub fn trust_ad(&self) -> bool {
+        self.option(TRUST_AD)
+    }
+
+    /// Sets [`trust_ad`](Self::trust_ad).
+    #[must_use]
+    pub fn with_trust_ad(self, trust: bool) -> Self {
+        self.with_option(TRUST_AD, trust)
+    }
+
     /// Asks the servers for the addresses of `host`, writes them to
     /// `addrs` with `port`, and returns how many were written: those of
-    /// IPv6 first, each kind in the order the server gave. Addresses
-    /// that do not fit in `addrs` are left out.
+    /// IPv6 first, each kind in the order the server gave ([`sort`] puts
+    /// them in the order to try them in). Addresses that do not fit in
+    /// `addrs` are left out.
     ///
     /// A `host` that is an address already (`192.0.2.1`, `2001:db8::1`)
     /// is returned as it is, and no server is asked. Otherwise it must be
@@ -320,62 +473,66 @@ impl Config {
         if let Some(count) = literal(host, port, version, addrs)? {
             return Ok(count);
         }
-        let host = host.as_bytes();
-        let alone = Name::from_text(host).ok_or(ErrorKind::InvalidInput)?;
-        let complete = host.ends_with(b".");
-        let dots = host.iter().filter(|&&byte| byte == b'.').count() - usize::from(complete);
-        let alone_first = complete || dots >= usize::from(self.ndots);
-
-        // How many addresses were written, or `None` when the name has
-        // none: with nowhere to write, a name that has some is `Some(0)`.
-        let ask = |name: &Name, addrs: &mut [SocketAddr]| -> Result<Option<usize>> {
-            let mut questions = [Question::new(TYPE_AAAA), Question::new(TYPE_A)];
-            let questions = match version {
-                IpVersion::Any => &mut questions[..],
-                IpVersion::V6 => &mut questions[..1],
-                IpVersion::V4 => &mut questions[1..],
-            };
-            let (mut count, mut found) = (0, false);
-            self.lookup(name, questions, &mut |qtype, msg, header| {
-                let before = count;
-                let answer = message::addresses(msg, header, name, qtype, |addr| {
-                    if let Some(slot) = addrs.get_mut(count) {
-                        *slot = SocketAddr::new(addr, port);
-                        count += 1;
-                    }
-                });
-                match answer {
-                    Some(Answer::Found(_)) => found = true,
-                    Some(Answer::Nothing) => {}
-                    // What a malformed response gave before it went wrong
-                    // is not kept.
-                    None => count = before,
-                }
-                answer
-            })?;
-            v6_first(addrs.get_mut(..count).ok_or(ErrorKind::Other)?);
-            Ok(found.then_some(count))
+        let mut candidates = Candidates::new(self, host)?;
+        let version = match version {
+            IpVersion::V6 if self.no_aaaa() => return Err(ErrorKind::NotFound.into()),
+            _ if self.no_aaaa() => IpVersion::V4,
+            version => version,
         };
-
-        if alone_first && let Some(count) = ask(&alone, addrs)? {
-            return Ok(count);
-        }
-        if !complete {
-            for domain in self.search() {
-                let mut name = alone.clone();
-                // A name the domain makes too long is not asked for.
-                if name.push_text(domain.as_bytes()).is_none() {
-                    continue;
-                }
-                if let Some(count) = ask(&name, addrs)? {
-                    return Ok(count);
-                }
+        while let Some(name) = candidates.next(self) {
+            if let Some(count) = self.addresses(name, port, version, addrs)? {
+                return Ok(count);
             }
         }
-        if !alone_first && let Some(count) = ask(&alone, addrs)? {
-            return Ok(count);
-        }
         Err(ErrorKind::NotFound.into())
+    }
+
+    /// Asks for the addresses of `name`, as [`resolve`](Self::resolve)
+    /// writes them. `None` when the name has none: with nowhere to write,
+    /// a name that has some is `Some(0)`.
+    fn addresses(
+        &self,
+        name: Name,
+        port: u16,
+        version: IpVersion,
+        addrs: &mut [SocketAddr],
+    ) -> Result<Option<usize>> {
+        let (first, second) = match version {
+            IpVersion::V6 => (TYPE_AAAA, None),
+            IpVersion::V4 => (TYPE_A, None),
+            IpVersion::Any => (TYPE_AAAA, Some(TYPE_A)),
+        };
+        let mut exchanges = [
+            Some(Exchange::new(self, name.clone(), first)?),
+            match second {
+                Some(qtype) => Some(Exchange::new(self, name, qtype)?),
+                None => None,
+            },
+        ];
+        if self.single_request() {
+            run(&mut exchanges[..1])?;
+            run(&mut exchanges[1..])?;
+        } else {
+            run(&mut exchanges)?;
+        }
+        let (mut count, mut found) = (0, false);
+        for exchange in exchanges.iter().flatten() {
+            let Some(header) = exchange.answer() else {
+                continue;
+            };
+            if header.rcode != message::RCODE_OK {
+                continue;
+            }
+            let msg = exchange.buf.as_slice();
+            let answer = message::addresses(msg, header, &exchange.name, exchange.qtype, |addr| {
+                if let Some(slot) = addrs.get_mut(count) {
+                    *slot = SocketAddr::new(addr, port);
+                    count += 1;
+                }
+            });
+            found |= matches!(answer, Some(Answer::Found(_)));
+        }
+        Ok(found.then_some(count))
     }
 
     /// Asks the servers for the name of `addr` (its `PTR` record, under
@@ -393,22 +550,16 @@ impl Config {
     /// servers for the address writes what they like there.
     pub fn reverse<'a>(&self, addr: IpAddr, buf: &'a mut [u8]) -> Result<&'a str> {
         let name = Name::reverse(addr);
-        let mut found = None;
-        self.lookup(
-            &name,
-            &mut [Question::new(TYPE_PTR)],
-            &mut |_, msg, header| {
-                let pointer = message::pointer(msg, header, &name)?;
-                Some(match pointer {
-                    Some(pointer) => {
-                        found = Some(pointer);
-                        Answer::Found(1)
-                    }
-                    None => Answer::Nothing,
-                })
-            },
-        )?;
-        let found = found.ok_or(ErrorKind::NotFound)?;
+        let mut exchanges = [Some(Exchange::new(self, name.clone(), TYPE_PTR)?)];
+        run(&mut exchanges)?;
+        let exchange = exchanges[0].as_ref().ok_or(ErrorKind::Other)?;
+        let header = exchange.answer().ok_or(ErrorKind::Other)?;
+        if header.rcode != message::RCODE_OK {
+            return Err(ErrorKind::NotFound.into());
+        }
+        let found = message::pointer(exchange.buf.as_slice(), header, &name)
+            .flatten()
+            .ok_or(ErrorKind::NotFound)?;
         let mut text = [0u8; message::MAX_NAME];
         let len = found.to_text(&mut text).ok_or(ErrorKind::NotFound)?;
         let out = buf.get_mut(..len).ok_or(ErrorKind::BufferTooSmall)?;
@@ -416,35 +567,30 @@ impl Config {
         core::str::from_utf8(out).map_err(|_| ErrorKind::Other.into())
     }
 
-    /// Gets every question answered, by whichever server will, and gives
-    /// each response to `handle`, which says what it found in it (`None`
-    /// for a response that is malformed).
-    fn lookup(
-        &self,
-        name: &Name,
-        questions: &mut [Question],
-        handle: &mut Handle<'_>,
-    ) -> Result<()> {
-        // What went wrong last: a system error, or a server that answered
-        // without an answer.
-        let mut error = None;
-        let mut failed = false;
-        for _ in 0..self.attempts {
-            for server in self.servers() {
-                match ask(server, self.timeout, name, questions, handle) {
-                    Ok(Asked::Answered) => return Ok(()),
-                    Ok(Asked::Silent) => {}
-                    Ok(Asked::Failed) => failed = true,
-                    Err(e) if e.kind() == ErrorKind::Unsupported => return Err(e),
-                    Err(e) => error = Some(e),
-                }
+    /// Asks the servers for the records of type `rtype` of `name`, and
+    /// returns the response that has some: [`Response::answers`] are
+    /// those.
+    ///
+    /// `name` is completed from the search list as for
+    /// [`resolve`](Self::resolve), and is a name as it takes them, except
+    /// that an address is a name like any other here (`1.2.0.192` is a
+    /// name of four labels). Fails with [`NotFound`](ErrorKind::NotFound)
+    /// when the name does not exist or has no record of the type, and
+    /// otherwise as [the module](self) says.
+    ///
+    /// This is a [`Query`] that is waited for.
+    pub fn query(&self, name: &str, rtype: RecordType) -> Result<Response> {
+        let mut query = Query::new(self, name, rtype)?;
+        loop {
+            if let Some(response) = query.advance()? {
+                return Ok(response);
             }
+            let (Some(socket), Some(deadline)) = (query.exchange.owned_socket(), query.deadline())
+            else {
+                return Err(ErrorKind::Other.into());
+            };
+            wait(&mut [PollEntry::new(socket, query.interest())], deadline)?;
         }
-        Err(match (error, failed) {
-            (Some(error), _) => error,
-            (None, true) => ErrorKind::Other.into(),
-            (None, false) => ErrorKind::TimedOut.into(),
-        })
     }
 }
 
@@ -462,13 +608,276 @@ impl core::fmt::Debug for Config {
             .field("ndots", &self.ndots)
             .field("timeout", &self.timeout)
             .field("attempts", &self.attempts)
+            .field("rotate", &self.rotate())
+            .field("edns", &self.edns())
+            .field("single_request", &self.single_request())
+            .field("use_tcp", &self.use_tcp())
+            .field("no_aaaa", &self.no_aaaa())
+            .field("trust_ad", &self.trust_ad())
             .finish()
     }
 }
 
-/// What a response is given to: the type of the question, the message and
-/// its header.
-type Handle<'a> = dyn FnMut(u16, &[u8], &Header) -> Option<Answer> + 'a;
+/// The names a name given is tried as, in order: alone, and completed by
+/// each domain of the search list, as [the module](self) says.
+#[derive(Clone)]
+struct Candidates {
+    alone: Name,
+    complete: bool,
+    alone_first: bool,
+    /// The place of the next: 0 for the name alone first, then those of
+    /// the domains, then the name alone last.
+    next: usize,
+}
+
+impl Candidates {
+    fn new(config: &Config, host: &str) -> Result<Self> {
+        let host = host.as_bytes();
+        let alone = Name::from_text(host).ok_or(ErrorKind::InvalidInput)?;
+        let complete = host.ends_with(b".");
+        let dots = host.iter().filter(|&&byte| byte == b'.').count() - usize::from(complete);
+        Ok(Self {
+            alone,
+            complete,
+            alone_first: complete || dots >= usize::from(config.ndots),
+            next: 0,
+        })
+    }
+
+    fn next(&mut self, config: &Config) -> Option<Name> {
+        loop {
+            let place = self.next;
+            self.next += 1;
+            if place == 0 {
+                if self.alone_first {
+                    return Some(self.alone.clone());
+                }
+                continue;
+            }
+            if self.complete {
+                return None;
+            }
+            match config.search().nth(place - 1) {
+                Some(domain) => {
+                    let mut name = self.alone.clone();
+                    // A name the domain makes too long is not asked for.
+                    if name.push_text(domain.as_bytes()).is_some() {
+                        return Some(name);
+                    }
+                }
+                None => {
+                    let last = place == config.search().count() + 1;
+                    return (last && !self.alone_first).then(|| self.alone.clone());
+                }
+            }
+        }
+    }
+}
+
+/// Waits until one of `entries` is ready or `deadline` passes, on the
+/// monotonic clock.
+fn wait(entries: &mut [PollEntry<'_>], deadline: Duration) -> Result<()> {
+    let left = deadline.saturating_sub(exchange::now()?);
+    if left.is_zero() {
+        return Ok(());
+    }
+    match crate::event::poll(entries, Some(left)) {
+        // A signal handler ran: the caller looks again.
+        Err(error) if error.kind() == ErrorKind::Interrupted => Ok(()),
+        Err(error) => Err(error),
+        Ok(_) => Ok(()),
+    }
+}
+
+/// Takes `exchanges` (one or two) to their end together, waiting on their
+/// sockets. The first error is the result.
+fn run(exchanges: &mut [Option<Exchange>]) -> Result<()> {
+    let mut retired = Retired::default();
+    loop {
+        retired.begin();
+        let mut deadline = None;
+        for exchange in exchanges.iter_mut().flatten() {
+            if !exchange.advance(&mut retired)? {
+                let next = exchange.deadline();
+                deadline = Some(deadline.map_or(next, |deadline: Duration| deadline.min(next)));
+            }
+        }
+        let Some(deadline) = deadline else {
+            return Ok(());
+        };
+        let mut waiting = exchanges
+            .iter()
+            .flatten()
+            .filter_map(|exchange| Some((exchange.owned_socket()?, exchange.interest())));
+        let Some((socket, interest)) = waiting.next() else {
+            continue;
+        };
+        let mut entries = [PollEntry::new(socket, interest); 2];
+        let mut count = 1;
+        if let Some((socket, interest)) = waiting.next() {
+            entries[1] = PollEntry::new(socket, interest);
+            count = 2;
+        }
+        wait(&mut entries[..count], deadline)?;
+    }
+}
+
+/// A question asked of the servers of a [`Config`], without waiting: the
+/// same as [`Config::query`], which is this and a wait.
+///
+/// [`new`](Self::new) sends nothing. Call [`advance`](Self::advance),
+/// which sends the question, and then again whenever [`socket`](Self::socket)
+/// is ready for [`interest`](Self::interest) or the
+/// [`deadline`](Self::deadline) has passed, until it gives the response
+/// or an error. Calling it at other times does no harm.
+///
+/// The socket changes as the query goes: from one server to the next,
+/// from UDP to TCP. After a call that changed it, the socket that was
+/// waited on before is [`previous_socket`](Self::previous_socket), still
+/// open until the next call: one registered with a
+/// [`Poller`](crate::event::Poller) is deregistered then.
+///
+/// ```no_run
+/// use oscall::event::{self, PollEntry};
+/// use oscall::net::dns::{Config, Query, RecordType};
+/// use oscall::time::Clock;
+///
+/// # fn main() -> oscall::Result<()> {
+/// let config = Config::new(&["192.0.2.53:53".parse().unwrap()])?;
+/// let mut query = Query::new(&config, "_imaps._tcp.example.com", RecordType::SRV)?;
+/// let response = loop {
+///     if let Some(response) = query.advance()? {
+///         break response;
+///     }
+///     // Here, anything else the program waits for, in the same poll.
+///     let (Some(socket), Some(deadline)) = (query.socket(), query.deadline()) else {
+///         unreachable!()
+///     };
+///     let left = deadline.saturating_sub(Clock::Monotonic.now()?);
+///     event::poll(&mut [PollEntry::new(&socket, query.interest())], Some(left))?;
+/// };
+/// for record in response.answers() {
+///     println!("{:?}", record.data());
+/// }
+/// # Ok(())
+/// # }
+/// ```
+pub struct Query {
+    config: Config,
+    candidates: Candidates,
+    exchange: Exchange,
+    retired: Retired,
+    over: bool,
+}
+
+impl Query {
+    /// A query for the records of type `rtype` of `name`, as
+    /// [`Config::query`] asks: nothing is sent yet.
+    ///
+    /// Fails with [`InvalidInput`](ErrorKind::InvalidInput) when `name`
+    /// is not a name.
+    pub fn new(config: &Config, name: &str, rtype: RecordType) -> Result<Self> {
+        let mut candidates = Candidates::new(config, name)?;
+        let first = candidates.next(config).ok_or(ErrorKind::InvalidInput)?;
+        Ok(Self {
+            config: config.clone(),
+            candidates,
+            exchange: Exchange::new(config, first, rtype.code())?,
+            retired: Retired::default(),
+            over: false,
+        })
+    }
+
+    /// Does what can be done without waiting: sends, receives, goes to the
+    /// next server or the next name of the search list. `Ok(None)` while
+    /// the response is still to come; the response, or an error, at the
+    /// end (see [`Config::query`]).
+    ///
+    /// Once it has given one or the other it fails with
+    /// [`InvalidInput`](ErrorKind::InvalidInput).
+    pub fn advance(&mut self) -> Result<Option<Response>> {
+        if self.over {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        self.retired.begin();
+        let result = self.step();
+        if !matches!(result, Ok(None)) {
+            self.over = true;
+        }
+        result
+    }
+
+    fn step(&mut self) -> Result<Option<Response>> {
+        loop {
+            if !self.exchange.advance(&mut self.retired)? {
+                return Ok(None);
+            }
+            let exchange = &mut self.exchange;
+            let header = *exchange.answer().ok_or(ErrorKind::Other)?;
+            if header.rcode == message::RCODE_OK {
+                let found = message::walk(
+                    exchange.buf.as_slice(),
+                    &header,
+                    &exchange.name,
+                    exchange.qtype,
+                    |_| Some(()),
+                );
+                if let Some((Answer::Found(_), _)) = found {
+                    let buf = core::mem::replace(&mut exchange.buf, Buf::new());
+                    return Ok(Some(Response::new(
+                        buf,
+                        header,
+                        exchange.name.clone(),
+                        exchange.qtype,
+                        exchange.trust_ad(),
+                    )));
+                }
+            }
+            // No such name, or no record of the type: the next name.
+            let Some(name) = self.candidates.next(&self.config) else {
+                return Err(ErrorKind::NotFound.into());
+            };
+            let qtype = self.exchange.qtype;
+            self.exchange = Exchange::new(&self.config, name, qtype)?;
+        }
+    }
+
+    /// The socket to wait on; `None` before the first
+    /// [`advance`](Self::advance) and after the last.
+    pub fn socket(&self) -> Option<BorrowedSocket<'_>> {
+        self.exchange.socket()
+    }
+
+    /// What to wait for on [`socket`](Self::socket): to read, or to write
+    /// while a TCP connection is made.
+    pub fn interest(&self) -> Interest {
+        self.exchange.interest()
+    }
+
+    /// When to call [`advance`](Self::advance) whatever the socket says,
+    /// as a time of [`Clock::Monotonic`](crate::time::Clock::Monotonic);
+    /// `None` when there is no socket.
+    pub fn deadline(&self) -> Option<Duration> {
+        self.exchange.socket().map(|_| self.exchange.deadline())
+    }
+
+    /// The socket the query waited on before the last call to
+    /// [`advance`](Self::advance), if that call put it aside: it stays
+    /// open until the next call.
+    pub fn previous_socket(&self) -> Option<BorrowedSocket<'_>> {
+        self.retired.socket()
+    }
+}
+
+impl core::fmt::Debug for Query {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Query")
+            .field("name", &DomainName::new(self.exchange.name.clone()))
+            .field("record_type", &RecordType::new(self.exchange.qtype))
+            .field("socket", &self.socket())
+            .finish_non_exhaustive()
+    }
+}
 
 /// The answer for a `host` that is an address already. `None` if it is
 /// not one.
@@ -529,287 +938,9 @@ pub fn sort(addrs: &mut [SocketAddr]) {
     sort::sort(addrs);
 }
 
-/// Puts the IPv6 addresses before the others, each kind in its order.
-pub(crate) fn v6_first(addrs: &mut [SocketAddr]) {
-    partition(addrs, SocketAddr::is_ipv6);
-}
-
-/// Puts the addresses `first` holds for before the others, each group in
-/// the order it had. The lists are short: this is an insertion.
-fn partition(addrs: &mut [SocketAddr], mut first: impl FnMut(&SocketAddr) -> bool) {
-    let mut front = 0;
-    for i in 0..addrs.len() {
-        if first(&addrs[i]) {
-            addrs[front..=i].rotate_right(1);
-            front += 1;
-        }
-    }
-}
-
-/// One question of a lookup.
-struct Question {
-    qtype: u16,
-    id: u16,
-    answered: bool,
-}
-
-impl Question {
-    fn new(qtype: u16) -> Self {
-        Self {
-            qtype,
-            id: 0,
-            answered: false,
-        }
-    }
-}
-
-/// How asking one server went.
-enum Asked {
-    /// Every question has its answer.
-    Answered,
-    /// The time passed.
-    Silent,
-    /// The server answered that it could not, or not in DNS.
-    Failed,
-}
-
-fn now() -> Result<Duration> {
-    Clock::Monotonic.now()
-}
-
-/// Waits until `socket` is ready for `interest` or `deadline` passes, and
-/// says whether it is ready.
-fn wait(socket: &OwnedSocket, interest: Interest, deadline: Duration) -> Result<bool> {
-    loop {
-        let left = deadline.saturating_sub(now()?);
-        if left.is_zero() {
-            return Ok(false);
-        }
-        let mut entry = [PollEntry::new(socket, interest)];
-        match crate::event::poll(&mut entry, Some(left)) {
-            Ok(0) => return Ok(false),
-            Ok(_) => return Ok(true),
-            // A signal handler ran: the deadline has not moved.
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
-    }
-}
-
-fn socket_for(server: &SocketAddr, ty: Type) -> Result<OwnedSocket> {
-    let family = if server.is_ipv4() {
-        Family::Ipv4
-    } else {
-        Family::Ipv6
-    };
-    super::socket(family, ty, Protocol::Default)
-}
-
-/// Whether a failed call on a socket only means "not now".
-fn retry(error: Error) -> bool {
-    matches!(
-        error.kind(),
-        ErrorKind::WouldBlock | ErrorKind::Interrupted | ErrorKind::TimedOut
-    )
-}
-
-/// Asks `server` the questions that have no answer yet, and waits
-/// `timeout` for it.
-fn ask(
-    server: &SocketAddr,
-    timeout: Duration,
-    name: &Name,
-    questions: &mut [Question],
-    handle: &mut Handle<'_>,
-) -> Result<Asked> {
-    // A socket for this server and this time: its port is one the system
-    // picks, and being connected it takes datagrams from that server
-    // alone.
-    let socket = socket_for(server, Type::Datagram)?;
-    super::connect(&socket, &(*server).into())?;
-
-    let mut ids = [0u8; 2];
-    let mut used = None;
-    for question in questions.iter_mut().filter(|question| !question.answered) {
-        // An identifier nobody can guess, and not the other question's.
-        loop {
-            crate::rand::fill(&mut ids)?;
-            question.id = u16::from_ne_bytes(ids);
-            if used != Some(question.id) {
-                break;
-            }
-        }
-        used = Some(question.id);
-        let mut query = [0u8; MAX_UDP];
-        let len = message::write_query(&mut query, question.id, name, question.qtype);
-        super::send(&socket, &query[..len], SendFlags::empty())?;
-    }
-
-    let deadline = now()?.saturating_add(timeout);
-    let mut buf = [0u8; BUFFER];
-    loop {
-        if questions.iter().all(|question| question.answered) {
-            return Ok(Asked::Answered);
-        }
-        if !wait(&socket, Interest::READABLE, deadline)? {
-            return Ok(Asked::Silent);
-        }
-        let len = match super::recv(&socket, &mut buf, RecvFlags::empty()) {
-            Ok(len) => len,
-            Err(error) if retry(error) => continue,
-            Err(error) => return Err(error),
-        };
-        // Whose answer is it? Anything else is noise, or an attack.
-        let asked = questions
-            .iter_mut()
-            .filter(|question| !question.answered)
-            .find_map(|question| {
-                let header = message::parse_header(&buf[..len], question.id, name, question.qtype)?;
-                Some((question, header))
-            });
-        let Some((question, header)) = asked else {
-            continue;
-        };
-        let answer = match header.rcode {
-            message::RCODE_NAME_ERROR => Some(Answer::Nothing),
-            message::RCODE_OK if header.truncated => {
-                // The whole of it is to be had over TCP.
-                match tcp(server, timeout, name, question, &mut buf, handle) {
-                    Ok(answer) => answer,
-                    // A server that does not speak TCP has not answered.
-                    Err(error) if error.kind() == ErrorKind::MessageTooLong => return Err(error),
-                    Err(_) => return Ok(Asked::Failed),
-                }
-            }
-            message::RCODE_OK => handle(question.qtype, &buf[..len], &header),
-            _ => None,
-        };
-        match answer {
-            Some(_) => question.answered = true,
-            None => return Ok(Asked::Failed),
-        }
-    }
-}
-
-/// Asks `server` one question over TCP, where a message travels after
-/// its length, and gives the response to `handle`. `Ok(None)` for a
-/// response that is not an answer.
-fn tcp(
-    server: &SocketAddr,
-    timeout: Duration,
-    name: &Name,
-    question: &Question,
-    buf: &mut [u8; BUFFER],
-    handle: &mut Handle<'_>,
-) -> Result<Option<Answer>> {
-    let deadline = now()?.saturating_add(timeout);
-    let socket = socket_for(server, Type::Stream)?;
-    // Not blocking: a connection that nobody answers would take minutes.
-    super::set_nonblocking(&socket, true)?;
-    match super::connect(&socket, &(*server).into()) {
-        Ok(()) => {}
-        Err(error) if matches!(error.kind(), ErrorKind::InProgress | ErrorKind::WouldBlock) => {
-            if !wait(&socket, Interest::WRITABLE, deadline)? {
-                return Err(ErrorKind::TimedOut.into());
-            }
-            if let Some(error) = super::take_error(&socket)? {
-                return Err(error);
-            }
-        }
-        Err(error) => return Err(error),
-    }
-
-    let mut query = [0u8; 2 + MAX_UDP];
-    let (prefix, body) = query.split_at_mut(2);
-    let body: &mut [u8; MAX_UDP] = body.try_into().map_err(|_| ErrorKind::Other)?;
-    let len = message::write_query(body, question.id, name, question.qtype);
-    prefix.copy_from_slice(&(len as u16).to_be_bytes());
-    let mut rest = &query[..2 + len];
-    while !rest.is_empty() {
-        if !wait(&socket, Interest::WRITABLE, deadline)? {
-            return Err(ErrorKind::TimedOut.into());
-        }
-        match super::send(&socket, rest, SendFlags::empty()) {
-            Ok(sent) => rest = rest.get(sent..).ok_or(ErrorKind::Other)?,
-            Err(error) if retry(error) => {}
-            Err(error) => return Err(error),
-        }
-    }
-
-    let read = |to: &mut [u8]| -> Result<()> {
-        let mut filled = 0;
-        while filled < to.len() {
-            if !wait(&socket, Interest::READABLE, deadline)? {
-                return Err(ErrorKind::TimedOut.into());
-            }
-            match super::recv(&socket, &mut to[filled..], RecvFlags::empty()) {
-                // The server closed before the end of what it announced.
-                Ok(0) => return Err(ErrorKind::ConnectionReset.into()),
-                Ok(received) => filled += received,
-                Err(error) if retry(error) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(())
-    };
-    let mut prefix = [0u8; 2];
-    read(&mut prefix)?;
-    let len = usize::from(u16::from_be_bytes(prefix));
-
-    #[cfg(feature = "alloc")]
-    let mut large = alloc::vec::Vec::new();
-    let msg = match buf.get_mut(..len) {
-        Some(msg) => msg,
-        #[cfg(feature = "alloc")]
-        None => {
-            large
-                .try_reserve_exact(len)
-                .map_err(|_| ErrorKind::OutOfMemory)?;
-            large.resize(len, 0);
-            &mut large[..]
-        }
-        #[cfg(not(feature = "alloc"))]
-        None => return Err(ErrorKind::MessageTooLong.into()),
-    };
-    read(msg)?;
-    let Some(header) = message::parse_header(msg, question.id, name, question.qtype) else {
-        return Ok(None);
-    };
-    Ok(match header.rcode {
-        message::RCODE_NAME_ERROR => Some(Answer::Nothing),
-        // Cut again, over TCP: there is no third way to ask.
-        message::RCODE_OK if !header.truncated => handle(question.qtype, msg, &header),
-        _ => None,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn partitions() {
-        let addr = |text: &str| -> SocketAddr { text.parse().unwrap() };
-        let mut addrs = [
-            addr("192.0.2.1:1"),
-            addr("[2001:db8::1]:2"),
-            addr("192.0.2.2:3"),
-            addr("[2001:db8::2]:4"),
-            addr("[2001:db8::3]:5"),
-        ];
-        v6_first(&mut addrs);
-        assert_eq!(
-            addrs,
-            [
-                addr("[2001:db8::1]:2"),
-                addr("[2001:db8::2]:4"),
-                addr("[2001:db8::3]:5"),
-                addr("192.0.2.1:1"),
-                addr("192.0.2.2:3"),
-            ]
-        );
-        v6_first(&mut addrs[..0]);
-    }
 
     #[test]
     fn literals() {
@@ -843,4 +974,41 @@ mod tests {
         assert!(is_name("192.0.2.256"));
         assert!(!is_name("::g"));
     }
+
+    #[test]
+    fn candidates() {
+        let config = Config::new(&["192.0.2.1:53".parse().unwrap()])
+            .unwrap()
+            .with_search(&["a.example", "b.example"])
+            .unwrap();
+        let names = |config: &Config, host: &str| -> std::vec::Vec<std::string::String> {
+            let mut candidates = Candidates::new(config, host).unwrap();
+            core::iter::from_fn(|| candidates.next(config))
+                .map(|name| {
+                    let mut text = [0u8; 256];
+                    let len = name.to_text(&mut text).unwrap();
+                    std::string::String::from_utf8(text[..len].to_vec()).unwrap()
+                })
+                .collect()
+        };
+        assert_eq!(
+            names(&config, "host"),
+            ["host.a.example", "host.b.example", "host"]
+        );
+        assert_eq!(
+            names(&config, "a.host"),
+            ["a.host", "a.host.a.example", "a.host.b.example"]
+        );
+        assert_eq!(names(&config, "host."), ["host"]);
+        let config = config.with_ndots(2);
+        assert_eq!(
+            names(&config, "a.host"),
+            ["a.host.a.example", "a.host.b.example", "a.host"]
+        );
+        let config = config.with_search(&[]).unwrap();
+        assert_eq!(names(&config, "host"), ["host"]);
+        assert!(Candidates::new(&config, "not a name").is_err());
+    }
+
+    extern crate std;
 }

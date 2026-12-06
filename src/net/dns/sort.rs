@@ -126,9 +126,10 @@ fn scope(addr: IpAddr) -> u8 {
             let octets = addr.octets();
             if octets[0] == 0xff {
                 octets[1] & 0xf
-            } else if addr.is_loopback() || addr.is_unspecified() {
-                SCOPE_LINK
-            } else if octets[0] == 0xfe && octets[1] & 0xc0 == 0x80 {
+            } else if addr.is_loopback()
+                || addr.is_unspecified()
+                || (octets[0] == 0xfe && octets[1] & 0xc0 == 0x80)
+            {
                 SCOPE_LINK
             } else if octets[0] == 0xfe && octets[1] & 0xc0 == 0xc0 {
                 SCOPE_SITE
