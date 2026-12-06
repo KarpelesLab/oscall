@@ -1,6 +1,8 @@
 //! The register sets whose length the processor decides: `xsave`'s on x86
-//! (`NT_X86_XSTATE`), the scalable vectors of aarch64 (`NT_ARM_SVE`,
-//! `NT_ARM_SSVE`) and the vectors of RISC-V (`NT_RISCV_VECTOR`).
+//! (`NT_X86_XSTATE`, with the tiles of AMX), the scalable vectors of
+//! aarch64 (`NT_ARM_SVE`, `NT_ARM_SSVE`) and the array of SME
+//! (`NT_ARM_ZA`, with `ZT0` of SME2 beside it, `NT_ARM_ZT`), and the
+//! vectors of RISC-V (`NT_RISCV_VECTOR`).
 //!
 //! Each is read into a buffer the caller provides, which a view checks and
 //! names the parts of, wherever the processor put them; the view changes
@@ -25,8 +27,12 @@ mod x86 {
     /// Where the kernel writes `XCR0` in the bytes `fxsave` leaves to
     /// software (`USER_XSTATE_XCR0_WORD` of `sw_usable_bytes`).
     const XCR0: usize = 464;
-    /// The parts of the state this view names: 0 (x87) to 9 (`PKRU`).
-    const PARTS: usize = 10;
+    /// The parts of the state this view names: 0 (x87) to 18 (the tiles
+    /// of AMX).
+    const PARTS: usize = 19;
+    /// The size of a tile of AMX in the part [`xfeature::XTILE_DATA`]: 16
+    /// rows of 64 bytes, the most palette 1 has.
+    pub const TILE_SIZE: usize = 1024;
 
     /// The parts of the state of `xsave`, by their number: the bits of
     /// `XSTATE_BV` and of `XCR0`.
@@ -49,6 +55,56 @@ mod x86 {
         pub const HI16_ZMM: u32 = 7;
         /// The protection keys register of the thread.
         pub const PKRU: u32 = 9;
+        /// The configuration of the tiles of AMX (64 bytes,
+        /// `ldtilecfg`'s).
+        pub const XTILE_CFG: u32 = 17;
+        /// The tiles of AMX, `tmm0` to `tmm7` (8 KiB).
+        pub const XTILE_DATA: u32 = 18;
+    }
+
+    /// How the tiles of AMX are shaped: the 64 bytes `ldtilecfg` loads
+    /// and `sttilecfg` stores, the part [`xfeature::XTILE_CFG`] of
+    /// `xsave`'s state. Palette 0 is the initial state, with no tile
+    /// usable; palette 1 has 8 tiles of up to 16 rows of 64 bytes, of
+    /// which the first 8 of `colsb` and `rows` say the size.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub struct TileConfig {
+        /// The palette, at byte 0.
+        pub palette: u8,
+        /// The row at which an instruction that was interrupted starts
+        /// again, at byte 1.
+        pub start_row: u8,
+        /// The bytes of a row of each tile, at byte 16.
+        pub colsb: [u16; 16],
+        /// The rows of each tile, at byte 48.
+        pub rows: [u8; 16],
+    }
+
+    impl TileConfig {
+        /// The configuration in the 64 bytes of the part. Bytes 2 to 15
+        /// are reserved (zero).
+        pub fn from_bytes(bytes: &[u8; 64]) -> Self {
+            Self {
+                palette: bytes[0],
+                start_row: bytes[1],
+                colsb: core::array::from_fn(|i| {
+                    u16::from_le_bytes([bytes[16 + 2 * i], bytes[17 + 2 * i]])
+                }),
+                rows: core::array::from_fn(|i| bytes[48 + i]),
+            }
+        }
+
+        /// The 64 bytes of the part, with the reserved ones zero.
+        pub fn to_bytes(self) -> [u8; 64] {
+            let mut bytes = [0; 64];
+            bytes[0] = self.palette;
+            bytes[1] = self.start_row;
+            for (i, colsb) in self.colsb.iter().enumerate() {
+                bytes[16 + 2 * i..18 + 2 * i].copy_from_slice(&colsb.to_le_bytes());
+            }
+            bytes[48..].copy_from_slice(&self.rows);
+            bytes
+        }
     }
 
     /// The state `xsave` stores of a thread, as the kernel gives a tracer
@@ -159,7 +215,7 @@ mod x86 {
 
         /// The bytes of the part `index` ([`xfeature`]): `None` for a part
         /// the kernel did not enable, or that this does not name (past
-        /// [`xfeature::PKRU`]).
+        /// [`xfeature::XTILE_DATA`]).
         pub fn part(&self, index: u32) -> Option<&[u8]> {
             let (offset, size) = self.place(index)?;
             Some(&self.data[offset..offset + size])
@@ -271,6 +327,44 @@ mod x86 {
         pub fn pkru(&self) -> Option<u32> {
             self.read(xfeature::PKRU, 0).map(u32::from_ne_bytes)
         }
+
+        /// How the tiles of AMX are shaped: `None` on a processor or a
+        /// kernel without AMX.
+        pub fn tile_config(&self) -> Option<TileConfig> {
+            self.read(xfeature::XTILE_CFG, 0)
+                .map(|bytes| TileConfig::from_bytes(&bytes))
+        }
+
+        /// Writes the configuration of the tiles. `None` (and nothing
+        /// written) without AMX.
+        pub fn set_tile_config(&mut self, config: &TileConfig) -> Option<()> {
+            self.write(xfeature::XTILE_CFG, 0, &config.to_bytes())
+        }
+
+        /// The tile `tmm<n>`, of 8, as `xsave` stores it: 16 rows of 64
+        /// bytes, of which the configuration says how much is used.
+        /// `None` without AMX. A thread that has not asked for the tiles
+        /// (`arch_prctl(ARCH_REQ_XCOMP_PERM)`) has them as zeroes.
+        pub fn tile(&self, n: usize) -> Option<&[u8; TILE_SIZE]> {
+            if n >= 8 {
+                return None;
+            }
+            self.part(xfeature::XTILE_DATA)?
+                .get(TILE_SIZE * n..TILE_SIZE * (n + 1))?
+                .try_into()
+                .ok()
+        }
+
+        /// Writes `tmm<n>`. `None` (and nothing written) without AMX or
+        /// past 7. The kernel refuses the state
+        /// ([`InvalidInput`](ErrorKind::InvalidInput)) for a thread that
+        /// has not asked for the tiles.
+        pub fn set_tile(&mut self, n: usize, value: &[u8; TILE_SIZE]) -> Option<()> {
+            if n >= 8 {
+                return None;
+            }
+            self.write(xfeature::XTILE_DATA, TILE_SIZE * n, value)
+        }
     }
 
     impl core::fmt::Debug for XState<'_> {
@@ -314,10 +408,10 @@ mod x86 {
     /// Reads the state `xsave` stores of the stopped tracee `pid` into
     /// `buf`, and returns a view of it: `ptrace(PTRACE_GETREGSET)` with
     /// `NT_X86_XSTATE`. `buf` holds the whole state with 4096 bytes on
-    /// most processors (2696 with AVX-512); more is cut, and refused here
-    /// ([`Other`](ErrorKind::Other)) if a part this names and the kernel
-    /// enabled does not fit. The tiles of AMX, where a thread has them,
-    /// take 8 KiB more.
+    /// most processors (2696 with AVX-512), and with 12 KiB with AMX
+    /// (11008 on Intel's, of which the tiles take 8 KiB); more is cut,
+    /// and refused here ([`Other`](ErrorKind::Other)) if a part this
+    /// names and the kernel enabled does not fit.
     ///
     /// # Errors
     ///
@@ -348,8 +442,9 @@ mod x86 {
     mod tests {
         use super::*;
 
-        /// The parts of a processor with AVX-512 and protection keys, as
-        /// leaf 0xD says on Intel's.
+        /// The parts of a processor with AVX-512, protection keys and AMX,
+        /// as leaf 0xD says on Intel's (Sapphire Rapids): the parts of the
+        /// kernel alone (8, 10 to 16) have no place in the standard form.
         const PARTS: [(u32, u32); super::PARTS] = [
             (0, 0),
             (0, 0),
@@ -361,6 +456,15 @@ mod x86 {
             (1664, 1024),
             (0, 0),
             (2688, 8),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+            (2752, 64),
+            (2816, 8192),
         ];
 
         #[test]
@@ -419,6 +523,66 @@ mod x86 {
             assert!(!state.whole());
             assert!(XState::with_parts(&mut [0u8; 575], PARTS).is_err());
         }
+
+        #[test]
+        fn amx() {
+            let mut buf = [0u8; 11008];
+            let amx = 0x6_02e7u64;
+            buf[XCR0..XCR0 + 8].copy_from_slice(&amx.to_ne_bytes());
+            // Palette 1, 8 tiles of 16 rows of 64 bytes: the bytes of a
+            // row at 16, the rows at 48.
+            buf[2752] = 1;
+            buf[2752 + 16] = 64;
+            buf[2752 + 16 + 2 * 7] = 64;
+            buf[2752 + 48] = 16;
+            buf[2752 + 48 + 7] = 16;
+            buf[2816 + 1024 * 7 + 1023] = 0x77;
+            let mut state = XState::with_parts(&mut buf, PARTS).unwrap();
+            assert!(state.whole());
+            let config = state.tile_config().unwrap();
+            assert_eq!((config.palette, config.start_row), (1, 0));
+            assert_eq!(
+                (config.colsb[0], config.colsb[7], config.colsb[8]),
+                (64, 64, 0)
+            );
+            assert_eq!(
+                (config.rows[0], config.rows[7], config.rows[8]),
+                (16, 16, 0)
+            );
+            assert_eq!(config.to_bytes(), state.part(xfeature::XTILE_CFG).unwrap());
+            assert_eq!(state.tile(7).unwrap()[1023], 0x77);
+            assert_eq!(state.tile(8), None);
+            assert_eq!(state.pkru(), Some(0));
+
+            let shaped = TileConfig {
+                palette: 1,
+                start_row: 3,
+                colsb: [0x40; 16],
+                rows: [8; 16],
+            };
+            state.set_tile_config(&shaped).unwrap();
+            assert_eq!(state.tile_config(), Some(shaped));
+            assert_eq!(state.in_use(), 1 << 17);
+            state.set_tile(2, &[0x22; TILE_SIZE]).unwrap();
+            assert_eq!(state.tile(2), Some(&[0x22; TILE_SIZE]));
+            assert_eq!(state.in_use(), 0b11 << 17);
+            assert_eq!(state.as_bytes()[2816 + 2048], 0x22);
+            assert_eq!(state.as_bytes()[2752 + 1], 3);
+            assert_eq!(state.as_bytes()[2752 + 17], 0);
+            assert_eq!(state.set_tile(8, &[0; TILE_SIZE]), None);
+
+            // A kernel that did not enable AMX, or a buffer that stops
+            // before the tiles.
+            buf[XCR0..XCR0 + 8].copy_from_slice(&0x2e7u64.to_ne_bytes());
+            let mut state = XState::with_parts(&mut buf, PARTS).unwrap();
+            assert_eq!((state.tile_config(), state.tile(0)), (None, None));
+            assert_eq!(state.set_tile_config(&shaped), None);
+            buf[XCR0..XCR0 + 8].copy_from_slice(&amx.to_ne_bytes());
+            let state = XState::with_parts(&mut buf[..4096], PARTS).unwrap();
+            assert!(state.tile_config().is_some());
+            assert_eq!(state.tile(0), None);
+            assert!(!state.whole());
+        }
     }
 }
 
@@ -443,6 +607,34 @@ mod sve {
     /// The register set of the scalable vectors in streaming mode, SME's
     /// (`NT_ARM_SSVE`, Linux 5.19): [`sve_registers`] with `streaming`.
     pub const REGSET_ARM_SSVE: u32 = 0x40b;
+    /// The register set of the array of SME (`NT_ARM_ZA`, Linux 5.19):
+    /// [`za_registers`].
+    pub const REGSET_ARM_ZA: u32 = 0x40c;
+    /// The register set of `ZT0`, SME2's (`NT_ARM_ZT`, Linux 6.3):
+    /// [`zt0`].
+    pub const REGSET_ARM_ZT: u32 = 0x40d;
+    /// The size of `ZT0`, 512 bits (`ZT_SIG_REG_BYTES`).
+    pub const ZT0_SIZE: usize = 64;
+
+    /// Where the array starts in `NT_ARM_ZA`: `ZA_PT_ZA_OFFSET`, the size
+    /// of `struct user_za_header` (16) rounded up to `__SVE_VQ_BYTES`
+    /// (16), in the kernel's `arch/arm64/include/uapi/asm/ptrace.h`.
+    const ZA_OFFSET: usize = HEADER.next_multiple_of(16);
+
+    /// Where the row `n` of the array is, for `vq` quadwords:
+    /// `ZA_PT_ZAV_OFFSET(vq, n)`, `ZA_PT_ZA_OFFSET + (vq *
+    /// __SVE_VQ_BYTES) * n`.
+    const fn za_row_offset(vq: usize, n: usize) -> usize {
+        ZA_OFFSET + vq * 16 * n
+    }
+
+    /// The size of the whole set, header and array, for `vq` quadwords:
+    /// `ZA_PT_SIZE(vq)`, `ZA_PT_ZA_OFFSET + ZA_PT_ZA_SIZE(vq)`, where the
+    /// array is `(vq * __SVE_VQ_BYTES) * (vq * __SVE_VQ_BYTES)` bytes: as
+    /// many rows as a row has bytes.
+    const fn za_size(vq: usize) -> usize {
+        ZA_OFFSET + (vq * 16) * (vq * 16)
+    }
 
     /// The scalable vectors of a thread of an aarch64 processor, as the
     /// kernel gives a tracer in the set `NT_ARM_SVE` (or `NT_ARM_SSVE`,
@@ -690,6 +882,211 @@ mod sve {
         crate::sys::process::ptrace::set_regset(pid, kind, registers.as_bytes())
     }
 
+    /// The array of SME of a thread of an aarch64 processor, `ZA`, as the
+    /// kernel gives a tracer in the set `NT_ARM_ZA`: in a buffer the
+    /// caller provides, which this names the parts of. [`za_registers`]
+    /// reads it, [`set_za_registers`] writes it back.
+    ///
+    /// The set is `struct user_za_header` (16 bytes, the same fields as
+    /// SVE's, with the streaming vector length), then, if the thread has
+    /// the array enabled (`PSTATE.ZA`), the array: as many rows as the
+    /// streaming vector length has bytes, each of that length, row 0
+    /// first (`ZA_PT_ZAV_OFFSET`), in the same order of bytes whatever
+    /// the order of the processor. Of a thread that has it disabled the
+    /// set is the header alone; written so, it disables it.
+    pub struct ZaRegisters<'a> {
+        data: &'a mut [u8],
+    }
+
+    impl<'a> ZaRegisters<'a> {
+        /// A view of the set in `data`, which begins with the bytes
+        /// [`get_regset`] read of it and may hold more, for
+        /// [`set_active`](Self::set_active). Fails with
+        /// [`Other`](ErrorKind::Other) for a header that says more than
+        /// `data` holds, a vector length that is not a multiple of 16
+        /// bytes, or a size that is neither the header alone nor the
+        /// whole array.
+        ///
+        /// [`get_regset`]: super::super::get_regset
+        pub fn new(data: &'a mut [u8]) -> Result<Self> {
+            let header: [u8; HEADER] = get(data, 0).ok_or(ErrorKind::Other)?;
+            let size = u32::from_ne_bytes(header[..4].try_into().unwrap_or_default()) as usize;
+            let vl = usize::from(u16::from_ne_bytes([header[8], header[9]]));
+            if size > data.len() || vl == 0 || vl % 16 != 0 {
+                return Err(ErrorKind::Other.into());
+            }
+            if size != ZA_OFFSET && size < za_size(vl / 16) {
+                return Err(ErrorKind::Other.into());
+            }
+            Ok(Self { data })
+        }
+
+        /// The bytes of the set the header counts (`size`), as they are to
+        /// be written back.
+        pub fn as_bytes(&self) -> &[u8] {
+            &self.data[..self.size()]
+        }
+
+        fn size(&self) -> usize {
+            u32::from_ne_bytes(get(self.data, 0).unwrap_or_default()) as usize
+        }
+
+        /// The size of the set with the array, for the vector length of
+        /// the thread (`max_size`).
+        pub fn max_size(&self) -> usize {
+            u32::from_ne_bytes(get(self.data, 4).unwrap_or_default()) as usize
+        }
+
+        /// The streaming vector length of the thread, in bytes (`vl`): of
+        /// a row of the array.
+        pub fn vector_length(&self) -> usize {
+            usize::from(u16::from_ne_bytes(get(self.data, 8).unwrap_or_default()))
+        }
+
+        /// The longest streaming vector length the processor allows, in
+        /// bytes (`max_vl`).
+        pub fn max_vector_length(&self) -> usize {
+            usize::from(u16::from_ne_bytes(get(self.data, 10).unwrap_or_default()))
+        }
+
+        /// Whether the vector length is kept across `execve`
+        /// (`ZA_PT_VL_INHERIT`).
+        pub fn inherits(&self) -> bool {
+            u16::from_ne_bytes(get(self.data, 12).unwrap_or_default()) & 2 != 0
+        }
+
+        /// Whether the set holds the array: whether the thread has it
+        /// enabled (`PSTATE.ZA`), or will once the set is written.
+        pub fn is_active(&self) -> bool {
+            self.size() > ZA_OFFSET
+        }
+
+        /// Makes the set hold the array, zeroes, or the header alone,
+        /// which disables it once written. `None` (and nothing changed)
+        /// for a buffer too short for the array.
+        pub fn set_active(&mut self, active: bool) -> Option<()> {
+            let size = if active {
+                if self.is_active() {
+                    return Some(());
+                }
+                let size = za_size(self.vector_length() / 16);
+                self.data.get_mut(ZA_OFFSET..size)?.fill(0);
+                size
+            } else {
+                ZA_OFFSET
+            };
+            self.data[..4].copy_from_slice(&(size as u32).to_ne_bytes());
+            Some(())
+        }
+
+        fn za_range(&self) -> Option<core::ops::Range<usize>> {
+            if !self.is_active() {
+                return None;
+            }
+            Some(ZA_OFFSET..za_size(self.vector_length() / 16))
+        }
+
+        /// The whole array, row after row: `None` where it is not
+        /// [`is_active`](Self::is_active).
+        pub fn za(&self) -> Option<&[u8]> {
+            self.data.get(self.za_range()?)
+        }
+
+        /// The array, to change.
+        pub fn za_mut(&mut self) -> Option<&mut [u8]> {
+            let range = self.za_range()?;
+            self.data.get_mut(range)
+        }
+
+        fn row_range(&self, n: usize) -> Option<core::ops::Range<usize>> {
+            let vl = self.vector_length();
+            if n >= vl || !self.is_active() {
+                return None;
+            }
+            let start = za_row_offset(vl / 16, n);
+            Some(start..start + vl)
+        }
+
+        /// The row `n` of the array (`ZA[n]`, a horizontal vector of the
+        /// vector length), of as many as it has bytes.
+        pub fn row(&self, n: usize) -> Option<&[u8]> {
+            self.data.get(self.row_range(n)?)
+        }
+
+        /// The row `n`, to change.
+        pub fn row_mut(&mut self, n: usize) -> Option<&mut [u8]> {
+            let range = self.row_range(n)?;
+            self.data.get_mut(range)
+        }
+    }
+
+    impl core::fmt::Debug for ZaRegisters<'_> {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("ZaRegisters")
+                .field("size", &self.size())
+                .field("vector_length", &self.vector_length())
+                .field("is_active", &self.is_active())
+                .finish_non_exhaustive()
+        }
+    }
+
+    /// Reads the array of SME of the stopped tracee `pid` into `buf`, and
+    /// returns a view of it: `ptrace(PTRACE_GETREGSET)` with `NT_ARM_ZA`.
+    /// The set is at most [`max_size`](ZaRegisters::max_size) bytes: 16
+    /// and the square of the streaming vector length, 272 with 16 bytes,
+    /// 65552 with the longest (256). The view keeps the whole of `buf`,
+    /// for [`set_active`](ZaRegisters::set_active).
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidInput`](ErrorKind::InvalidInput) for a processor or a
+    /// kernel without SME; [`Other`](ErrorKind::Other) for a set cut by a
+    /// buffer too short.
+    #[cfg(target_arch = "aarch64")]
+    pub fn za_registers(pid: u32, buf: &mut [u8]) -> Result<ZaRegisters<'_>> {
+        crate::sys::process::ptrace::get_regset(pid, REGSET_ARM_ZA, buf)?;
+        ZaRegisters::new(buf)
+    }
+
+    /// Writes the set of the view back to the stopped tracee `pid`:
+    /// `ptrace(PTRACE_SETREGSET)` with `NT_ARM_ZA`,
+    /// [`as_bytes`](ZaRegisters::as_bytes). The header alone disables the
+    /// array; with it, the array is enabled. A header with another vector
+    /// length changes the thread's, as `prctl(PR_SME_SET_VL)` would, and
+    /// with the array the kernel refuses it
+    /// ([`Other`](ErrorKind::Other), `EIO`) if the length it set is not
+    /// that one.
+    #[cfg(target_arch = "aarch64")]
+    pub fn set_za_registers(pid: u32, registers: &ZaRegisters<'_>) -> Result<()> {
+        crate::sys::process::ptrace::set_regset(pid, REGSET_ARM_ZA, registers.as_bytes())
+    }
+
+    /// `ZT0`, the table register of SME2, of the stopped tracee `pid`:
+    /// `ptrace(PTRACE_GETREGSET)` with `NT_ARM_ZT`. Zeroes for a thread
+    /// that has the array of SME disabled, as it would be once enabled.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidInput`](ErrorKind::InvalidInput) for a processor or a
+    /// kernel without SME2.
+    #[cfg(target_arch = "aarch64")]
+    pub fn zt0(pid: u32) -> Result<[u8; ZT0_SIZE]> {
+        let mut zt0 = [0; ZT0_SIZE];
+        let len = crate::sys::process::ptrace::get_regset(pid, REGSET_ARM_ZT, &mut zt0)?;
+        if len != ZT0_SIZE {
+            return Err(ErrorKind::Other.into());
+        }
+        Ok(zt0)
+    }
+
+    /// Writes `ZT0` of the stopped tracee `pid`: `ptrace(PTRACE_SETREGSET)`
+    /// with `NT_ARM_ZT`. The kernel enables the array of SME with it
+    /// (zeroes, if it was disabled).
+    #[cfg(target_arch = "aarch64")]
+    pub fn set_zt0(pid: u32, value: &[u8; ZT0_SIZE]) -> Result<()> {
+        crate::sys::process::ptrace::set_regset(pid, REGSET_ARM_ZT, value)
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -748,6 +1145,66 @@ mod sve {
             assert!(SveRegisters::new(&mut buf).is_err());
             header(&mut buf, 100, 16, 1);
             assert!(SveRegisters::new(&mut buf).is_err());
+        }
+
+        #[test]
+        fn za_layout() {
+            // `ZA_PT_SIZE(vq)` and `ZA_PT_ZAV_OFFSET(vq, n)` of the
+            // kernel, worked out: 16 + (16 vq)^2, and 16 + 16 vq n.
+            assert_eq!(ZA_OFFSET, 16);
+            for (vq, size) in [(1, 272), (2, 1040), (4, 4112), (8, 16400), (16, 65552)] {
+                assert_eq!(za_size(vq), size);
+                // The last row ends where the set does.
+                assert_eq!(za_row_offset(vq, vq * 16 - 1) + vq * 16, size);
+            }
+            assert_eq!(za_row_offset(1, 1), 32);
+            assert_eq!(za_row_offset(2, 5), 176);
+            assert_eq!(za_row_offset(4, 63), 4048);
+        }
+
+        #[test]
+        fn za() {
+            // A vector length of 32 bytes: 32 rows of 32 bytes.
+            let vl: usize = 32;
+            let mut buf = [0u8; 1100];
+            header(&mut buf, 1040, vl as u16, 2);
+            buf[16 + 32 * 5] = 0x05;
+            buf[16 + 32 * 31 + 31] = 0x1f;
+            let mut za = ZaRegisters::new(&mut buf).unwrap();
+            assert!(za.is_active() && za.inherits());
+            assert_eq!((za.vector_length(), za.max_vector_length()), (32, 256));
+            assert_eq!(za.as_bytes().len(), 1040);
+            assert_eq!(za.za().unwrap().len(), vl * vl);
+            assert_eq!(za.row(5).unwrap()[0], 0x05);
+            assert_eq!(za.row(31).unwrap()[31], 0x1f);
+            assert_eq!(za.row(32), None);
+            za.row_mut(1).unwrap().fill(1);
+            za.set_active(false).unwrap();
+            assert!(!za.is_active());
+            assert_eq!(za.as_bytes().len(), 16);
+            assert_eq!((za.za(), za.row(0)), (None, None));
+            // Enabled again, zeroes.
+            za.set_active(true).unwrap();
+            assert_eq!(za.as_bytes().len(), 1040);
+            assert!(za.za().unwrap().iter().all(|&b| b == 0));
+            assert_eq!(buf[..4], 1040u32.to_ne_bytes());
+
+            // The header alone, in a buffer too short for the array.
+            let mut short = [0u8; 16];
+            header(&mut short, 16, vl as u16, 0);
+            let mut za = ZaRegisters::new(&mut short).unwrap();
+            assert!(!za.is_active());
+            assert_eq!(za.set_active(true), None);
+            assert_eq!(za.as_bytes().len(), 16);
+
+            // What is refused.
+            header(&mut buf, 1101, 32, 0);
+            assert!(ZaRegisters::new(&mut buf).is_err());
+            header(&mut buf, 100, 32, 0);
+            assert!(ZaRegisters::new(&mut buf).is_err());
+            header(&mut buf, 16, 24, 0);
+            assert!(ZaRegisters::new(&mut buf).is_err());
+            assert!(ZaRegisters::new(&mut [0u8; 15]).is_err());
         }
     }
 }

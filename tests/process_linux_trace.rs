@@ -1174,6 +1174,21 @@ mod linux {
             let mut again = vec![0u8; 16384];
             let reread = ptrace::xstate(pid, &mut again).unwrap();
             assert!(reread.as_bytes() == before);
+            // The tiles of AMX, which the helper has not asked for: their
+            // configuration and their data are there where the kernel
+            // enabled them, in their initial state.
+            let amx = enabled & 0b11 << ptrace::xfeature::XTILE_CFG
+                == 0b11 << ptrace::xfeature::XTILE_CFG;
+            assert_eq!(state.tile_config().is_some(), amx);
+            assert_eq!(state.tile(7).is_some(), amx);
+            assert_eq!(state.tile(8), None);
+            if amx {
+                assert_eq!(state.in_use() & 1 << ptrace::xfeature::XTILE_DATA, 0);
+                assert_eq!(state.tile(0), Some(&[0; ptrace::TILE_SIZE]));
+                common::note(&format!("ptrace: AMX {:?}", state.tile_config()));
+            } else {
+                common::note("skipped: no AMX on this processor");
+            }
 
             #[cfg(target_arch = "x86_64")]
             {
@@ -1253,14 +1268,65 @@ mod linux {
             if reread.is_sve() == (before[12] & 1 != 0) {
                 assert!(reread.as_bytes() == before);
             }
-            match ptrace::sve_registers(pid, true, &mut again) {
-                Ok(ssve) => common::note(&format!("ptrace: streaming SVE {ssve:?}")),
+            let streaming = match ptrace::sve_registers(pid, true, &mut again) {
+                Ok(ssve) => {
+                    common::note(&format!("ptrace: streaming SVE {ssve:?}"));
+                    ssve.vector_length()
+                }
                 Err(error) => {
                     assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
                     common::note("skipped: no SME on this processor");
+                    // Nor its array.
+                    let error = ptrace::za_registers(pid, &mut again).unwrap_err();
+                    assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+                    let error = ptrace::zt0(pid).unwrap_err();
+                    assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+                    return None;
+                }
+            };
+            sme_array(pid, streaming);
+            None
+        }
+
+        /// The array of SME and `ZT0` of SME2, read, enabled with values,
+        /// read again and disabled as they were.
+        #[cfg(target_arch = "aarch64")]
+        fn sme_array(pid: u32, streaming: usize) {
+            let mut buf = vec![0u8; 65536 + 64];
+            let mut za = ptrace::za_registers(pid, &mut buf).unwrap();
+            common::note(&format!("ptrace: ZA {za:?}"));
+            assert_eq!(za.vector_length(), streaming, "{za:?}");
+            let vl = streaming;
+            // The helper does not use the array.
+            assert!(!za.is_active(), "{za:?}");
+            assert_eq!((za.za(), za.row(0)), (None, None));
+            za.set_active(true).unwrap();
+            assert_eq!(za.as_bytes().len(), 16 + vl * vl);
+            za.row_mut(0).unwrap().fill(0x5a);
+            za.row_mut(vl - 1).unwrap()[vl - 1] = 0xa5;
+            ptrace::set_za_registers(pid, &za).unwrap();
+            let mut again = vec![0u8; 65536 + 64];
+            let reread = ptrace::za_registers(pid, &mut again).unwrap();
+            assert!(reread.is_active(), "{reread:?}");
+            assert!(reread.row(0).unwrap().iter().all(|&b| b == 0x5a));
+            assert_eq!(reread.row(vl - 1).unwrap()[vl - 1], 0xa5);
+            match ptrace::zt0(pid) {
+                Ok(zt0) => {
+                    assert_eq!(zt0, [0; ptrace::ZT0_SIZE]);
+                    let value: [u8; ptrace::ZT0_SIZE] = core::array::from_fn(|i| i as u8);
+                    ptrace::set_zt0(pid, &value).unwrap();
+                    assert_eq!(ptrace::zt0(pid).unwrap(), value);
+                }
+                Err(error) => {
+                    assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+                    common::note("skipped: no SME2 on this processor");
                 }
             }
-            None
+            // The header alone disables the array again.
+            za.set_active(false).unwrap();
+            ptrace::set_za_registers(pid, &za).unwrap();
+            let reread = ptrace::za_registers(pid, &mut again).unwrap();
+            assert!(!reread.is_active(), "{reread:?}");
         }
 
         #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]

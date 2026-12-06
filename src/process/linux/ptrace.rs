@@ -98,9 +98,11 @@
 //! length the processor decides are read into a buffer the caller
 //! provides, and a view names their parts where the processor put them:
 //! `xstate` on x86 (`XState`: the `ymm` registers of AVX, the `zmm` and
-//! mask registers of AVX-512, `PKRU`, each where `cpuid` says),
-//! `sve_registers` on aarch64 (`SveRegisters`: the `z` and `p` registers
-//! of the vector length of the thread, streaming or not), and
+//! mask registers of AVX-512, `PKRU`, the configuration and the tiles of
+//! AMX, each where `cpuid` says), `sve_registers` on aarch64
+//! (`SveRegisters`: the `z` and `p` registers of the vector length of the
+//! thread, streaming or not), with `za_registers` (`ZaRegisters`: the
+//! array of SME, row by row) and `zt0` (SME2's table register), and
 //! `vector_registers` on RISC-V (`VectorRegisters`, of `vlenb` bytes
 //! each); any other set is read as bytes, with [`get_regset`]. Hardware
 //! breakpoints and
