@@ -126,6 +126,16 @@
 //!   `AT_EMPTY_PATH`), [`handle_space`](crate::fs::handle_space)
 //!   (`fstatfs`) and [`unix::fchown`](crate::fs::unix::fchown) (`fchownat`
 //!   with `AT_EMPTY_PATH`).
+//! - [`set_handle_permissions`](crate::fs::set_handle_permissions) and
+//!   [`set_handle_times`](crate::fs::set_handle_times), whose calls
+//!   (`fchmod`, `utimensat` without a path) refuse the handle: oscall
+//!   makes `fchmodat2` (Linux 6.6) and `utimensat` (Linux 5.8) with
+//!   `AT_EMPTY_PATH` instead, and on older kernels the same calls on
+//!   `/proc/self/fd/<handle>`. A symbolic link has no permissions to
+//!   change ([`Unsupported`](crate::ErrorKind::Unsupported)), and has
+//!   times of its own, which are those changed.
+//! - The handle of a directory as the current directory
+//!   ([`unix::fchdir`](crate::fs::unix::fchdir)).
 //! - The handle of a directory as the directory of every `_at` function of
 //!   [`fs`](crate::fs): [`open_at`](crate::fs::open_at),
 //!   [`metadata_at`](crate::fs::metadata_at),
@@ -145,10 +155,7 @@
 //! What reads, writes, or changes the file through the handle itself
 //! fails with [`BadHandle`](crate::ErrorKind::BadHandle) (`EBADF`):
 //! [`io::read`](crate::io::read) and [`io::write`](crate::io::write),
-//! [`set_len`](crate::fs::set_len),
-//! [`set_handle_permissions`](crate::fs::set_handle_permissions)
-//! (`fchmod`), [`set_handle_times`](crate::fs::set_handle_times)
-//! (`utimensat` without a path), [`sync_all`](crate::fs::sync_all),
+//! [`set_len`](crate::fs::set_len), [`sync_all`](crate::fs::sync_all),
 //! the locks, [`unix::fget_xattr`](crate::fs::unix::fget_xattr) and the
 //! other calls on the attributes of a handle, and listing a directory
 //! ([`Dir::from_handle`](crate::fs::Dir::from_handle)). The file is
@@ -168,10 +175,7 @@
 //! The mounts of another mount namespace (`statmount` and `listmount`
 //! take the identifier of one since Linux 6.11, or a handle of one), and
 //! being told when what is mounted changes (`fanotify`):
-//! [`raw::linux`](crate::raw::linux) makes those calls. So do changing the
-//! current directory to a handle (`fchdir`, which takes a handle of a path),
-//! and the forms of `fchmodat2` (Linux 6.6) and `utimensat` that change a
-//! handle of a path or a link itself.
+//! [`raw::linux`](crate::raw::linux) makes those calls.
 
 mod list;
 

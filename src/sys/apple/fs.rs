@@ -186,6 +186,8 @@ unsafe extern "C" {
     fn realpath(path: *const c_char, resolved: *mut c_char) -> *mut c_char;
     fn getcwd(buf: *mut c_char, len: usize) -> *mut c_char;
     fn chdir(path: *const c_char) -> c_int;
+    #[link_name = "fchdir"]
+    fn c_fchdir(fd: c_int) -> c_int;
     #[cfg_attr(target_arch = "x86_64", link_name = "statfs$INODE64")]
     fn statfs(path: *const c_char, stat: *mut Statfs) -> c_int;
     #[cfg_attr(target_arch = "x86_64", link_name = "fstatfs$INODE64")]
@@ -983,6 +985,12 @@ pub(crate) fn set_current_dir(path: &[u8]) -> Result<()> {
         cvt(unsafe { chdir(path.as_ptr()) })?;
         Ok(())
     })
+}
+
+pub(crate) fn fchdir(handle: BorrowedHandle<'_>) -> Result<()> {
+    // SAFETY: no memory is involved.
+    cvt(unsafe { c_fchdir(handle.as_raw()) })?;
+    Ok(())
 }
 
 /// The size of the buffer `getattrlistbulk` fills. An entry takes 44 bytes

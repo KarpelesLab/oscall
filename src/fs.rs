@@ -874,8 +874,13 @@ pub fn set_permissions_at<P: AsPath + ?Sized>(
 
 /// Sets the permissions of an open file.
 ///
-/// `fchmod` on Linux and macOS. On Windows only the read-only attribute is
-/// changed (see [`Permissions`]), and the handle must be open for writing.
+/// `fchmod` on Linux and macOS. On Linux the handle may be one of a path
+/// alone ([`linux::OpenOptionsExt::path_only`]), which `fchmod` refuses:
+/// `fchmodat2` with `AT_EMPTY_PATH` is then made (Linux 6.6), and before
+/// that `fchmodat` on `/proc/self/fd/<handle>`; a symbolic link has no
+/// permissions to change ([`ErrorKind::Unsupported`]). On Windows only the
+/// read-only attribute is changed (see [`Permissions`]), and the handle
+/// must be open for writing.
 ///
 /// WASI has no permissions: fails with [`ErrorKind::Unsupported`].
 #[inline]
@@ -956,6 +961,14 @@ pub fn set_times_at<P: AsPath + ?Sized>(
 
 /// Sets the access and modification times of an open file: see
 /// [`set_times`]. On Windows the handle must be open for writing.
+///
+/// `utimensat` without a path on Linux, `futimens` on macOS,
+/// `SetFileTime` on Windows, `fd_filestat_set_times` on WASI. On Linux the
+/// handle may be one of a path alone
+/// ([`linux::OpenOptionsExt::path_only`]), which that call refuses:
+/// `utimensat` with `AT_EMPTY_PATH` is then made (Linux 5.8), and before
+/// that `utimensat` on `/proc/self/fd/<handle>`. The handle of a symbolic
+/// link changes the times of the link.
 #[inline]
 pub fn set_handle_times(handle: impl AsHandle, times: FileTimes) -> Result<()> {
     times.check()?;
@@ -1772,6 +1785,36 @@ pub mod unix {
             uid.unwrap_or(UNCHANGED),
             gid.unwrap_or(UNCHANGED),
         )
+    }
+
+    /// Changes the current directory of the process to the directory
+    /// `handle` is open on: what [`set_current_dir`](super::set_current_dir)
+    /// does, without a path to look up, so that it is the directory the
+    /// handle names whatever was renamed since. It is shared by every
+    /// thread.
+    ///
+    /// The handle is one of a directory, as
+    /// [`OpenOptions::directory`](super::OpenOptions::directory) or a
+    /// [`Dir`](super::Dir) opens it; on Linux, one of a path alone
+    /// ([`OpenOptionsExt::path_only`](super::linux::OpenOptionsExt::path_only))
+    /// will do. What matters is the permission to search the directory,
+    /// checked by this call, not the access the handle was opened with.
+    ///
+    /// Windows has no such call: its current directory is a path, which
+    /// the handle's would be looked up again from, and that is what this
+    /// function is there not to do. WASI has no current directory.
+    ///
+    /// `fchdir` on Linux and macOS.
+    ///
+    /// # Errors
+    ///
+    /// [`NotADirectory`](crate::ErrorKind::NotADirectory) for the handle
+    /// of anything else than a directory;
+    /// [`PermissionDenied`](crate::ErrorKind::PermissionDenied) when the
+    /// directory may not be searched.
+    #[inline]
+    pub fn fchdir(handle: impl AsHandle) -> Result<()> {
+        sys::fs::fchdir(handle.as_handle())
     }
 
     /// As [`chown`], with `path` relative to the open directory `dir`: see

@@ -125,15 +125,9 @@ fn path_handles() {
     let bad = |result: oscall::Result<()>| {
         assert_eq!(result.unwrap_err().kind(), ErrorKind::BadHandle);
     };
-    let permissions = fs::handle_metadata(&file).unwrap().permissions();
     bad(oscall::io::read(&file, &mut buf).map(drop));
     bad(oscall::io::write(&file, b"x").map(drop));
     bad(fs::set_len(&file, 0));
-    bad(fs::set_handle_permissions(&file, permissions));
-    bad(fs::set_handle_times(
-        &file,
-        FileTimes::new().modified(Timestamp::UNIX_EPOCH),
-    ));
     bad(fs::sync_all(&file));
     bad(fs::try_lock(&file, fs::LockKind::Shared).map(drop));
     bad(fs::unix::fget_xattr(&file, "user.oscall", &mut buf).map(drop));
@@ -141,6 +135,94 @@ fn path_handles() {
         fs::Dir::from_handle(fs::open(s(&dir.join("sub")), &path().directory(true)).unwrap());
     bad(list.next().map(drop));
     assert_eq!(std::fs::read(dir.join("file")).unwrap(), b"data");
+}
+
+/// The permissions and times of what a handle of a path names, which
+/// `fchmod` and `utimensat` without a path refuse, are changed all the
+/// same: see `set_handle_permissions_and_times`.
+#[test]
+fn path_handle_permissions_and_times() {
+    let dir = common::tmp_dir("fs_linux_path_permissions");
+    set_handle_permissions_and_times(&dir);
+}
+
+/// As above, with the calls of the newer kernels refused as an older
+/// kernel refuses them (`fchmodat2` unknown, `AT_EMPTY_PATH` refused by
+/// `utimensat`): what is done goes through `/proc/self/fd`.
+#[test]
+fn path_handle_permissions_and_times_through_proc() {
+    use oscall::process::linux::seccomp::{self, Action, FilterFlags, Instruction};
+    use oscall::raw::linux::nr;
+
+    let dir = common::tmp_dir("fs_linux_path_permissions_proc");
+    #[cfg(target_pointer_width = "32")]
+    let utimensat = nr::UTIMENSAT_TIME64 as u32;
+    #[cfg(target_pointer_width = "64")]
+    let utimensat = nr::UTIMENSAT as u32;
+    // The flags are the fourth argument; its low half comes first on
+    // every architecture oscall has.
+    const JSET: u16 = 0x45; // BPF_JMP | BPF_JSET | BPF_K
+    let program = [
+        Instruction::load(seccomp::DATA_NUMBER),
+        Instruction::jump_if_equal(nr::FCHMODAT2 as u32, 0, 1),
+        Instruction::ret(Action::Errno(38)), // ENOSYS
+        Instruction::jump_if_equal(utimensat, 0, 3),
+        Instruction::load(seccomp::DATA_ARGS + 3 * 8),
+        Instruction::new(JSET, 0, 1, 0x1000), // AT_EMPTY_PATH
+        Instruction::ret(Action::Errno(22)),  // EINVAL
+        Instruction::ret(Action::Allow),
+    ];
+    // On a thread of its own, which alone gets the filter.
+    std::thread::spawn(move || {
+        oscall::process::linux::set_no_new_privileges().unwrap();
+        if let Err(error) = seccomp::install(&program, FilterFlags::empty()) {
+            assert!(common::emulated(), "install: {error:?}");
+            common::note(&format!("skipped: qemu-user has no seccomp: {error}"));
+            return;
+        }
+        set_handle_permissions_and_times(&dir);
+    })
+    .join()
+    .unwrap();
+}
+
+/// `fs::set_handle_permissions` and `fs::set_handle_times` on handles of a
+/// path, in `dir`.
+fn set_handle_permissions_and_times(dir: &Path) {
+    use oscall::fs::unix::MetadataExt;
+
+    std::fs::write(dir.join("file"), b"data").unwrap();
+    std::os::unix::fs::symlink("file", dir.join("link")).unwrap();
+    let file = fs::open(s(&dir.join("file")), &path()).unwrap();
+    let link = fs::open(s(&dir.join("link")), &path().no_follow(true)).unwrap();
+
+    let mode = |path: &str| fs::symlink_metadata(s(&dir.join(path))).unwrap().raw_mode() & 0o7777;
+    let modified = |path: &str| fs::symlink_metadata(s(&dir.join(path))).unwrap().modified();
+    let permissions = fs::Permissions::from_mode;
+    fs::set_handle_permissions(&file, permissions(0o604)).unwrap();
+    assert_eq!(mode("file"), 0o604);
+    fs::set_handle_permissions(&file, permissions(0o640)).unwrap();
+    assert_eq!(mode("file"), 0o640);
+    // A link itself has no permissions to change.
+    let error = fs::set_handle_permissions(&link, permissions(0o600)).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported, "{error:?}");
+    assert_eq!(mode("file"), 0o640);
+
+    let at = |secs| Timestamp { secs, nanos: 0 };
+    fs::set_handle_times(&file, FileTimes::new().modified(at(1000))).unwrap();
+    assert_eq!(modified("file"), at(1000));
+    // The link's own, not its target's.
+    fs::set_handle_times(&link, FileTimes::new().modified(at(2000))).unwrap();
+    assert_eq!(modified("link"), at(2000));
+    assert_eq!(modified("file"), at(1000));
+
+    // A file without a name left, through the handle it keeps.
+    std::fs::remove_file(dir.join("file")).unwrap();
+    fs::set_handle_permissions(&file, permissions(0o600)).unwrap();
+    fs::set_handle_times(&file, FileTimes::new().modified(at(3000))).unwrap();
+    let metadata = fs::handle_metadata(&file).unwrap();
+    assert_eq!(metadata.raw_mode() & 0o7777, 0o600);
+    assert_eq!(metadata.modified(), at(3000));
 }
 
 #[test]

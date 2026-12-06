@@ -699,10 +699,44 @@ fn chmod_in(dirfd: i32, path: &[u8], mode: u32) -> Result<()> {
     })
 }
 
+/// `fchmod`; on a handle of a path alone (`O_PATH`), which `fchmod`
+/// refuses with `EBADF`, `fchmodat2` with `AT_EMPTY_PATH` (Linux 6.6), and
+/// before that `fchmodat` on the handle's entry of `/proc/self/fd`.
 pub(crate) fn set_handle_permissions(handle: BorrowedHandle<'_>, mode: u32) -> Result<()> {
+    let fd = handle.as_raw();
     // SAFETY: no memory is involved.
-    unsafe { syscall!(FCHMOD, handle.as_raw(), mode) }?;
-    Ok(())
+    match unsafe { syscall!(FCHMOD, fd, mode) } {
+        Err(error) if error.raw_os_error() == errno::EBADF => {}
+        other => return other.map(drop),
+    }
+    // A handle of a path, or no handle at all, which this says again.
+    // SAFETY: the path is an empty NUL-terminated string.
+    match unsafe { syscall!(FCHMODAT2, fd, c"".as_ptr(), mode, AT_EMPTY_PATH) } {
+        Err(error) if error.raw_os_error() == errno::ENOSYS => {}
+        other => return other.map(drop),
+    }
+    // `fchmodat2` refuses to change a symbolic link itself, which some
+    // filesystems would do through `/proc`: refused here the same way.
+    if handle_metadata(handle)?.file_type() == FileType::Symlink {
+        return Err(Error::from_raw_os_error(errno::EOPNOTSUPP));
+    }
+    let mut proc = [0u8; 32];
+    let path = proc_fd_path(fd, &mut proc);
+    // SAFETY: `path` is a NUL-terminated string.
+    through_proc(unsafe { syscall!(FCHMODAT, AT_FDCWD, path.as_ptr(), mode) }.map(drop))
+}
+
+/// The result of a call made on `/proc/self/fd/<handle>` for a handle the
+/// call that takes it refused with `EBADF`: `ENOENT` means that `/proc` is
+/// not mounted (the entry of a valid handle is there, even for a file that
+/// has no name left), and the error is then that first `EBADF`.
+fn through_proc(result: Result<()>) -> Result<()> {
+    match result {
+        Err(error) if error.raw_os_error() == errno::ENOENT => {
+            Err(Error::from_raw_os_error(errno::EBADF))
+        }
+        other => other,
+    }
 }
 
 /// `struct __kernel_timespec`: two 64-bit fields on every architecture,
@@ -713,7 +747,7 @@ struct Timespec {
     nsec: i64,
 }
 
-fn utimens(dirfd: i32, path: *const u8, times: &FileTimes) -> Result<()> {
+fn utimens(dirfd: i32, path: *const u8, times: &FileTimes, flags: usize) -> Result<()> {
     let spec = |time: Option<Timestamp>| match time {
         Some(time) => Timespec {
             sec: time.secs,
@@ -729,26 +763,47 @@ fn utimens(dirfd: i32, path: *const u8, times: &FileTimes) -> Result<()> {
     #[cfg(target_pointer_width = "32")]
     // SAFETY: `path` is null or a NUL-terminated string; `times` is the two
     // structures the call reads.
-    unsafe { syscall!(UTIMENSAT_TIME64, dirfd, path, times.as_ptr(), 0) }?;
+    unsafe { syscall!(UTIMENSAT_TIME64, dirfd, path, times.as_ptr(), flags) }?;
     #[cfg(target_pointer_width = "64")]
     // SAFETY: as above.
-    unsafe { syscall!(UTIMENSAT, dirfd, path, times.as_ptr(), 0) }?;
+    unsafe { syscall!(UTIMENSAT, dirfd, path, times.as_ptr(), flags) }?;
     Ok(())
 }
 
 pub(crate) fn set_times(path: &[u8], times: &FileTimes) -> Result<()> {
-    with_cstr(path, |path| utimens(AT_FDCWD, path.as_ptr().cast(), times))
+    with_cstr(path, |path| {
+        utimens(AT_FDCWD, path.as_ptr().cast(), times, 0)
+    })
 }
 
 pub(crate) fn set_times_at(dir: BorrowedHandle<'_>, path: &[u8], times: &FileTimes) -> Result<()> {
     with_cstr(path, |path| {
-        utimens(dir.as_raw(), path.as_ptr().cast(), times)
+        utimens(dir.as_raw(), path.as_ptr().cast(), times, 0)
     })
 }
 
+/// `utimensat` without a path; on a handle of a path alone (`O_PATH`),
+/// which that refuses with `EBADF`, `utimensat` with an empty path and
+/// `AT_EMPTY_PATH` (Linux 5.8), and before that `utimensat` on the
+/// handle's entry of `/proc/self/fd`.
 pub(crate) fn set_handle_times(handle: BorrowedHandle<'_>, times: &FileTimes) -> Result<()> {
+    let fd = handle.as_raw();
     // Without a path, the call applies to the descriptor itself.
-    utimens(handle.as_raw(), core::ptr::null(), times)
+    match utimens(fd, core::ptr::null(), times, 0) {
+        Err(error) if error.raw_os_error() == errno::EBADF => {}
+        other => return other,
+    }
+    // A handle of a path, or no handle at all, which this says again. An
+    // older kernel refuses the flag with `EINVAL`.
+    match utimens(fd, c"".as_ptr().cast(), times, AT_EMPTY_PATH) {
+        Err(error) if error.raw_os_error() == errno::EINVAL => {}
+        other => return other,
+    }
+    // The entry is followed to what the handle names, and no further: the
+    // handle of a symbolic link changes the link, as above.
+    let mut proc = [0u8; 32];
+    let path = proc_fd_path(fd, &mut proc);
+    through_proc(utimens(AT_FDCWD, path.as_ptr().cast(), times, 0))
 }
 
 pub(crate) fn lock(handle: BorrowedHandle<'_>, kind: LockKind, wait: bool) -> Result<bool> {
@@ -1023,6 +1078,12 @@ pub(crate) fn set_current_dir(path: &[u8]) -> Result<()> {
         unsafe { syscall!(CHDIR, path.as_ptr()) }?;
         Ok(())
     })
+}
+
+pub(crate) fn fchdir(handle: BorrowedHandle<'_>) -> Result<()> {
+    // SAFETY: no memory is involved.
+    unsafe { syscall!(FCHDIR, handle.as_raw()) }?;
+    Ok(())
 }
 
 /// Resolves `path` to an absolute path without links, `.` or `..`.
