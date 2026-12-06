@@ -3,6 +3,7 @@
 pub(crate) mod xattr;
 
 use core::ffi::{CStr, c_char, c_int, c_uint, c_void};
+use core::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::fs::{
     FileTimes, FileType, LockKind, Metadata, OpenOptions, RawDirEntry, Space, UnixMetadata,
@@ -73,6 +74,15 @@ const _: () = assert!(size_of::<Statfs>() == 2168);
 const AT_FDCWD: c_int = -2;
 const AT_SYMLINK_NOFOLLOW: c_int = 0x20;
 const AT_REMOVEDIR: c_int = 0x80;
+const AT_EACCESS: c_int = 0x10;
+
+// <unistd.h>
+const R_OK: c_int = 4;
+const W_OK: c_int = 2;
+const X_OK: c_int = 1;
+
+/// `<dlfcn.h>`: every image of the process, in load order.
+const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
 
 // <sys/stat.h>
 const S_IFMT: u32 = 0o170000;
@@ -197,6 +207,9 @@ unsafe extern "C" {
     #[cfg_attr(target_arch = "x86_64", link_name = "fstatat$INODE64")]
     fn fstatat(dirfd: c_int, path: *const c_char, stat: *mut Stat, flags: c_int) -> c_int;
     fn fchmodat(dirfd: c_int, path: *const c_char, mode: u16, flags: c_int) -> c_int;
+    fn fchownat(dirfd: c_int, path: *const c_char, uid: u32, gid: u32, flags: c_int) -> c_int;
+    fn faccessat(dirfd: c_int, path: *const c_char, mode: c_int, flags: c_int) -> c_int;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     fn mkdirat(dirfd: c_int, path: *const c_char, mode: u16) -> c_int;
     fn unlinkat(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int;
     fn renameat(from_dir: c_int, from: *const c_char, to_dir: c_int, to: *const c_char) -> c_int;
@@ -525,6 +538,21 @@ pub(crate) fn chown(path: &[u8], uid: u32, gid: u32, follow: bool) -> Result<()>
     })
 }
 
+pub(crate) fn chown_at(
+    dir: BorrowedHandle<'_>,
+    path: &[u8],
+    uid: u32,
+    gid: u32,
+    follow: bool,
+) -> Result<()> {
+    let flags = if follow { 0 } else { AT_SYMLINK_NOFOLLOW };
+    with_cstr(path, |path| {
+        // SAFETY: `path` is a NUL-terminated string.
+        cvt(unsafe { fchownat(dir.as_raw(), path.as_ptr(), uid, gid, flags) })?;
+        Ok(())
+    })
+}
+
 pub(crate) fn fchown(handle: BorrowedHandle<'_>, uid: u32, gid: u32) -> Result<()> {
     // SAFETY: no memory is involved.
     cvt(unsafe { c_fchown(handle.as_raw(), uid, gid) })?;
@@ -535,6 +563,72 @@ pub(crate) fn mkfifo(path: &[u8], mode: u32) -> Result<()> {
     with_cstr(path, |path| {
         // SAFETY: `path` is a NUL-terminated string.
         cvt(unsafe { c_mkfifo(path.as_ptr(), mode as u16) })?;
+        Ok(())
+    })
+}
+
+/// `mkfifoat`, which `libSystem` has since macOS 13.
+type MkfifoatFn = unsafe extern "C" fn(dirfd: c_int, path: *const c_char, mode: u16) -> c_int;
+
+/// The address of `mkfifoat`: null before it is looked up, `NOT_THERE`
+/// once the system is known to lack it.
+static MKFIFOAT: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+const NOT_THERE: *mut c_void = core::ptr::dangling_mut();
+
+pub(crate) fn mkfifo_at(dir: BorrowedHandle<'_>, path: &[u8], mode: u32) -> Result<()> {
+    let mut symbol = MKFIFOAT.load(Ordering::Relaxed);
+    if symbol.is_null() {
+        // Threads that get here together find the same answer.
+        // SAFETY: the name is a NUL-terminated string.
+        symbol = unsafe { dlsym(RTLD_DEFAULT, c"mkfifoat".as_ptr()) };
+        if symbol.is_null() {
+            symbol = NOT_THERE;
+        }
+        MKFIFOAT.store(symbol, Ordering::Relaxed);
+    }
+    if symbol == NOT_THERE {
+        return Err(Error::from_raw_os_error(errno::ENOSYS));
+    }
+    // SAFETY: the address is that of `mkfifoat` in `libSystem`, which has
+    // the type its header declares.
+    let mkfifoat = unsafe { core::mem::transmute::<*mut c_void, MkfifoatFn>(symbol) };
+    with_cstr(path, |path| {
+        // SAFETY: `path` is a NUL-terminated string.
+        cvt(unsafe { mkfifoat(dir.as_raw(), path.as_ptr(), mode as u16) })?;
+        Ok(())
+    })
+}
+
+pub(crate) fn access(path: &[u8], mode: u32, flags: u32) -> Result<()> {
+    access_in(AT_FDCWD, path, mode, flags)
+}
+
+pub(crate) fn access_at(dir: BorrowedHandle<'_>, path: &[u8], mode: u32, flags: u32) -> Result<()> {
+    access_in(dir.as_raw(), path, mode, flags)
+}
+
+fn access_in(dirfd: c_int, path: &[u8], mode: u32, flags: u32) -> Result<()> {
+    use crate::fs::unix::{Access, AccessFlags};
+    let mut bits = 0; // F_OK
+    for (flag, bit) in [
+        (Access::READ, R_OK),
+        (Access::WRITE, W_OK),
+        (Access::EXECUTE, X_OK),
+    ] {
+        if mode & flag.bits() != 0 {
+            bits |= bit;
+        }
+    }
+    let mut at_flags = 0;
+    if flags & AccessFlags::EFFECTIVE_IDS.bits() != 0 {
+        at_flags |= AT_EACCESS;
+    }
+    if flags & AccessFlags::NO_FOLLOW.bits() != 0 {
+        at_flags |= AT_SYMLINK_NOFOLLOW;
+    }
+    with_cstr(path, |path| {
+        // SAFETY: `path` is a NUL-terminated string.
+        cvt(unsafe { faccessat(dirfd, path.as_ptr(), bits, at_flags) })?;
         Ok(())
     })
 }

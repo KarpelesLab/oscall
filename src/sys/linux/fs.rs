@@ -456,10 +456,24 @@ pub(crate) fn copy(from: &[u8], to: &[u8]) -> Result<u64> {
 }
 
 pub(crate) fn chown(path: &[u8], uid: u32, gid: u32, follow: bool) -> Result<()> {
+    chown_in(AT_FDCWD, path, uid, gid, follow)
+}
+
+pub(crate) fn chown_at(
+    dir: BorrowedHandle<'_>,
+    path: &[u8],
+    uid: u32,
+    gid: u32,
+    follow: bool,
+) -> Result<()> {
+    chown_in(dir.as_raw(), path, uid, gid, follow)
+}
+
+fn chown_in(dirfd: i32, path: &[u8], uid: u32, gid: u32, follow: bool) -> Result<()> {
     let flags = if follow { 0 } else { AT_SYMLINK_NOFOLLOW };
     with_cstr(path, |path| {
         // SAFETY: `path` is a NUL-terminated string.
-        unsafe { syscall!(FCHOWNAT, AT_FDCWD, path.as_ptr(), uid, gid, flags) }?;
+        unsafe { syscall!(FCHOWNAT, dirfd, path.as_ptr(), uid, gid, flags) }?;
         Ok(())
     })
 }
@@ -482,9 +496,71 @@ pub(crate) fn fchown(handle: BorrowedHandle<'_>, uid: u32, gid: u32) -> Result<(
 }
 
 pub(crate) fn mkfifo(path: &[u8], mode: u32) -> Result<()> {
+    mkfifo_in(AT_FDCWD, path, mode)
+}
+
+pub(crate) fn mkfifo_at(dir: BorrowedHandle<'_>, path: &[u8], mode: u32) -> Result<()> {
+    mkfifo_in(dir.as_raw(), path, mode)
+}
+
+fn mkfifo_in(dirfd: i32, path: &[u8], mode: u32) -> Result<()> {
     with_cstr(path, |path| {
         // SAFETY: `path` is a NUL-terminated string.
-        unsafe { syscall!(MKNODAT, AT_FDCWD, path.as_ptr(), S_IFIFO | mode, 0) }?;
+        unsafe { syscall!(MKNODAT, dirfd, path.as_ptr(), S_IFIFO | mode, 0) }?;
+        Ok(())
+    })
+}
+
+// <fcntl.h>, <unistd.h>: the same on every architecture.
+const R_OK: usize = 4;
+const W_OK: usize = 2;
+const X_OK: usize = 1;
+const AT_EACCESS: usize = 0x200;
+
+pub(crate) fn access(path: &[u8], mode: u32, flags: u32) -> Result<()> {
+    access_in(AT_FDCWD, path, mode, flags)
+}
+
+pub(crate) fn access_at(dir: BorrowedHandle<'_>, path: &[u8], mode: u32, flags: u32) -> Result<()> {
+    access_in(dir.as_raw(), path, mode, flags)
+}
+
+fn access_in(dirfd: i32, path: &[u8], mode: u32, flags: u32) -> Result<()> {
+    use crate::fs::unix::{Access, AccessFlags};
+    let mut bits = 0; // F_OK
+    for (flag, bit) in [
+        (Access::READ, R_OK),
+        (Access::WRITE, W_OK),
+        (Access::EXECUTE, X_OK),
+    ] {
+        if mode & flag.bits() != 0 {
+            bits |= bit;
+        }
+    }
+    let mut at_flags = 0;
+    if flags & AccessFlags::EFFECTIVE_IDS.bits() != 0 {
+        // With the real identifiers the same as the effective ones, the
+        // two checks are one: the call that every kernel has will do.
+        let [uid, euid, gid, egid] = crate::sys::process::cred::ids();
+        if uid != euid || gid != egid {
+            at_flags |= AT_EACCESS;
+        }
+    }
+    if flags & AccessFlags::NO_FOLLOW.bits() != 0 {
+        at_flags |= AT_SYMLINK_NOFOLLOW;
+    }
+    with_cstr(path, |path| {
+        // `faccessat` has no flags: they need `faccessat2`, which a kernel
+        // older than 5.8 lacks (`ENOSYS`), and which some system call
+        // filters of that time refuse. It is only made for what needs it.
+        // SAFETY: `path` is a NUL-terminated string.
+        unsafe {
+            if at_flags == 0 {
+                syscall!(FACCESSAT, dirfd, path.as_ptr(), bits)
+            } else {
+                syscall!(FACCESSAT2, dirfd, path.as_ptr(), bits, at_flags)
+            }
+        }?;
         Ok(())
     })
 }

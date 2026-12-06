@@ -1406,9 +1406,15 @@ pub mod windows {
 pub mod linux;
 
 /// What Linux and macOS have in common and the other systems lack: the
-/// owner of a file, FIFOs, and extended attributes ([`get_xattr`] says
-/// what the two systems do not have in common about those).
+/// owner of a file, FIFOs, permission checks against the real user
+/// ([`access`]), and extended attributes ([`get_xattr`] says what the two
+/// systems do not have in common about those).
 ///
+/// The functions whose name ends in `_at` take an open directory and a
+/// path relative to it, as those of [`fs`](self) do: see
+/// [working under a directory](self#working-under-a-directory).
+///
+/// [`access`]: unix::access
 /// [`get_xattr`]: unix::get_xattr
 #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
 pub mod unix {
@@ -1518,6 +1524,52 @@ pub mod unix {
         )
     }
 
+    /// As [`chown`], with `path` relative to the open directory `dir`: see
+    /// [working under a directory](super#working-under-a-directory).
+    ///
+    /// `fchownat` on Linux and macOS.
+    ///
+    /// # Errors
+    ///
+    /// As [`chown`], and
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) for a
+    /// path that may not be given there, an absolute one first of all.
+    #[inline]
+    pub fn chown_at<P: AsPath + ?Sized>(
+        dir: impl AsHandle,
+        path: &P,
+        uid: Option<u32>,
+        gid: Option<u32>,
+    ) -> Result<()> {
+        sys::fs::chown_at(
+            dir.as_handle(),
+            super::relative(path.as_path_bytes())?,
+            uid.unwrap_or(UNCHANGED),
+            gid.unwrap_or(UNCHANGED),
+            true,
+        )
+    }
+
+    /// As [`chown_at`], without following a symbolic link in the last
+    /// component of the path: the link itself changes owner.
+    ///
+    /// `fchownat` with `AT_SYMLINK_NOFOLLOW` on Linux and macOS.
+    #[inline]
+    pub fn lchown_at<P: AsPath + ?Sized>(
+        dir: impl AsHandle,
+        path: &P,
+        uid: Option<u32>,
+        gid: Option<u32>,
+    ) -> Result<()> {
+        sys::fs::chown_at(
+            dir.as_handle(),
+            super::relative(path.as_path_bytes())?,
+            uid.unwrap_or(UNCHANGED),
+            gid.unwrap_or(UNCHANGED),
+            false,
+        )
+    }
+
     /// Creates a FIFO, a pipe with a name, with the Unix permission bits
     /// `mode` (the process's `umask` is applied to them).
     ///
@@ -1528,6 +1580,116 @@ pub mod unix {
     #[inline]
     pub fn mkfifo<P: AsPath + ?Sized>(path: &P, mode: u32) -> Result<()> {
         sys::fs::mkfifo(path.as_path_bytes(), mode & 0o7777)
+    }
+
+    /// As [`mkfifo`], with `path` relative to the open directory `dir`: see
+    /// [working under a directory](super#working-under-a-directory).
+    ///
+    /// `mknodat` on Linux, `mkfifoat` on macOS. macOS has it since version
+    /// 13: it is looked up in the running system the first time it is
+    /// needed, and before that version this fails with
+    /// [`Unsupported`](crate::ErrorKind::Unsupported).
+    ///
+    /// # Errors
+    ///
+    /// As [`mkfifo`], and
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) for a
+    /// path that may not be given there, an absolute one first of all.
+    #[inline]
+    pub fn mkfifo_at<P: AsPath + ?Sized>(dir: impl AsHandle, path: &P, mode: u32) -> Result<()> {
+        sys::fs::mkfifo_at(
+            dir.as_handle(),
+            super::relative(path.as_path_bytes())?,
+            mode & 0o7777,
+        )
+    }
+
+    crate::macros::flags! {
+        /// What [`access`] checks the caller may do with a file. None of
+        /// them checks only that the file exists (`F_OK`).
+        pub struct Access: u32 {
+            /// Read it (`R_OK`).
+            const READ = 1;
+            /// Write it (`W_OK`).
+            const WRITE = 2;
+            /// Execute it, or search it for a directory (`X_OK`).
+            const EXECUTE = 4;
+        }
+    }
+
+    crate::macros::flags! {
+        /// How [`access`] checks.
+        pub struct AccessFlags: u32 {
+            /// Checks with the effective user and group, those every other
+            /// call is checked with, rather than the real ones
+            /// (`AT_EACCESS`).
+            const EFFECTIVE_IDS = 1;
+            /// Does not follow a symbolic link in the last component of
+            /// the path: the link itself is checked
+            /// (`AT_SYMLINK_NOFOLLOW`).
+            const NO_FOLLOW = 2;
+        }
+    }
+
+    /// Checks whether the caller may do with what `path` names all of
+    /// `mode`, following symbolic links: `Ok(())` if so. An empty `mode`
+    /// checks that the file exists.
+    ///
+    /// The check is made with the **real** user and group of the process,
+    /// not with the effective ones every other call is checked with,
+    /// unless `flags` has [`EFFECTIVE_IDS`](AccessFlags::EFFECTIVE_IDS):
+    /// this is what a set-user-ID program asks to know whether the user who
+    /// ran it may use a file. The two are the same in most processes.
+    ///
+    /// The answer can be out of date as soon as it is given, and is not
+    /// always right then: the superuser is granted reading and writing
+    /// whatever the permission bits say, a filesystem may decide otherwise
+    /// when the file is opened (over the network), and a security module
+    /// can refuse what the bits allow. A program that is about to open a
+    /// file opens it and looks at the error.
+    ///
+    /// `faccessat` on Linux; `faccessat2` (Linux 5.8) when `flags` is not
+    /// empty. Before Linux 5.8, [`EFFECTIVE_IDS`](AccessFlags::EFFECTIVE_IDS)
+    /// is done with `faccessat` when the real and effective identifiers are
+    /// the same, and the rest fails with
+    /// [`Unsupported`](crate::ErrorKind::Unsupported). `faccessat` on
+    /// macOS.
+    ///
+    /// # Errors
+    ///
+    /// [`PermissionDenied`](crate::ErrorKind::PermissionDenied) when the
+    /// caller may not, or may not search a directory of the path;
+    /// [`NotFound`](crate::ErrorKind::NotFound) when nothing is there;
+    /// [`ReadOnlyFilesystem`](crate::ErrorKind::ReadOnlyFilesystem) when
+    /// writing is checked on a filesystem mounted read-only.
+    #[inline]
+    pub fn access<P: AsPath + ?Sized>(path: &P, mode: Access, flags: AccessFlags) -> Result<()> {
+        sys::fs::access(path.as_path_bytes(), mode.bits(), flags.bits())
+    }
+
+    /// As [`access`], with `path` relative to the open directory `dir`: see
+    /// [working under a directory](super#working-under-a-directory).
+    ///
+    /// The same calls as [`access`].
+    ///
+    /// # Errors
+    ///
+    /// As [`access`], and
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) for a
+    /// path that may not be given there, an absolute one first of all.
+    #[inline]
+    pub fn access_at<P: AsPath + ?Sized>(
+        dir: impl AsHandle,
+        path: &P,
+        mode: Access,
+        flags: AccessFlags,
+    ) -> Result<()> {
+        sys::fs::access_at(
+            dir.as_handle(),
+            super::relative(path.as_path_bytes())?,
+            mode.bits(),
+            flags.bits(),
+        )
     }
 
     /// Whether [`set_xattr`] may create the attribute, or replace it.
