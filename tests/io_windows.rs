@@ -1050,6 +1050,104 @@ mod more {
     }
 
     #[test]
+    fn vectored_kept_memory() {
+        let (client, server) = tcp_pair();
+        let port = CompletionPort::new().unwrap();
+        port.associate_socket(&server, 1).unwrap();
+        let mut send = Operation::new().unwrap();
+        let mut recv = Operation::new().unwrap();
+
+        // Sent from parts of two arrays and a static; the array of
+        // buffers goes when the call returns.
+        static TAIL: [u8; 9] = *b" gathered";
+        let head = *b">>scattered and";
+        {
+            let bufs = [
+                io::IoSlice::new(&head[2..]),
+                io::IoSlice::new(&[]),
+                io::IoSlice::new(&TAIL),
+            ];
+            // SAFETY: the memory outlives the operation, which is waited
+            // for in this block, and nothing writes it.
+            unsafe { send.send_vectored_kept(&client, &bufs, SendFlags::empty()) }.unwrap();
+            assert_eq!(finish(&send).unwrap(), 22);
+        }
+        assert!(send.take_buffer().is_none());
+        assert!(send.take_buffers().is_none());
+
+        // Received into the middle of two arrays.
+        let mut first = [b'.'; 8];
+        let mut second = [b'.'; 32];
+        std::thread::sleep(QUIET);
+        let count = {
+            let (a, b) = (&mut first[2..6], &mut second[1..]);
+            let mut bufs = [io::IoSliceMut::new(a), io::IoSliceMut::new(b)];
+            // SAFETY: the arrays outlive the operation, which is waited
+            // for before they are looked at.
+            unsafe { recv.recv_vectored_kept(&server, &mut bufs, RecvFlags::empty()) }.unwrap();
+            finish(&recv).unwrap()
+        };
+        collect(&port, 1);
+        assert!(recv.take_buffers().is_none());
+        assert!((1..=22).contains(&count), "{count}");
+        let mut all = first[2..2 + count.min(4)].to_vec();
+        all.extend_from_slice(&second[1..1 + count.saturating_sub(4)]);
+        assert!(b"scattered and gathered".starts_with(&all), "{all:?}");
+        assert_eq!(&first[..2], b"..");
+        assert_eq!(&first[6..], b"..");
+        assert_eq!(second[0], b'.');
+        assert_eq!(
+            second[1 + count.saturating_sub(4)..]
+                .iter()
+                .filter(|&&b| b != b'.')
+                .count(),
+            0
+        );
+        let mut rest = vec![0u8; 22 - count];
+        let mut got = 0;
+        while got < rest.len() {
+            got += net::recv(&server, &mut rest[got..], RecvFlags::empty()).unwrap();
+        }
+        assert_eq!([all, rest].concat(), b"scattered and gathered");
+
+        // No buffer at all is an empty one, and a receive in flight is
+        // cancelled as any other.
+        // SAFETY: there is no memory.
+        unsafe { send.send_vectored_kept(&client, &[], SendFlags::empty()) }.unwrap();
+        assert_eq!(finish(&send).unwrap(), 0);
+        let mut buf = [0u8; 8];
+        let mut bufs = [io::IoSliceMut::new(&mut buf)];
+        // SAFETY: the operation is cancelled and waited for before the
+        // array is used again.
+        unsafe { recv.recv_vectored_kept(&server, &mut bufs, RecvFlags::empty()) }.unwrap();
+        assert!(recv.is_pending());
+        assert!(recv.cancel().unwrap());
+        assert_eq!(finish(&recv).unwrap_err().kind(), ErrorKind::Canceled);
+        collect(&port, 1);
+
+        // Datagrams, with their address.
+        let (receiver, to) = udp();
+        let (sender, from) = udp();
+        let parts: [&[u8]; 3] = [b"one ", b"datagram", b" in three"];
+        let bufs = parts.map(io::IoSlice::new);
+        // SAFETY: the parts are statics.
+        unsafe { send.send_to_vectored_kept(&sender, &bufs, &to, SendFlags::empty()) }.unwrap();
+        assert_eq!(finish(&send).unwrap(), 21);
+        let (mut a, mut b) = ([0u8; 4], [0u8; 64]);
+        {
+            let mut bufs = [io::IoSliceMut::new(&mut a), io::IoSliceMut::new(&mut b)];
+            // SAFETY: the arrays outlive the operation, which is waited
+            // for in this block.
+            unsafe { recv.recv_from_vectored_kept(&receiver, &mut bufs, RecvFlags::empty()) }
+                .unwrap();
+            assert_eq!(finish(&recv).unwrap(), 21);
+        }
+        assert_eq!(&a, b"one ");
+        assert_eq!(&b[..17], b"datagram in three");
+        assert_eq!(recv.source().unwrap(), from);
+    }
+
+    #[test]
     fn datagrams() {
         let (receiver, to) = udp();
         let (sender, from) = udp();

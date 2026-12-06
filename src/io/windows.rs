@@ -972,6 +972,7 @@ mod operation {
     use core::time::Duration;
 
     use super::{Changes, Watch, outcome, sys};
+    use crate::io::{IoSlice, IoSliceMut};
     use crate::net::{Address, AsSocket, OwnedSocket, RawAddr, RecvFlags, SendFlags, UnixAddr};
     use crate::sys::io::{Overlapped, RawIoSlice, STATUS_PENDING};
     use crate::sys::net::{self as sys_net, ACCEPT_ADDR};
@@ -1583,6 +1584,100 @@ mod operation {
             self.started(Kind::Transfer, started)
         }
 
+        /// The array of buffers the system is given for `count` buffers at
+        /// `bufs`: theirs, or one empty buffer for none at all, as in
+        /// `net`.
+        fn kept_slices(
+            bufs: *mut RawIoSlice,
+            count: usize,
+            empty: &mut RawIoSlice,
+        ) -> Result<(*mut RawIoSlice, u32)> {
+            if count == 0 {
+                return Ok((empty, 1));
+            }
+            let count = u32::try_from(count).map_err(|_| ErrorKind::InvalidInput)?;
+            Ok((bufs, count))
+        }
+
+        fn receive_kept(
+            &mut self,
+            socket: impl AsSocket,
+            bufs: &mut [IoSliceMut<'_>],
+            flags: RecvFlags,
+            source: bool,
+        ) -> Result<()> {
+            let socket = socket.as_socket().as_raw();
+            let mut empty = RawIoSlice::new(ptr::null_mut(), 0);
+            // `IoSliceMut` is a `WSABUF`.
+            let (slices, count) =
+                Self::kept_slices(bufs.as_mut_ptr().cast(), bufs.len(), &mut empty)?;
+            let inner = self.prepare(socket as *mut c_void, Memory::None)?;
+            inner.has_source = source;
+            inner.addr = RawAddr::new();
+            let from = source.then_some(&raw mut inner.addr);
+            // SAFETY: the structure and the address are owned by the
+            // allocation, which lives until the operation is complete;
+            // the memory the buffers describe is the caller's to keep
+            // until then, and the array of them is read by the call.
+            let started = unsafe {
+                sys_net::recv_vectored_overlapped(
+                    socket,
+                    slices,
+                    count,
+                    flags,
+                    from,
+                    self.overlapped().cast(),
+                )
+            };
+            self.started(Kind::Transfer, started)
+        }
+
+        /// [`recv_vectored`](Self::recv_vectored) into memory the caller
+        /// keeps: the buffers `bufs` describe, each filled before the next
+        /// is used. The outcome is the count of bytes the system wrote
+        /// there; there are no buffers to take back. `bufs` itself is read
+        /// by this call, and may go as soon as it returns.
+        ///
+        /// Fails with [`InvalidInput`](ErrorKind::InvalidInput) for more
+        /// than `u32::MAX` buffers.
+        ///
+        /// `WSARecv`, with several buffers.
+        ///
+        /// # Safety
+        ///
+        /// The memory every buffer of `bufs` describes must stay writable,
+        /// and nothing else may read or write it, from this call until the
+        /// operation is complete, as for [`read_kept`](Self::read_kept):
+        /// the borrow `bufs` holds ends when this returns, and the
+        /// system's does not.
+        pub unsafe fn recv_vectored_kept(
+            &mut self,
+            socket: impl AsSocket,
+            bufs: &mut [IoSliceMut<'_>],
+            flags: RecvFlags,
+        ) -> Result<()> {
+            self.receive_kept(socket, bufs, flags, false)
+        }
+
+        /// [`recv_from_vectored`](Self::recv_from_vectored) into memory
+        /// the caller keeps, as
+        /// [`recv_vectored_kept`](Self::recv_vectored_kept):
+        /// [`source`](Self::source) is the address the datagram came from.
+        ///
+        /// `WSARecvFrom`, with several buffers.
+        ///
+        /// # Safety
+        ///
+        /// As [`recv_vectored_kept`](Self::recv_vectored_kept).
+        pub unsafe fn recv_from_vectored_kept(
+            &mut self,
+            socket: impl AsSocket,
+            bufs: &mut [IoSliceMut<'_>],
+            flags: RecvFlags,
+        ) -> Result<()> {
+            self.receive_kept(socket, bufs, flags, true)
+        }
+
         /// Starts receiving a datagram from `socket` into `buf`, as
         /// [`net::recv_from`](crate::net::recv_from) does: the outcome is
         /// the count, and [`source`](Self::source) the address it came
@@ -1737,6 +1832,81 @@ mod operation {
             flags: SendFlags,
         ) -> Result<()> {
             self.transmit_vectored(socket, bufs, None, flags)
+        }
+
+        fn transmit_kept(
+            &mut self,
+            socket: impl AsSocket,
+            bufs: &[IoSlice<'_>],
+            addr: Option<&Address>,
+            flags: SendFlags,
+        ) -> Result<()> {
+            let socket = socket.as_socket().as_raw();
+            let addr = addr.map(RawAddr::encode).transpose()?;
+            let mut empty = RawIoSlice::new(ptr::null_mut(), 0);
+            // `IoSlice` is a `WSABUF`, which the call only reads.
+            let (slices, count) =
+                Self::kept_slices(bufs.as_ptr().cast_mut().cast(), bufs.len(), &mut empty)?;
+            let inner = self.prepare(socket as *mut c_void, Memory::None)?;
+            let to = addr.map(|addr| {
+                inner.addr = addr;
+                &raw const inner.addr
+            });
+            // SAFETY: as in `receive_kept`; the memory is read.
+            let started = unsafe {
+                sys_net::send_vectored_overlapped(
+                    socket,
+                    slices,
+                    count,
+                    flags,
+                    to,
+                    self.overlapped().cast(),
+                )
+            };
+            self.started(Kind::Transfer, started)
+        }
+
+        /// [`send_vectored`](Self::send_vectored) from memory the caller
+        /// keeps: what the buffers of `bufs` describe, one after the
+        /// other. `bufs` itself is read by this call, and may go as soon
+        /// as it returns.
+        ///
+        /// Fails with [`InvalidInput`](ErrorKind::InvalidInput) for more
+        /// than `u32::MAX` buffers.
+        ///
+        /// `WSASend`, with several buffers.
+        ///
+        /// # Safety
+        ///
+        /// The memory every buffer of `bufs` describes must stay readable,
+        /// and nothing may write it, from this call until the operation is
+        /// complete, as for [`write_kept`](Self::write_kept).
+        pub unsafe fn send_vectored_kept(
+            &mut self,
+            socket: impl AsSocket,
+            bufs: &[IoSlice<'_>],
+            flags: SendFlags,
+        ) -> Result<()> {
+            self.transmit_kept(socket, bufs, None, flags)
+        }
+
+        /// [`send_to_vectored`](Self::send_to_vectored) from memory the
+        /// caller keeps, as
+        /// [`send_vectored_kept`](Self::send_vectored_kept).
+        ///
+        /// `WSASendTo`, with several buffers.
+        ///
+        /// # Safety
+        ///
+        /// As [`send_vectored_kept`](Self::send_vectored_kept).
+        pub unsafe fn send_to_vectored_kept(
+            &mut self,
+            socket: impl AsSocket,
+            bufs: &[IoSlice<'_>],
+            addr: &Address,
+            flags: SendFlags,
+        ) -> Result<()> {
+            self.transmit_kept(socket, bufs, Some(addr), flags)
         }
 
         /// Starts sending `buf` as one datagram to `addr`, as
