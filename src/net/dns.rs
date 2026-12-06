@@ -97,7 +97,7 @@
 //!   is one a program keeps and passes.
 //! - **Internationalised names** (IDNA): a name is letters, digits, `-`
 //!   and `_` between dots. [`to_ascii`] converts a name in another script
-//!   to its `xn--` form, within the limits it states.
+//!   to its `xn--` form, as UTS #46 has it, and [`to_unicode`] back.
 //! - **Other name services**: multicast DNS (`.local`), LLMNR, NetBIOS.
 //!   See [`resolve`](super::resolve) for what that means on Linux.
 //! - Of `resolv.conf`: the options other than those [`Config`] has

@@ -1,7 +1,14 @@
-//! Names in other scripts than ASCII (IDNA): Punycode (RFC 3492), and as
-//! much of the mapping of UTS #46 as needs no table of its own.
+//! Names in other scripts than ASCII (IDNA): the processing of UTS #46
+//! (its mapping, normalisation to NFC, and the checks of IDNA2008 on
+//! hyphens, marks, joiners and the direction of scripts), and Punycode
+//! (RFC 3492). The tables of Unicode are generated (`tables.rs`).
 
-use super::message::{Name, host_byte};
+mod tables;
+
+use self::tables::{
+    BIDI, CLASSES, COMPOSITIONS, DECOMPOSITIONS, MAPPED, MAPPING, MAX_DECOMPOSITION, PROPERTIES,
+};
+use super::message::Name;
 use crate::{ErrorKind, Result};
 
 const BASE: u32 = 36;
@@ -11,9 +18,8 @@ const SKEW: u32 = 38;
 const DAMP: u32 = 700;
 const INITIAL_BIAS: u32 = 72;
 const INITIAL_N: u32 = 128;
-/// The most characters of a label: an A-label has 63 bytes at most, and
-/// each character takes one at least.
-const MAX_CHARS: usize = 63;
+/// The most bytes of a label.
+const MAX_LABEL: usize = 63;
 const PREFIX: &[u8] = b"xn--";
 
 /// The bias after a character is coded (RFC 3492, section 6.1).
@@ -121,8 +127,9 @@ fn encode(chars: &[char], out: &mut Out<'_>) -> Result<()> {
 }
 
 /// Decodes the Punycode `code` (without its prefix) into `chars`, and
-/// returns how many there are (RFC 3492, section 6.2).
-fn decode(code: &[u8], chars: &mut [char; MAX_CHARS]) -> Option<usize> {
+/// returns how many there are (RFC 3492, section 6.2). `None` when it is
+/// not Punycode, or does not fit.
+fn decode(code: &[u8], chars: &mut [char]) -> Option<usize> {
     let (basic, rest) = match code.iter().rposition(|&byte| byte == b'-') {
         Some(at) => (&code[..at], &code[at + 1..]),
         None => (&code[..0], code),
@@ -157,7 +164,7 @@ fn decode(code: &[u8], chars: &mut [char; MAX_CHARS]) -> Option<usize> {
         i %= count;
         let c = char::from_u32(n)?;
         // What is coded is not ASCII.
-        if c.is_ascii() || len == MAX_CHARS {
+        if c.is_ascii() || len == chars.len() {
             return None;
         }
         let at = i as usize;
@@ -169,21 +176,460 @@ fn decode(code: &[u8], chars: &mut [char; MAX_CHARS]) -> Option<usize> {
     Some(len)
 }
 
-/// Whether `chars` may be a label in another script than ASCII: letters
-/// and digits, and `-` but not at the ends nor as the third and fourth
-/// characters (which say what kind of label it is: `xn--`).
-fn valid(chars: &[char]) -> bool {
-    !chars.is_empty()
-        && chars.iter().all(|&c| c.is_alphanumeric() || c == '-')
-        && chars.first() != Some(&'-')
-        && chars.last() != Some(&'-')
-        && !(chars.get(2) == Some(&'-') && chars.get(3) == Some(&'-'))
+/// What the mapping table of UTS #46 says of a character.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Status {
+    /// It stays, and may be in a label (`valid`, and `deviation`: this is
+    /// the nontransitional processing).
+    Valid,
+    /// It stays, and the label is refused.
+    Disallowed,
+    /// It is taken out.
+    Ignored,
+    /// It is replaced by another.
+    To(char),
+    /// It is replaced by several.
+    Text(&'static str),
 }
 
-/// The labels of `name`: the dots of UTS #46 are dots (`.`, and the full
-/// stops of East Asian scripts: U+3002, U+FF0E, U+FF61).
-fn labels(name: &str) -> impl Iterator<Item = &str> {
-    name.split(['.', '\u{3002}', '\u{ff0e}', '\u{ff61}'])
+/// The kinds of a range of `MAPPING`.
+const KIND_VALID: u64 = 0;
+const KIND_DISALLOWED: u64 = 1;
+const KIND_IGNORED: u64 = 2;
+const KIND_MAPPED: u64 = 3;
+const KIND_OFFSET: u64 = 4;
+
+/// The entry of a table of ranges, each the first character above
+/// `shift` bits and a value below, that holds `c`.
+fn range<T: Copy + Into<u64>>(table: &[T], shift: u32, c: char) -> u64 {
+    let c = u64::from(u32::from(c));
+    let at = table.partition_point(|&entry| entry.into() >> shift <= c);
+    // The first range starts at 0, so there is always one.
+    table
+        .get(at.wrapping_sub(1))
+        .map_or(0, |&entry| entry.into())
+}
+
+fn status(c: char) -> Status {
+    let entry = range(&MAPPING, 43, c);
+    let start = (entry >> 43) as u32;
+    let payload = entry & ((1 << 40) - 1);
+    // The distance is kept as 32 bits of two's complement.
+    let shifted = || char::from_u32(u32::from(c).wrapping_add(payload as u32));
+    match (entry >> 40) & 7 {
+        KIND_VALID => Status::Valid,
+        KIND_DISALLOWED => Status::Disallowed,
+        KIND_IGNORED => Status::Ignored,
+        KIND_MAPPED => {
+            let at = (payload >> 8) as usize;
+            let len = (payload & 0xff) as usize;
+            MAPPED
+                .get(at..at + len)
+                .map_or(Status::Disallowed, Status::Text)
+        }
+        KIND_OFFSET => shifted().map_or(Status::Disallowed, Status::To),
+        // One in two is mapped, from the first; the others are valid.
+        _ if (u32::from(c) - start).is_multiple_of(2) => {
+            shifted().map_or(Status::Disallowed, Status::To)
+        }
+        _ => Status::Valid,
+    }
+}
+
+/// What `c` is mapped to: itself, nothing, or other characters.
+fn map(c: char) -> impl Iterator<Item = char> {
+    let (one, text) = match status(c) {
+        Status::Valid | Status::Disallowed => (Some(c), ""),
+        Status::Ignored => (None, ""),
+        Status::To(to) => (Some(to), ""),
+        Status::Text(text) => (None, text),
+    };
+    one.into_iter().chain(text.chars())
+}
+
+fn properties(c: char) -> u64 {
+    range(&PROPERTIES, 10, c)
+}
+
+/// The canonical combining class.
+fn combining_class(c: char) -> u8 {
+    let at = (properties(c) & 0x3f) as usize;
+    CLASSES.get(at).copied().unwrap_or(0)
+}
+
+/// The class of a virama, which a joiner may follow (RFC 5892,
+/// appendix A).
+const VIRAMA: u8 = 9;
+
+/// The joining types (RFC 5892, appendix A.1), and none.
+const JOIN_LEFT: u64 = 1;
+const JOIN_DUAL: u64 = 2;
+const JOIN_RIGHT: u64 = 3;
+const JOIN_TRANSPARENT: u64 = 4;
+
+fn joining(c: char) -> u64 {
+    (properties(c) >> 6) & 7
+}
+
+/// Whether `c` is a mark (General_Category M).
+fn is_mark(c: char) -> bool {
+    (properties(c) >> 9) & 1 != 0
+}
+
+/// The bidirectional classes RFC 5893 names, as `BIDI` has them.
+const L: u64 = 0;
+const R: u64 = 1;
+const AL: u64 = 2;
+const AN: u64 = 3;
+const EN: u64 = 4;
+const ES: u64 = 5;
+const CS: u64 = 6;
+const ET: u64 = 7;
+const ON: u64 = 8;
+const BN: u64 = 9;
+const NSM: u64 = 10;
+
+fn bidi(c: char) -> u64 {
+    range(&BIDI, 4, c) & 0xf
+}
+
+/// The syllables of Hangul, which are decomposed and composed by
+/// arithmetic (Unicode, section 3.12).
+const S_BASE: u32 = 0xac00;
+const L_BASE: u32 = 0x1100;
+const V_BASE: u32 = 0x1161;
+const T_BASE: u32 = 0x11a7;
+const L_COUNT: u32 = 19;
+const V_COUNT: u32 = 21;
+const T_COUNT: u32 = 28;
+const N_COUNT: u32 = V_COUNT * T_COUNT;
+const S_COUNT: u32 = L_COUNT * N_COUNT;
+
+/// The one or two characters `c` decomposes to in one step, if it does
+/// (canonically).
+fn decomposition(c: char) -> Option<(char, Option<char>)> {
+    let code = u64::from(u32::from(c));
+    let at = DECOMPOSITIONS
+        .binary_search_by_key(&code, |&entry| entry >> 43)
+        .ok()?;
+    let entry = DECOMPOSITIONS[at];
+    let first = char::from_u32(((entry >> 22) & 0x1f_ffff) as u32)?;
+    let second = ((entry >> 1) & 0x1f_ffff) as u32;
+    Some((first, char::from_u32(second).filter(|_| second != 0)))
+}
+
+/// The primary composite of `a` and `b`, if there is one.
+fn compose(a: char, b: char) -> Option<char> {
+    let (a, b) = (u32::from(a), u32::from(b));
+    if let (Some(l), Some(v)) = (a.checked_sub(L_BASE), b.checked_sub(V_BASE))
+        && l < L_COUNT
+        && v < V_COUNT
+    {
+        return char::from_u32(S_BASE + (l * V_COUNT + v) * T_COUNT);
+    }
+    if let (Some(s), Some(t)) = (a.checked_sub(S_BASE), b.checked_sub(T_BASE))
+        && s < S_COUNT
+        && s.is_multiple_of(T_COUNT)
+        && (1..T_COUNT).contains(&t)
+    {
+        return char::from_u32(a + t);
+    }
+    let pair = |entry: u64| {
+        (
+            ((entry >> 22) & 0x1f_ffff) as u32,
+            ((entry >> 1) & 0x1f_ffff) as u32,
+        )
+    };
+    let at = COMPOSITIONS
+        .binary_search_by(|&at| pair(DECOMPOSITIONS[usize::from(at)]).cmp(&(a, b)))
+        .ok()?;
+    char::from_u32((DECOMPOSITIONS[usize::from(COMPOSITIONS[at])] >> 43) as u32)
+}
+
+/// The most characters a label is worked on with: what a label of 63
+/// characters, the most an A-label holds, decomposes to at most. A label
+/// that does not fit here could not fit there.
+const WORK: usize = MAX_LABEL * MAX_DECOMPOSITION;
+
+/// Characters on the stack.
+#[derive(Clone)]
+struct Chars {
+    chars: [char; WORK],
+    len: usize,
+}
+
+impl Chars {
+    const fn new() -> Self {
+        Self {
+            chars: ['\0'; WORK],
+            len: 0,
+        }
+    }
+
+    fn as_slice(&self) -> &[char] {
+        &self.chars[..self.len]
+    }
+
+    /// Fails for a label that is too long to be one.
+    fn push(&mut self, c: char) -> Result<()> {
+        *self
+            .chars
+            .get_mut(self.len)
+            .ok_or(ErrorKind::InvalidInput)? = c;
+        self.len += 1;
+        Ok(())
+    }
+
+    /// Adds the canonical decomposition of `c`, in canonical order.
+    fn decompose(&mut self, c: char) -> Result<()> {
+        let code = u32::from(c);
+        if let Some(s) = code.checked_sub(S_BASE)
+            && s < S_COUNT
+        {
+            let jamo = |code| char::from_u32(code).ok_or(ErrorKind::InvalidInput);
+            self.push(jamo(L_BASE + s / N_COUNT)?)?;
+            self.push(jamo(V_BASE + s % N_COUNT / T_COUNT)?)?;
+            if !s.is_multiple_of(T_COUNT) {
+                self.push(jamo(T_BASE + s % T_COUNT)?)?;
+            }
+            return Ok(());
+        }
+        if let Some((first, second)) = decomposition(c) {
+            self.decompose(first)?;
+            if let Some(second) = second {
+                self.decompose(second)?;
+            }
+            return Ok(());
+        }
+        self.push(c)?;
+        // A mark goes before those of a higher class that precede it.
+        let class = combining_class(c);
+        if class != 0 {
+            let mut at = self.len - 1;
+            while at > 0 && combining_class(self.chars[at - 1]) > class {
+                self.chars.swap(at - 1, at);
+                at -= 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// `chars` in Normalization Form C: decomposed, in canonical order,
+    /// and composed again.
+    fn nfc(chars: &[char]) -> Result<Self> {
+        let mut out = Self::new();
+        for &c in chars {
+            out.decompose(c)?;
+        }
+        let mut starter: Option<usize> = None;
+        let mut written = 0;
+        for read in 0..out.len {
+            let c = out.chars[read];
+            let class = combining_class(c);
+            if let Some(at) = starter {
+                // Between the starter and `c` there are marks only, in
+                // order: `c` is blocked by the last if its class is not
+                // lower.
+                let adjacent = written == at + 1;
+                let blocked = !adjacent && combining_class(out.chars[written - 1]) >= class;
+                if !blocked
+                    && (class != 0 || adjacent)
+                    && let Some(composed) = compose(out.chars[at], c)
+                {
+                    out.chars[at] = composed;
+                    continue;
+                }
+            }
+            if class == 0 {
+                starter = Some(written);
+            }
+            out.chars[written] = c;
+            written += 1;
+        }
+        out.len = written;
+        Ok(out)
+    }
+}
+
+/// What a lookup takes of the rules of UTS #46 that are choices.
+#[derive(Clone, Copy)]
+struct Rules {
+    /// Whether a label in ASCII is checked for hyphens (CheckHyphens): one
+    /// in another script always is.
+    hyphens: bool,
+    /// Whether `_` may be in a label in ASCII, as it is in the names of
+    /// services (`_sip._tcp`), beyond UseSTD3ASCIIRules.
+    underscore: bool,
+    /// Whether a last dot may end the name (VerifyDnsLength refuses the
+    /// empty label after it).
+    root: bool,
+}
+
+/// The rules for host names.
+const HOST: Rules = Rules {
+    hyphens: false,
+    underscore: true,
+    root: true,
+};
+
+const ZWNJ: char = '\u{200c}';
+const ZWJ: char = '\u{200d}';
+
+/// Whether `label`, mapped and normalised, may be a label: the validity
+/// criteria of UTS #46 (section 4.1) but the bidirectional rule, which
+/// depends on the other labels.
+fn check(label: &[char], rules: Rules) -> bool {
+    let (Some(&first), Some(&last)) = (label.first(), label.last()) else {
+        return true;
+    };
+    let ascii = label.iter().all(char::is_ascii);
+    let hyphens =
+        first == '-' || last == '-' || (label.get(2) == Some(&'-') && label.get(3) == Some(&'-'));
+    if hyphens && (rules.hyphens || !ascii) {
+        return false;
+    }
+    if is_mark(first) {
+        return false;
+    }
+    let allowed = |c: char| match c {
+        'a'..='z' | '0'..='9' | '-' => true,
+        '_' => ascii && rules.underscore,
+        c if c.is_ascii() => false,
+        c => status(c) == Status::Valid,
+    };
+    if !label.iter().all(|&c| allowed(c)) {
+        return false;
+    }
+    // The joiners (RFC 5892, appendix A.1 and A.2): after a virama, or
+    // for the one that does not join, between characters that join it
+    // on either side, with transparent ones between.
+    label.iter().enumerate().all(|(at, &c)| {
+        if c != ZWNJ && c != ZWJ {
+            return true;
+        }
+        if at > 0 && combining_class(label[at - 1]) == VIRAMA {
+            return true;
+        }
+        let joins = |c: Option<&char>, side: u64| {
+            c.is_some_and(|&c| joining(c) == JOIN_DUAL || joining(c) == side)
+        };
+        let before = label[..at]
+            .iter()
+            .rev()
+            .find(|&&c| joining(c) != JOIN_TRANSPARENT);
+        let after = label[at + 1..]
+            .iter()
+            .find(|&&c| joining(c) != JOIN_TRANSPARENT);
+        c == ZWNJ && joins(before, JOIN_LEFT) && joins(after, JOIN_RIGHT)
+    })
+}
+
+/// Whether `label` has characters written from right to left, which
+/// makes the name one the bidirectional rule applies to.
+fn right_to_left(label: &[char]) -> bool {
+    label.iter().any(|&c| matches!(bidi(c), R | AL | AN))
+}
+
+/// The bidirectional rule (RFC 5893, section 2), for a label of a name
+/// that has characters written from right to left.
+fn bidi_rule(label: &[char]) -> bool {
+    let Some(&first) = label.first() else {
+        return true;
+    };
+    let mut classes = label.iter().map(|&c| bidi(c));
+    let last = label.iter().rev().map(|&c| bidi(c)).find(|&b| b != NSM);
+    match bidi(first) {
+        R | AL => {
+            let (mut en, mut an) = (false, false);
+            classes.all(|class| {
+                en |= class == EN;
+                an |= class == AN;
+                matches!(class, R | AL | AN | EN | ES | CS | ET | ON | BN | NSM)
+            }) && matches!(last, Some(R | AL | EN | AN))
+                && !(en && an)
+        }
+        L => {
+            classes.all(|class| matches!(class, L | EN | ES | CS | ET | ON | BN | NSM))
+                && matches!(last, Some(L | EN))
+        }
+        _ => false,
+    }
+}
+
+/// The label of `mapped` characters as it is to be: normalised, decoded
+/// from Punycode if it is an A-label, and checked.
+fn prepare(mapped: &[char], rules: Rules) -> Result<Chars> {
+    let invalid = || -> crate::Error { ErrorKind::InvalidInput.into() };
+    let label = Chars::nfc(mapped)?;
+    let chars = label.as_slice();
+    if chars.len() < PREFIX.len() || chars[..PREFIX.len()] != ['x', 'n', '-', '-'] {
+        return if check(chars, rules) {
+            Ok(label)
+        } else {
+            Err(invalid())
+        };
+    }
+    let mut code = [0u8; WORK];
+    let rest = &chars[PREFIX.len()..];
+    for (byte, &c) in code.iter_mut().zip(rest) {
+        *byte = u8::try_from(c)
+            .ok()
+            .filter(u8::is_ascii)
+            .ok_or_else(invalid)?;
+    }
+    let mut decoded = Chars::new();
+    decoded.len = decode(&code[..rest.len()], &mut decoded.chars).ok_or_else(invalid)?;
+    let chars = decoded.as_slice();
+    // An A-label is of another script, and in NFC already.
+    if chars.iter().all(char::is_ascii) || Chars::nfc(chars)?.as_slice() != chars {
+        return Err(invalid());
+    }
+    if !check(chars, rules) {
+        return Err(invalid());
+    }
+    Ok(decoded)
+}
+
+/// Calls `f` with each label of `name`, mapped, normalised and checked,
+/// and whether it is the last. An empty label is the caller's to judge.
+fn each_label(
+    name: &str,
+    rules: Rules,
+    mut f: impl FnMut(&[char], bool) -> Result<()>,
+) -> Result<()> {
+    let mut mapped = Chars::new();
+    for c in name.chars().flat_map(map) {
+        // The full stops of other scripts are mapped to `.`.
+        if c == '.' {
+            f(prepare(mapped.as_slice(), rules)?.as_slice(), false)?;
+            mapped.len = 0;
+        } else {
+            mapped.push(c)?;
+        }
+    }
+    f(prepare(mapped.as_slice(), rules)?.as_slice(), true)
+}
+
+/// The processing of UTS #46 (section 4), nontransitional, with the
+/// joiners and the bidirectional rule checked: `f` is called with each
+/// label, and the bidirectional rule is checked once the labels are all
+/// known.
+fn process(name: &str, rules: Rules, mut f: impl FnMut(&[char], bool) -> Result<()>) -> Result<()> {
+    let mut bidi = false;
+    each_label(name, rules, |label, last| {
+        bidi |= right_to_left(label);
+        f(label, last)
+    })?;
+    if bidi {
+        each_label(name, rules, |label, _| {
+            if bidi_rule(label) {
+                Ok(())
+            } else {
+                Err(ErrorKind::InvalidInput.into())
+            }
+        })?;
+    }
+    Ok(())
 }
 
 /// Converts `name`, a domain name whose labels may be in any script, to
@@ -192,87 +638,67 @@ fn labels(name: &str) -> impl Iterator<Item = &str> {
 /// in ASCII is left as it is but for its case, so a name in ASCII comes
 /// back in small letters.
 ///
-/// Each label is mapped as UTS #46 does, as far as the standard library
-/// knows how: letters are lowercased (`char::to_lowercase`), the full
-/// width forms of ASCII are ASCII, and the full stops of East Asian
-/// scripts are dots. It is then taken if every character is a letter or
-/// a digit (`char::is_alphanumeric`), or `-` but not at its ends, and is
-/// coded with Punycode (RFC 3492) after `xn--`. A label in ASCII that
-/// starts with `xn--` must be valid Punycode. The result must be a name
-/// as [`resolve`](crate::net::resolve) takes them: 63 bytes to a label,
-/// 253 in all; one last dot is kept.
+/// This is the `ToASCII` of UTS #46 (Unicode 16.0), as a browser does
+/// it for a host: each character is mapped (letters to small letters,
+/// compatibility forms such as full width letters, ligatures or circled
+/// letters to what they stand for, the full stops of East Asian scripts
+/// to dots; some, such as soft hyphens, are taken out), the name is put
+/// in Normalization Form C, and each label is checked: its characters
+/// must be ones IDNA allows; one in another script than ASCII must not
+/// start with a mark, nor with or end with `-`, nor have `-` as its third
+/// and fourth characters; joiners must be where RFC 5892 allows them;
+/// and if a label has characters written from right to left, every label
+/// must follow the bidirectional rule of RFC 5893. A label in another
+/// script is then coded with Punycode (RFC 3492) after `xn--`; a label
+/// given as `xn--` must decode to one that passes the same checks. The
+/// processing is the nontransitional one (`ß` stays `ß`, as IDNA2008
+/// has it), and the characters of ASCII are those of a host name
+/// (UseSTD3ASCIIRules): letters, digits and `-`, and `_` in a label all
+/// in ASCII, which the names of services have. A label in ASCII is not
+/// checked for hyphens, which names such as `r3---sn-abc.example` have.
 ///
-/// Not done, because each needs tables of Unicode the standard library
-/// does not have and this crate would have to carry: normalisation (a
-/// name is to be given in NFC, as text nearly always is), the other
-/// mappings of UTS #46 (compatibility forms such as ligatures or circled
-/// letters are coded as they are, where a browser would map them first),
-/// and the rules of IDNA2008 on characters that depend on their context
-/// (joiners) and on the direction of scripts (RFC 5893). Combining marks
-/// that are not letters are refused, where IDNA2008 takes those that
-/// follow a letter. For the names people type, in NFC, the result is the
-/// one a browser gives.
+/// The result must be a name as [`resolve`](crate::net::resolve) takes
+/// them: 63 bytes to a label, 253 in all; one last dot is kept. The
+/// characters a name is to show are those [`to_unicode`] gives for it.
 ///
 /// Fails with [`InvalidInput`](ErrorKind::InvalidInput) for a name that
 /// cannot be converted, and with
 /// [`BufferTooSmall`](ErrorKind::BufferTooSmall) if `buf` is too small:
 /// 253 bytes hold any result, and one more its last dot.
 pub fn to_ascii<'a>(name: &str, buf: &'a mut [u8]) -> Result<&'a str> {
+    to_ascii_with(name, buf, HOST)
+}
+
+fn to_ascii_with<'a>(name: &str, buf: &'a mut [u8], rules: Rules) -> Result<&'a str> {
     let mut out = Out { buf, len: 0 };
-    let mut labels = labels(name).peekable();
-    let mut first = true;
-    while let Some(label) = labels.next() {
-        if label.is_empty() && labels.peek().is_none() && !first {
-            // The last dot.
-            out.push(b".")?;
-            break;
-        }
-        if !first {
-            out.push(b".")?;
-        }
-        first = false;
-        let mut chars = ['\0'; MAX_CHARS];
-        let mut count = 0;
-        for c in label.chars() {
-            // The full width forms of ASCII.
-            let c = match c {
-                '\u{ff01}'..='\u{ff5e}' => char::from_u32(u32::from(c) - 0xfee0).unwrap_or(c),
-                c => c,
-            };
-            if !(c.is_alphanumeric() || c == '-' || c == '_') {
+    let mut count = 0;
+    process(name, rules, |label, last| {
+        if label.is_empty() {
+            // Only the root is empty: after a last dot.
+            if !last || count == 0 || !rules.root {
                 return Err(ErrorKind::InvalidInput.into());
             }
-            for lower in c.to_lowercase() {
-                *chars.get_mut(count).ok_or(ErrorKind::InvalidInput)? = lower;
-                count += 1;
-            }
+            return out.push(b".");
         }
-        let chars = &chars[..count];
-        if chars.is_empty() {
-            return Err(ErrorKind::InvalidInput.into());
+        if count > 0 {
+            out.push(b".")?;
         }
-        if chars.iter().all(char::is_ascii) {
-            let start = out.len;
-            for &c in chars {
-                out.push(&[c as u8])?;
-            }
-            let ascii = &out.buf[start..out.len];
-            if ascii.len() >= PREFIX.len() && ascii[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
-                let mut decoded = ['\0'; MAX_CHARS];
-                let len =
-                    decode(&ascii[PREFIX.len()..], &mut decoded).ok_or(ErrorKind::InvalidInput)?;
-                if !valid(&decoded[..len]) {
-                    return Err(ErrorKind::InvalidInput.into());
-                }
-            }
-            continue;
-        }
-        if !valid(chars) {
-            return Err(ErrorKind::InvalidInput.into());
-        }
-        out.push(PREFIX)?;
-        encode(chars, &mut out)?;
-    }
+        count += 1;
+        let mut code = [0u8; MAX_LABEL];
+        let mut coded = Out {
+            buf: &mut code,
+            len: 0,
+        };
+        let fits = if label.iter().all(char::is_ascii) {
+            label.iter().try_for_each(|&c| coded.push(&[c as u8]))
+        } else {
+            coded.push(PREFIX).and_then(|()| encode(label, &mut coded))
+        };
+        // A label longer than 63 bytes is not one.
+        fits.map_err(|_| crate::Error::from(ErrorKind::InvalidInput))?;
+        let len = coded.len;
+        out.push(&code[..len])
+    })?;
     let len = out.len;
     let result = &out.buf[..len];
     if Name::from_text(result).is_none() {
@@ -283,48 +709,46 @@ pub fn to_ascii<'a>(name: &str, buf: &'a mut [u8]) -> Result<&'a str> {
 
 /// Converts the A-labels of `name` (`xn--` and Punycode) to the
 /// characters they stand for, writes the name to `buf` and returns it:
-/// what to show of a name that came from DNS. Other labels are left as
-/// they are.
+/// what to show of a name that came from DNS. A label in ASCII comes back
+/// in small letters, and is otherwise left as it is.
 ///
-/// A label must decode to letters, digits and `-`, as [`to_ascii`]
-/// takes them. Characters that look like others are not looked for: what
-/// to show of a name that mixes scripts is the program's business.
+/// This is the `ToUnicode` of UTS #46, for a name as
+/// [`resolve`](crate::net::resolve) takes them: an A-label must decode to
+/// a label in Normalization Form C that passes the checks [`to_ascii`]
+/// makes, and the bidirectional rule holds for the whole name if it has
+/// characters written from right to left. Characters that look like
+/// others are not looked for: what to show of a name that mixes scripts
+/// is the program's business.
 ///
 /// Fails with [`InvalidInput`](ErrorKind::InvalidInput) when a label
-/// that starts with `xn--` is not valid Punycode or does not decode to
-/// such characters, or when `name` is not a
-/// name as [`resolve`](crate::net::resolve) takes them, and with
+/// that starts with `xn--` is not valid Punycode or does not decode to a
+/// label that passes, or when `name` is not a name as
+/// [`resolve`](crate::net::resolve) takes them, and with
 /// [`BufferTooSmall`](ErrorKind::BufferTooSmall) if `buf` is too small.
 pub fn to_unicode<'a>(name: &str, buf: &'a mut [u8]) -> Result<&'a str> {
     if Name::from_text(name.as_bytes()).is_none() {
         return Err(ErrorKind::InvalidInput.into());
     }
+    to_unicode_with(name, buf, HOST)
+}
+
+fn to_unicode_with<'a>(name: &str, buf: &'a mut [u8], rules: Rules) -> Result<&'a str> {
     let mut out = Out { buf, len: 0 };
-    let name = name
-        .strip_suffix('.')
-        .map_or((name, false), |name| (name, true));
-    for (i, label) in name.0.split('.').enumerate() {
-        if i > 0 {
+    let mut first = true;
+    process(name, rules, |label, last| {
+        // Only the root is empty, as for `to_ascii`.
+        if label.is_empty() && (!last || first) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        if !first {
             out.push(b".")?;
         }
-        let bytes = label.as_bytes();
-        if bytes.len() >= PREFIX.len() && bytes[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
-            let mut chars = ['\0'; MAX_CHARS];
-            let len = decode(&bytes[PREFIX.len()..], &mut chars).ok_or(ErrorKind::InvalidInput)?;
-            if !valid(&chars[..len]) {
-                return Err(ErrorKind::InvalidInput.into());
-            }
-            for c in &chars[..len] {
-                out.push(c.encode_utf8(&mut [0; 4]).as_bytes())?;
-            }
-        } else {
-            debug_assert!(bytes.iter().all(|&byte| host_byte(byte)));
-            out.push(bytes)?;
+        first = false;
+        for c in label {
+            out.push(c.encode_utf8(&mut [0; 4]).as_bytes())?;
         }
-    }
-    if name.1 {
-        out.push(b".")?;
-    }
+        Ok(())
+    })?;
     let len = out.len;
     core::str::from_utf8(&out.buf[..len]).map_err(|_| ErrorKind::Other.into())
 }
@@ -353,7 +777,7 @@ mod tests {
             // (A) Arabic (Egyptian).
             (
                 "\u{644}\u{64a}\u{647}\u{645}\u{627}\u{628}\u{62a}\u{643}\u{644}\u{645}\u{648}\u{634}\u{639}\u{631}\u{628}\u{64a}\u{61f}",
-                "",
+                "xn--egbpdaj6bu4bxfgehfvwxn",
             ),
             // (B) Chinese (simplified).
             (
@@ -379,11 +803,6 @@ mod tests {
             ),
             ("stra\u{df}e", "xn--strae-oqa"),
         ] {
-            if code.is_empty() {
-                // The question mark of (A) is not a letter.
-                assert_eq!(ascii(text).unwrap_err().kind(), ErrorKind::InvalidInput);
-                continue;
-            }
             // Punycode itself, whatever the length.
             let chars: std::vec::Vec<char> = text.chars().collect();
             let mut buf = [0u8; 128];
@@ -394,7 +813,7 @@ mod tests {
             encode(&chars, &mut out).unwrap();
             let len = out.len;
             assert_eq!(&buf[..len], &code.as_bytes()[4..]);
-            let mut decoded = ['\0'; MAX_CHARS];
+            let mut decoded = ['\0'; 63];
             let count = decode(&buf[..len], &mut decoded).unwrap();
             assert_eq!(decoded[..count], chars[..]);
             if code.len() > 63 {
@@ -437,6 +856,36 @@ mod tests {
             "b\u{fc}cher.example."
         );
         assert_eq!(unicode("www.example").unwrap(), "www.example");
+        assert_eq!(unicode("WWW.Example").unwrap(), "www.example");
+
+        // The mapping of UTS #46, and normalisation.
+        for (name, code) in [
+            // Compatibility forms: a ligature, circled and Roman numerals.
+            ("\u{fb01}x.example", "fix.example"),
+            ("\u{2460}\u{216b}", "1xii"),
+            // Taken out: a soft hyphen.
+            ("ab\u{ad}c", "abc"),
+            // A letter and a mark that make one.
+            ("a\u{301}", "xn--1ca"),
+            ("\u{e1}", "xn--1ca"),
+            // Hangul, from its jamo.
+            ("\u{1112}\u{1161}\u{11ab}", "xn--6q8b"),
+            // Nontransitional: `ß` and `ς` stay.
+            ("fa\u{df}.de", "xn--fa-hia.de"),
+            ("\u{3c3}\u{3bf}\u{3c2}", "xn--0xagb"),
+            // Symbols are valid in UTS #46.
+            ("\u{2603}.example", "xn--n3h.example"),
+            // A joiner where it may be: after a virama.
+            ("\u{915}\u{94d}\u{200d}\u{937}", "xn--11b2ezcw70k"),
+            // Right to left, with digits of its own.
+            ("\u{5d0}\u{5d1}1.example", "xn--1-zhcd.example"),
+            // Hyphens in a label in ASCII.
+            ("r3---sn-abc.example", "r3---sn-abc.example"),
+        ] {
+            assert_eq!(ascii(name).as_deref(), Ok(code), "{name:?}");
+            let back = unicode(code).unwrap();
+            assert_eq!(ascii(&back).as_deref(), Ok(code), "{back:?}");
+        }
 
         for bad in [
             "",
@@ -446,9 +895,22 @@ mod tests {
             "a b",
             "-b\u{fc}cher",
             "b\u{fc}cher-",
-            "\u{2603}.example",
-            "smile\u{1f600}",
-            "a\u{301}",
+            // Not valid in IDNA, or not in a host name.
+            "a(b)",
+            "\u{2474}",
+            "\u{e000}",
+            "a\u{fffd}",
+            // A mark first.
+            "\u{301}a",
+            // Joiners where they may not be.
+            "a\u{200d}b",
+            "a\u{200c}b",
+            // Right to left: a digit first, and a mix of directions.
+            "1\u{5d0}",
+            "\u{5d0}a",
+            "\u{5d0}.1a",
+            // Hyphens in a label in another script.
+            "\u{e9}a--b",
             "xn--ab\u{e9}",
             "xn--a.example",
             "xn--zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
@@ -515,5 +977,82 @@ mod tests {
                 .collect();
             let _ = unicode(&std::format!("xn--{noise}"));
         }
+    }
+
+    /// Unicode's conformance tests (part of `IdnaTestV2.txt`), with every
+    /// check of UTS #46 on: the result of `ToASCII` (nontransitional) and
+    /// of `ToUnicode`, or that it fails.
+    #[test]
+    fn conformance() {
+        use std::string::String;
+
+        const RULES: Rules = Rules {
+            hyphens: true,
+            underscore: false,
+            root: false,
+        };
+        /// A column, its escapes undone; `None` for a surrogate, which a
+        /// `str` cannot hold.
+        fn text(column: &str) -> Option<String> {
+            if column == "\"\"" {
+                return Some(String::new());
+            }
+            let mut out = String::new();
+            let mut rest = column;
+            while let Some(at) = rest.find('\\') {
+                out.push_str(&rest[..at]);
+                let escape = &rest[at..];
+                let (hex, len) = if let Some(braced) = escape.strip_prefix("\\x{") {
+                    let end = braced.find('}').unwrap();
+                    (&braced[..end], end + 4)
+                } else {
+                    (&escape[2..6], 6)
+                };
+                out.push(char::from_u32(u32::from_str_radix(hex, 16).unwrap())?);
+                rest = &escape[len..];
+            }
+            out.push_str(rest);
+            Some(out)
+        }
+        let mut count = 0;
+        for line in include_str!("../../../tests/data/idna-test.txt").lines() {
+            if line.starts_with('#') || line.trim().is_empty() {
+                continue;
+            }
+            let columns: std::vec::Vec<&str> = line.split(';').map(str::trim).collect();
+            let Some(source) = text(columns[0]) else {
+                continue;
+            };
+            let or = |column: &str, default: &str| {
+                if column.is_empty() {
+                    String::from(default)
+                } else {
+                    String::from(column)
+                }
+            };
+            let unicode = or(columns[1], columns[0]);
+            let unicode_status = or(columns[2], "[]");
+            let ascii = or(columns[3], &unicode);
+            let ascii_status = or(columns[4], &unicode_status);
+            let (Some(unicode), Some(ascii)) = (text(&unicode), text(&ascii)) else {
+                continue;
+            };
+
+            let mut buf = [0u8; 1024];
+            let got = to_ascii_with(&source, &mut buf, RULES).map_err(|e| e.kind());
+            if ascii_status == "[]" {
+                assert_eq!(got, Ok(&*ascii), "ToASCII {line}");
+            } else {
+                assert!(got.is_err(), "ToASCII {line}: {got:?}");
+            }
+            let got = to_unicode_with(&source, &mut buf, RULES).map_err(|e| e.kind());
+            if unicode_status == "[]" {
+                assert_eq!(got, Ok(&*unicode), "ToUnicode {line}");
+            } else {
+                assert!(got.is_err(), "ToUnicode {line}: {got:?}");
+            }
+            count += 1;
+        }
+        assert!(count > 200, "{count}");
     }
 }
