@@ -33,7 +33,7 @@ std = ["alloc"]
 # Calls that need to allocate (long paths, directory listings, ...).
 alloc = []
 
-# No dependencies, on any platform: see docs/plan.md.
+# No dependencies, on any platform: see docs/design.md.
 [dependencies]
 
 # A test that has to be a process with a single thread, which the test

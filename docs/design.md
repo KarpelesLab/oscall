@@ -334,7 +334,12 @@ terminating a whole tree, also when the parent ends; the privileges of
 the process's access token: looking one up, whether it is held, enabling
 and disabling it).
 
-## Not there yet
+## Left out, and why
+
+What follows was looked at and is not in the crate: each entry says why,
+and what a program does instead. Most are a difference between the systems
+that no portable form can hide, a rule of this document, or hardware there
+was none of to test against.
 
 - **A portable interface for completion-based I/O.** Each system's own is
   there: io_uring in `io::linux`, overlapped I/O and completion ports in

@@ -29,7 +29,7 @@
 //! Everything above is synchronous: a call returns when its operation is
 //! done. Starting an operation and being told later that it completed is
 //! something each system does in its own way, and for its own things:
-//! there is no portable form of it (`docs/plan.md` says why), and three
+//! there is no portable form of it (`docs/design.md` says why), and three
 //! extension modules.
 //!
 //! - `io::linux`: io_uring. A `Ring` of submissions and completions shared

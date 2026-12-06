@@ -47,7 +47,7 @@ io::write(&file, b"hello\n")?;
 ```
 
 The API may still change between 0.x releases. The design is in
-[docs/plan.md](docs/plan.md), the internals in
+[docs/design.md](docs/design.md), the internals in
 [docs/internals.md](docs/internals.md).
 
 ## License

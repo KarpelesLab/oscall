@@ -264,7 +264,7 @@
 //!   that charge them to it.
 //!
 //! A program must be ready for all three and have another way: this is why
-//! oscall has no portable interface made of it (see `docs/plan.md`).
+//! oscall has no portable interface made of it (see `docs/design.md`).
 //!
 //! # What an older kernel lacks
 //!

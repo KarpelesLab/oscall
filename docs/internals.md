@@ -1,6 +1,6 @@
 # oscall internals: how the crate is put together
 
-Read this before adding to the crate. [plan.md](plan.md) has the goals; this
+Read this before adding to the crate. [design.md](design.md) has the goals; this
 is the mechanics.
 
 ## Layout
@@ -1556,7 +1556,7 @@ the same on every system, and the whole resolver of Linux.
   - *Registered I/O* (`RIO`) is a table of functions of the provider
     (`SIO_GET_MULTIPLE_EXTENSION_FUNCTION_POINTER`) on a socket made with
     `WSA_FLAG_REGISTERED_IO`, none of which checks anything:
-    `rio::RegisteredSocket` owns all of what they use (see `plan.md`).
+    `rio::RegisteredSocket` owns all of what they use (see `design.md`).
     Dropped with requests in flight, it closes the socket first, which
     ends them with `WSA_OPERATION_ABORTED` by the documentation of
     `RIOReceive`, takes their completions, and only then deregisters the
