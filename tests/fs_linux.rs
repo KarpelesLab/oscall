@@ -2124,7 +2124,9 @@ fn exclusive_block_devices() {
         }
     }
     if busy + free == 0 {
-        common::skip("no block device may be opened");
+        // Not a matter of privilege: the virtual machines of
+        // scripts/vm.sh have no disk at all.
+        common::note("skipped: no block device may be opened");
     } else {
         common::note(&format!("block devices: {busy} in use, {free} free"));
     }

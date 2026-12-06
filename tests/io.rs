@@ -1096,10 +1096,6 @@ fn terminal_size_of_a_pseudo_terminal() {
         }
     };
     assert!(io::is_terminal(&master));
-    // Rows, columns, and the size in pixels.
-    let mut size: [u16; 4] = [37, 123, 0, 0];
-    // SAFETY: the request reads a `struct winsize`.
-    unsafe { ioctl(&master, request::TIOCSWINSZ, size.as_mut_ptr().cast()) }.unwrap();
 
     #[cfg(not(target_os = "macos"))]
     let name = {
@@ -1124,6 +1120,11 @@ fn terminal_size_of_a_pseudo_terminal() {
         String::from_utf8(name[..len].to_vec()).unwrap()
     };
     let slave = fs::open(name.as_str(), &options).unwrap();
+    // Rows, columns, and the size in pixels, set by the master once the
+    // slave is open (before, macOS answers `ENOTTY`).
+    let mut size: [u16; 4] = [37, 123, 0, 0];
+    // SAFETY: the request reads a `struct winsize`.
+    unsafe { ioctl(&master, request::TIOCSWINSZ, size.as_mut_ptr().cast()) }.unwrap();
     let got = io::terminal_size(&slave).unwrap();
     assert_eq!((got.rows(), got.columns()), (37, 123));
     assert_eq!(io::terminal_size(&master).unwrap(), got);
