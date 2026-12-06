@@ -2441,13 +2441,54 @@ pub mod windows {
     /// and [`PacketInfo`](crate::io::windows::PacketInfo). The other
     /// receives of `net` drop it.
     pub fn set_packet_info<S: AsSocket + ?Sized>(socket: &S, enabled: bool) -> Result<()> {
-        sys::net::set_packet_info(raw(socket), enabled)
+        sys::net::set_told(raw(socket), sys::net::Told::PacketInfo, enabled)
     }
 
     /// Whether [`set_packet_info`] is in effect (for an IPv6 socket, the
     /// IPv6 option).
     pub fn packet_info<S: AsSocket + ?Sized>(socket: &S) -> Result<bool> {
-        sys::net::packet_info(raw(socket))
+        sys::net::told(raw(socket), sys::net::Told::PacketInfo)
+    }
+
+    /// Makes a datagram socket tell, with each datagram it receives, the
+    /// byte of the IP header that carries the type of service of IPv4 or
+    /// the traffic class of IPv6: the code of differentiated services and
+    /// the two bits of ECN (`IP_RECVTOS`; on an IPv6 socket
+    /// `IPV6_RECVTCLASS`, and `IP_RECVTOS` as well unless it is IPv6 only).
+    ///
+    /// As control data, which
+    /// [`ControlMessage::tos`](crate::io::windows::ControlMessage::tos) and
+    /// [`traffic_class`](crate::io::windows::ControlMessage::traffic_class)
+    /// read. They are recent: a version of Windows that does not have
+    /// them refuses them.
+    pub fn set_recv_tos<S: AsSocket + ?Sized>(socket: &S, enabled: bool) -> Result<()> {
+        sys::net::set_told(raw(socket), sys::net::Told::Tos, enabled)
+    }
+
+    /// Whether [`set_recv_tos`] is in effect (for an IPv6 socket, the IPv6
+    /// option).
+    pub fn recv_tos<S: AsSocket + ?Sized>(socket: &S) -> Result<bool> {
+        sys::net::told(raw(socket), sys::net::Told::Tos)
+    }
+
+    /// Makes a datagram socket tell, with each datagram it receives, its
+    /// codepoint of Explicit Congestion Notification (`IP_RECVECN`; on an
+    /// IPv6 socket `IPV6_RECVECN`, and `IP_RECVECN` as well unless it is
+    /// IPv6 only), which
+    /// [`ControlMessage::ecn`](crate::io::windows::ControlMessage::ecn)
+    /// reads. A version of Windows that does not have the options (they
+    /// came after those of [`set_recv_tos`]) refuses them.
+    ///
+    /// A send sets the codepoint of a datagram with control data of its
+    /// own: [`ControlBuilder::ecn_v4`](crate::io::windows::ControlBuilder::ecn_v4).
+    pub fn set_recv_ecn<S: AsSocket + ?Sized>(socket: &S, enabled: bool) -> Result<()> {
+        sys::net::set_told(raw(socket), sys::net::Told::Ecn, enabled)
+    }
+
+    /// Whether [`set_recv_ecn`] is in effect (for an IPv6 socket, the IPv6
+    /// option).
+    pub fn recv_ecn<S: AsSocket + ?Sized>(socket: &S) -> Result<bool> {
+        sys::net::told(raw(socket), sys::net::Told::Ecn)
     }
 }
 

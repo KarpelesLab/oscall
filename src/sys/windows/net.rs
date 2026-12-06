@@ -736,39 +736,79 @@ fn is_v6(socket: RawSocket) -> Result<bool> {
 
 const IP_PKTINFO: i32 = 19;
 const IPV6_PKTINFO: i32 = 19;
+const IP_TOS: i32 = 3;
+const IPV6_TCLASS: i32 = 39;
+const IP_RECVTOS: i32 = 40;
+const IPV6_RECVTCLASS: i32 = 40;
+const IP_ECN: i32 = 50;
+const IPV6_ECN: i32 = 50;
+const IP_RECVECN: i32 = 56;
+const IPV6_RECVECN: i32 = 56;
 
 /// The levels and types of the control messages of packet information
 /// (`IN_PKTINFO`, `IN6_PKTINFO`).
 pub(crate) const PKTINFO_V4: (i32, i32) = (IPPROTO_IP, IP_PKTINFO);
 pub(crate) const PKTINFO_V6: (i32, i32) = (IPPROTO_IPV6, IPV6_PKTINFO);
+/// Those of the type of service and the traffic class, an `INT` each.
+pub(crate) const TOS_V4: (i32, i32) = (IPPROTO_IP, IP_TOS);
+pub(crate) const TCLASS_V6: (i32, i32) = (IPPROTO_IPV6, IPV6_TCLASS);
+/// Those of the codepoint of ECN, an `INT` each.
+pub(crate) const ECN_V4: (i32, i32) = (IPPROTO_IP, IP_ECN);
+pub(crate) const ECN_V6: (i32, i32) = (IPPROTO_IPV6, IPV6_ECN);
 
-/// `IP_PKTINFO`; on an IPv6 socket `IPV6_PKTINFO`, and `IP_PKTINFO` too
-/// unless it is IPv6 only, for the IPv4 datagrams of a dual-stack socket,
-/// which are told by that one.
-pub(crate) fn set_packet_info(socket: RawSocket, on: bool) -> Result<()> {
-    let value = i32::from(on);
-    if !is_v6(socket)? {
-        // SAFETY: the option is a BOOL.
-        return unsafe { setsockopt(socket, IPPROTO_IP, IP_PKTINFO, &value) };
+/// What a socket can be asked to tell of each datagram it receives, as
+/// control data.
+#[derive(Clone, Copy)]
+pub(crate) enum Told {
+    /// `IP_PKTINFO`, `IPV6_PKTINFO`.
+    PacketInfo,
+    /// `IP_RECVTOS`, `IPV6_RECVTCLASS`.
+    Tos,
+    /// `IP_RECVECN`, `IPV6_RECVECN`.
+    Ecn,
+}
+
+impl Told {
+    /// The names of the option for IPv4 and for IPv6.
+    fn names(self) -> (i32, i32) {
+        match self {
+            Told::PacketInfo => (IP_PKTINFO, IPV6_PKTINFO),
+            Told::Tos => (IP_RECVTOS, IPV6_RECVTCLASS),
+            Told::Ecn => (IP_RECVECN, IPV6_RECVECN),
+        }
     }
-    // SAFETY: the options are BOOLs.
+}
+
+/// The IPv4 option of `what`; on an IPv6 socket the IPv6 one, and the
+/// IPv4 one too unless it is IPv6 only, for the IPv4 datagrams of a
+/// dual-stack socket, which are told by that one (by the documentation of
+/// `WSARecvMsg`).
+pub(crate) fn set_told(socket: RawSocket, what: Told, on: bool) -> Result<()> {
+    let value = i32::from(on);
+    let (v4, v6) = what.names();
+    if !is_v6(socket)? {
+        // SAFETY: the option is a DWORD.
+        return unsafe { setsockopt(socket, IPPROTO_IP, v4, &value) };
+    }
+    // SAFETY: the options are DWORDs.
     unsafe {
-        setsockopt(socket, IPPROTO_IPV6, IPV6_PKTINFO, &value)?;
+        setsockopt(socket, IPPROTO_IPV6, v6, &value)?;
         if getsockopt(socket, IPPROTO_IPV6, IPV6_V6ONLY, 0i32)? == 0 {
-            setsockopt(socket, IPPROTO_IP, IP_PKTINFO, &value)?;
+            setsockopt(socket, IPPROTO_IP, v4, &value)?;
         }
     }
     Ok(())
 }
 
-/// Whether `IP_PKTINFO`, or `IPV6_PKTINFO` on an IPv6 socket, is set.
-pub(crate) fn packet_info(socket: RawSocket) -> Result<bool> {
+/// Whether the option of `what` is set: the IPv6 one on an IPv6 socket.
+pub(crate) fn told(socket: RawSocket, what: Told) -> Result<bool> {
+    let (v4, v6) = what.names();
     let (level, name) = if is_v6(socket)? {
-        (IPPROTO_IPV6, IPV6_PKTINFO)
+        (IPPROTO_IPV6, v6)
     } else {
-        (IPPROTO_IP, IP_PKTINFO)
+        (IPPROTO_IP, v4)
     };
-    // SAFETY: the option is a BOOL.
+    // SAFETY: the option is a DWORD.
     Ok(unsafe { getsockopt(socket, level, name, 0i32) }? != 0)
 }
 

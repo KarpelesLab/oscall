@@ -1458,31 +1458,197 @@ fn read_u32(bytes: &[u8], at: usize) -> u32 {
     u32::from_ne_bytes(word)
 }
 
-/// Writes the control message of `info` at the start of `buf` and returns
-/// its length, room for its alignment included; `buf` holds enough
-/// ([`PACKET_INFO_SPACE`]).
-#[cfg(feature = "alloc")]
-fn put_packet_info(info: &PacketInfo, buf: &mut [u8]) -> usize {
-    let ((level, kind), data_len) = match info.addr {
-        IpAddr::V4(_) => (sys_net::PKTINFO_V4, PKTINFO_V4_LEN),
-        IpAddr::V6(_) => (sys_net::PKTINFO_V6, PKTINFO_V6_LEN),
-    };
-    let len = CMSG_HEADER + data_len;
-    buf[..CMSG_ALIGN].copy_from_slice(&len.to_ne_bytes());
-    buf[CMSG_ALIGN..CMSG_ALIGN + 4].copy_from_slice(&level.to_ne_bytes());
-    buf[CMSG_ALIGN + 4..CMSG_HEADER].copy_from_slice(&kind.to_ne_bytes());
-    let data = &mut buf[CMSG_HEADER..len];
-    match info.addr {
-        IpAddr::V4(addr) => data[..4].copy_from_slice(&addr.octets()),
-        IpAddr::V6(addr) => data[..16].copy_from_slice(&addr.octets()),
-    }
-    data[data_len - 4..].copy_from_slice(&info.interface.to_ne_bytes());
-    cmsg_align(len)
+/// The codepoint of Explicit Congestion Notification of a datagram (RFC
+/// 3168): the two low bits of the type of service of IPv4, or of the
+/// traffic class of IPv6.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Ecn {
+    /// The sender does not do ECN (`Not-ECT`, 0).
+    NotEct,
+    /// The sender does ECN (`ECT(1)`, 1).
+    Ect1,
+    /// The sender does ECN (`ECT(0)`, 2).
+    Ect0,
+    /// A router on the way met congestion (`CE`, 3).
+    Ce,
 }
 
-/// The most [`put_packet_info`] writes.
+impl Ecn {
+    /// The codepoint of the two low bits of `bits`.
+    #[inline]
+    pub const fn from_bits(bits: u8) -> Self {
+        match bits & 3 {
+            0 => Self::NotEct,
+            1 => Self::Ect1,
+            2 => Self::Ect0,
+            _ => Self::Ce,
+        }
+    }
+
+    /// The codepoint as two bits.
+    #[inline]
+    pub const fn bits(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Control messages to send with a datagram, written one after the other
+/// into memory the caller provides, as the system takes them: what
+/// `Operation::send_msg_with` and `PinnedOperation::send_msg` are given.
+///
+/// ```
+/// # fn main() -> oscall::Result<()> {
+/// use std::net::Ipv4Addr;
+///
+/// use oscall::io::windows::{ControlBuilder, Ecn, PacketInfo};
+///
+/// let mut room = [0u8; 64];
+/// let mut control = ControlBuilder::new(&mut room);
+/// control.packet_info(&PacketInfo::new(Ipv4Addr::LOCALHOST.into(), 0))?;
+/// control.ecn_v4(Ecn::Ect0)?;
+/// let len = ControlBuilder::space(8) + ControlBuilder::space(4);
+/// assert_eq!(control.as_bytes().len(), len);
+/// # Ok(())
+/// # }
+/// ```
+///
+/// A message is a header (`WSACMSGHDR`: the length, the level and the
+/// type) and its data, each aligned as a pointer: [`space`](Self::space)
+/// says how much room one takes. Which messages the system takes on a
+/// send is its own to say: Microsoft's documentation has the packet
+/// information, and the codepoint of ECN on recent versions.
+pub struct ControlBuilder<'a> {
+    buf: &'a mut [u8],
+    len: usize,
+}
+
+impl<'a> ControlBuilder<'a> {
+    /// Writes messages into `buf`, from its start. What it held is
+    /// overwritten as messages are added.
+    #[inline]
+    pub fn new(buf: &'a mut [u8]) -> Self {
+        Self { buf, len: 0 }
+    }
+
+    /// The room a message of `data_len` bytes of data takes, the
+    /// alignment of the next included (`WSA_CMSG_SPACE`).
+    #[inline]
+    pub const fn space(data_len: usize) -> usize {
+        cmsg_align(CMSG_HEADER + data_len)
+    }
+
+    /// Adds a message of `level` and `kind` (`cmsg_level`, `cmsg_type`)
+    /// whose data is `data`.
+    ///
+    /// Fails with [`BufferTooSmall`](ErrorKind::BufferTooSmall) when the
+    /// memory has no room for it, and then adds nothing.
+    pub fn push(&mut self, level: i32, kind: i32, data: &[u8]) -> Result<()> {
+        let space = CMSG_HEADER
+            .checked_add(data.len())
+            .filter(|&len| len <= usize::MAX - CMSG_ALIGN)
+            .map(cmsg_align)
+            .ok_or(ErrorKind::InvalidInput)?;
+        let end = self
+            .len
+            .checked_add(space)
+            .filter(|&end| end <= self.buf.len())
+            .ok_or(ErrorKind::BufferTooSmall)?;
+        let message = &mut self.buf[self.len..end];
+        message.fill(0);
+        let len = CMSG_HEADER + data.len();
+        message[..CMSG_ALIGN].copy_from_slice(&len.to_ne_bytes());
+        message[CMSG_ALIGN..CMSG_ALIGN + 4].copy_from_slice(&level.to_ne_bytes());
+        message[CMSG_ALIGN + 4..CMSG_HEADER].copy_from_slice(&kind.to_ne_bytes());
+        message[CMSG_HEADER..len].copy_from_slice(data);
+        self.len = end;
+        Ok(())
+    }
+
+    /// Adds the address a datagram leaves from and the interface it
+    /// leaves by (`IP_PKTINFO` for an IPv4 address, `IPV6_PKTINFO` for an
+    /// IPv6 one): see [`PacketInfo`].
+    pub fn packet_info(&mut self, info: &PacketInfo) -> Result<()> {
+        let mut data = [0; PKTINFO_V6_LEN];
+        let ((level, kind), len) = match info.addr {
+            IpAddr::V4(addr) => {
+                data[..4].copy_from_slice(&addr.octets());
+                (sys_net::PKTINFO_V4, PKTINFO_V4_LEN)
+            }
+            IpAddr::V6(addr) => {
+                data[..16].copy_from_slice(&addr.octets());
+                (sys_net::PKTINFO_V6, PKTINFO_V6_LEN)
+            }
+        };
+        data[len - 4..len].copy_from_slice(&info.interface.to_ne_bytes());
+        self.push(level, kind, &data[..len])
+    }
+
+    /// Adds the type of service of an IPv4 datagram (`IP_TOS`, an `INT`).
+    pub fn tos(&mut self, tos: u8) -> Result<()> {
+        let (level, kind) = sys_net::TOS_V4;
+        self.push(level, kind, &i32::from(tos).to_ne_bytes())
+    }
+
+    /// Adds the traffic class of an IPv6 datagram (`IPV6_TCLASS`, an
+    /// `INT`).
+    pub fn traffic_class(&mut self, class: u8) -> Result<()> {
+        let (level, kind) = sys_net::TCLASS_V6;
+        self.push(level, kind, &i32::from(class).to_ne_bytes())
+    }
+
+    /// Adds the codepoint of ECN of an IPv4 datagram (`IP_ECN`, an
+    /// `INT`): also for a datagram to an IPv4 peer of a dual-stack IPv6
+    /// socket. A version of Windows that does not have it fails the send.
+    pub fn ecn_v4(&mut self, ecn: Ecn) -> Result<()> {
+        let (level, kind) = sys_net::ECN_V4;
+        self.push(level, kind, &i32::from(ecn.bits()).to_ne_bytes())
+    }
+
+    /// Adds the codepoint of ECN of an IPv6 datagram (`IPV6_ECN`, an
+    /// `INT`).
+    pub fn ecn_v6(&mut self, ecn: Ecn) -> Result<()> {
+        let (level, kind) = sys_net::ECN_V6;
+        self.push(level, kind, &i32::from(ecn.bits()).to_ne_bytes())
+    }
+
+    /// The messages written so far, as the system takes them.
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+
+    /// How many bytes the messages take.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether no message was added.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Forgets the messages, to write others.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+}
+
+impl fmt::Debug for ControlBuilder<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let messages = ControlMessages {
+            data: self.as_bytes(),
+            next: 0,
+        };
+        f.debug_list().entries(messages).finish()
+    }
+}
+
+/// The most a message of packet information takes.
 #[cfg(feature = "alloc")]
-const PACKET_INFO_SPACE: usize = cmsg_align(CMSG_HEADER + PKTINFO_V6_LEN);
+const PACKET_INFO_SPACE: usize = ControlBuilder::space(PKTINFO_V6_LEN);
 
 /// One control message of a received datagram: see
 /// `Operation::control_messages`.
@@ -1533,6 +1699,44 @@ impl<'a> ControlMessage<'a> {
             None
         }
     }
+
+    /// The data as a byte the system wrote as an `INT`, or as one byte.
+    fn byte(&self) -> Option<u8> {
+        match self.data.len() {
+            1 => Some(self.data[0]),
+            4.. => Some(read_u32(self.data, 0) as u8),
+            _ => None,
+        }
+    }
+
+    /// The message as the type of service of an IPv4 datagram (`IP_TOS`),
+    /// if it is one: see
+    /// [`net::windows::set_recv_tos`](crate::net::windows::set_recv_tos).
+    pub fn tos(&self) -> Option<u8> {
+        ((self.level, self.kind) == sys_net::TOS_V4)
+            .then(|| self.byte())
+            .flatten()
+    }
+
+    /// The message as the traffic class of an IPv6 datagram
+    /// (`IPV6_TCLASS`), if it is one.
+    pub fn traffic_class(&self) -> Option<u8> {
+        ((self.level, self.kind) == sys_net::TCLASS_V6)
+            .then(|| self.byte())
+            .flatten()
+    }
+
+    /// The message as the codepoint of ECN of a datagram (`IP_ECN`,
+    /// `IPV6_ECN`), if it is one: see
+    /// [`net::windows::set_recv_ecn`](crate::net::windows::set_recv_ecn).
+    /// The type of service and the traffic class have it too, in their
+    /// two low bits.
+    pub fn ecn(&self) -> Option<Ecn> {
+        let what = (self.level, self.kind);
+        (what == sys_net::ECN_V4 || what == sys_net::ECN_V6)
+            .then(|| self.byte().map(Ecn::from_bits))
+            .flatten()
+    }
 }
 
 impl fmt::Debug for ControlMessage<'_> {
@@ -1552,6 +1756,16 @@ pub struct ControlMessages<'a> {
     data: &'a [u8],
     /// Where the next message starts; past the end when there is none.
     next: usize,
+}
+
+impl<'a> ControlMessages<'a> {
+    /// The messages of control data in `data`, as the system writes them
+    /// or as a [`ControlBuilder`] does: up to the end of `data`, or to a
+    /// length that cannot be one (zeroed memory).
+    #[inline]
+    pub fn new(data: &'a [u8]) -> Self {
+        Self { data, next: 0 }
+    }
 }
 
 impl<'a> Iterator for ControlMessages<'a> {
@@ -1601,7 +1815,8 @@ mod operation {
     use core::time::Duration;
 
     use super::{
-        Changes, ControlMessages, ExtendedChanges, MessageFlags, PacketInfo, Watch, outcome, sys,
+        Changes, ControlBuilder, ControlMessages, ExtendedChanges, MessageFlags, PacketInfo, Watch,
+        outcome, sys,
     };
     use crate::io::{IoSlice, IoSliceMut};
     use crate::net::{Address, AsSocket, OwnedSocket, RawAddr, RecvFlags, SendFlags, UnixAddr};
@@ -2552,8 +2767,35 @@ mod operation {
             source: Option<&PacketInfo>,
             flags: SendFlags,
         ) -> Result<()> {
+            let mut room = [0u8; super::PACKET_INFO_SPACE];
+            let mut control = ControlBuilder::new(&mut room);
+            if let Some(source) = source {
+                control.packet_info(source)?;
+            }
+            self.send_msg_with(socket, bufs, addr, control.as_bytes(), flags)
+        }
+
+        /// [`send_msg`](Self::send_msg) with the control messages
+        /// `control` holds, which the operation copies: those a
+        /// [`ControlBuilder`] writes, the source of the datagram, its
+        /// codepoint of ECN and others. What the system does not take
+        /// fails the send, at the start or as the outcome.
+        ///
+        /// Fails with [`InvalidInput`](ErrorKind::InvalidInput) for
+        /// control data beyond `u32::MAX` bytes.
+        ///
+        /// `WSASendMsg`.
+        pub fn send_msg_with(
+            &mut self,
+            socket: impl AsSocket,
+            bufs: Vec<Vec<u8>>,
+            addr: Option<&Address>,
+            control: &[u8],
+            flags: SendFlags,
+        ) -> Result<()> {
             let socket = socket.as_socket().as_raw();
             let addr = addr.map(RawAddr::encode).transpose()?;
+            u32::try_from(control.len()).map_err(|_| ErrorKind::InvalidInput)?;
             let inner = self.prepare(socket as *mut c_void, Memory::Many(bufs))?;
             inner.slices = Self::slices(&mut inner.bufs, false)?;
             let (name, name_len) = match addr {
@@ -2564,21 +2806,20 @@ mod operation {
                 None => (ptr::null_mut(), 0),
             };
             inner.control.clear();
-            let control = match source {
-                Some(source) => {
-                    let words = super::PACKET_INFO_SPACE / size_of::<usize>();
-                    inner
-                        .control
-                        .try_reserve_exact(words)
-                        .map_err(|_| ErrorKind::OutOfMemory)?;
-                    inner.control.resize(words, 0);
-                    let data = inner.control.as_mut_ptr().cast::<u8>();
-                    // SAFETY: the words are bytes, which any value is.
-                    let bytes =
-                        unsafe { core::slice::from_raw_parts_mut(data, super::PACKET_INFO_SPACE) };
-                    RawIoSlice::new(data, super::put_packet_info(source, bytes))
-                }
-                None => RawIoSlice::EMPTY,
+            let control = if control.is_empty() {
+                RawIoSlice::EMPTY
+            } else {
+                let words = control.len().div_ceil(size_of::<usize>());
+                inner
+                    .control
+                    .try_reserve_exact(words)
+                    .map_err(|_| ErrorKind::OutOfMemory)?;
+                inner.control.resize(words, 0);
+                let data = inner.control.as_mut_ptr().cast::<u8>();
+                // SAFETY: the words hold at least that many bytes, and
+                // the two do not overlap.
+                unsafe { ptr::copy_nonoverlapping(control.as_ptr(), data, control.len()) };
+                RawIoSlice::new(data, control.len())
             };
             inner.msg = sys_net::WsaMsg {
                 name,

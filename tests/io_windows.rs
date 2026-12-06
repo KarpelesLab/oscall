@@ -1491,6 +1491,153 @@ mod more {
     }
 
     #[test]
+    fn control_data_of_sends() {
+        use std::net::IpAddr;
+
+        use oscall::io::windows::{ControlBuilder, ControlMessages, Ecn, PacketInfo};
+
+        // What the builder writes reads back.
+        let mut room = [0xffu8; 128];
+        let mut control = ControlBuilder::new(&mut room);
+        assert!(control.is_empty());
+        let source = PacketInfo::new(Ipv4Addr::LOCALHOST.into(), 7);
+        control.packet_info(&source).unwrap();
+        control.tos(0xb9).unwrap();
+        control.ecn_v4(Ecn::Ce).unwrap();
+        control.push(0x1234, 99, b"own").unwrap();
+        let space = ControlBuilder::space(8) + 2 * ControlBuilder::space(4);
+        assert_eq!(control.len(), space + ControlBuilder::space(3));
+        assert!(format!("{control:?}").contains("level"));
+        let messages: Vec<_> = ControlMessages::new(control.as_bytes()).collect();
+        assert_eq!(messages.len(), 4, "{messages:?}");
+        assert_eq!(messages[0].packet_info(), Some(source));
+        assert_eq!(messages[1].tos(), Some(0xb9));
+        assert_eq!(messages[1].ecn(), None);
+        assert_eq!(messages[2].ecn(), Some(Ecn::Ce));
+        assert_eq!(messages[2].tos(), None);
+        assert_eq!((messages[3].level(), messages[3].kind()), (0x1234, 99));
+        assert_eq!(messages[3].data(), b"own");
+        assert_eq!(Ecn::from_bits(0xfe), Ecn::Ect0);
+        assert_eq!(Ecn::Ect1.bits(), 1);
+        // No room: nothing is added.
+        let len = control.len();
+        let err = control.push(0, 0, &[0; 64]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::BufferTooSmall);
+        assert_eq!(control.len(), len);
+        control.clear();
+        assert!(control.is_empty());
+        let mut v6 = [0u8; 64];
+        let mut control = ControlBuilder::new(&mut v6);
+        control.traffic_class(0x2e << 2).unwrap();
+        control.ecn_v6(Ecn::Ect1).unwrap();
+        let messages: Vec<_> = ControlMessages::new(control.as_bytes()).collect();
+        assert_eq!(messages[0].traffic_class(), Some(0xb8));
+        assert_eq!(messages[1].ecn(), Some(Ecn::Ect1));
+
+        // The options that ask for the type of service and for ECN, on a
+        // receiver bound to every address.
+        let receiver = net::socket(Family::Ipv4, Type::Datagram, Protocol::Default).unwrap();
+        let any = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
+        net::bind(&receiver, &any.into()).unwrap();
+        let number = net::local_addr(&receiver).unwrap().as_ip().unwrap().port();
+        let to = v4(number);
+        net::windows::set_packet_info(&receiver, true).unwrap();
+        assert!(!net::windows::recv_tos(&receiver).unwrap_or(false));
+        let tos = net::windows::set_recv_tos(&receiver, true);
+        note!("IP_RECVTOS: {tos:?}");
+        if tos.is_ok() {
+            assert!(net::windows::recv_tos(&receiver).unwrap());
+        }
+        let ecn = net::windows::set_recv_ecn(&receiver, true);
+        note!("IP_RECVECN: {ecn:?}");
+        if ecn.is_ok() {
+            assert!(net::windows::recv_ecn(&receiver).unwrap());
+        }
+        let (sender, from) = udp();
+        let mut recv = Operation::new().unwrap();
+        let mut send = Operation::new().unwrap();
+
+        // A source of the sender's, the codepoint of ECN, and the type of
+        // service, each in a datagram of its own: what the system does
+        // not take fails that send alone.
+        let mut kinds = Vec::new();
+        {
+            let mut room = [0u8; 64];
+            let mut control = ControlBuilder::new(&mut room);
+            let source = PacketInfo::new(Ipv4Addr::LOCALHOST.into(), 0);
+            control.packet_info(&source).unwrap();
+            kinds.push(("packet information", room));
+        }
+        {
+            let mut room = [0u8; 64];
+            ControlBuilder::new(&mut room).ecn_v4(Ecn::Ect0).unwrap();
+            kinds.push(("ECN", room));
+        }
+        {
+            let mut room = [0u8; 64];
+            ControlBuilder::new(&mut room).tos(0x88 | 2).unwrap();
+            kinds.push(("type of service", room));
+        }
+        for (what, room) in &kinds {
+            let len = ControlMessages::new(room)
+                .map(|message| ControlBuilder::space(message.data().len()))
+                .sum();
+            recv.recv_msg(
+                &receiver,
+                vec![Vec::with_capacity(64)],
+                256,
+                RecvFlags::empty(),
+            )
+            .unwrap();
+            let started = send.send_msg_with(
+                &sender,
+                vec![what.as_bytes().to_vec()],
+                Some(&to),
+                &room[..len],
+                SendFlags::empty(),
+            );
+            let sent = started.and_then(|()| finish(&send));
+            note!("a send with control data of {what}: {sent:?}");
+            if what == &"packet information" {
+                assert_eq!(sent.as_ref().unwrap(), &what.len());
+            }
+            if sent.is_err() {
+                assert!(recv.cancel().is_ok());
+                let _ = finish(&recv);
+                continue;
+            }
+            assert_eq!(finish(&recv).unwrap(), what.len());
+            assert_eq!(recv.source().unwrap(), from);
+            let messages: Vec<_> = recv.control_messages().unwrap().collect();
+            note!("received with {what}: {messages:?}");
+            assert_eq!(
+                recv.packet_info().unwrap().addr,
+                IpAddr::V4(Ipv4Addr::LOCALHOST)
+            );
+            let told_tos = messages.iter().find_map(|message| message.tos());
+            let told_ecn = messages.iter().find_map(|message| message.ecn());
+            note!("type of service {told_tos:?}, ECN {told_ecn:?}");
+            if tos.is_err() {
+                assert!(told_tos.is_none());
+            }
+            if ecn.is_err() {
+                assert!(told_ecn.is_none());
+            }
+        }
+
+        // Control data that is no message at all.
+        let started = send.send_msg_with(
+            &sender,
+            vec![b"junk".to_vec()],
+            Some(&to),
+            &[1, 2, 3],
+            SendFlags::empty(),
+        );
+        let outcome = started.and_then(|()| finish(&send));
+        note!("a send with control data that is not: {outcome:?}");
+    }
+
+    #[test]
     fn datagrams() {
         let (receiver, to) = udp();
         let (sender, from) = udp();
