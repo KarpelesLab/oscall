@@ -1122,6 +1122,17 @@ the same on every system, and the whole resolver of Linux.
   executable protection is `ERROR_ACCESS_DENIED` on a handle opened for
   reading alone. The right is asked for by `CreateFileW` and by
   `NtCreateFile` (the calls relative to a directory) alike.
+- **`..` relative to a directory handle is oscall's work**: `NtCreateFile`
+  with a root directory takes `..` for a name, and no call opens the
+  parent of a handle. `climb` (`sys/windows/fs.rs`), which every `_at`
+  function goes through, opens the part of the path up to its last `..`
+  one directory at a time (following links, as elsewhere), and `..` as
+  the path `GetFinalPathNameByHandleW` gives for the current directory
+  less its last component (`VOLUME_NAME_DOS`, then `VOLUME_NAME_GUID` for
+  a volume without a letter); at the root of a volume, the root. The rest
+  of the path is then looked up from there as before. That path is looked
+  up again: a directory moved in between makes `..` what is now where its
+  parent was.
 - **A child is put in a job at creation** with
   `PROC_THREAD_ATTRIBUTE_JOB_LIST` (Windows 10), in the same attribute list
   as the handles to inherit; a list is initialised for the number of
@@ -1132,7 +1143,10 @@ the same on every system, and the whole resolver of Linux.
 
 - `wasi`: declare `wasi_snapshot_preview1` imports (see `sys/wasi/mod.rs`);
   `sys::cvt` turns the returned `errno` into a `Result`. Paths are relative
-  to preopened directories. `sys/wasi/mod.rs` has the table of every call
+  to preopened directories. The host confines every directory handle, not
+  only the preopened ones: a `..` or a link that climbs above the
+  directory of the handle is `ENOTCAPABLE` (Node's `uvwasi`, which the
+  tests run under; wasmtime's `cap-std` does the same). `sys/wasi/mod.rs` has the table of every call
   of preview 1 and what uses it: keep it when a call gains a user.
   `args_get` and `environ_get` write an array of pointers besides the
   strings, which oscall has no use for: it goes in the caller's buffer

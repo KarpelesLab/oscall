@@ -1582,11 +1582,123 @@ fn open_in(
     })
 }
 
+/// Opens the parent of the directory `dir`: the directory its path names
+/// without its last component, or the root itself at the root of a volume.
+fn open_parent(dir: BorrowedHandle<'_>) -> Result<OwnedHandle> {
+    const DIRECTORY: OpenOptions = OpenOptions::new().read(true).directory(true);
+    // `\\?\`, in front of every path the call returns.
+    const VERBATIM: usize = 4;
+    // The path with its drive letter (VOLUME_NAME_DOS) or, on a volume that
+    // has none, with the volume's GUID (VOLUME_NAME_GUID).
+    let path_of = |buf: &mut [u8]| {
+        let mut result = Err(Error::from(ErrorKind::NotFound));
+        for flags in [0, 1] {
+            // SAFETY: the pointer and the length are those of a writable
+            // buffer.
+            result = wide_path(buf, |path, len| unsafe {
+                GetFinalPathNameByHandleW(dir.as_raw(), path, len, flags)
+            });
+            if result.is_ok() {
+                break;
+            }
+        }
+        result
+    };
+    let mut stack = [0u8; 3 * 1024];
+    #[cfg(feature = "alloc")]
+    let mut heap = alloc::vec::Vec::new();
+    let (buf, len): (&mut [u8], usize) = match path_of(&mut stack) {
+        Ok(len) => (&mut stack, len),
+        #[cfg(feature = "alloc")]
+        Err(error) if error.kind() == ErrorKind::BufferTooSmall => {
+            // The longest path there is, in WTF-8.
+            let size = 3 * 0x8000;
+            heap.try_reserve_exact(size)
+                .map_err(|_| ErrorKind::OutOfMemory)?;
+            heap.resize(size, 0u8);
+            let len = path_of(&mut heap)?;
+            (&mut heap, len)
+        }
+        Err(error) => return Err(error),
+    };
+    let path = &buf[..len];
+    let separator = |c: &u8| *c == b'\\';
+    // Where the root ends: after `\\?\C:\`, `\\?\Volume{...}\` or
+    // `\\?\UNC\server\share\`.
+    let unc = path
+        .get(VERBATIM..)
+        .is_some_and(|rest| rest.starts_with(b"UNC\\"));
+    let names = if unc { 3 } else { 1 };
+    let mut root = VERBATIM.min(len);
+    for _ in 0..names {
+        root += match path[root..].iter().position(separator) {
+            Some(at) => at + 1,
+            None => len - root,
+        };
+    }
+    let parent = match path.iter().rposition(separator) {
+        Some(at) if at >= root => at,
+        // At the root: the root itself, with the separator that ends it.
+        _ if root > 0 && path[root - 1] == b'\\' => root,
+        _ => {
+            *buf.get_mut(len).ok_or(ErrorKind::InvalidFilename)? = b'\\';
+            len + 1
+        }
+    };
+    open(&buf[..parent], &DIRECTORY)
+}
+
+/// Looks up the part of `path` up to its last `..` component, which the
+/// kernel would take for a name: one directory at a time, from `dir`, with
+/// `..` opened by [`open_parent`]. Returns the directory to look the rest up
+/// in, which `opened` keeps when it is not `dir`, and the rest.
+fn climb<'a>(
+    dir: BorrowedHandle<'a>,
+    path: &'a [u8],
+    opened: &'a mut Option<OwnedHandle>,
+) -> Result<(BorrowedHandle<'a>, &'a [u8])> {
+    let separator = |c: &u8| is_separator(*c);
+    // Where the last `..` ends.
+    let mut end = None;
+    let mut at = 0;
+    for component in path.split(separator) {
+        at += component.len();
+        if component == b".." {
+            end = Some(at);
+        }
+        at += 1;
+    }
+    let Some(end) = end else {
+        return Ok((dir, path));
+    };
+    let mut current: Option<OwnedHandle> = None;
+    for component in path[..end].split(separator) {
+        let here = current.as_ref().map_or(dir, |handle| handle.as_handle());
+        let next = match component {
+            b"" | b"." => continue,
+            b".." => open_parent(here)?,
+            // A link on the way is followed, as everywhere.
+            name => open_in(here, name, false, GENERIC_READ, true, Want::Directory)?,
+        };
+        current = Some(next);
+    }
+    let rest = &path[end..];
+    let rest = rest
+        .iter()
+        .position(|c| !separator(c))
+        .map_or(&[][..], |at| &rest[at..]);
+    *opened = current;
+    let dir = opened.as_ref().map_or(dir, |handle| handle.as_handle());
+    Ok((dir, rest))
+}
+
 pub(crate) fn open_at(
     dir: BorrowedHandle<'_>,
     path: &[u8],
     options: &OpenOptions,
 ) -> Result<OwnedHandle> {
+    let mut opened = None;
+    let (dir, path) = climb(dir, path, &mut opened)?;
     // As in `open`, in the kernel's words. Win32 adds the two other rights
     // to every open.
     let mut access = SYNCHRONIZE | FILE_READ_ATTRIBUTES;
@@ -1647,6 +1759,8 @@ pub(crate) fn open_at(
 }
 
 pub(crate) fn metadata_at(dir: BorrowedHandle<'_>, path: &[u8], follow: bool) -> Result<Metadata> {
+    let mut opened = None;
+    let (dir, path) = climb(dir, path, &mut opened)?;
     let handle = open_in(
         dir,
         path,
@@ -1659,17 +1773,23 @@ pub(crate) fn metadata_at(dir: BorrowedHandle<'_>, path: &[u8], follow: bool) ->
 }
 
 pub(crate) fn set_permissions_at(dir: BorrowedHandle<'_>, path: &[u8], mode: u32) -> Result<()> {
+    let mut opened = None;
+    let (dir, path) = climb(dir, path, &mut opened)?;
     let access = FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES;
     let handle = open_in(dir, path, true, access, true, Want::Anything)?;
     set_handle_permissions(handle.as_handle(), mode)
 }
 
 pub(crate) fn set_times_at(dir: BorrowedHandle<'_>, path: &[u8], times: &FileTimes) -> Result<()> {
+    let mut opened = None;
+    let (dir, path) = climb(dir, path, &mut opened)?;
     let handle = open_in(dir, path, true, FILE_WRITE_ATTRIBUTES, true, Want::Anything)?;
     set_handle_times(handle.as_handle(), times)
 }
 
 pub(crate) fn create_dir_at(dir: BorrowedHandle<'_>, path: &[u8], _mode: u32) -> Result<()> {
+    let mut opened = None;
+    let (dir, path) = climb(dir, path, &mut opened)?;
     with_nt_name(path, false, |name, _| {
         // What `CreateDirectoryW` does.
         let options = FILE_DIRECTORY_FILE | FILE_OPEN_FOR_BACKUP_INTENT | FILE_OPEN_REPARSE_POINT;
@@ -1716,11 +1836,15 @@ fn delete(handle: BorrowedHandle<'_>) -> Result<()> {
 }
 
 pub(crate) fn remove_dir_at(dir: BorrowedHandle<'_>, path: &[u8]) -> Result<()> {
+    let mut opened = None;
+    let (dir, path) = climb(dir, path, &mut opened)?;
     let handle = open_in(dir, path, false, DELETE, false, Want::Directory)?;
     delete(handle.as_handle())
 }
 
 pub(crate) fn remove_file_at(dir: BorrowedHandle<'_>, path: &[u8]) -> Result<()> {
+    let mut opened = None;
+    let (dir, path) = climb(dir, path, &mut opened)?;
     let handle = open_in(dir, path, false, DELETE, false, Want::NotADirectory)?;
     delete(handle.as_handle())
 }
@@ -1813,6 +1937,9 @@ pub(crate) fn rename_at(
     to_dir: BorrowedHandle<'_>,
     to: &[u8],
 ) -> Result<()> {
+    let (mut from_opened, mut to_opened) = (None, None);
+    let (from_dir, from) = climb(from_dir, from, &mut from_opened)?;
+    let (to_dir, to) = climb(to_dir, to, &mut to_opened)?;
     // What `MoveFileExW` does with `MOVEFILE_REPLACE_EXISTING`.
     let handle = open_in(from_dir, from, false, DELETE, false, Want::Anything)?;
     with_nt_name(to, false, |to, _| {
@@ -1832,6 +1959,9 @@ pub(crate) fn hard_link_at(
     link_dir: BorrowedHandle<'_>,
     link: &[u8],
 ) -> Result<()> {
+    let (mut original_opened, mut link_opened) = (None, None);
+    let (original_dir, original) = climb(original_dir, original, &mut original_opened)?;
+    let (link_dir, link) = climb(link_dir, link, &mut link_opened)?;
     // What `CreateHardLinkW` does.
     let access = FILE_WRITE_ATTRIBUTES;
     let handle = open_in(original_dir, original, false, access, false, Want::Anything)?;
@@ -1847,6 +1977,8 @@ pub(crate) fn hard_link_at(
 }
 
 pub(crate) fn read_link_at(dir: BorrowedHandle<'_>, path: &[u8], buf: &mut [u8]) -> Result<usize> {
+    let mut opened = None;
+    let (dir, path) = climb(dir, path, &mut opened)?;
     let handle = open_in(dir, path, true, FILE_READ_ATTRIBUTES, false, Want::Anything)?;
     read_link_of(handle.as_handle(), buf)
 }
@@ -1918,6 +2050,8 @@ fn relative_target_is_dir(dir: BorrowedHandle<'_>, link: &[u16], target: &[u16])
 }
 
 pub(crate) fn symlink_at(target: &[u8], dir: BorrowedHandle<'_>, link: &[u8]) -> Result<()> {
+    let mut opened = None;
+    let (dir, link) = climb(dir, link, &mut opened)?;
     const SEPARATORS: [u16; 2] = [b'\\' as u16, b'/' as u16];
     // `\??\`, which starts an absolute path for the kernel, and `UNC\`,
     // which follows it for a path on a server.

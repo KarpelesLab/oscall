@@ -1772,18 +1772,12 @@ fn at_paths() {
     let mut refused = vec![
         "/file".to_string(),
         "/".to_string(),
-        "..".to_string(),
-        "../file".to_string(),
-        "sub/..".to_string(),
-        "sub/../file".to_string(),
-        "./../file".to_string(),
+        "/sub/../file".to_string(),
         "fi\0le".to_string(),
         s(&absolute).to_string(),
     ];
     if cfg!(windows) {
-        refused.extend(
-            ["\\file", "sub\\..\\file", "..\\file", "C:file", "C:\\file"].map(String::from),
-        );
+        refused.extend(["\\file", "\\..\\file", "C:file", "C:\\file"].map(String::from));
     }
     for path in &refused {
         let path = path.as_str();
@@ -1844,6 +1838,110 @@ fn at_paths() {
     assert!(fs::rename_at(&root, "file", &root, ".").is_err());
     assert!(fs::hard_link_at(&root, "file", &root, ".").is_err());
     assert!(dir.join("file").exists() && dir.join("sub").exists());
+}
+
+/// `..` in the path of an `_at` function is the parent, as in any path:
+/// of the directory, of a subdirectory, of what a link points to.
+#[test]
+fn at_parent() {
+    let (dir, _guard) = tmp("fs-at-parent");
+    std::fs::create_dir_all(dir.join("top").join("sub").join("deep")).unwrap();
+    std::fs::create_dir(dir.join("other")).unwrap();
+    std::fs::write(dir.join("top").join("file"), b"top").unwrap();
+    std::fs::write(dir.join("outside"), b"outside").unwrap();
+    let top = fs::open(s(&dir.join("top")), &DIRECTORY).unwrap();
+    let sub = fs::open_at(&top, "sub", &DIRECTORY).unwrap();
+    let sep = std::path::MAIN_SEPARATOR;
+
+    // WASI hosts refuse a path that climbs above the directory of the
+    // handle: there the paths go down to `sub` first, from `top`.
+    let wasi = cfg!(target_os = "wasi");
+    if wasi {
+        assert_eq!(
+            fs::open_at(&sub, "..", &DIRECTORY).unwrap_err(),
+            ErrorKind::PermissionDenied
+        );
+    }
+    let (base, down) = if wasi { (&top, "sub/") } else { (&sub, "") };
+    let at = |path: &str| format!("{down}{path}");
+
+    let mut forms = vec!["..", "../", "./..", "deep/../..", "deep/../../."];
+    if cfg!(windows) {
+        forms.extend(["..\\", "deep\\..\\.."]);
+    }
+    for form in forms {
+        // `sub/..` is `top`.
+        let form = at(form);
+        let form = form.as_str();
+        let parent = fs::open_at(base, form, &DIRECTORY).unwrap();
+        assert!(
+            fs::metadata_at(&parent, "file").unwrap().is_file(),
+            "{form}"
+        );
+        assert_eq!(
+            fs::metadata_at(base, form).unwrap().inode(),
+            fs::handle_metadata(&top).unwrap().inode(),
+            "{form}"
+        );
+    }
+    assert_eq!(
+        read_all(&fs::open_at(base, &*at("../file"), &READ).unwrap()),
+        b"top"
+    );
+    assert_eq!(
+        read_all(&fs::open_at(&top, "sub/deep/../../file", &READ).unwrap()),
+        b"top"
+    );
+    let mut listed = Dir::open_at(base, &*at("..")).unwrap();
+    let mut names = Vec::new();
+    while let Some(entry) = listed.next().unwrap() {
+        names.push(String::from_utf8(entry.name().to_vec()).unwrap());
+    }
+    names.sort();
+    assert_eq!(names, ["file", "sub"]);
+
+    // Every function takes it.
+    fs::create_dir_at(base, &*at("../made")).unwrap();
+    assert!(dir.join("top").join("made").is_dir());
+    fs::remove_dir_at(base, &*at("deep/../../made")).unwrap();
+    drop(fs::open_at(base, &*at("../new"), &CREATE_NEW).unwrap());
+    fs::rename_at(base, &*at("../new"), &top, "sub/../renamed").unwrap();
+    assert!(dir.join("top").join("renamed").is_file());
+    fs::hard_link_at(base, &*at("../renamed"), base, &*at("./../linked")).unwrap();
+    assert!(dir.join("top").join("linked").is_file());
+    fs::remove_file_at(base, &*at("../linked")).unwrap();
+    fs::set_times_at(base, &*at("../renamed"), FileTimes::new()).unwrap();
+    if !wasi {
+        // (WASI has no permissions.)
+        fs::set_permissions_at(base, &*at("../renamed"), Permissions::from_mode(0o644)).unwrap();
+    }
+    assert!(fs::metadata_at(base, &*at("../renamed")).unwrap().is_file());
+    fs::remove_file_at(base, &*at("../renamed")).unwrap();
+    assert!(!dir.join("top").join("renamed").exists());
+    if symlink_at("file", base, &at("../up-link")) {
+        let mut buf = [0u8; 64];
+        let len = fs::read_link_at(base, &*at("../up-link"), &mut buf).unwrap();
+        assert_eq!(&buf[..len], b"file");
+        fs::remove_file_at(base, &*at("../up-link")).unwrap();
+    }
+    if wasi {
+        return;
+    }
+
+    // `..` after a link is the parent of where it leads: `top/sub/link` is
+    // `other`, whose parent is `dir`.
+    if symlink_at(&format!("..{sep}..{sep}other"), &top, "sub/link") {
+        assert_eq!(
+            read_all(&fs::open_at(&sub, "link/../outside", &READ).unwrap()),
+            b"outside"
+        );
+    }
+    // Above the directory the handle is open on.
+    assert_eq!(
+        read_all(&fs::open_at(&top, "../outside", &READ).unwrap()),
+        b"outside"
+    );
+    assert!(fs::metadata_at(&top, "../other").unwrap().is_dir());
 }
 
 #[test]

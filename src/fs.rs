@@ -36,18 +36,29 @@
 //! or removed without ever looking a whole path up again: that is what
 //! makes these functions free of the races paths have.
 //!
-//! The path must be relative, and must have no `..` component:
-//! [`ErrorKind::InvalidInput`] otherwise, on every system (`.` components
-//! are fine, and `.` alone names the directory itself). That is the part
-//! that can be promised everywhere. It does **not** confine the lookup to
-//! the directory: a symbolic link found on the way is followed wherever it
-//! leads, except in the last component where the function says so.
+//! The path must be relative: [`ErrorKind::InvalidInput`] otherwise, on
+//! every system. `.` alone names the directory itself, and `..` its parent,
+//! as anywhere in a path: `..` after a symbolic link is the parent of what
+//! the link points to. Nothing **confines** the lookup to the directory:
+//! `..` climbs above it, and a symbolic link found on the way is followed
+//! wherever it leads, except in the last component where the function
+//! says so.
 //!
 //! `openat`, `statx`, `mkdirat`, `unlinkat`... on Linux, the same family on
-//! macOS, and the native model of WASI. On Windows, `NtCreateFile` with a
-//! root directory, which takes the path as the kernel does: oscall turns
-//! `/` into `\` and drops the `.` components, and a path that starts with
-//! a drive (`C:`) is refused like an absolute one.
+//! macOS, and the native model of WASI. A WASI host confines every
+//! directory handle: a path that climbs above the directory, by `..` or by
+//! a link, fails there with [`ErrorKind::PermissionDenied`]
+//! (`ENOTCAPABLE`), whereas `sub/..` is fine. On Windows, `NtCreateFile` with a root directory, which takes
+//! the path as the kernel does: oscall turns `/` into `\` and drops the
+//! `.` components, and a path that starts with a drive (`C:`) is refused
+//! like an absolute one. The kernel takes `..` for a name, and has no call
+//! that opens the parent of a handle: for the part of the path up to its
+//! last `..`, oscall opens one directory at a time, and for `..` the
+//! directory that the path of the current one (`GetFinalPathNameByHandleW`)
+//! names without its last component. That path is looked up again: if
+//! the directory is moved in between, `..` is what is then where its
+//! parent was, and may fail with [`ErrorKind::NotFound`]. `..` at the
+//! root of a volume is the root itself, as `/..` is `/` elsewhere.
 //!
 //! # WebAssembly
 //!
@@ -260,19 +271,14 @@ pub fn open<P: AsPath + ?Sized>(path: &P, options: &OpenOptions) -> Result<Owned
     sys::fs::open(path.as_path_bytes(), options)
 }
 
-/// Checks the path given to one of the `_at` functions: relative, and
-/// without `..`.
+/// Checks the path given to one of the `_at` functions: not empty, and
+/// relative.
 fn relative(path: &[u8]) -> Result<&[u8]> {
     // As everywhere else: the empty path names nothing.
     let Some(&first) = path.first() else {
         return Err(ErrorKind::NotFound.into());
     };
-    if path.contains(&0)
-        || sys::fs::is_separator(first)
-        || path
-            .split(|&c| sys::fs::is_separator(c))
-            .any(|component| component == b"..")
-    {
+    if path.contains(&0) || sys::fs::is_separator(first) {
         return Err(ErrorKind::InvalidInput.into());
     }
     Ok(path)
@@ -291,8 +297,8 @@ fn relative(path: &[u8]) -> Result<&[u8]> {
 ///
 /// # Errors
 ///
-/// As [`open`], and [`ErrorKind::InvalidInput`] for a path that is absolute
-/// or has a `..` component.
+/// As [`open`], and [`ErrorKind::InvalidInput`] for a path that is
+/// absolute.
 #[inline]
 pub fn open_at<P: AsPath + ?Sized>(
     dir: impl AsHandle,
