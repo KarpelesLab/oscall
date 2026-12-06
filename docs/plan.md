@@ -679,8 +679,8 @@ and disabling it).
   requests are there, `ptrace` says how; which threads exist is the
   program's to keep, from the events it waits for, and a list kept by
   oscall would be one more thing to agree with them); and hardware
-  breakpoints on RISC-V, whose kernel gives a tracer none. `raw::linux` makes those calls
-  meanwhile.
+  breakpoints on RISC-V, whose kernel gives a tracer none. `raw::linux`
+  makes those calls meanwhile.
 - **Extended attributes as a portable thing.** Linux and macOS have them
   (`fs::unix`), with names that mean different things; Windows has
   alternate data streams, which are files within a file, opened and read
