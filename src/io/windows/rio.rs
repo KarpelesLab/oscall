@@ -233,9 +233,10 @@ impl RegisteredSocket {
     /// Takes `socket`, made by [`socket`] and connected (or, for
     /// datagrams, connected to the one peer it sends to), and gives it
     /// `slots` slots of `slot_size` bytes each, all the program's to
-    /// begin with: one registered buffer, zeroed, a completion queue of
-    /// `slots` entries and a request queue with room for `slots`
-    /// requests each way.
+    /// begin with: one registered buffer, zeroed, a request queue with
+    /// room for `slots` requests each way, and a completion queue of
+    /// twice `slots` entries, which is what the system asks of it for
+    /// such a request queue.
     ///
     /// Fails with [`InvalidInput`](ErrorKind::InvalidInput) for no slot,
     /// slots of no byte, or more than `u32::MAX` bytes in all; and with
@@ -334,7 +335,12 @@ impl RegisteredSocket {
         // SAFETY: the memory is this object's until it deregisters it, by
         // the caller's contract.
         let buffer = unsafe { rio.register(memory.as_ptr(), len) }?;
-        let completions = match rio.create_completion_queue(slots, event.as_raw()) {
+        // The system counts the receives and the sends of the request
+        // queue apart, and wants room for both in the completion queue
+        // (`WSAENOBUFS` otherwise), though no more than `slots` requests
+        // are ever in flight.
+        let entries = slots.saturating_mul(2);
+        let completions = match rio.create_completion_queue(entries, event.as_raw()) {
             Ok(queue) => queue,
             Err(error) => {
                 // SAFETY: no request was made.
@@ -1312,6 +1318,9 @@ impl Group {
         // SAFETY: the address has room for more than 28 bytes, and the
         // two do not overlap.
         unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), raw.as_mut_ptr(), bytes.len()) };
+        // `family` reads nothing of an address of no length: the whole
+        // slot is one, until the family says how long it is.
+        raw.set_len(bytes.len());
         let len = match raw.family() {
             AF_INET => 16,
             AF_INET6 => 28,
