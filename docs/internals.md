@@ -288,6 +288,32 @@ numbers.
     created itself. Creating a file as a user the map does not have is
     `EOVERFLOW`. The user namespace a map is taken from may not be the
     one of the filesystem (`EINVAL`), and need not outlive the call.
+- **Handles of a path** (`fs::linux::OpenOptionsExt`: `O_PATH`,
+  `O_TMPFILE`), as measured on Linux 6.18:
+  - `O_PATH` keeps `O_NOFOLLOW`, `O_DIRECTORY` and `O_CLOEXEC` and
+    ignores the rest, the access mode included: the options that would
+    have meant something else are refused before the call
+    (`InvalidInput`). With `O_NOFOLLOW` a link is opened itself; with
+    `O_DIRECTORY` as well it is `ENOTDIR`, which `open_in` turns into
+    `ELOOP` as for any open.
+  - On such a handle `statx`, `fstatfs` and `fchownat` with
+    `AT_EMPTY_PATH` work, and so does every `*at` call that takes it as
+    its directory. `read`, `write`, `ftruncate`, `fchmod`, `utimensat`
+    without a path, `fsync`, `flock`, `fgetxattr` and `getdents64` are
+    `EBADF`. `readlinkat` with an empty path reads a link's handle, and
+    is `ENOENT` (not `EINVAL`, as for a path) for any other handle.
+  - `linkat` with `AT_EMPTY_PATH` works without `CAP_DAC_READ_SEARCH`
+    when the handle was opened with the very credentials of the calling
+    thread (Linux 6.10): a `capset` that changes nothing is enough for it
+    to be `ENOENT` again. `link_handle` then goes through
+    `/proc/self/fd/<n>` with `AT_SYMLINK_FOLLOW`, which follows the magic
+    link to what the handle names, and no further: a link's handle links
+    the link. A file whose last name was removed is `ENOENT` both ways;
+    one created by `O_TMPFILE` is not (`I_LINKABLE`). A directory is
+    `EPERM`.
+  - `O_TMPFILE` is `__O_TMPFILE | O_DIRECTORY`, so the second differs by
+    architecture as `O_DIRECTORY` does; with `O_CREAT` it is `EINVAL`,
+    and without write access too, which the options refuse first.
 - **What is mounted** (`fs::linux`: `statmount`, `listmount`), as
   measured on Linux 6.18:
   - The unique identifiers start above 2³¹, to be no short identifier of

@@ -251,7 +251,9 @@ and unmounting, `pivot_root`, `chroot`; and the same on handles: a
 filesystem configured in steps and mounted nowhere, a tree opened or
 copied, attached and moved, the settings of a whole tree changed at once,
 and mounts that map the owners of files; what is mounted, by the calls
-that list mounts and describe one), `net::unix`
+that list mounts and describe one; handles of a path alone, `O_PATH`, a
+symbolic link's own among them, read and linked through the handle, and
+files created without a name, `O_TMPFILE`, named once complete), `net::unix`
 (socket pairs, handle passing, peer credentials), `net::linux`,
 `net::windows`, `event::unix` (polling any handle), `event::windows` (waiting
 for any waitable handle), `thread::linux` (affinity, the nice value of a
