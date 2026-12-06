@@ -101,10 +101,10 @@
 //! - **Other name services**: multicast DNS (`.local`), LLMNR, NetBIOS.
 //!   See [`resolve`](super::resolve) for what that means on Linux.
 //! - Of `resolv.conf`: the options other than those [`Config`] has
-//!   (`inet6`, `no-tld-query`, `no-reload`...), the `sortlist` line, the
-//!   variables `LOCALDOMAIN` and `RES_OPTIONS`, and name servers given
+//!   (`inet6`, `no-reload`, `debug`...), and name servers given
 //!   with the name of an interface (`fe80::1%eth0`; a number, `fe80::1%2`,
-//!   is taken).
+//!   is taken). The variables `LOCALDOMAIN` and `RES_OPTIONS` are read by
+//!   [`net::linux::dns_config`](super::linux::dns_config), not here.
 //!
 //! # Errors
 //!
@@ -132,7 +132,7 @@ mod sort;
 #[cfg(any(target_os = "linux", target_os = "fullrust"))]
 pub(crate) mod varlink;
 
-use core::net::{IpAddr, SocketAddr};
+use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::time::Duration;
 
 #[cfg(feature = "alloc")]
@@ -151,6 +151,8 @@ pub const MAX_SERVERS: usize = 3;
 /// The most domains of a search list, and the room for their text.
 const MAX_SEARCH: usize = 6;
 const SEARCH_TEXT: usize = 256;
+/// The most networks of a sort list: what glibc reads of a `resolv.conf`.
+pub const MAX_SORTLIST: usize = 10;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_TIMEOUT: Duration = Duration::from_secs(30);
@@ -166,6 +168,7 @@ const SINGLE_REQUEST: u8 = 4;
 const USE_TCP: u8 = 8;
 const NO_AAAA: u8 = 16;
 const TRUST_AD: u8 = 32;
+const NO_TLD_QUERY: u8 = 64;
 
 /// Which name servers to ask, and how: see [the module](self).
 #[derive(Clone)]
@@ -175,6 +178,9 @@ pub struct Config {
     /// The domains of the search list, each followed by a NUL.
     search: [u8; SEARCH_TEXT],
     search_len: u16,
+    /// Networks and their masks, as `u32`s in the order of the address.
+    sortlist: [(u32, u32); MAX_SORTLIST],
+    sortlist_len: u8,
     ndots: u8,
     attempts: u8,
     timeout: Duration,
@@ -189,6 +195,8 @@ impl Config {
             server_count: 0,
             search: [0; SEARCH_TEXT],
             search_len: 0,
+            sortlist: [(0, 0); MAX_SORTLIST],
+            sortlist_len: 0,
             ndots: DEFAULT_NDOTS,
             attempts: DEFAULT_ATTEMPTS,
             timeout: DEFAULT_TIMEOUT,
@@ -217,12 +225,10 @@ impl Config {
     /// The configuration the text of a `resolv.conf` describes, as
     /// `resolv.conf(5)` has it: its `nameserver` lines (the first three,
     /// on port 53), its last `search` or `domain` line (six domains and
-    /// 255 characters at most; what is beyond is left out), and of its
-    /// `options` lines `ndots` (15 at most), `timeout` (30 at most),
-    /// `attempts` (5 at most), `rotate`, `edns0`, `single-request` and
-    /// `single-request-reopen`, `use-vc`, `no-aaaa` and `trust-ad`, which
-    /// set what the methods of the same names say. Anything else is
-    /// ignored, as is a line that cannot be read.
+    /// 255 characters at most; what is beyond is left out), the networks
+    /// of its `sortlist` lines (see [`sortlist`](Self::sortlist)), and of
+    /// its `options` lines what [`with_options`](Self::with_options)
+    /// takes. Anything else is ignored, as is a line that cannot be read.
     ///
     /// A text that names no server gives one that asks `127.0.0.1`, which
     /// is what the C libraries do with a file that is empty or missing.
@@ -241,6 +247,14 @@ impl Config {
             self.server_count = 1;
         }
         self
+    }
+
+    /// Adds a network to the sort list, if there is room.
+    pub(crate) fn push_sortlist(&mut self, net: Ipv4Addr, mask: Ipv4Addr) {
+        if let Some(slot) = self.sortlist.get_mut(usize::from(self.sortlist_len)) {
+            *slot = (net.to_bits() & mask.to_bits(), mask.to_bits());
+            self.sortlist_len += 1;
+        }
     }
 
     /// Adds a server, if there is room.
@@ -303,6 +317,63 @@ impl Config {
         }
         self.replace_search(domains.iter().map(|domain| domain.as_bytes()));
         Ok(self)
+    }
+
+    /// Applies `options`, the words of an `options` line of `resolv.conf`
+    /// (or the value of the variable `RES_OPTIONS`, which is the same):
+    /// `ndots:` (15 at most), `timeout:` (in seconds, 30 at most),
+    /// `attempts:` (5 at most), `rotate`, `edns0`, `single-request` and
+    /// `single-request-reopen`, `use-vc`, `no-aaaa`, `trust-ad` and
+    /// `no-tld-query`, which set what the methods of the same names say.
+    /// A word it does not know is left out, as the C libraries do
+    /// (`inet6`, gone from glibc; `no-reload`, which means nothing where
+    /// the file is read at every call; `debug`...).
+    #[must_use]
+    pub fn with_options(mut self, options: &str) -> Self {
+        conf::options(conf::split(options.as_bytes()), &mut self);
+        self
+    }
+
+    /// The networks of the sort list, each with its mask (`sortlist` in
+    /// `resolv.conf`): the IPv4 addresses [`resolve`](Self::resolve)
+    /// finds are put in the order of the first network each is in, and
+    /// those in none after them, each group in the order the server gave.
+    /// IPv6 addresses are left as they are. Empty unless set.
+    ///
+    /// Of the C libraries, glibc applies it to `gethostbyname`; its
+    /// `getaddrinfo` and musl ignore it. The order of [`sort`] keeps the
+    /// one of addresses it does not tell apart, and so keeps what this
+    /// did between IPv4 addresses reached from the same source.
+    pub fn sortlist(&self) -> impl Iterator<Item = (Ipv4Addr, Ipv4Addr)> + '_ {
+        self.sortlist[..usize::from(self.sortlist_len)]
+            .iter()
+            .map(|&(net, mask)| (Ipv4Addr::from_bits(net), Ipv4Addr::from_bits(mask)))
+    }
+
+    /// Sets [`sortlist`](Self::sortlist): networks and their masks, ten
+    /// at most. The bits of a network outside its mask are cleared.
+    ///
+    /// Fails with [`InvalidInput`](ErrorKind::InvalidInput) for more.
+    pub fn with_sortlist(mut self, networks: &[(Ipv4Addr, Ipv4Addr)]) -> Result<Self> {
+        if networks.len() > MAX_SORTLIST {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        self.sortlist_len = 0;
+        for &(net, mask) in networks {
+            self.push_sortlist(net, mask);
+        }
+        Ok(self)
+    }
+
+    /// The place in the sort list of the first network `addr` is in.
+    fn sortlist_rank(&self, addr: &SocketAddr) -> usize {
+        let IpAddr::V4(addr) = addr.ip() else {
+            return 0;
+        };
+        let list = &self.sortlist[..usize::from(self.sortlist_len)];
+        list.iter()
+            .position(|&(net, mask)| addr.to_bits() & mask == net)
+            .unwrap_or(list.len())
     }
 
     /// How many dots make a name one to try as it is before the search
@@ -456,11 +527,27 @@ impl Config {
         self.with_option(TRUST_AD, trust)
     }
 
+    /// Whether a name of one label (`intranet`, not `intranet.`) is only
+    /// tried with the domains of the search list, never alone, where it
+    /// would be a top-level domain (`options no-tld-query`). With no
+    /// search list, such a name is then not found.
+    #[must_use]
+    pub fn no_tld_query(&self) -> bool {
+        self.option(NO_TLD_QUERY)
+    }
+
+    /// Sets [`no_tld_query`](Self::no_tld_query).
+    #[must_use]
+    pub fn with_no_tld_query(self, no_tld_query: bool) -> Self {
+        self.with_option(NO_TLD_QUERY, no_tld_query)
+    }
+
     /// Asks the servers for the addresses of `host`, writes them to
     /// `addrs` with `port`, and returns how many were written: those of
-    /// IPv6 first, each kind in the order the server gave ([`sort`] puts
-    /// them in the order to try them in). Addresses that do not fit in
-    /// `addrs` are left out.
+    /// IPv6 first, each kind in the order the server gave, but for what
+    /// the [`sortlist`](Self::sortlist) changes ([`sort`] puts them in the
+    /// order to try them in). Addresses that do not fit in `addrs` are
+    /// left out.
     ///
     /// A `host` that is an address already (`192.0.2.1`, `2001:db8::1`)
     /// is returned as it is, and no server is asked. Otherwise it must be
@@ -540,6 +627,16 @@ impl Config {
             });
             found |= matches!(answer, Some(Answer::Found(_)));
         }
+        // The addresses of IPv4 come last, together: an insertion keeps
+        // the order of those in the same network.
+        let written = &mut addrs[..count];
+        for i in 1..written.len() {
+            let mut j = i;
+            while j > 0 && self.sortlist_rank(&written[j]) < self.sortlist_rank(&written[j - 1]) {
+                written.swap(j, j - 1);
+                j -= 1;
+            }
+        }
         Ok(found.then_some(count))
     }
 
@@ -600,9 +697,16 @@ impl core::fmt::Debug for Config {
                 f.debug_list().entries(self.0.search()).finish()
             }
         }
+        struct Sortlist<'a>(&'a Config);
+        impl core::fmt::Debug for Sortlist<'_> {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.debug_list().entries(self.0.sortlist()).finish()
+            }
+        }
         f.debug_struct("Config")
             .field("servers", &self.servers())
             .field("search", &Search(self))
+            .field("sortlist", &Sortlist(self))
             .field("ndots", &self.ndots)
             .field("timeout", &self.timeout)
             .field("attempts", &self.attempts)
@@ -612,6 +716,7 @@ impl core::fmt::Debug for Config {
             .field("use_tcp", &self.use_tcp())
             .field("no_aaaa", &self.no_aaaa())
             .field("trust_ad", &self.trust_ad())
+            .field("no_tld_query", &self.no_tld_query())
             .finish()
     }
 }
@@ -623,6 +728,9 @@ struct Candidates {
     alone: Name,
     complete: bool,
     alone_first: bool,
+    /// Whether the name is never asked alone: one label, with
+    /// `no-tld-query`.
+    never_alone: bool,
     /// The place of the next: 0 for the name alone first, then those of
     /// the domains, then the name alone last.
     next: usize,
@@ -638,6 +746,7 @@ impl Candidates {
             alone,
             complete,
             alone_first: complete || dots >= usize::from(config.ndots),
+            never_alone: !complete && dots == 0 && config.no_tld_query(),
             next: 0,
         })
     }
@@ -647,7 +756,7 @@ impl Candidates {
             let place = self.next;
             self.next += 1;
             if place == 0 {
-                if self.alone_first {
+                if self.alone_first && !self.never_alone {
                     return Some(self.alone.clone());
                 }
                 continue;
@@ -665,7 +774,8 @@ impl Candidates {
                 }
                 None => {
                     let last = place == config.search().count() + 1;
-                    return (last && !self.alone_first).then(|| self.alone.clone());
+                    let alone = last && !self.alone_first && !self.never_alone;
+                    return alone.then(|| self.alone.clone());
                 }
             }
         }
@@ -790,10 +900,12 @@ impl Query {
     /// [`Config::query`] asks: nothing is sent yet.
     ///
     /// Fails with [`InvalidInput`](ErrorKind::InvalidInput) when `name`
-    /// is not a name.
+    /// is not a name, and with [`NotFound`](ErrorKind::NotFound) when
+    /// there is no name to ask ([`Config::no_tld_query`] without a search
+    /// list).
     pub fn new(config: &Config, name: &str, rtype: RecordType) -> Result<Self> {
         let mut candidates = Candidates::new(config, name)?;
-        let first = candidates.next(config).ok_or(ErrorKind::InvalidInput)?;
+        let first = candidates.next(config).ok_or(ErrorKind::NotFound)?;
         Ok(Self {
             config: config.clone(),
             candidates,
@@ -1032,8 +1144,20 @@ mod tests {
             names(&config, "a.host"),
             ["a.host.a.example", "a.host.b.example", "a.host"]
         );
+        let no_tld = config.clone().with_no_tld_query(true);
+        assert_eq!(names(&no_tld, "host"), ["host.a.example", "host.b.example"]);
+        assert_eq!(names(&no_tld, "host."), ["host"]);
+        assert_eq!(
+            names(&no_tld.clone().with_ndots(0), "host"),
+            ["host.a.example", "host.b.example"]
+        );
+        assert_eq!(
+            names(&no_tld, "a.host"),
+            ["a.host.a.example", "a.host.b.example", "a.host"]
+        );
         let config = config.with_search(&[]).unwrap();
         assert_eq!(names(&config, "host"), ["host"]);
+        assert!(names(&config.clone().with_no_tld_query(true), "host").is_empty());
         assert!(Candidates::new(&config, "not a name").is_err());
     }
 

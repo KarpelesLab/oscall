@@ -242,6 +242,28 @@ fn linux_dns_config() {
     }
 }
 
+/// `LOCALDOMAIN` and `RES_OPTIONS`, in the environment the process was
+/// started with: the test runs itself again with them.
+#[test]
+#[cfg(any(target_os = "linux", target_os = "fullrust"))]
+fn linux_dns_environment() {
+    if std::env::var_os("OSCALL_TEST_DNS_CHILD").is_some() {
+        let config = net::linux::dns_config().unwrap();
+        assert!(config.search().eq(["one.example", "two.example"]));
+        assert_eq!(config.ndots(), 4);
+        assert!(config.use_tcp());
+        return;
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "linux_dns_environment", "--test-threads=1"])
+        .env("OSCALL_TEST_DNS_CHILD", "1")
+        .env("LOCALDOMAIN", "one.example\ttwo.example  ")
+        .env("RES_OPTIONS", "ndots:4 nonsense use-vc")
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
 /// WebAssembly has no resolver and no sockets to ask a server with.
 #[test]
 #[cfg(target_family = "wasm")]
@@ -436,6 +458,18 @@ mod client {
                 ],
             ),
             ("alias.test.", AAAA) => reply(OK, &[(same.clone(), CNAME, wire("middle.test"))]),
+            // Addresses of several networks, for a sort list.
+            ("networks.test.", A) => reply(
+                OK,
+                &[
+                    v4(1),
+                    (same.clone(), A, vec![198, 51, 100, 2]),
+                    (same.clone(), A, vec![10, 1, 2, 3]),
+                    v4(4),
+                    (same.clone(), A, vec![198, 51, 100, 5]),
+                ],
+            ),
+            ("networks.test.", AAAA) => reply(OK, &[v6(1)]),
             ("short.sub.test.", A) => reply(OK, &[v4(9)]),
             ("short.sub.test.", AAAA) => reply(OK, &[]),
             ("dotted.name.sub.test.", A) => reply(OK, &[v4(10)]),
@@ -820,6 +854,44 @@ mod client {
             ErrorKind::InvalidInput
         );
         assert!(server.asked().is_empty());
+    }
+
+    /// The sort list orders the addresses of IPv4 by the first network
+    /// each is in, and leaves those of IPv6 first.
+    #[test]
+    fn sortlist() {
+        let server = server();
+        let all = [
+            ip("2001:db8::1"),
+            ip("192.0.2.1"),
+            ip("198.51.100.2"),
+            ip("10.1.2.3"),
+            ip("192.0.2.4"),
+            ip("198.51.100.5"),
+        ];
+        assert_eq!(
+            lookup(&server.config(), "networks.test", IpVersion::Any).unwrap(),
+            all
+        );
+        // As `resolv.conf` has it; the server is on a port of its own.
+        let file = Config::from_resolv_conf(b"sortlist 10.0.0.0 198.51.100.0/255.255.255.0\n");
+        let networks: Vec<_> = file.sortlist().collect();
+        let config = server.config().with_sortlist(&networks).unwrap();
+        assert_eq!(
+            lookup(&config, "networks.test", IpVersion::Any).unwrap(),
+            [all[0], all[3], all[2], all[5], all[1], all[4]]
+        );
+        assert_eq!(
+            lookup(&config, "networks.test", IpVersion::V4).unwrap(),
+            [all[3], all[2], all[5], all[1], all[4]]
+        );
+        // Fewer places: the first ones the server gave, sorted.
+        let mut addrs = [NO_ADDR; 3];
+        let count = config
+            .resolve("networks.test", 1, IpVersion::V4, &mut addrs)
+            .unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(addrs.map(|addr| addr.ip()), [all[3], all[2], all[1]]);
     }
 
     #[test]

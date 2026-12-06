@@ -513,7 +513,8 @@ and disabling it).
   the `hosts` line of `/etc/nsswitch.conf` (`files`, `dns`, `myhostname`,
   and `resolve`, which is `systemd-resolved` over varlink) and sorts by
   RFC 6724 (`dns::sort`). `net::dns` has records of every type, EDNS,
-  the options of `resolv.conf`, a `Query` that does not block, IDNA
+  the options of `resolv.conf` with `sortlist`, `LOCALDOMAIN` and
+  `RES_OPTIONS`, a `Query` that does not block, IDNA
   (`to_ascii`, `to_unicode`) and a `Cache` the program keeps. Not there:
   - *DNSSEC validation, and DNS over TLS or HTTPS*: they need the
     cryptography of signatures and TLS, which a crate without
@@ -528,11 +529,15 @@ and disabling it).
   - *Of RFC 6724*, rules 3, 4 and 7 (deprecated addresses, home
     addresses, native transport) need the state of the system's
     addresses and tunnels; `/etc/gai.conf` is not read.
-  - *Of `resolv.conf`*: `sortlist`, `LOCALDOMAIN`, `RES_OPTIONS`, and
-    options other than `ndots`, `timeout`, `attempts`, `rotate`
-    (a server drawn at random: the C libraries' turn kept between calls
-    would be global state), `edns0`, `single-request(-reopen)`, `use-vc`,
-    `no-aaaa` and `trust-ad`.
+  - *Of `resolv.conf`*: options other than `ndots`, `timeout`,
+    `attempts`, `rotate` (a server drawn at random: the C libraries'
+    turn kept between calls would be global state), `edns0`,
+    `single-request(-reopen)`, `use-vc`, `no-aaaa`, `trust-ad` and
+    `no-tld-query` (`inet6` has gone from glibc, `no-reload` means
+    nothing to a resolver that reads the file at every call).
+    `sortlist`, `LOCALDOMAIN` and `RES_OPTIONS` are read; the variables
+    from the environment the process was started with, which on Linux
+    is all there is to read.
   - *Of IDNA*: normalisation, the compatibility mappings of UTS #46 and
     the contextual and bidirectional rules need tables of Unicode the
     standard library does not have. `to_ascii` does the rest

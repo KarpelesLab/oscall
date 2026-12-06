@@ -22,7 +22,12 @@ const O_CLOEXEC: usize = 0o2000000;
 /// Calls `f` with each line of the file at `path`, without its end of
 /// line, until `f` says to stop. A line longer than the buffer is left
 /// out: no line of these files that means something is.
-fn lines(path: &CStr, mut f: impl FnMut(&[u8]) -> bool) -> Result<()> {
+fn lines(path: &CStr, f: impl FnMut(&[u8]) -> bool) -> Result<()> {
+    records(path, b'\n', f)
+}
+
+/// As [`lines`], for records that end with `end`.
+fn records(path: &CStr, end: u8, mut f: impl FnMut(&[u8]) -> bool) -> Result<()> {
     // SAFETY: the path is NUL-terminated, and opening a file for reading
     // has no effect on the process but the descriptor returned.
     let fd = unsafe { syscall!(OPENAT, AT_FDCWD, path.as_ptr(), O_RDONLY | O_CLOEXEC, 0) }?;
@@ -50,7 +55,7 @@ fn lines(path: &CStr, mut f: impl FnMut(&[u8]) -> bool) -> Result<()> {
         }
         filled += read;
         let mut start = 0;
-        while let Some(len) = buf[start..filled].iter().position(|&byte| byte == b'\n') {
+        while let Some(len) = buf[start..filled].iter().position(|&byte| byte == end) {
             if !skipping && !f(&buf[start..start + len]) {
                 break 'file Ok(());
             }
@@ -69,6 +74,10 @@ fn lines(path: &CStr, mut f: impl FnMut(&[u8]) -> bool) -> Result<()> {
     result
 }
 
+/// `AT_SECURE`: whether the process runs with more privileges than its
+/// caller had (set-user-ID and the like).
+const AT_SECURE: usize = 23;
+
 pub(crate) fn config() -> Result<Config> {
     let mut config = Config::empty();
     let read = lines(c"/etc/resolv.conf", |line| {
@@ -80,6 +89,23 @@ pub(crate) fn config() -> Result<Config> {
         // No file: the defaults, as for a C library.
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(error),
+    }
+    // The variables, in the environment the process was started with
+    // (what the kernel kept: see `process::vars`): `LOCALDOMAIN` is the
+    // search list, `RES_OPTIONS` more options. A program that runs with
+    // privileges its caller did not have ignores them, as the dynamic
+    // linker of glibc removes them then; so does one that cannot tell
+    // (no `/proc/self/auxv`). An environment that cannot be read has
+    // none.
+    if crate::sys::auxv::get(AT_SECURE) == Some(0) {
+        let _ = records(c"/proc/self/environ", 0, |var| {
+            if let Some(domains) = var.strip_prefix(b"LOCALDOMAIN=") {
+                config.replace_search(conf::split(domains));
+            } else if let Some(options) = var.strip_prefix(b"RES_OPTIONS=") {
+                conf::options(conf::split(options), &mut config);
+            }
+            true
+        });
     }
     Ok(config.or_local())
 }

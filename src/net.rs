@@ -2221,6 +2221,17 @@ pub mod linux {
     /// no server, gives the server of the machine itself (`127.0.0.1`),
     /// as it does to a C library.
     ///
+    /// Then, as in the C libraries, the environment: `LOCALDOMAIN`
+    /// replaces the search list with its words (none when it is empty),
+    /// and `RES_OPTIONS` is applied after the file's `options`
+    /// ([`Config::with_options`](super::dns::Config::with_options)).
+    /// The environment is the one the process was *started with*, which
+    /// is what the kernel keeps ([`process::vars`](crate::process::vars)
+    /// says why): a variable the program sets or removes afterwards does
+    /// not count. Both are ignored in a program that runs with privileges
+    /// its caller did not have (set-user-ID; `AT_SECURE`), where glibc's
+    /// dynamic linker removes them, and where `/proc` cannot tell.
+    ///
     /// Fails if the file is there and cannot be read.
     pub fn dns_config() -> Result<super::dns::Config> {
         sys::resolve::config()

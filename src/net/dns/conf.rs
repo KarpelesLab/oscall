@@ -1,7 +1,7 @@
 //! The text files a resolver reads on Linux, a line at a time:
 //! `resolv.conf`, `hosts` and `nsswitch.conf`. Nothing here opens a file.
 
-use core::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use core::time::Duration;
 
 use super::Config;
@@ -61,36 +61,77 @@ pub(crate) fn resolv_line(line: &[u8], config: &mut Config) {
         // list of one.
         Some(b"search") => config.replace_search(words),
         Some(b"domain") => config.replace_search(words.take(1)),
-        Some(b"options") => {
-            for word in words {
-                if let Some(ndots) = option(word, b"ndots:") {
-                    *config = config.clone().with_ndots(ndots);
-                } else if let Some(seconds) = option(word, b"timeout:") {
-                    // Zero is not a time to wait: glibc makes it one too.
-                    let seconds = u64::from(seconds.max(1));
-                    *config = config.clone().with_timeout(Duration::from_secs(seconds));
-                } else if let Some(attempts) = option(word, b"attempts:") {
-                    *config = config.clone().with_attempts(attempts);
-                } else {
-                    let set = |config: &mut Config, with: fn(Config, bool) -> Config| {
-                        *config = with(config.clone(), true);
-                    };
-                    match word {
-                        b"rotate" => set(config, Config::with_rotate),
-                        b"edns0" => set(config, Config::with_edns),
-                        b"single-request" | b"single-request-reopen" => {
-                            set(config, Config::with_single_request);
-                        }
-                        b"use-vc" => set(config, Config::with_use_tcp),
-                        b"no-aaaa" => set(config, Config::with_no_aaaa),
-                        b"trust-ad" => set(config, Config::with_trust_ad),
-                        _ => {}
-                    }
-                }
+        Some(b"options") => options(words, config),
+        // The networks of every `sortlist` line add up, as in glibc.
+        Some(b"sortlist") => {
+            for (net, mask) in words.filter_map(sortlist_pair) {
+                config.push_sortlist(net, mask);
             }
         }
         _ => {}
     }
+}
+
+/// Applies the words of an `options` line, or of the variable
+/// `RES_OPTIONS`, to `config`: those it does not know are left out.
+pub(crate) fn options<'a>(words: impl Iterator<Item = &'a [u8]>, config: &mut Config) {
+    for word in words {
+        if let Some(ndots) = option(word, b"ndots:") {
+            *config = config.clone().with_ndots(ndots);
+        } else if let Some(seconds) = option(word, b"timeout:") {
+            // Zero is not a time to wait: glibc makes it one too.
+            let seconds = u64::from(seconds.max(1));
+            *config = config.clone().with_timeout(Duration::from_secs(seconds));
+        } else if let Some(attempts) = option(word, b"attempts:") {
+            *config = config.clone().with_attempts(attempts);
+        } else {
+            let set = |config: &mut Config, with: fn(Config, bool) -> Config| {
+                *config = with(config.clone(), true);
+            };
+            match word {
+                b"rotate" => set(config, Config::with_rotate),
+                b"edns0" => set(config, Config::with_edns),
+                b"single-request" | b"single-request-reopen" => {
+                    set(config, Config::with_single_request);
+                }
+                b"use-vc" => set(config, Config::with_use_tcp),
+                b"no-aaaa" => set(config, Config::with_no_aaaa),
+                b"trust-ad" => set(config, Config::with_trust_ad),
+                b"no-tld-query" => set(config, Config::with_no_tld_query),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The words of `text` (the value of `RES_OPTIONS` or `LOCALDOMAIN`).
+pub(crate) fn split(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    words(text, b"")
+}
+
+/// A network of a `sortlist` line and its mask: `130.155.160.0/255.255.240.0`
+/// (`&` may stand for `/`). Without a mask, or with one that is not an
+/// address, the mask of the network's class, as the C libraries have it.
+fn sortlist_pair(word: &[u8]) -> Option<(Ipv4Addr, Ipv4Addr)> {
+    let at = word.iter().position(|&byte| byte == b'/' || byte == b'&');
+    let (net, mask) = match at {
+        Some(at) => (&word[..at], Some(&word[at + 1..])),
+        None => (word, None),
+    };
+    let net: Ipv4Addr = core::str::from_utf8(net).ok()?.parse().ok()?;
+    let mask = mask
+        .and_then(|mask| core::str::from_utf8(mask).ok()?.parse::<Ipv4Addr>().ok())
+        .unwrap_or_else(|| {
+            let first = net.octets()[0];
+            Ipv4Addr::from(if first & 0x80 == 0 {
+                0xff00_0000
+            } else if first & 0xc0 == 0x80 {
+                0xffff_0000
+            } else {
+                0xffff_ff00
+            })
+        });
+    Some((net & mask, mask))
 }
 
 /// A line of `hosts`: an address, and the names it has. `None` for a line
@@ -376,6 +417,58 @@ mod tests {
         assert!(!config.no_aaaa() && !config.trust_ad());
         let text = std::format!("{config:?}");
         assert!(text.contains("192.0.2.1:53") && text.contains("sub.example.org"));
+        let net = |text: &str| text.parse::<Ipv4Addr>().unwrap();
+        assert!(
+            config
+                .sortlist()
+                .eq([(net("130.155.160.0"), net("255.255.240.0"))])
+        );
+
+        // Sort lists: masks given, or those of the classes; lines that add
+        // up, to ten networks.
+        let config = Config::from_resolv_conf(
+            b"sortlist 10.1.2.3 172.16.0.0 192.168.1.0&255.255.255.128 nonsense\n\
+              sortlist 198.51.100.7/255.255.0.0 203.0.113.0/24 1.2.3.4/x 300.0.0.0\n\
+              sortlist 1.0.0.0 2.0.0.0 3.0.0.0 4.0.0.0 5.0.0.0\n",
+        );
+        let expected = [
+            ("10.0.0.0", "255.0.0.0"),
+            ("172.16.0.0", "255.255.0.0"),
+            ("192.168.1.0", "255.255.255.128"),
+            ("198.51.0.0", "255.255.0.0"),
+            // `/24` is not an address: the mask of the class.
+            ("203.0.113.0", "255.255.255.0"),
+            ("1.0.0.0", "255.0.0.0"),
+            ("1.0.0.0", "255.0.0.0"),
+            ("2.0.0.0", "255.0.0.0"),
+            ("3.0.0.0", "255.0.0.0"),
+            ("4.0.0.0", "255.0.0.0"),
+        ]
+        .map(|(a, b)| (net(a), net(b)));
+        assert!(config.sortlist().eq(expected));
+        assert!(std::format!("{config:?}").contains("198.51.0.0"));
+        let config = config.with_sortlist(&[]).unwrap();
+        assert_eq!(config.sortlist().count(), 0);
+        assert!(config.with_sortlist(&expected[..]).is_ok());
+        let eleven = [(net("1.0.0.0"), net("255.0.0.0")); 11];
+        assert!(Config::empty().with_sortlist(&eleven).is_err());
+        let config = Config::empty()
+            .with_sortlist(&[(net("192.0.2.77"), net("255.255.255.0"))])
+            .unwrap();
+        assert!(
+            config
+                .sortlist()
+                .eq([(net("192.0.2.0"), net("255.255.255.0"))])
+        );
+
+        // Options as `RES_OPTIONS` has them, after the file's.
+        let config = Config::from_resolv_conf(b"options ndots:3 attempts:4\n")
+            .with_options("  ndots:0\tuse-vc inet6 timeout:7 ");
+        assert_eq!(config.ndots(), 0);
+        assert_eq!(config.attempts(), 4);
+        assert_eq!(config.timeout(), Duration::from_secs(7));
+        assert!(config.use_tcp() && !config.rotate());
+        assert_eq!(config.clone().with_options("").ndots(), 0);
 
         // The other options, each on its own.
         for (option, set) in [
@@ -389,8 +482,9 @@ mod tests {
             ("trust-ad", Config::trust_ad),
             ("rotate", Config::rotate),
             ("edns0", Config::edns),
+            ("no-tld-query", Config::no_tld_query),
         ] {
-            let text = std::format!("options inet6 {option} no-tld-query\n");
+            let text = std::format!("options inet6 {option} no-reload\n");
             let config = Config::from_resolv_conf(text.as_bytes());
             assert!(set(&config), "{option}");
             let others = [
@@ -400,6 +494,7 @@ mod tests {
                 config.trust_ad(),
                 config.rotate(),
                 config.edns(),
+                config.no_tld_query(),
             ];
             assert_eq!(others.iter().filter(|&&on| on).count(), 1, "{option}");
         }
