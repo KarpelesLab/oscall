@@ -500,15 +500,18 @@ and disabling it).
     bundles, updating a link timeout): `InvalidInput` in the completion, as
     the kernel says.
 - **More of overlapped I/O.** What `io::windows` leaves out:
-  - *Registered memory the program brings.* `rio::RegisteredSocket` (one
-    socket) and `rio::Group` (several sockets on one completion queue,
-    pools of slots, the forms with addresses, several parts to a request,
-    deferred requests and those that do not notify, completions to a
-    port, resizing) own the memory they register, because Microsoft's
-    documentation makes undefined a buffer deregistered or freed under a
-    request: memory of the program's (large pages, a mapping) would make
-    the program answer for it, `unsafe` as the kept forms are, and is not
-    there. Nor are: one slot lent to several sends at once (the system
+  - *Registered I/O.* `rio::RegisteredSocket` (one socket) and
+    `rio::Group` (several sockets on one completion queue, pools of
+    slots, the forms with addresses, several parts to a request, deferred
+    requests and those that do not notify, completions to a port,
+    resizing) register memory of their own, or memory the program brings
+    (large pages, a mapping: `RegisteredSocket::with_memory`,
+    `Group::register_memory`). Microsoft's documentation makes undefined
+    a buffer deregistered or freed under a request, so those are
+    `unsafe`, as the kept forms are: the program answers for the memory
+    until it is given back, and the object that has it waits for its
+    requests when dropped, for as long as it takes, rather than leak
+    what is not its own. Not there: one slot lent to several sends at once (the system
     only reads it; a group lends a slot to one request at a time, which
     is simpler to track); a group used by several threads at once
     (Microsoft's documentation has one thread on a queue at a time:
@@ -533,9 +536,10 @@ and disabling it).
     `send_packets_and_reuse`. The size of each send of `TransmitFile`
     and `TransmitPackets` is left to the system, and so is data sent
     with `ConnectEx` or received with `AcceptEx`.
-  - *Scattered reads and gathered writes on pinned memory*
-    (`ReadFileScatter`, `WriteFileGather`): the array of pages they
-    take would be room of its own; an `Operation` does them.
+  - *Scattered reads and gathered writes* (`ReadFileScatter`,
+    `WriteFileGather`) are there on an `Operation`, which keeps the
+    array of pages in its allocation, and on a `PinnedOperation`, which
+    keeps it in its room (`ScatterRoom`).
   - *Access lists* built from typed entries
     (`SecurityDescriptor::from_entries`) have no owner, group, system
     list, inheritance of entries or conditions: SDDL has all of them

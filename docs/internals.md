@@ -1534,6 +1534,15 @@ the same on every system, and the whole resolver of Linux.
     `RIOReceive`, takes their completions, and only then deregisters the
     buffer and closes the completion queue. `RIO_INVALID_BUFFERID` is
     `0xFFFFFFFF` as a pointer, zero-extended in 64-bit code (not -1).
+    Memory the program brings (`with_memory`, `Group::register_memory`)
+    is registered the same way, but never freed: once its requests are
+    over it is deregistered and is the program's again. For it the drop
+    waits without a limit, as a `PinnedOperation`'s does, and a group
+    that gives up on the rest still deregisters the pools of the
+    program's, which no request names by then. A pool of the program's
+    starts at a multiple of eight, as one of the group's does (`u64`s),
+    so that the alignment of the slots of addresses and control data,
+    checked as offsets into the buffer, holds of their addresses too.
   - *Acting as the client of a pipe* (`ImpersonateNamedPipeClient`)
     takes the identity of the last message read: before anything was
     read it is `ERROR_CANNOT_IMPERSONATE` by the system's own message. A
@@ -1573,8 +1582,12 @@ the same on every system, and the whole resolver of Linux.
   - *The room of a `PinnedOperation`* is a field of the pinned value, so
     the system's pointers into it (the addresses of `AcceptEx`, the
     `WSAMSG` and its `WSABUF`s, `TRANSMIT_FILE_BUFFERS` and the elements
-    of `TransmitPackets`, the records of a watch) stay valid for as long
-    as the operation runs, and drop waits for that. The length of the
+    of `TransmitPackets`, the records of a watch, the addresses of the
+    pages of `NtReadFileScatter` and `NtWriteFileGather`) stay valid for
+    as long as the operation runs, and drop waits for that. The array of
+    pages (`ScatterRoom<N>`) is `N` `u64`s and one more, in a
+    `#[repr(C)]` structure, so that the zero that ends it fits after `N`
+    pages; it is named by a pointer to the whole structure. The length of the
     address of a received message is read through a pointer into the
     room, which the generic part of the value keeps. The records are
     aligned on eight bytes by a `#[repr(align(8))]` array.
@@ -1597,7 +1610,9 @@ the same on every system, and the whole resolver of Linux.
     sockets reused, messages and the control data of sends, extended
     and full records, access lists from text and from entries,
     impersonation, `RIO` and its groups, and the room of a pinned
-    operation) has tests in `tests/io_windows.rs` that were written
+    operation) has tests in `tests/io_windows.rs` (and, for pages
+    scattered and gathered by a pinned operation and `RIO` on memory of
+    the program's, `tests/io_windows_pinned_more.rs`) that were written
     without a Windows machine at hand: what they assert is Microsoft's
     documentation, and what it does not say they report (`note!`)
     rather than assert. Measure, then move what was measured here.
