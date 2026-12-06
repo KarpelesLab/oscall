@@ -319,6 +319,16 @@ fn family(family: Family) -> i32 {
 }
 
 pub(crate) fn socket(domain: Family, ty: Type, protocol: Protocol) -> Result<RawSocket> {
+    socket_with_flags(domain, ty, protocol, 0)
+}
+
+/// [`socket`], with flags of `WSASocketW` besides those of every socket.
+pub(crate) fn socket_with_flags(
+    domain: Family,
+    ty: Type,
+    protocol: Protocol,
+    extra: u32,
+) -> Result<RawSocket> {
     startup()?;
     let ty = match ty {
         Type::Stream => SOCK_STREAM,
@@ -326,7 +336,7 @@ pub(crate) fn socket(domain: Family, ty: Type, protocol: Protocol) -> Result<Raw
         Type::Raw => SOCK_RAW,
         Type::SeqPacket => SOCK_SEQPACKET,
     };
-    let flags = WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT;
+    let flags = WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT | extra;
     // SAFETY: WSASocketW takes integers and an optional structure.
     let socket = unsafe {
         ws2::WSASocketW(
@@ -1090,6 +1100,9 @@ pub(crate) fn interface_addrs(f: &mut crate::net::AddrVisitor<'_>) -> Result<()>
 
 #[cfg_attr(not(feature = "alloc"), allow(unused_imports))]
 pub(crate) use overlapped::*;
+
+#[cfg(feature = "alloc")]
+pub(crate) mod rio;
 
 #[cfg_attr(not(feature = "alloc"), allow(dead_code))]
 mod overlapped {

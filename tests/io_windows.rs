@@ -2586,6 +2586,141 @@ mod more {
     }
 
     #[test]
+    fn registered_io() {
+        use oscall::io::windows::rio::{self, CompletionKind, RegisteredSocket};
+
+        /// Takes `count` completions.
+        fn complete(rio: &mut RegisteredSocket, count: usize) -> Vec<rio::Completion> {
+            let mut done = Vec::new();
+            let deadline = Instant::now() + LONG;
+            while done.len() < count {
+                let mut batch = [rio::Completion::EMPTY; 4];
+                let taken = rio
+                    .complete(&mut batch, Some(Duration::from_secs(1)))
+                    .unwrap();
+                done.extend_from_slice(&batch[..taken]);
+                assert!(Instant::now() < deadline, "{done:?}");
+            }
+            assert_eq!(done.len(), count, "{done:?}");
+            done
+        }
+
+        let listener = net::socket(Family::Ipv4, Type::Stream, Protocol::Default).unwrap();
+        net::bind(&listener, &v4(0)).unwrap();
+        net::listen(&listener, 1).unwrap();
+        let client = rio::socket(Family::Ipv4, Type::Stream, Protocol::Default).unwrap();
+        net::connect(&client, &net::local_addr(&listener).unwrap()).unwrap();
+        let (server, _) = net::accept(&listener).unwrap();
+        net::set_recv_timeout(&server, Some(Duration::from_secs(20))).unwrap();
+
+        // Nothing to make, and a socket that was not made for it.
+        let plain = net::socket(Family::Ipv4, Type::Stream, Protocol::Default).unwrap();
+        let err = RegisteredSocket::new(plain, 4, 64).unwrap_err();
+        note!("registered I/O on a socket that was not made for it: {err:?}");
+        let unused = rio::socket(Family::Ipv4, Type::Stream, Protocol::Default).unwrap();
+        assert_eq!(
+            RegisteredSocket::new(unused, 0, 64).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+
+        let mut rio = RegisteredSocket::new(client, 4, 64).unwrap();
+        assert_eq!((rio.slots(), rio.slot_size(), rio.in_flight()), (4, 64, 0));
+        assert!(format!("{rio:?}").contains("RegisteredSocket"));
+        assert_eq!(
+            net::peer_addr(&rio).unwrap(),
+            net::local_addr(&listener).unwrap()
+        );
+        assert_eq!(rio.slot(0).unwrap(), &[0u8; 64][..]);
+        assert!(rio.slot(4).is_none());
+        let mut nothing = [];
+        assert_eq!(
+            rio.complete(&mut nothing, None).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        let mut batch = [rio::Completion::EMPTY; 4];
+        // Nothing in flight: nothing to wait for.
+        assert_eq!(rio.complete(&mut batch, None).unwrap(), 0);
+
+        // A send from a slot.
+        rio.slot_mut(0).unwrap()[..15].copy_from_slice(b"registered sent");
+        rio.send(0, 15).unwrap();
+        let done = complete(&mut rio, 1);
+        assert_eq!(done[0].slot(), 0);
+        assert_eq!(done[0].kind(), CompletionKind::Send);
+        assert_eq!(done[0].result().unwrap(), 15);
+        let mut buf = [0u8; 64];
+        let mut got = 0;
+        while got < 15 {
+            got += net::recv(&server, &mut buf[got..], RecvFlags::empty()).unwrap();
+        }
+        assert_eq!(&buf[..15], b"registered sent");
+
+        // A receive into a slot, which is the system's while in flight.
+        rio.recv(1).unwrap();
+        assert_eq!(rio.in_flight(), 1);
+        assert!(!rio.is_free(1));
+        assert!(rio.slot(1).is_none() && rio.slot_mut(1).is_none());
+        assert_eq!(rio.recv(1).unwrap_err().kind(), ErrorKind::ResourceBusy);
+        assert_eq!(rio.send(1, 1).unwrap_err().kind(), ErrorKind::ResourceBusy);
+        assert_eq!(rio.recv(4).unwrap_err().kind(), ErrorKind::InvalidInput);
+        assert_eq!(rio.send(2, 65).unwrap_err().kind(), ErrorKind::InvalidInput);
+        assert_eq!(rio.complete(&mut batch, Some(Duration::ZERO)).unwrap(), 0);
+        assert_eq!(
+            net::send(&server, b"received", SendFlags::empty()).unwrap(),
+            8
+        );
+        let done = complete(&mut rio, 1);
+        assert_eq!(done[0].slot(), 1);
+        assert_eq!(done[0].kind(), CompletionKind::Receive);
+        let count = done[0].result().unwrap();
+        assert!((1..=8).contains(&count), "{count}");
+        assert!(b"received".starts_with(&rio.slot(1).unwrap()[..count]));
+        assert_eq!(rio.in_flight(), 0);
+
+        // Several at once, each slot its own.
+        let mut rest = count;
+        while rest < 8 {
+            rio.recv(2).unwrap();
+            let done = complete(&mut rio, 1);
+            rest += done[0].result().unwrap();
+        }
+        for slot in 0..3 {
+            rio.slot_mut(slot).unwrap()[0] = b'a' + slot as u8;
+            rio.send(slot, 1).unwrap();
+        }
+        let mut slots: Vec<u32> = complete(&mut rio, 3)
+            .iter()
+            .map(|completion| {
+                assert_eq!(completion.result().unwrap(), 1);
+                completion.slot()
+            })
+            .collect();
+        slots.sort_unstable();
+        assert_eq!(slots, [0, 1, 2]);
+        let mut got = 0;
+        while got < 3 {
+            got += net::recv(&server, &mut buf[got..], RecvFlags::empty()).unwrap();
+        }
+        assert_eq!(&buf[..3], b"abc");
+
+        // The end of the stream is a receive of nothing.
+        net::shutdown(&server, net::Shutdown::Write).unwrap();
+        rio.recv(3).unwrap();
+        assert_eq!(complete(&mut rio, 1)[0].result().unwrap(), 0);
+
+        // Dropped with a receive in flight: the socket is closed, and the
+        // drop waits for what that ends.
+        let client = rio::socket(Family::Ipv4, Type::Stream, Protocol::Default).unwrap();
+        net::connect(&client, &net::local_addr(&listener).unwrap()).unwrap();
+        let (_server, _) = net::accept(&listener).unwrap();
+        let mut dropped = RegisteredSocket::new(client, 2, 16).unwrap();
+        dropped.recv(0).unwrap();
+        let start = Instant::now();
+        drop(dropped);
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
     fn unbuffered() {
         let dir = common::tmp_dir("io_windows_unbuffered");
         let path = dir.join("data");

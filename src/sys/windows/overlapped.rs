@@ -399,6 +399,20 @@ pub(crate) unsafe fn wait_status(
     }
 }
 
+/// Waits until `event` is set or `limit` passes, whichever comes first, in
+/// one wait (of at least a millisecond when there is a limit), which may
+/// end early: the caller looks again.
+pub(crate) fn wait_event(event: RawHandle, limit: Option<Duration>) {
+    let milliseconds = match limit {
+        None => INFINITE,
+        Some(limit) => u32::try_from(limit.as_nanos().div_ceil(1_000_000))
+            .unwrap_or(INFINITE)
+            .clamp(1, INFINITE - 1),
+    };
+    // SAFETY: no memory is involved.
+    unsafe { WaitForSingleObject(event, milliseconds) };
+}
+
 /// Starts a read into whole pages (`NtReadFileScatter`): as [`read`].
 ///
 /// # Safety

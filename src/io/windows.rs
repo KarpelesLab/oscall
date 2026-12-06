@@ -1578,6 +1578,9 @@ mod pinned;
 pub use pinned::PinnedOperation;
 
 #[cfg(feature = "alloc")]
+pub mod rio;
+
+#[cfg(feature = "alloc")]
 mod operation {
     use alloc::boxed::Box;
     use alloc::vec::Vec;
