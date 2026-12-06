@@ -330,7 +330,17 @@ fn placed(result: Result<*mut u8>) -> Result<*mut u8> {
 fn base(place: Place) -> *mut c_void {
     match place {
         Place::Anywhere => null_mut(),
-        Place::At(addr) | Place::In(addr) => addr as *mut c_void,
+        Place::At(addr) | Place::In(addr) | Place::Hint(addr) => addr as *mut c_void,
+    }
+}
+
+/// Makes a new mapping with `make`, given the address `place` says, or null
+/// for anywhere. Windows has no hints: a hint is an address, then anywhere
+/// if the system refused it.
+fn make_placed(place: Place, make: impl Fn(*mut c_void) -> Result<*mut u8>) -> Result<*mut u8> {
+    match place {
+        Place::Hint(addr) => make(addr as *mut c_void).or_else(|_| make(null_mut())),
+        place => placed(make(base(place))),
     }
 }
 
@@ -389,15 +399,15 @@ pub(crate) fn map_anonymous(len: usize, options: &MapOptions) -> Result<*mut u8>
     let protect = page(options.protection);
     let large = options.extra & EXTRA_LARGE_PAGES != 0;
     match options.place {
-        Place::Anywhere | Place::At(_) => {
+        Place::Anywhere | Place::At(_) | Place::Hint(_) => {
             // Large pages are reserved and committed at once, which is
             // what is done here anyway.
             let kind = MEM_RESERVE | MEM_COMMIT | if large { MEM_LARGE_PAGES } else { 0 };
-            // SAFETY: a new allocation, wherever the system likes or at an
-            // address that must be free.
-            placed(cvt_ptr(unsafe {
-                VirtualAlloc(base(options.place), len, kind, protect)
-            }))
+            make_placed(options.place, |base| {
+                // SAFETY: a new allocation, wherever the system likes or
+                // at an address that must be free.
+                cvt_ptr(unsafe { VirtualAlloc(base, len, kind, protect) })
+            })
         }
         // A placeholder is replaced by pages of the usual size.
         Place::In(_) if large => Err(ErrorKind::InvalidInput.into()),
@@ -530,18 +540,21 @@ pub(crate) fn map_file(
                 })
             }
         }
-        // SAFETY: `mapping` is the section created above; the view goes
-        // wherever the system likes, or at an address that must be free.
-        _ => placed(cvt_ptr(unsafe {
-            MapViewOfFileEx(
-                mapping,
-                access,
-                (offset >> 32) as u32,
-                offset as u32,
-                len,
-                base(options.place),
-            )
-        }))
+        _ => make_placed(options.place, |base| {
+            // SAFETY: `mapping` is the section created above; the view
+            // goes wherever the system likes, or at an address that must
+            // be free.
+            cvt_ptr(unsafe {
+                MapViewOfFileEx(
+                    mapping,
+                    access,
+                    (offset >> 32) as u32,
+                    offset as u32,
+                    len,
+                    base,
+                )
+            })
+        })
         .and_then(|view| protect(view, 0)),
     };
     if !created.is_null() {
@@ -642,29 +655,30 @@ pub(crate) fn reserve(len: usize, options: &MapOptions, placeholder: bool) -> Re
         // Large pages cannot be reserved without being committed.
         return Err(ErrorKind::InvalidInput.into());
     }
-    let base = base(options.place);
     if placeholder {
         let alloc = virtual_alloc2()?;
-        // SAFETY: a new placeholder, wherever the system likes or at an
-        // address that must be free; a null process is the current one, and
-        // there are no extended parameters.
-        placed(cvt_ptr(unsafe {
-            alloc(
-                null_mut(),
-                base,
-                len,
-                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
-                PAGE_NOACCESS,
-                null_mut(),
-                0,
-            )
-        }))
+        make_placed(options.place, |base| {
+            // SAFETY: a new placeholder, wherever the system likes or at
+            // an address that must be free; a null process is the current
+            // one, and there are no extended parameters.
+            cvt_ptr(unsafe {
+                alloc(
+                    null_mut(),
+                    base,
+                    len,
+                    MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                    PAGE_NOACCESS,
+                    null_mut(),
+                    0,
+                )
+            })
+        })
     } else {
-        // SAFETY: a new reservation, wherever the system likes or at an
-        // address that must be free.
-        placed(cvt_ptr(unsafe {
-            VirtualAlloc(base, len, MEM_RESERVE, PAGE_NOACCESS)
-        }))
+        make_placed(options.place, |base| {
+            // SAFETY: a new reservation, wherever the system likes or at
+            // an address that must be free.
+            cvt_ptr(unsafe { VirtualAlloc(base, len, MEM_RESERVE, PAGE_NOACCESS) })
+        })
     }
 }
 

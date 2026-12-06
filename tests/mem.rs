@@ -825,6 +825,180 @@ fn placement() {
     assert_eq!(unsafe { map.as_slice() }, content);
 }
 
+/// Whether the ranges of `len` bytes at `a` and at `b` overlap.
+fn overlap(a: *mut u8, b: *mut u8, len: usize) -> bool {
+    a.addr() < b.addr() + len && b.addr() < a.addr() + len
+}
+
+#[test]
+fn hints() {
+    let granularity = mem::allocation_granularity();
+    let len = 2 * granularity;
+    let dir = common::tmp_dir("mem-hints");
+    let content = pattern(len);
+    let file = file_with(&dir.join("file"), &content);
+    let handle = common::handle_of(&file);
+
+    // What `at` refuses, a hint does too, before the system is asked.
+    let top = usize::MAX - granularity + 1;
+    for addr in [0, granularity + 1, top] {
+        let hint = MapOptions::new().hint(std::ptr::without_provenance_mut(addr));
+        let len = if addr == top { len } else { granularity };
+        let err = hint.map_anonymous(len).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let err = hint.map_file(&handle, 0, len, Sharing::Shared).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let err = hint.reserve(len).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let err = hint.reserve_placeholder(len).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+    // The last place set is the one that counts.
+    let somewhere = std::ptr::without_provenance_mut(256 * granularity);
+    let hint = MapOptions::new().hint(somewhere);
+    assert_eq!(MapOptions::new().at(somewhere).hint(somewhere), hint);
+    assert_eq!(hint.at(somewhere), MapOptions::new().at(somewhere));
+
+    if !SUPPORTED {
+        let err = hint.map_anonymous(len).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
+        let err = hint.reserve(len).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
+        return;
+    }
+
+    // A free address is followed, by all three systems. Another thread of
+    // the tests may take it in between: a few tries find one that stays
+    // free.
+    let followed = |map: &dyn Fn(*mut u8) -> oscall::Result<*mut u8>| {
+        for _ in 0..1000 {
+            let free = mem::reserve(len).unwrap();
+            // SAFETY: a whole mapping made above, not used afterwards.
+            unsafe { mem::unmap(free, len) }.unwrap();
+            let ptr = map(free).unwrap();
+            if ptr == free {
+                return ptr;
+            }
+            assert!(!ptr.is_null());
+            // SAFETY: as above.
+            unsafe { mem::unmap(ptr, len) }.unwrap();
+        }
+        panic!("no hint was followed");
+    };
+    let ptr = followed(&|addr| MapOptions::new().hint(addr).map_anonymous(len));
+    assert!(bytes(ptr, len).iter().all(|&b| b == 0));
+    // SAFETY: a whole mapping made above, not used afterwards.
+    unsafe { mem::unmap(ptr, len) }.unwrap();
+    let view = followed(&|addr| {
+        MapOptions::new()
+            .protection(Protection::READ)
+            .hint(addr)
+            .map_file(&handle, 0, len, Sharing::Shared)
+    });
+    assert_eq!(bytes(view, len), content);
+    // SAFETY: as above.
+    unsafe { mem::unmap(view, len) }.unwrap();
+    let base = followed(&|addr| MapOptions::new().hint(addr).reserve(len));
+    // SAFETY: as above.
+    unsafe { mem::unmap(base, len) }.unwrap();
+
+    // A taken address is not: the mapping goes elsewhere, and what was
+    // there is untouched.
+    let mut taken = Mapping::anonymous(len, RW).unwrap();
+    // SAFETY: the mapping is readable, writable and only this test's.
+    unsafe { taken.as_mut_slice() }.copy_from_slice(&content);
+    let hint = MapOptions::new().hint(taken.as_ptr());
+    let made = [
+        hint.map_anonymous(len).unwrap(),
+        hint.map_file(&handle, 0, len, Sharing::Private).unwrap(),
+        hint.reserve(len).unwrap(),
+        hint.reserve_placeholder(len).unwrap(),
+        Mapping::anonymous_with(len, &hint).unwrap().into_raw().0,
+    ];
+    for ptr in made {
+        assert!(!ptr.is_null());
+        assert!(ptr.addr().is_multiple_of(granularity), "{ptr:p}");
+        assert!(!overlap(ptr, taken.as_ptr(), len), "{ptr:p}");
+        // SAFETY: a whole mapping made above, not used afterwards.
+        unsafe { mem::unmap(ptr, len) }.unwrap();
+    }
+    // SAFETY: the mapping is readable and nothing modifies it.
+    assert_eq!(unsafe { taken.as_slice() }, content);
+}
+
+#[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+#[test]
+fn unix_replace() {
+    use oscall::mem::unix::MapOptionsExt;
+
+    let page = mem::page_size();
+    let len = 4 * page;
+    let dir = common::tmp_dir("mem-unix-replace");
+    let content = pattern(2 * page);
+    let file = file_with(&dir.join("file"), &content);
+    let handle = common::handle_of(&file);
+
+    let map = Mapping::anonymous(len, RW).unwrap();
+    let (ptr, _) = map.into_raw();
+    // SAFETY: the mapping is `len` writable bytes that only this test knows.
+    unsafe { ptr.write_bytes(0xaa, len) };
+
+    // What is not a place is refused before the system is asked, and
+    // nothing is touched.
+    let top = usize::MAX - page + 1;
+    for addr in [0, ptr.addr() + 1, ptr.addr() + page / 2, top] {
+        // SAFETY: nothing is mapped: the call is refused.
+        let replace =
+            unsafe { MapOptions::new().replace_at(std::ptr::without_provenance_mut(addr)) };
+        let len = if addr == top { 2 * page } else { page };
+        let err = replace.map_anonymous(len).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let err = replace
+            .map_file(&handle, 0, len, Sharing::Shared)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let err = replace.reserve(len).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+    assert!(bytes(ptr, len).iter().all(|&b| b == 0xaa));
+
+    // New memory over the second page: zeroes there, and the pages around
+    // it as they were.
+    // SAFETY: the page is this test's, and nothing refers to it.
+    let options = unsafe { MapOptions::new().replace_at(ptr.add(page)) };
+    let mid = options.map_anonymous(page).unwrap();
+    assert_eq!(mid, ptr.wrapping_add(page));
+    let now = bytes(ptr, len);
+    assert!(now[..page].iter().all(|&b| b == 0xaa));
+    assert!(now[page..2 * page].iter().all(|&b| b == 0));
+    assert!(now[2 * page..].iter().all(|&b| b == 0xaa));
+
+    // A file over the last two pages.
+    // SAFETY: as above.
+    let options = unsafe { MapOptions::new().replace_at(ptr.add(2 * page)) };
+    let view = options
+        .protection(Protection::READ)
+        .map_file(&handle, 0, 2 * page, Sharing::Shared)
+        .unwrap();
+    assert_eq!(view, ptr.wrapping_add(2 * page));
+    assert_eq!(bytes(view, 2 * page), content);
+    assert!(bytes(ptr, page).iter().all(|&b| b == 0xaa));
+
+    // A reservation over the first page, and memory over that again.
+    // SAFETY: as above.
+    let options = unsafe { MapOptions::new().replace_at(ptr) };
+    assert_eq!(options.reserve(page).unwrap(), ptr);
+    let again = options.map_anonymous(page).unwrap();
+    assert_eq!(again, ptr);
+    assert!(bytes(ptr, page).iter().all(|&b| b == 0));
+
+    // The address and length of what was cut release all of it.
+    // SAFETY: the range is the test's, and nothing uses it afterwards.
+    unsafe { mem::unmap(ptr, len) }.unwrap();
+    // (Free address space would simply be taken: not tried, as another
+    // thread of the tests may map there at any time.)
+}
+
 #[test]
 fn placeholders() {
     let granularity = mem::allocation_granularity();

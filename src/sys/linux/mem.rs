@@ -203,6 +203,14 @@ fn mmap_placed(
     match place {
         // SAFETY: a new mapping, wherever the kernel likes.
         Place::Anywhere => unsafe { mmap(0, len, prot, flags, fd, offset) },
+        // SAFETY: a new mapping that replaces nothing: without MAP_FIXED
+        // the address is a hint, which the kernel follows when the range
+        // is free.
+        Place::Hint(addr) => unsafe { mmap(addr, len, prot, flags, fd, offset) },
+        // SAFETY: the caller of `mem::unix::MapOptionsExt::replace_at`
+        // gives the range up, to be replaced by MAP_FIXED. A failure is
+        // left as the kernel left it: what was there may still be.
+        Place::Replace(addr) => unsafe { mmap(addr, len, prot, flags | MAP_FIXED, fd, offset) },
         Place::At(addr) => {
             // SAFETY: a new mapping, that replaces nothing: the kernel
             // refuses a range that is not free (EEXIST).

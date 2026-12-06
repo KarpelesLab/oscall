@@ -160,6 +160,15 @@ fn map_placed(
     match place {
         // SAFETY: a new mapping, wherever the kernel likes.
         Place::Anywhere => unsafe { map(core::ptr::null_mut(), len, prot, flags, fd, offset) },
+        // SAFETY: a new mapping that replaces nothing: without MAP_FIXED
+        // the address is where the kernel starts looking for free space.
+        Place::Hint(addr) => unsafe { map(addr as *mut u8, len, prot, flags, fd, offset) },
+        // SAFETY: the caller of `mem::unix::MapOptionsExt::replace_at`
+        // gives the range up, to be replaced by MAP_FIXED. A failure is
+        // left as the kernel left it: what was there may still be.
+        Place::Replace(addr) => unsafe {
+            map(addr as *mut u8, len, prot, flags | MAP_FIXED, fd, offset)
+        },
         Place::At(addr) => {
             // There is no request for an address that fails when it is
             // taken, short of Mach calls that know nothing of files. The

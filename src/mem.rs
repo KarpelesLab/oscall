@@ -14,9 +14,12 @@
 //!   than once, and by more than one process.
 //! - [`unmap`] releases a mapping.
 //! - [`MapOptions`] makes the same mappings with a say in where they go:
-//!   [at an address](MapOptions::at) that must be free, or
+//!   [at an address](MapOptions::at) that must be free,
+//!   [near one](MapOptions::hint) if the system will, or
 //!   [inside a placeholder](MapOptions::in_placeholder), a reservation made
 //!   by [`reserve_placeholder`] to be filled with mappings side by side.
+//!   Over whatever an address holds is for Linux and macOS alone
+//!   (`mem::unix::MapOptionsExt::replace_at`).
 //!
 //! These functions take and return raw pointers. [`Mapping`] owns a mapping
 //! and unmaps it when dropped.
@@ -228,6 +231,11 @@ pub(crate) enum Place {
     At(usize),
     /// At this address, inside a placeholder.
     In(usize),
+    /// At this address if the system will, anywhere otherwise.
+    Hint(usize),
+    /// At this address, over whatever is there (`mem::unix`).
+    #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+    Replace(usize),
 }
 
 /// How a mapping is made, and where: what [`map_anonymous`], [`map_file`],
@@ -251,17 +259,15 @@ pub(crate) enum Place {
 /// # }
 /// ```
 ///
-/// # Hints
-///
-/// There is no way to ask for a mapping *near* an address, to be placed
-/// elsewhere if that address is taken: Linux and macOS take such hints,
-/// Windows has none. What does the same everywhere is to try
-/// [`at`](Self::at) an address, then anywhere if that fails.
+/// [`at`](Self::at), [`hint`](Self::hint) and
+/// [`in_placeholder`](Self::in_placeholder) each say where the mapping
+/// goes: the last one called is the one that counts.
 ///
 /// # Replacing a mapping
 ///
-/// Nor is there a way to map over whatever an address holds (`MAP_FIXED`),
-/// which Windows cannot do. Mapping
+/// Mapping over whatever an address holds (`MAP_FIXED`) is something
+/// Windows cannot do: it is in the extension of the systems that can,
+/// `mem::unix` (`MapOptionsExt::replace_at`), and `unsafe`. Mapping
 /// [inside a placeholder](Self::in_placeholder) is the form of it every
 /// system has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -328,6 +334,35 @@ impl MapOptions {
         self
     }
 
+    /// Asks for the mapping to start at `addr` if the system will, and to
+    /// go wherever it likes otherwise: a preference, which never makes the
+    /// call fail and never replaces anything. Where the mapping went is
+    /// what the call returns; compare it with `addr` to know.
+    ///
+    /// `addr` must not be null and must be a multiple of
+    /// [`allocation_granularity`], and the range must not wrap around the
+    /// address space, or the call fails with [`ErrorKind::InvalidInput`],
+    /// as for [`at`](Self::at): a hint the system could not follow as it is
+    /// is refused rather than quietly rounded.
+    ///
+    /// The three systems take the same request in different ways, with the
+    /// same result when the range is free, and when it is not:
+    ///
+    /// - Linux and macOS: the address given to `mmap` without `MAP_FIXED`.
+    ///   Linux follows it when the whole range is free (and above
+    ///   `vm.mmap_min_addr`), and otherwise places the mapping as it would
+    ///   without one; macOS looks for free space from there.
+    /// - Windows has no hints: the address is given to `VirtualAlloc`,
+    ///   `VirtualAlloc2` or `MapViewOfFileEx`, which put the mapping there
+    ///   or fail, and when they fail the call is made again without it.
+    ///   A failure that has nothing to do with the address is then the
+    ///   failure of the second call.
+    #[inline]
+    pub fn hint(mut self, addr: *mut u8) -> Self {
+        self.place = Place::Hint(addr.addr());
+        self
+    }
+
     /// Asks for the mapping to take the place of the range that starts at
     /// `ptr` inside a placeholder: a reservation made by
     /// [`reserve_placeholder`].
@@ -386,8 +421,10 @@ impl MapOptions {
     fn check(&self, len: usize) -> Result<()> {
         let (addr, unit) = match self.place {
             Place::Anywhere => return Ok(()),
-            Place::At(addr) => (addr, allocation_granularity()),
+            Place::At(addr) | Place::Hint(addr) => (addr, allocation_granularity()),
             Place::In(addr) => (addr, page_size()),
+            #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+            Place::Replace(addr) => (addr, page_size()),
         };
         let fits = len
             .checked_next_multiple_of(page_size())
@@ -1376,8 +1413,78 @@ pub mod windows {
 /// What Linux and macOS have in common and Windows lacks.
 #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
 pub mod unix {
-    use super::check_range;
+    use super::{MapOptions, Place, check_range};
     use crate::{Result, sys};
+
+    mod sealed {
+        pub trait Sealed {}
+        impl Sealed for crate::mem::MapOptions {}
+    }
+
+    /// The options of a mapping that Linux and macOS have, and Windows
+    /// does not.
+    ///
+    /// It is implemented for [`MapOptions`] and for nothing else: methods
+    /// may be added to it.
+    pub trait MapOptionsExt: sealed::Sealed + Sized {
+        /// Asks for the mapping to start at `addr`, **replacing whatever is
+        /// mapped in its range**: `mmap` with `MAP_FIXED`. Windows cannot
+        /// do this, a mapping there takes the place of nothing but a
+        /// placeholder: [`in_placeholder`](MapOptions::in_placeholder) is
+        /// the form every system has.
+        ///
+        /// `addr` must not be null and must be a multiple of
+        /// [`page_size`](super::page_size), and the range must not wrap
+        /// around the address space, or the call fails with
+        /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput)
+        /// before the system is asked anything. The length is rounded up
+        /// to the next page, as everywhere. For a file, the offset must
+        /// still be a multiple of
+        /// [`allocation_granularity`](super::allocation_granularity).
+        ///
+        /// What was mapped in the range is unmapped, as by `munmap`: its
+        /// contents are lost, but for what a shared mapping of a file
+        /// wrote to the file. What was mapped around the range stays, as
+        /// mappings of their own; on Linux and macOS
+        /// [`unmap`](super::unmap) of the address and length of the
+        /// mapping that was cut releases what is left of it, and the new
+        /// mapping with it if it lies inside. Free address space in the
+        /// range is simply taken. Reservations and placeholders can be
+        /// made this way too.
+        ///
+        /// When the call fails, the system refused it, nearly always,
+        /// before it touched the range. Not always, by the sources of
+        /// Linux: the range is unmapped before the last steps, which can
+        /// fail (the accounting of memory, the `mmap` of a file system or
+        /// a device driver). Linux 6.12 puts back what was there when the
+        /// failure comes before the pages were cleared, which for a file
+        /// they are before its `mmap` is called; otherwise, and always
+        /// before 6.12, the range is then free, for the next mapping of
+        /// any thread to take. Those of macOS were not looked at.
+        ///
+        /// macOS refuses this for a `MAP_JIT` mapping
+        /// (`mem::macos::MapOptionsExt::jit`), as it does inside a
+        /// placeholder.
+        ///
+        /// # Safety
+        ///
+        /// The whole range, from `addr` to the end of the last page of the
+        /// mapping that is then made, must be the caller's to replace:
+        /// nothing may refer to what it holds or use it afterwards (no
+        /// reference, no slice, no owner such as a
+        /// [`Mapping`](super::Mapping) that would use or unmap it as what
+        /// it was, no other thread), and it must not be memory the
+        /// runtime has (a stack, the heap, the program itself).
+        unsafe fn replace_at(self, addr: *mut u8) -> Self;
+    }
+
+    impl MapOptionsExt for MapOptions {
+        #[inline]
+        unsafe fn replace_at(mut self, addr: *mut u8) -> Self {
+            self.place = Place::Replace(addr.addr());
+            self
+        }
+    }
 
     /// The order in which a range of memory is going to be accessed: see
     /// [`advise_access`].
