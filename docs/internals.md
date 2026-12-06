@@ -1501,6 +1501,17 @@ the same on every system, and the whole resolver of Linux.
     socket that is not connected it fails at the start (`WSAENOTCONN`),
     as it does for a file handle that is none (`ERROR_INVALID_HANDLE`);
     from the end of the file it sends nothing and completes with 0.
+  - *`TransmitPackets` and a file not open for overlapped operation*:
+    with such a handle, whose position the `TransmitFile`s before had
+    moved, two elements that named it at offsets of their own sent other
+    bytes than those, on the three targets; and a test whose one element
+    named such a handle, its position at the end of the file, waited 20
+    s for bytes that did not come (which of its receives waited was not
+    recorded). .NET refuses a synchronous `FileStream` for its packets.
+    The tests give `TransmitPackets` handles of `io::windows::open`, and
+    `send_file_with_buffers_and_packets` tells what a synchronous handle
+    at another position sends; the cause above is the likeliest reading
+    of those two failures, not a measurement, until it says.
   - *`WSARecvFrom` writes the address and its length when the operation
     completes*, not when the call returns: both are in the `Operation`'s
     allocation (`RawAddr`, whose length is at `LEN_OFFSET`), as is the
@@ -1571,6 +1582,12 @@ the same on every system, and the whole resolver of Linux.
     starts at a multiple of eight, as one of the group's does (`u64`s),
     so that the alignment of the slots of addresses and control data,
     checked as offsets into the buffer, holds of their addresses too.
+    *The completion queue has room for the receives and the sends of a
+    request queue apart*: one of four entries for a request queue of
+    four receives and four sends was `WSAENOBUFS` from
+    `RIOCreateRequestQueue` on the three targets, though no more than
+    four requests can be in flight; a `RegisteredSocket` has a queue of
+    twice its slots.
   - *Acting as the client of a pipe* (`ImpersonateNamedPipeClient`)
     takes the identity of the last message read: before anything was
     read it is `ERROR_CANNOT_IMPERSONATE` by the system's own message. A

@@ -2673,6 +2673,13 @@ impl<'a> KeptPacket<'a> {
     }
 
     /// A part of a file (`TP_ELEMENT_FILE`).
+    ///
+    /// The handle should be open for overlapped operation
+    /// ([`open`]). With one that is not, whose position earlier sends
+    /// had moved, what came on the runners of CI was not the part asked
+    /// for, where `TransmitFile` sends that part wherever the position
+    /// is; .NET refuses such a handle for its packets. Microsoft's
+    /// documentation says nothing of it.
     #[inline]
     pub fn file(part: FilePart<'a>) -> Self {
         Self {
@@ -5002,7 +5009,8 @@ mod operation {
         /// `None` everything from `offset` to the end of the file
         /// (`TP_ELEMENT_FILE`). The handle is open for reading and
         /// stays open until the operation is complete: see
-        /// [`Operation::send_file`].
+        /// [`Operation::send_file`]. Open it for overlapped operation
+        /// ([`open`](super::open)), as for [`KeptPacket::file`].
         pub fn file(file: crate::BorrowedHandle<'a>, offset: u64, len: Option<NonZeroU32>) -> Self {
             Self {
                 data: PacketData::File(FilePart::new(file, offset, len)),
