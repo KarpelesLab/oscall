@@ -944,13 +944,13 @@ mod sockets {
         let reads_back = timeouts_read_back();
         net::set_send_timeout(&socket, Some(time)).unwrap();
         if reads_back {
-            assert_eq!(net::send_timeout(&socket).unwrap(), Some(time));
+            assert_read_back(net::send_timeout(&socket).unwrap(), time);
         }
         assert_eq!(net::recv_timeout(&socket).unwrap(), None);
         net::set_recv_timeout(&socket, Some(time * 2)).unwrap();
         if reads_back {
-            assert_eq!(net::recv_timeout(&socket).unwrap(), Some(time * 2));
-            assert_eq!(net::send_timeout(&socket).unwrap(), Some(time));
+            assert_read_back(net::recv_timeout(&socket).unwrap(), time * 2);
+            assert_read_back(net::send_timeout(&socket).unwrap(), time);
         }
         // The smallest timeout is still one: rounded up to what the system
         // can count.
@@ -1621,6 +1621,18 @@ mod sockets {
         reads_back
     }
 
+    /// Checks a timeout read back from the system against the one set. Linux
+    /// keeps it in ticks of its clock, rounded up: with `HZ=300` 1.5 s reads
+    /// back as 1.503333 s. A tick is 10 ms at the most (`HZ=100`).
+    #[track_caller]
+    fn assert_read_back(read: Option<Duration>, set: Duration) {
+        let read = read.expect("a timeout was set");
+        assert!(
+            read >= set && read - set < Duration::from_millis(10),
+            "{read:?} read back for {set:?}"
+        );
+    }
+
     /// Checks that a `recv` on `socket`, which has nothing to receive, waits
     /// for the receive timeout rather than fail at once.
     fn expect_timeout(socket: &OwnedSocket) {
@@ -1873,9 +1885,9 @@ mod sockets {
         let time = Duration::from_millis(2500);
         if timeouts_read_back() {
             net::set_recv_timeout(&socket_of(&stream), Some(time)).unwrap();
-            assert_eq!(stream.read_timeout().unwrap(), Some(time));
+            assert_read_back(stream.read_timeout().unwrap(), time);
             stream.set_write_timeout(Some(time)).unwrap();
-            assert_eq!(net::send_timeout(&socket_of(&stream)).unwrap(), Some(time));
+            assert_read_back(net::send_timeout(&socket_of(&stream)).unwrap(), time);
             net::set_recv_timeout(&socket_of(&stream), None).unwrap();
         }
         net::set_ttl(&socket_of(&stream), 17).unwrap();
