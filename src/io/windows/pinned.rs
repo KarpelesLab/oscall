@@ -41,7 +41,8 @@ enum Kind {
 /// keeps; it connects sockets, sends files, and with *room* of its own
 /// (`R`, below) accepts connections, sends files with what comes before
 /// and after them and packets, receives and sends datagrams with their
-/// control data, and watches directories.
+/// control data, watches directories, and reads into pages scattered and
+/// writes pages gathered.
 ///
 /// ```no_run
 /// # fn main() -> oscall::Result<()> {
@@ -90,13 +91,15 @@ enum Kind {
 /// | [`TransmitRoom<N>`](TransmitRoom) | [`send_file_with`](PinnedOperation::send_file_with) and [`send_packets`](PinnedOperation::send_packets) of up to `N` elements |
 /// | [`MessageRoom<BUFS, CONTROL>`](MessageRoom) | [`recv_msg`](PinnedOperation::recv_msg), [`send_msg`](PinnedOperation::send_msg): the message, up to `BUFS` buffers and `CONTROL` bytes of control data |
 /// | [`WatchRoom<N>`](WatchRoom) | [`watch`](PinnedOperation::watch) and the others: `N` bytes of records |
+/// | [`ScatterRoom<N>`](ScatterRoom) | [`read_scatter`](PinnedOperation::read_scatter) and [`write_gather`](PinnedOperation::write_gather) of up to `N` pages: their addresses |
 ///
 /// What every operation does is there whatever the room.
 ///
 /// # What is unsafe
 ///
-/// The buffers of reads, writes, receives and sends are the caller's,
-/// and those starts are `unsafe` for them alone, as the forms on kept
+/// The buffers of reads, writes, receives and sends are the caller's, as
+/// are the pages of scattered reads and gathered writes, and those starts
+/// are `unsafe` for them alone, as the forms on kept
 /// memory of `Operation` are: they must stay valid until the operation
 /// is complete. What needs no memory but the room (accepting,
 /// connecting, sending a file, watching) is safe. What is said of an
@@ -1342,6 +1345,151 @@ impl<const N: usize> PinnedOperation<WatchRoom<N>> {
     /// [`Operation::has_full_records`](super::Operation::has_full_records).
     pub fn has_full_records(&self) -> bool {
         self.kind == Some(Kind::Watch(Records::Full))
+    }
+}
+
+/// The room of a [`PinnedOperation`] that reads into pages scattered and
+/// writes pages gathered: the addresses of up to `N` pages, as the system
+/// takes them (`FILE_SEGMENT_ELEMENT`s), and the zero that ends them. The
+/// system reads them while the operation runs, not only in the call that
+/// starts it.
+#[repr(C, align(8))]
+pub struct ScatterRoom<const N: usize> {
+    segments: [u64; N],
+    /// The end of the array when it is full: right after it, as both are
+    /// `u64`s.
+    end: u64,
+}
+
+impl<const N: usize> ScatterRoom<N> {
+    /// Room for `N` pages.
+    pub const fn new() -> Self {
+        Self {
+            segments: [0; N],
+            end: 0,
+        }
+    }
+}
+
+impl<const N: usize> Default for ScatterRoom<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> fmt::Debug for ScatterRoom<N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScatterRoom")
+            .field("pages", &N)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<const N: usize> PinnedOperation<ScatterRoom<N>> {
+    /// Starts a scattered read or a gathered write of the pages at
+    /// `pages`, whose addresses are copied into the room.
+    ///
+    /// # Safety
+    ///
+    /// As [`read_scatter`](Self::read_scatter), or
+    /// [`write_gather`](Self::write_gather) for a write.
+    unsafe fn segments(
+        self: Pin<&mut Self>,
+        handle: impl AsHandle,
+        pages: impl ExactSizeIterator<Item = usize>,
+        offset: u64,
+        write: bool,
+    ) -> Result<()> {
+        let handle = handle.as_handle().as_raw();
+        let offset = i64::try_from(offset).map_err(|_| ErrorKind::InvalidInput)?;
+        let count = pages.len();
+        if count > N {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let len = count
+            .checked_mul(crate::mem::page_size())
+            .and_then(|len| u32::try_from(len).ok())
+            .filter(|&len| len != 0)
+            .ok_or(ErrorKind::InvalidInput)?;
+        let this = self.prepare(handle)?;
+        // An address is a number to the system, which is given it as one,
+        // zero-extended; a zero ends them, in the array or after it.
+        for (segment, page) in this.room.segments.iter_mut().zip(pages) {
+            *segment = page as u64;
+        }
+        if let Some(end) = this.room.segments.get_mut(count) {
+            *end = 0;
+        }
+        this.room.end = 0;
+        // From the room as a whole, which the end is part of.
+        let segments = (&raw const this.room).cast::<u64>();
+        // SAFETY: the structure and the array of pages are pinned and live
+        // until the operation is complete; the pages are the caller's to
+        // keep until then.
+        let status = unsafe {
+            if write {
+                sys::write_gather(handle, &raw mut this.overlapped, segments, len, offset)
+            } else {
+                sys::read_scatter(handle, &raw mut this.overlapped, segments, len, offset)
+            }
+        };
+        this.started_status(Kind::Transfer, status)
+    }
+
+    /// Starts reading from the file of `handle`, at `offset`, into the
+    /// pages at `pages` (at most `N`), one after the other: see
+    /// [`Operation::read_scatter`](super::Operation::read_scatter), whose
+    /// demands these are: a file opened without the system's cache
+    /// ([`open_unbuffered`](super::open_unbuffered)), whole pages. The
+    /// addresses are copied into the room, where the system reads them
+    /// while the operation runs.
+    ///
+    /// Fails with [`InvalidInput`](ErrorKind::InvalidInput) for no page,
+    /// more than `N` of them or more than `u32::MAX` bytes, and with
+    /// [`ResourceBusy`](ErrorKind::ResourceBusy) while an operation is in
+    /// flight.
+    ///
+    /// `ReadFileScatter` (`NtReadFileScatter`).
+    ///
+    /// # Safety
+    ///
+    /// As [`Operation::read_scatter`](super::Operation::read_scatter):
+    /// every address of `pages` is the start of a page that is writable,
+    /// and that nothing else reads or writes, until the operation is
+    /// complete. Dropping this waits for that; `pages` itself is copied.
+    pub unsafe fn read_scatter(
+        self: Pin<&mut Self>,
+        handle: impl AsHandle,
+        pages: &[*mut u8],
+        offset: u64,
+    ) -> Result<()> {
+        let pages = pages.iter().map(|page| page.expose_provenance());
+        // SAFETY: the caller's contract.
+        unsafe { self.segments(handle, pages, offset, false) }
+    }
+
+    /// Starts writing the pages at `pages` (at most `N`), one after the
+    /// other, to the file of `handle` at `offset`: the counterpart of
+    /// [`read_scatter`](Self::read_scatter), with the same demands. See
+    /// [`Operation::write_gather`](super::Operation::write_gather).
+    ///
+    /// `WriteFileGather` (`NtWriteFileGather`).
+    ///
+    /// # Safety
+    ///
+    /// As [`Operation::write_gather`](super::Operation::write_gather):
+    /// every address of `pages` is the start of a page that is readable,
+    /// and that nothing writes, until the operation is complete. Dropping
+    /// this waits for that; `pages` itself is copied.
+    pub unsafe fn write_gather(
+        self: Pin<&mut Self>,
+        handle: impl AsHandle,
+        pages: &[*const u8],
+        offset: u64,
+    ) -> Result<()> {
+        let pages = pages.iter().map(|page| page.expose_provenance());
+        // SAFETY: the caller's contract.
+        unsafe { self.segments(handle, pages, offset, true) }
     }
 }
 

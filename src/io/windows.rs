@@ -2521,7 +2521,7 @@ impl fmt::Debug for ReusableSocket {
 pub use operation::{Operation, Packet};
 
 mod pinned;
-pub use pinned::{AcceptRoom, MessageRoom, PinnedOperation, TransmitRoom, WatchRoom};
+pub use pinned::{AcceptRoom, MessageRoom, PinnedOperation, ScatterRoom, TransmitRoom, WatchRoom};
 
 #[cfg(feature = "alloc")]
 pub mod rio;
