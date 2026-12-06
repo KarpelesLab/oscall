@@ -112,6 +112,20 @@ numbers.
   and layout from the kernel sources (`/usr/src/linux/arch/*/include/uapi`,
   `/usr/src/linux/include/uapi`), not from memory.
 - The oldest kernel supported is 5.10.
+- **`fs::open_beneath`** is `openat2` with `RESOLVE_BENEATH` (Linux 5.6),
+  which every supported kernel has; a filter may still refuse it
+  (Docker's answers `ENOSYS` to calls it does not know, others `EPERM`,
+  and qemu-user older than 5.0 does not know it). `ENOSYS` is remembered
+  and `openat2` not asked again; on it, on `EPERM`, and on an `EAGAIN`
+  that four tries did not get past (a rename raced the lookup), the path
+  is walked by the portable code (`fs::beneath`), which is what macOS,
+  Windows and WASI always do, and which `tests/fs_beneath.rs` runs on
+  Linux in a thread whose `seccomp` filter refuses `openat2`. `openat2`
+  refuses a mode without `O_CREAT`, and unknown flags, where `openat`
+  ignores them. One case goes to the walk too: `ENOTDIR` for a directory
+  opened without following, which may be a link, and which `open_at`
+  tells apart with a `statx` that `open_beneath` would have to make
+  outside the directory.
 - **The auxiliary vector** is read from `/proc/self/auxv` (`sys::auxv`):
   nothing in a process without libc has a pointer to it. `/proc` may be
   missing, so every user has a fallback.

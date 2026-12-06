@@ -4,6 +4,7 @@ pub(crate) mod mount;
 pub(crate) mod xattr;
 
 use core::ffi::CStr;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::fs::{
     FileTimes, FileType, LockKind, Metadata, OpenOptions, RawDirEntry, Space, UnixMetadata,
@@ -205,6 +206,87 @@ fn open_in(dirfd: i32, path: &[u8], options: &OpenOptions) -> Result<OwnedHandle
             Err(error) => Err(error),
         }
     })
+}
+
+/// `struct open_how` (include/uapi/linux/openat2.h): what `openat2` takes
+/// in place of the flags and the mode of `openat`, and how to resolve.
+#[repr(C)]
+struct OpenHow {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+}
+
+/// Fail rather than leave the directory, by `..`, by an absolute path or
+/// by a symbolic link (absolute ones included, even back into it).
+const RESOLVE_BENEATH: u64 = 0x08;
+
+/// Set once `openat2` was found missing (`ENOSYS`, before Linux 5.6), not
+/// to ask again.
+static NO_OPENAT2: AtomicBool = AtomicBool::new(false);
+
+/// `openat2` with `RESOLVE_BENEATH`: the kernel's own `fs::open_beneath`.
+/// `None` when the kernel cannot answer, for the caller to resolve the path
+/// itself: no `openat2` (Linux before 5.6, `ENOSYS`), a filter that refuses
+/// it (`EPERM`, which the other way meets again if it was not the filter),
+/// or a lookup the kernel kept losing to a rename (`EAGAIN`).
+pub(crate) fn open_beneath(
+    dir: BorrowedHandle<'_>,
+    path: &[u8],
+    options: &OpenOptions,
+) -> Option<Result<OwnedHandle>> {
+    // How many times a lookup that raced with a rename is tried again.
+    const TRIES: usize = 4;
+    if NO_OPENAT2.load(Ordering::Relaxed) {
+        return None;
+    }
+    let flags = open_flags(options);
+    let how = OpenHow {
+        flags: flags as u64,
+        // Any mode without O_CREAT is refused.
+        mode: if flags & O_CREAT != 0 {
+            options.mode.into()
+        } else {
+            0
+        },
+        resolve: RESOLVE_BENEATH,
+    };
+    let result = with_cstr(path, |path| {
+        let mut result = Err(Error::from_raw_os_error(errno::EAGAIN));
+        for _ in 0..TRIES {
+            // SAFETY: `path` is a NUL-terminated string and `how` a
+            // `struct open_how` of the size given.
+            result = unsafe {
+                syscall!(
+                    OPENAT2,
+                    dir.as_raw(),
+                    path.as_ptr(),
+                    &raw const how,
+                    size_of::<OpenHow>()
+                )
+            };
+            match result {
+                Err(error) if error.raw_os_error() == errno::EAGAIN => {}
+                _ => break,
+            }
+        }
+        result
+    });
+    match result {
+        // SAFETY: the descriptor was just created.
+        Ok(fd) => Some(Ok(unsafe { OwnedHandle::from_raw(fd as i32) })),
+        Err(error) => match error.raw_os_error() {
+            errno::ENOSYS => {
+                NO_OPENAT2.store(true, Ordering::Relaxed);
+                None
+            }
+            errno::EPERM | errno::EAGAIN => None,
+            // A link that is not followed, where a directory is asked for:
+            // the other way tells it apart without looking outside.
+            errno::ENOTDIR if options.directory && options.no_follow => None,
+            _ => Some(Err(error)),
+        },
+    }
 }
 
 fn file_type(mode: u32) -> FileType {

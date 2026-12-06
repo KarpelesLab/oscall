@@ -42,7 +42,7 @@
 //! the link points to. Nothing **confines** the lookup to the directory:
 //! `..` climbs above it, and a symbolic link found on the way is followed
 //! wherever it leads, except in the last component where the function
-//! says so.
+//! says so. [`open_beneath`] is the open that stays under the directory.
 //!
 //! `openat`, `statx`, `mkdirat`, `unlinkat`... on Linux, the same family on
 //! macOS, and the native model of WASI. A WASI host confines every
@@ -307,6 +307,231 @@ pub fn open_at<P: AsPath + ?Sized>(
 ) -> Result<OwnedHandle> {
     options.check()?;
     sys::fs::open_at(dir.as_handle(), relative(path.as_path_bytes())?, options)
+}
+
+/// As [`open_at`], with the lookup confined to `dir`: nothing in `path`
+/// leads out of it, neither `..` nor a symbolic link, on the way or in the
+/// last component. A path that would leave fails with
+/// [`ErrorKind::CrossesDevices`], which is what Linux answers (`EXDEV`).
+///
+/// - `..` is the parent as long as it stays under `dir`: `sub/../file` is
+///   `file`, and `..` from `dir` itself leaves.
+/// - An absolute path leaves, and so does a link whose target is absolute,
+///   even one that leads back under `dir`. On Windows a junction is such a
+///   link, and so is a path or a target that starts with a drive.
+/// - A link whose target is relative is followed, its target looked up
+///   from where the link is, under the same rules; at most 40 of them, as
+///   Linux does ([`ErrorKind::FilesystemLoop`] after). The last component
+///   is followed too, unless [`OpenOptions::no_follow`] says otherwise; a
+///   file created through a link that points to nothing is created where
+///   it points, if that is under `dir`.
+/// - The mount points under `dir` are crossed.
+///
+/// This is the semantics of Linux's `RESOLVE_BENEATH`. Its sibling
+/// `RESOLVE_IN_ROOT`, which would read `/` and the `..` of `dir` as `dir`
+/// itself, as `chroot` does, is not offered: it gives the absolute targets
+/// of links a meaning, and on Windows these name a drive, a server or a
+/// volume as well as a path, which have no meaning under a directory. Here
+/// the answer is the same on every system.
+///
+/// `openat2` with `RESOLVE_BENEATH` on Linux 5.6 and later, in one step.
+/// Where the kernel does not have it or a filter refuses it (`ENOSYS`, as
+/// under some `seccomp` filters and qemu-user, or `EPERM`), and on macOS,
+/// Windows and WASI, oscall walks the path itself: one component at a
+/// time, each directory opened without following a link
+/// ([`OpenOptions::no_follow`]), a link read ([`read_link_at`]) and its
+/// target put in its place, and `..` by opening again from `dir` the
+/// directories that lead to the parent. Each step looks one name up in a
+/// directory that is under `dir`, so no rename made meanwhile can lead
+/// the walk out; one can make it fail, where a directory it went through
+/// is replaced by a link. The path and each target must then be shorter
+/// than 4096 bytes ([`ErrorKind::InvalidFilename`]). macOS declares an
+/// `O_RESOLVE_BENEATH` (`0x1000`, the value of `FMARK` for older kernels),
+/// but documents neither which kernels honour it nor how, and a kernel
+/// that ignored it would open whatever the path leads to: it is not used.
+/// WASI hosts confine every lookup to the directory by themselves.
+///
+/// # Errors
+///
+/// As [`open_at`], [`ErrorKind::CrossesDevices`] for a path that would
+/// leave `dir`, and [`ErrorKind::FilesystemLoop`] for too many links.
+pub fn open_beneath<P: AsPath + ?Sized>(
+    dir: impl AsHandle,
+    path: &P,
+    options: &OpenOptions,
+) -> Result<OwnedHandle> {
+    options.check()?;
+    let path = path.as_path_bytes();
+    if path.is_empty() {
+        return Err(ErrorKind::NotFound.into());
+    }
+    if path.contains(&0) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let dir = dir.as_handle();
+    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+    if let Some(result) = sys::fs::open_beneath(dir, path, options) {
+        return result;
+    }
+    beneath::open(dir, path, options)
+}
+
+/// [`open_beneath`] where the system does not resolve paths beneath a
+/// directory: the path walked one component at a time.
+mod beneath {
+    use super::{OpenOptions, read_link_at};
+    use crate::{AsHandle, BorrowedHandle, Error, ErrorKind, OwnedHandle, Result, sys};
+
+    /// The longest path, and link target, that is walked, as Linux's
+    /// `PATH_MAX`.
+    const MAX: usize = 4096;
+    /// How many links are followed, as on Linux.
+    const LINKS: usize = 40;
+    /// How a directory on the way is opened: without following a link,
+    /// to read the link instead.
+    const DIRECTORY: OpenOptions = OpenOptions::new()
+        .read(true)
+        .directory(true)
+        .no_follow(true);
+
+    fn is_separator(c: u8) -> bool {
+        sys::fs::is_separator(c)
+    }
+
+    /// Whether `path` starts at a root, or on Windows at a drive.
+    fn is_absolute(path: &[u8]) -> bool {
+        path.first().is_some_and(|&c| is_separator(c))
+            || (cfg!(windows) && path.get(1) == Some(&b':'))
+    }
+
+    fn escape() -> Error {
+        ErrorKind::CrossesDevices.into()
+    }
+
+    fn too_long() -> Error {
+        ErrorKind::InvalidFilename.into()
+    }
+
+    /// Opens the directory `names` (separated by `/`) names under `root`,
+    /// one at a time and following no link; `None` for `root` itself.
+    fn reopen(root: BorrowedHandle<'_>, names: &[u8]) -> Result<Option<OwnedHandle>> {
+        let mut current: Option<OwnedHandle> = None;
+        for name in names.split(|&c| c == b'/').filter(|name| !name.is_empty()) {
+            let here = current.as_ref().map_or(root, |handle| handle.as_handle());
+            current = Some(super::open_at(here, name, &DIRECTORY)?);
+        }
+        Ok(current)
+    }
+
+    pub(super) fn open(
+        root: BorrowedHandle<'_>,
+        path: &[u8],
+        options: &OpenOptions,
+    ) -> Result<OwnedHandle> {
+        if is_absolute(path) {
+            return Err(escape());
+        }
+        // What remains to be looked up is `stack[p..]`, at its end: the
+        // target of a link takes the place of the link's name in front of
+        // what follows it.
+        let mut stack = [0u8; MAX];
+        let mut p = MAX.checked_sub(path.len()).ok_or_else(too_long)?;
+        stack[p..].copy_from_slice(path);
+        // The names of the directories from `root` to `current`, with a `/`
+        // in front of each: what `..` goes back along.
+        let mut names = [0u8; MAX];
+        let mut q = 0;
+        let mut current: Option<OwnedHandle> = None;
+        let mut target = [0u8; MAX];
+        let mut links = 0;
+
+        loop {
+            while p < MAX && is_separator(stack[p]) {
+                p += 1;
+            }
+            if p == MAX {
+                // The path ends with a directory: `.`, `..` or a separator.
+                let here = current.as_ref().map_or(root, |handle| handle.as_handle());
+                return super::open_at(here, ".", options);
+            }
+            let start = p;
+            p += stack[p..]
+                .iter()
+                .position(|&c| is_separator(c))
+                .unwrap_or(MAX - p);
+            // The last component, that a separator does not follow.
+            let last = p == MAX;
+            let name = &stack[start..p];
+            if name == b"." {
+                continue;
+            }
+            if name == b".." {
+                if q == 0 {
+                    return Err(escape());
+                }
+                q = names[..q].iter().rposition(|&c| c == b'/').unwrap_or(0);
+                current = reopen(root, &names[..q])?;
+                continue;
+            }
+
+            let here = current.as_ref().map_or(root, |handle| handle.as_handle());
+            let follow = !last || !options.no_follow;
+            // On Windows a link opened as one can be changed by the
+            // options (emptied, overwritten): it is looked for first.
+            let link = if cfg!(windows) && last && follow {
+                read_link_at(here, name, &mut target).ok()
+            } else {
+                None
+            };
+            let len = match link {
+                Some(len) => len,
+                None => {
+                    let opened = if last {
+                        super::open_at(here, name, &options.no_follow(true))
+                    } else {
+                        super::open_at(here, name, &DIRECTORY)
+                    };
+                    let error = match opened {
+                        Ok(handle) if last => return Ok(handle),
+                        Ok(handle) => {
+                            let room = names.get_mut(q..q + 1 + name.len()).ok_or_else(too_long)?;
+                            room[0] = b'/';
+                            room[1..].copy_from_slice(name);
+                            q += room.len();
+                            current = Some(handle);
+                            continue;
+                        }
+                        Err(error) => error,
+                    };
+                    // Refused: because it is a link, or for a reason of its
+                    // own, which is then the answer.
+                    if !follow {
+                        return Err(error);
+                    }
+                    match read_link_at(here, name, &mut target) {
+                        Ok(len) => len,
+                        Err(_) => return Err(error),
+                    }
+                }
+            };
+
+            links += 1;
+            if links > LINKS {
+                return Err(ErrorKind::FilesystemLoop.into());
+            }
+            let target = &target[..len];
+            if target.is_empty() {
+                return Err(ErrorKind::NotFound.into());
+            }
+            if is_absolute(target) {
+                return Err(escape());
+            }
+            // In place of the name, in front of the separator that follows
+            // it if any.
+            p = p.checked_sub(len).ok_or_else(too_long)?;
+            stack[p..p + len].copy_from_slice(target);
+        }
+    }
 }
 
 /// What kind of object a path or a handle names.
