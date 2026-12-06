@@ -471,7 +471,13 @@ fn pinned_operations_with_room() {
         let mut received = vec![0u8; len];
         let mut got = 0;
         while got < len {
-            let count = net::recv(&server, &mut received[got..], RecvFlags::empty()).unwrap();
+            let count = net::recv(&server, &mut received[got..], RecvFlags::empty())
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "after {got} of {len} bytes, {:?}: {error:?}",
+                        &received[..got]
+                    )
+                });
             assert!(count > 0, "the stream ended after {got} of {len} bytes");
             got += count;
         }
@@ -508,10 +514,18 @@ fn pinned_operations_with_room() {
     let expected = [&head[..], &content, &tail[..]].concat();
     assert!(receive(expected.len()) == expected);
     assert_eq!(wait(&transmit).unwrap(), expected.len());
+    // The file of packets is open for overlapped operation: see
+    // `more::send_file_with_buffers_and_packets`.
+    let packet_file =
+        windows::open(path.to_str().unwrap(), &OpenOptions::new().read(true)).unwrap();
     let words = *b"three elements";
     let packets = [
         KeptPacket::memory(&words[..6]),
-        KeptPacket::file(part(0, 4)),
+        KeptPacket::file(FilePart::new(
+            packet_file.as_handle(),
+            0,
+            NonZeroU32::new(4),
+        )),
         KeptPacket::memory(&words[6..]),
     ];
     // SAFETY: as above.
@@ -2178,6 +2192,10 @@ mod more {
         let file = fs::open(path.to_str().unwrap(), &OpenOptions::new().read(true)).unwrap();
         let part =
             |offset: u64, len: u32| FilePart::new(file.as_handle(), offset, NonZeroU32::new(len));
+        // The file of packets is open for overlapped operation: see
+        // `send_file_with_buffers_and_packets`.
+        let packet_file =
+            windows::open(path.to_str().unwrap(), &OpenOptions::new().read(true)).unwrap();
         let mut send = Operation::new().unwrap();
         // Reads from `server` until `len` bytes came or the stream ended.
         let receive = |server: &OwnedSocket, len: usize| {
@@ -2238,7 +2256,10 @@ mod more {
             )
             .unwrap_err();
         assert_eq!(refused.kind(), ErrorKind::InvalidInput);
-        assert!(send.result().is_none());
+        // Refused before anything was prepared: the outcome is still that
+        // of the last send.
+        assert!(!send.is_pending());
+        assert_eq!(send.result().unwrap().unwrap(), 992);
 
         // Memory the caller keeps: a head and a tail, and packets.
         let (head, tail) = (*b"[kept ", *b" kept]");
@@ -2260,7 +2281,12 @@ mod more {
         let words = *b"packets of kept memory";
         let packets = [
             KeptPacket::memory(&words[..8]),
-            KeptPacket::file(part(5, 5)).end_of_packet(),
+            KeptPacket::file(FilePart::new(
+                packet_file.as_handle(),
+                5,
+                NonZeroU32::new(5),
+            ))
+            .end_of_packet(),
             KeptPacket::memory(&words[8..]),
         ];
         assert!(format!("{packets:?}").contains("Memory"));
@@ -2415,12 +2441,18 @@ mod more {
         assert_eq!(receive(9), b"tail only");
         assert_eq!(collect(&port, 1)[0].result().unwrap(), 9);
 
-        // Memory and parts of files, one after the other.
+        // Memory and parts of files, one after the other. The file is
+        // open for overlapped operation: with one that is not, whose
+        // position the sends above had moved, what came on the three
+        // targets of CI was not what was asked for (.NET refuses such a
+        // handle for its packets). What it is, is told below.
+        let overlapped =
+            windows::open(path.to_str().unwrap(), &OpenOptions::new().read(true)).unwrap();
         let packets = vec![
             Packet::memory(b"first ".to_vec()),
-            Packet::file(file.as_handle(), 0, NonZeroU32::new(10)),
+            Packet::file(overlapped.as_handle(), 0, NonZeroU32::new(10)),
             Packet::memory(b" then ".to_vec()).end_of_packet(),
-            Packet::file(file.as_handle(), 19_990, None),
+            Packet::file(overlapped.as_handle(), 19_990, None),
         ];
         assert!(format!("{packets:?}").contains("Memory"));
         send.send_packets(&client, packets).unwrap();
@@ -2437,6 +2469,37 @@ mod more {
             send.take_buffers().unwrap(),
             [b"first ".to_vec(), b" then ".to_vec()]
         );
+
+        // The same parts of a handle that is not open for overlapped
+        // operation, whose position is elsewhere: what the system sends
+        // is told, and nothing is asserted of it but that it is the
+        // count the operation has.
+        io::seek(&file, io::SeekFrom::Start(5000)).unwrap();
+        let packets = vec![
+            Packet::file(file.as_handle(), 0, NonZeroU32::new(10)),
+            Packet::file(file.as_handle(), 19_990, None),
+        ];
+        send.send_packets(&client, packets).unwrap();
+        let outcome = send.wait(Some(Duration::from_secs(10)));
+        note!("TransmitPackets of a file not open for overlapped operation: {outcome:?}");
+        match outcome {
+            Some(Ok(count)) => {
+                let got = receive(count);
+                let asked = [&content[..10], &content[19_990..]].concat();
+                let at_position = &content[5000..(5000 + count).min(content.len())];
+                note!(
+                    "it sent {count} bytes: the parts asked for {}, what is at the position {}",
+                    got == asked,
+                    got == at_position
+                );
+            }
+            Some(Err(_)) => {}
+            None => {
+                assert!(send.cancel().is_ok());
+                finish(&send).ok();
+            }
+        }
+        collect(&port, 1);
 
         // Not a socket to send on: it fails, at the start or as the
         // outcome.
