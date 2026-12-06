@@ -140,6 +140,8 @@ mod linux {
         #[cfg(feature = "alloc")]
         ("registers_and_hardware", children::registers_and_hardware),
         #[cfg(feature = "alloc")]
+        ("vector_registers", children::vector_registers),
+        #[cfg(feature = "alloc")]
         ("seize_and_attach", children::seize_and_attach),
         #[cfg(feature = "alloc")]
         ("trace_family", children::trace_family),
@@ -413,6 +415,7 @@ mod linux {
                 "parent-refused" => helper_parent(true),
                 "family" => helper_family(),
                 "hardware" => helper_hardware(),
+                "vectors" => helper_vectors(),
                 _ => panic!("unknown helper mode {mode}"),
             }
             oscall::process::exit(0);
@@ -994,6 +997,289 @@ mod linux {
                     other => panic!("{other:?}"),
                 }
             }
+        }
+
+        /// What the helper `vectors` puts in `ymm7`, `zmm20` and `k3`, and
+        /// its tracer puts there instead, by `seed`.
+        #[cfg(target_arch = "x86_64")]
+        fn pattern<const N: usize>(seed: u8) -> [u8; N] {
+            core::array::from_fn(|i| seed.wrapping_add(i as u8 * 3))
+        }
+
+        /// The helper of `vector_registers`: fills registers whose length
+        /// the processor decides, stops itself with a signal, and says what
+        /// they hold once it goes on. x86_64 alone sets them; elsewhere it
+        /// stops with what the runtime left there.
+        fn helper_vectors() {
+            #[cfg(target_arch = "x86_64")]
+            {
+                use core::arch::asm;
+                let pid = oscall::process::id() as usize;
+                let ymm: [u8; 32] = pattern(1);
+                let zmm: [u8; 64] = pattern(2);
+                let mask: u16 = 0xa5c3;
+                let mut ymm_out = [0u8; 32];
+                let mut zmm_out = [0u8; 64];
+                let mut mask_out = 0u16;
+                if std::arch::is_x86_feature_detected!("avx512f") {
+                    // SAFETY: the processor and the kernel have AVX-512;
+                    // the registers are the caller's to clobber, and
+                    // `kill` changes none of them. The pointers are to
+                    // buffers of the sizes moved.
+                    unsafe {
+                        asm!(
+                            "vmovdqu ymm7, [{ymm}]",
+                            "vmovdqu64 zmm20, [{zmm}]",
+                            "kmovw k3, [{mask}]",
+                            "syscall",
+                            "vmovdqu [{ymm_out}], ymm7",
+                            "vmovdqu64 [{zmm_out}], zmm20",
+                            "kmovw [{mask_out}], k3",
+                            ymm = in(reg) ymm.as_ptr(),
+                            zmm = in(reg) zmm.as_ptr(),
+                            mask = in(reg) &mask,
+                            ymm_out = in(reg) ymm_out.as_mut_ptr(),
+                            zmm_out = in(reg) zmm_out.as_mut_ptr(),
+                            mask_out = in(reg) &mut mask_out,
+                            inlateout("rax") nr::KILL => _,
+                            in("rdi") pid,
+                            in("rsi") SIGUSR1 as usize,
+                            // `syscall` writes these before the pointers
+                            // after it are used: no input shares them.
+                            out("rcx") _,
+                            out("r11") _,
+                            clobber_abi("C"),
+                        );
+                    }
+                } else if std::arch::is_x86_feature_detected!("avx") {
+                    // SAFETY: as above, with AVX.
+                    unsafe {
+                        asm!(
+                            "vmovdqu ymm7, [{ymm}]",
+                            "syscall",
+                            "vmovdqu [{ymm_out}], ymm7",
+                            ymm = in(reg) ymm.as_ptr(),
+                            ymm_out = in(reg) ymm_out.as_mut_ptr(),
+                            inlateout("rax") nr::KILL => _,
+                            in("rdi") pid,
+                            in("rsi") SIGUSR1 as usize,
+                            // `syscall` writes these before the pointers
+                            // after it are used: no input shares them.
+                            out("rcx") _,
+                            out("r11") _,
+                            clobber_abi("C"),
+                        );
+                    }
+                } else {
+                    // SAFETY: no memory is involved.
+                    unsafe { syscall!(KILL, pid, SIGUSR1) }.unwrap();
+                }
+                let hex =
+                    |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+                say(&format!("{} {} {mask_out}", hex(&ymm_out), hex(&zmm_out)));
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let pid = oscall::process::id();
+                // SAFETY: no memory is involved.
+                unsafe { syscall!(KILL, pid, SIGUSR1) }.unwrap();
+                say("");
+            }
+        }
+
+        /// The register sets whose length the processor decides, read,
+        /// changed and written back: `xsave`'s on x86, SVE's on aarch64,
+        /// the vectors on RISC-V.
+        pub(super) fn vector_registers() {
+            let Some(helper) = Helper::spawn("vectors", Setup::new().trace()) else {
+                return;
+            };
+            let mut helper = match helper {
+                Ok(helper) => helper,
+                Err(error) if missing("ptrace", &error) => return,
+                Err(error) if error.raw_os_error() == EPERM => {
+                    common::skip(&format!("ptrace is refused here: {error}"));
+                    return;
+                }
+                Err(error) => panic!("spawn: {error:?}"),
+            };
+            let pid = helper.pid();
+            assert_eq!(helper.stop(), Stop::Signal(SIGTRAP));
+            let options = Options::TRACE_SYSGOOD | Options::EXIT_KILL;
+            ptrace::set_options(pid, options).unwrap();
+            ptrace::cont(pid, 0).unwrap();
+            assert_eq!(helper.stop(), Stop::Signal(SIGUSR1));
+
+            let said = vector_sets(pid);
+            ptrace::cont(pid, 0).unwrap();
+            let line = helper.line();
+            if let Some(check) = said {
+                check(&line);
+            }
+            let flags = WaitFlags::EXITED | WaitFlags::STOPPED | WaitFlags::ALL_CHILDREN;
+            loop {
+                match helper.event(flags).event {
+                    WaitEvent::Exited(status) => {
+                        assert_eq!(status, 0);
+                        break;
+                    }
+                    WaitEvent::Trapped(Stop::Signal(signal)) => ptrace::cont(pid, signal).unwrap(),
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+
+        /// What the helper says it holds once it goes on, checked.
+        type Said = Option<Box<dyn FnOnce(&str)>>;
+
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        fn vector_sets(pid: u32) -> Said {
+            let mut buf = vec![0u8; 16384];
+            #[cfg_attr(target_arch = "x86", allow(unused_mut))]
+            let mut state = ptrace::xstate(pid, &mut buf).unwrap();
+            let enabled = state.enabled();
+            assert_eq!(enabled & 0b11, 0b11, "{state:?}");
+            // What is in use is enabled, and the area of `fxsave` is that
+            // of the floating-point registers.
+            assert_eq!(state.in_use() & !enabled, 0, "{state:?}");
+            #[cfg(target_arch = "x86_64")]
+            {
+                let fp = ptrace::fp_registers(pid).unwrap();
+                for (n, xmm) in fp.xmm.iter().enumerate() {
+                    assert_eq!(state.xmm(n), Some(xmm.to_ne_bytes()));
+                }
+            }
+            let avx = enabled & 1 << ptrace::xfeature::AVX != 0;
+            let avx512 =
+                enabled & (0b111 << ptrace::xfeature::OPMASK) == 0b111 << ptrace::xfeature::OPMASK;
+            assert_eq!(state.ymm(0).is_some(), avx);
+            assert_eq!(state.zmm(31).is_some(), avx512);
+            assert_eq!(state.opmask(7).is_some(), avx512);
+            assert_eq!(state.ymm(16), None);
+            common::note(&format!(
+                "ptrace: xstate of {} bytes, enabled {enabled:#x}, in use {:#x}",
+                state.as_bytes().len(),
+                state.in_use()
+            ));
+            // Written back as it was, it reads the same.
+            ptrace::set_xstate(pid, &state).unwrap();
+            let before = state.as_bytes().to_vec();
+            let mut again = vec![0u8; 16384];
+            let reread = ptrace::xstate(pid, &mut again).unwrap();
+            assert!(reread.as_bytes() == before);
+
+            #[cfg(target_arch = "x86_64")]
+            {
+                if !avx {
+                    common::note("skipped: no AVX on this processor");
+                    return None;
+                }
+                // What the helper put there.
+                assert_eq!(state.ymm(7), Some(pattern(1)));
+                if avx512 {
+                    assert_eq!(state.zmm(20), Some(pattern(2)));
+                    assert_eq!(state.opmask(3), Some(0xa5c3));
+                } else {
+                    common::note("skipped: no AVX-512 on this processor");
+                }
+                // And something else instead.
+                state.set_ymm(7, &pattern(0x40)).unwrap();
+                if avx512 {
+                    state.set_zmm(20, &pattern(0x50)).unwrap();
+                    state.set_opmask(3, 0x1234).unwrap();
+                }
+                ptrace::set_xstate(pid, &state).unwrap();
+                let reread = ptrace::xstate(pid, &mut again).unwrap();
+                assert_eq!(reread.ymm(7), Some(pattern(0x40)));
+                let hex =
+                    |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+                Some(Box::new(move |line: &str| {
+                    let words: Vec<&str> = line.split_whitespace().collect();
+                    assert_eq!(words[0], hex(&pattern::<32>(0x40)), "{line}");
+                    if avx512 {
+                        assert_eq!(words[1], hex(&pattern::<64>(0x50)), "{line}");
+                        assert_eq!(words[2], "4660", "{line}");
+                    }
+                }))
+            }
+            #[cfg(target_arch = "x86")]
+            None
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        fn vector_sets(pid: u32) -> Said {
+            let mut fp = [0u8; 528];
+            let len = ptrace::get_regset(pid, ptrace::REGSET_FLOATING_POINT, &mut fp).unwrap();
+            assert_eq!(len, fp.len());
+            let mut buf = vec![0u8; 16384];
+            let sve = match ptrace::sve_registers(pid, false, &mut buf) {
+                Ok(sve) => sve,
+                Err(error) if error.kind() == ErrorKind::InvalidInput => {
+                    common::note(&format!("skipped: no SVE on this processor: {error}"));
+                    return None;
+                }
+                Err(error) => panic!("sve_registers: {error:?}"),
+            };
+            let vl = sve.vector_length();
+            assert!(
+                vl >= 16 && vl % 16 == 0 && vl <= sve.max_vector_length(),
+                "{sve:?}"
+            );
+            common::note(&format!("ptrace: SVE {sve:?}"));
+            // Either form has the registers of FP/SIMD: whole, or as the
+            // low 128 bits of the `z` registers.
+            if sve.is_sve() {
+                for n in 0..32 {
+                    assert_eq!(sve.z(n).unwrap()[..16], fp[16 * n..16 * n + 16]);
+                }
+                assert_eq!(sve.p(0).unwrap().len(), vl / 8);
+                assert!(sve.fpsr().is_some() && sve.fpcr().is_some());
+            } else {
+                assert_eq!(sve.fpsimd().unwrap()[..512], fp[..512]);
+                assert_eq!(sve.z(0), None);
+            }
+            ptrace::set_sve_registers(pid, false, &sve).unwrap();
+            let before = sve.as_bytes().to_vec();
+            let mut again = vec![0u8; 16384];
+            let reread = ptrace::sve_registers(pid, false, &mut again).unwrap();
+            assert_eq!(reread.vector_length(), vl);
+            if reread.is_sve() == (before[12] & 1 != 0) {
+                assert!(reread.as_bytes() == before);
+            }
+            match ptrace::sve_registers(pid, true, &mut again) {
+                Ok(ssve) => common::note(&format!("ptrace: streaming SVE {ssve:?}")),
+                Err(error) => {
+                    assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+                    common::note("skipped: no SME on this processor");
+                }
+            }
+            None
+        }
+
+        #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
+        fn vector_sets(pid: u32) -> Said {
+            let mut buf = vec![0u8; 65536 + 64];
+            match ptrace::vector_registers(pid, &mut buf) {
+                Ok(vectors) => {
+                    assert!(vectors.vlenb() >= 16, "{vectors:?}");
+                    assert_eq!(vectors.v(31).unwrap().len(), vectors.vlenb());
+                    ptrace::set_vector_registers(pid, &vectors).unwrap();
+                }
+                // No vectors, or none used by the thread yet.
+                Err(error) => {
+                    assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+                    common::note(&format!("skipped: no vector state in the tracee: {error}"));
+                }
+            }
+            None
+        }
+
+        #[cfg(target_arch = "arm")]
+        fn vector_sets(_pid: u32) -> Said {
+            common::note(
+                "skipped: 32-bit ARM has no register set of a length the processor decides",
+            );
+            None
         }
 
         /// A process that runs, taken and let go: by `seize`, which stops

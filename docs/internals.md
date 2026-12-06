@@ -511,6 +511,34 @@ numbers.
     `xsave`'s set (`NT_X86_XSTATE`) has its first 512 bytes in the
     layout of `fxsave` (measured: the same `mxcsr`), and the header at
     512.
+  - *The sets whose length the processor decides*
+    (`src/process/linux/ptrace/vector.rs`): views over a buffer the
+    caller provides, which check the lengths the set itself says and
+    name the parts with plain arithmetic on bytes; the parsers are
+    compiled for the unit tests on every architecture, and public on
+    their own. `NT_X86_XSTATE` is the standard form of `xsave`, not the
+    compacted one (`__copy_xstate_to_uabi_buf`), with a part the thread
+    does not use written as zeroes; **at 464 the kernel writes `XCR0`**
+    (`USER_XSTATE_XCR0_WORD`), and not the `struct _fpx_sw_bytes` of a
+    signal frame, which this first read and measured wrong. Where each
+    part is comes from leaf 0xD of `cpuid` on the tracer's processor,
+    which is the tracee's: on a Ryzen 9970X (Zen 5, no MPX) the set is
+    2440 bytes, with `XCR0` 0x2e7, where Intel's layout of the same parts
+    would end at 2696. Writing a register sets its bit in `XSTATE_BV`,
+    without which the kernel resets the part. Measured (x86_64 and i686
+    tracers): the `xmm` registers of the set are those of `NT_PRFPREG`;
+    a helper loads `ymm7`, `zmm20` and `k3` and stops in one `asm!`
+    block, the tracer reads the values, writes others, and the helper
+    finds them once it goes on. (`syscall` overwrites `rcx` and `r11`
+    before the stores after it: `clobber_abi("C")` declares them late,
+    and an input pointer shared one, which hung the helper.)
+    `NT_ARM_SVE` (`struct user_sve_header`, then FP/SIMD alone or the
+    whole of SVE, `SVE_PT_SVE_*_OFFSET`) and `NT_RISCV_VECTOR` (five
+    words, then 32 registers of `vlenb` bytes; `EINVAL` for a thread that
+    has not used the vectors, read in the sources of 6.18) are compiled
+    and checked against the kernel's macros by unit tests only: no
+    machine here runs them, and the test of `tests/process_linux_trace.rs`
+    says what it found where they do.
   - *The debug registers of x86* are reached through `struct user`:
     `u_debugreg` is at 848 on x86_64 and at 252 on x86 (measured with the
     C library's `sys/user.h`), and a 32-bit tracer on a 64-bit kernel

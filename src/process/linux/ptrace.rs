@@ -94,9 +94,16 @@
 //!
 //! The general registers are [`Registers`], and the floating-point and
 //! vector ones [`FpRegisters`] ([`fp_registers`]), one structure for each
-//! of the six architectures; x86 has `FxRegisters` besides. Sets whose
-//! length the processor decides (`xsave`'s, SVE's, RISC-V's vectors) are
-//! read as bytes, with [`get_regset`]. Hardware breakpoints and
+//! of the six architectures; x86 has `FxRegisters` besides. The sets whose
+//! length the processor decides are read into a buffer the caller
+//! provides, and a view names their parts where the processor put them:
+//! `xstate` on x86 (`XState`: the `ymm` registers of AVX, the `zmm` and
+//! mask registers of AVX-512, `PKRU`, each where `cpuid` says),
+//! `sve_registers` on aarch64 (`SveRegisters`: the `z` and `p` registers
+//! of the vector length of the thread, streaming or not), and
+//! `vector_registers` on RISC-V (`VectorRegisters`, of `vlenb` bytes
+//! each); any other set is read as bytes, with [`get_regset`]. Hardware
+//! breakpoints and
 //! watchpoints are the debug registers of x86 (`debug_register`,
 //! `debug_control`), two register sets of aarch64 (`hw_breakpoints`,
 //! `hw_watchpoints`), and two requests of 32-bit ARM
@@ -126,6 +133,11 @@
 //! system call filter of an older container runtime refuses it
 //! ([`PermissionDenied`](crate::ErrorKind::PermissionDenied)). What may
 //! be traced is restricted by the system: see [`seize`].
+
+mod vector;
+
+#[cfg(not(target_arch = "arm"))]
+pub use vector::*;
 
 use crate::{Result, sys};
 

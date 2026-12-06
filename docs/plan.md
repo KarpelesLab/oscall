@@ -311,7 +311,9 @@ for a thread or for a child; Landlock: rulesets for files, ports and
 scopes, for a thread, every thread of the process or a child;
 `ptrace`: a child traced from its start, a thread taken while it runs, its
 stops, registers (the floating-point ones as structures of each
-architecture), memory and system calls, which the tracer may change,
+architecture, and those whose length the processor decides, `xsave`'s,
+SVE's and RISC-V's vectors, named where the processor put them), memory
+and system calls, which the tracer may change,
 hardware breakpoints and watchpoints, the filters of the tracee, and the
 calls a filter hands to a tracer; a wait that
 reports stops, for one child or any; the memory and the handles of
@@ -654,10 +656,9 @@ and disabling it).
   writes them); a tracer that follows every thread of a process (the
   requests are there, `ptrace` says how; which threads exist is the
   program's to keep, from the events it waits for, and a list kept by
-  oscall would be one more thing to agree with them); the register sets
-  whose length the processor decides (`xsave`'s, SVE's and RISC-V's
-  vectors: read as bytes, where each part is is the processor's to say);
-  hardware breakpoints on RISC-V, whose kernel gives a tracer none; and
+  oscall would be one more thing to agree with them); the sets of SME
+  beyond its streaming vectors (`ZA`, `ZT0`) and the tiles of AMX, which
+  nothing asked for, read as bytes; hardware breakpoints on RISC-V, whose kernel gives a tracer none; and
   the answer of a permission event with an audit record (`FAN_INFO`),
   which is for the audit subsystem alone. `raw::linux` makes those calls
   meanwhile.
