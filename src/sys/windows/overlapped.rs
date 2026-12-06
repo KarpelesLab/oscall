@@ -560,10 +560,33 @@ fn notify_ex() -> Result<NotifyChangeDirectoryFileEx> {
     Ok(unsafe { core::mem::transmute::<*mut c_void, NotifyChangeDirectoryFileEx>(function) })
 }
 
+/// `DirectoryNotifyFullInformation`: `FILE_NOTIFY_FULL_INFORMATION`
+/// records, which came with Windows 11 version 22H2.
+const DIRECTORY_NOTIFY_FULL_INFORMATION: i32 = 3;
+
+/// What a version of the system that does not know a class of records
+/// answers: `STATUS_INVALID_INFO_CLASS`, `STATUS_INVALID_PARAMETER` or
+/// `STATUS_NOT_SUPPORTED`.
+const UNKNOWN_CLASS: [i32; 3] = [
+    0xC000_0003u32 as i32,
+    0xC000_000Du32 as i32,
+    0xC000_00BBu32 as i32,
+];
+
+/// Set once the system answered `STATUS_INVALID_INFO_CLASS` to the full
+/// records: it has none, and is not asked again.
+static NO_FULL_RECORDS: AtomicU32 = AtomicU32::new(0);
+
 /// [`watch`], for records of the extended kind
-/// (`FILE_NOTIFY_EXTENDED_INFORMATION`), which are aligned as `u64`s.
+/// (`FILE_NOTIFY_EXTENDED_INFORMATION`), or with `full` of the full kind
+/// (`FILE_NOTIFY_FULL_INFORMATION`) where the system has them and of the
+/// extended kind where it does not: the status, and whether the records
+/// are full ones. Both are aligned as `u64`s.
 /// [`Unsupported`](ErrorKind::Unsupported) where the system has no such
 /// call.
+///
+/// A system that does not know the full records refuses them at the
+/// start, which starts nothing: the extended ones are then asked for.
 ///
 /// # Safety
 ///
@@ -575,10 +598,11 @@ pub(crate) unsafe fn watch_extended(
     len: u32,
     filter: u32,
     subtree: bool,
-) -> Result<i32> {
+    full: bool,
+) -> Result<(i32, bool)> {
     let notify = notify_ex()?;
     // SAFETY: as in `read`.
-    Ok(unsafe {
+    let call = |class| unsafe {
         notify(
             handle,
             (*overlapped).event,
@@ -589,9 +613,19 @@ pub(crate) unsafe fn watch_extended(
             len,
             filter,
             subtree.into(),
-            DIRECTORY_NOTIFY_EXTENDED_INFORMATION,
+            class,
         )
-    })
+    };
+    if full && NO_FULL_RECORDS.load(Ordering::Relaxed) == 0 {
+        let status = call(DIRECTORY_NOTIFY_FULL_INFORMATION);
+        if !UNKNOWN_CLASS.contains(&status) {
+            return Ok((status, true));
+        }
+        if status == UNKNOWN_CLASS[0] {
+            NO_FULL_RECORDS.store(1, Ordering::Relaxed);
+        }
+    }
+    Ok((call(DIRECTORY_NOTIFY_EXTENDED_INFORMATION), false))
 }
 
 /// `SetFileCompletionNotificationModes`.

@@ -2953,6 +2953,91 @@ mod more {
     }
 
     #[test]
+    fn watch_full() {
+        let dir = common::tmp_dir("io_windows_watch_full");
+        let path = dir.to_str().unwrap();
+        let directory =
+            windows::open(path, &OpenOptions::new().read(true).directory(true)).unwrap();
+        let port = CompletionPort::new().unwrap();
+        port.associate(&directory, 1).unwrap();
+        let filter = Watch::FILE_NAMES | Watch::SIZE;
+        let mut operation = Operation::new().unwrap();
+        assert!(!operation.has_full_records());
+
+        // Full records where the system has them (Windows 11 version
+        // 22H2 and later), extended ones elsewhere.
+        if let Err(error) = operation.watch_full(&directory, 8192, filter, false) {
+            note!("no extended records of changes here: {error:?}");
+            assert!(
+                error.kind() == ErrorKind::Unsupported || error.raw_os_error() == 1,
+                "{error:?}"
+            );
+            return;
+        }
+        let full = operation.has_full_records();
+        note!("full records of changes: {full}");
+        std::fs::write(dir.join("full.txt"), b"seven b").unwrap();
+        let outcome = finish(&operation);
+        collect(&port, 1);
+        if let Err(error) = &outcome {
+            note!("a full watch failed: {error:?}");
+            assert_eq!(error.raw_os_error(), 1, "{error:?}");
+            return;
+        }
+        assert!(operation.changes().is_none());
+        assert_eq!(operation.has_full_records(), full);
+        let changes: Vec<_> = operation.extended_changes().unwrap().collect();
+        note!("full changes: {changes:?}");
+        let added = changes
+            .iter()
+            .find(|change| change.kind() == ChangeKind::Added)
+            .expect("the file is told as added");
+        assert_eq!(added.name(), b"full.txt");
+        let id = added.file_id();
+        assert_ne!(id, 0);
+        match added.name_flags() {
+            None => assert!(!full),
+            Some(flags) => {
+                assert!(full);
+                note!("the flags of the name of a new file: {flags:#x}");
+            }
+        }
+
+        // The next watch is told of what happened in between, in the
+        // same form.
+        std::fs::rename(dir.join("full.txt"), dir.join("FULL RENAMED.TXT")).unwrap();
+        operation
+            .watch_full(&directory, 8192, filter, false)
+            .unwrap();
+        assert_eq!(operation.has_full_records(), full);
+        finish(&operation).unwrap();
+        collect(&port, 1);
+        let changes: Vec<_> = operation.extended_changes().unwrap().collect();
+        note!("full changes of a rename: {changes:?}");
+        let to = changes
+            .iter()
+            .find(|change| change.kind() == ChangeKind::RenamedTo)
+            .expect("the new name is told");
+        assert_eq!(to.file_id(), id);
+        assert_eq!(to.size(), 7);
+        assert_eq!(to.name_flags().is_some(), full);
+
+        // Another kind of operation has no full records.
+        operation
+            .watch_full(&directory, 8192, filter, false)
+            .unwrap();
+        assert!(operation.cancel().unwrap());
+        assert_eq!(finish(&operation).unwrap_err().kind(), ErrorKind::Canceled);
+        assert!(operation.extended_changes().is_none());
+        collect(&port, 1);
+        let (pipe_read, pipe_write) = windows::pipe().unwrap();
+        operation.write(&pipe_write, b"x".to_vec(), None).unwrap();
+        finish(&operation).unwrap();
+        assert!(!operation.has_full_records());
+        drop((pipe_read, pipe_write));
+    }
+
+    #[test]
     fn registered_io() {
         use oscall::io::windows::rio::{self, CompletionKind, RegisteredSocket};
 
