@@ -7,7 +7,8 @@
 //! (Linux and Windows, in different shapes; macOS has none), how urgent a
 //! thread is (a nice value, a quality of service class, a priority: three
 //! scales with no meaning in common), where the stack of the thread is
-//! (macOS and Windows; Linux keeps no such record), and creating threads.
+//! (macOS and Windows; on Linux, which keeps no such record, the threads
+//! oscall made and the first one), and creating threads.
 //!
 //! The processor time a thread has used is a clock:
 //! [`Clock::ThreadCpu`](crate::time::Clock::ThreadCpu).
@@ -211,6 +212,38 @@ pub mod linux {
         sys::thread::set_nice(nice)
     }
 
+    /// The memory the calling thread's stack is in: from its lowest
+    /// address to one past its highest, where it starts. The kernel keeps
+    /// no such record; what oscall knows is:
+    ///
+    /// - For a thread of [`spawn_raw`], the stack it mapped for it,
+    ///   recorded when it made it ([`RawThread::stack_bounds`]): no system
+    ///   call, no lock, and so allowed in a signal handler.
+    /// - For the first thread of the process, the mapping the kernel names
+    ///   `[stack]` in `/proc/self/maps` (asked of
+    ///   [`mem::linux::query`](crate::mem::linux::query)), which ends where
+    ///   the stack starts; it goes down to the soft limit on the size of
+    ///   the stack (`RLIMIT_STACK`), what the kernel lets it grow to, as
+    ///   macOS says of its first thread. The stack may meet another mapping
+    ///   before that (the kernel keeps a gap of `stack_guard_gap` pages,
+    ///   256 by default, below it), and the limit may change: the kernel
+    ///   reads it when the stack grows. With no limit, the bottom is what
+    ///   is mapped now.
+    ///
+    /// The answer is about the stack the thread runs on: a signal handler
+    /// on an alternate signal stack (`sigaltstack`) is not on either.
+    ///
+    /// # Errors
+    ///
+    /// [`Unsupported`](crate::ErrorKind::Unsupported) for any other
+    /// thread: one of a C library or of `std`, whose stack the library
+    /// knows (`pthread_getattr_np`), and a thread on another stack than
+    /// its own. For the first thread, those of
+    /// [`mem::linux::query`](crate::mem::linux::query): it needs `/proc`.
+    pub fn stack_bounds() -> Result<core::ops::Range<usize>> {
+        sys::thread::stack_bounds()
+    }
+
     /// A thread created by [`spawn_raw`].
     ///
     /// Dropping it detaches the thread: it runs to its end on its own, and
@@ -224,6 +257,17 @@ pub mod linux {
         #[must_use]
         pub fn id(&self) -> u32 {
             self.0.id()
+        }
+
+        /// The stack of the thread: from its lowest address, above the
+        /// guard page, to one past its highest, where it starts. What
+        /// [`stack_bounds`] returns in the thread, of the size asked of
+        /// [`spawn_raw`] and a little more (whole pages, and the room the
+        /// thread needs to start and to end).
+        #[inline]
+        #[must_use]
+        pub fn stack_bounds(&self) -> core::ops::Range<usize> {
+            self.0.stack()
         }
 
         /// Whether the thread has ended, and no longer uses its stack: the

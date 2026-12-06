@@ -46,6 +46,41 @@ pub(crate) fn yield_now() {
     let _ = unsafe { syscall!(SCHED_YIELD) };
 }
 
+/// The stack the calling thread runs on: one `spawn_raw` made, which it
+/// knows, or that of the first thread, which the kernel names
+/// `[stack]` in `/proc/self/maps`, with the room `RLIMIT_STACK` leaves it
+/// to grow.
+pub(crate) fn stack_bounds() -> Result<core::ops::Range<usize>> {
+    let here = 0u8;
+    let address = core::ptr::from_ref(&here).addr();
+    if let Some(stack) = spawn::stack_of(address) {
+        return Ok(stack);
+    }
+    let mut name = [0u8; 16];
+    let region = match crate::mem::linux::query(&raw const here, &mut name) {
+        Ok(Some(region)) => region,
+        // A path that does not fit is no `[stack]`.
+        Ok(None) => return Err(ErrorKind::Other.into()),
+        Err(error) if error.kind() == ErrorKind::BufferTooSmall => {
+            return Err(ErrorKind::Unsupported.into());
+        }
+        Err(error) => return Err(error),
+    };
+    if region.path != b"[stack]" {
+        return Err(ErrorKind::Unsupported.into());
+    }
+    let start = region.base.addr();
+    let end = start + region.len;
+    let limit = crate::sys::process::limit(crate::process::unix::Resource::Stack)?;
+    // The kernel grows the stack down to the soft limit, as it is when the
+    // stack grows; with none, down to whatever is mapped below.
+    let lowest = match limit.soft.map(usize::try_from) {
+        Some(Ok(limit)) => end.saturating_sub(limit).min(start),
+        _ => start,
+    };
+    Ok(lowest..end)
+}
+
 pub(crate) fn affinity(mask: &mut [usize]) -> Result<()> {
     // SAFETY: the kernel writes at most the size given, the whole of
     // `mask`; 0 is the calling thread.

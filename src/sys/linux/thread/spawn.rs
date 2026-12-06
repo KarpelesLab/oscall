@@ -10,10 +10,17 @@
 //! Who unmaps: whoever joins, once the kernel has cleared the word; or the
 //! thread itself when it was detached, with two system calls in a row and
 //! no stack between them ([`exit_unmapping`]). `state` settles which.
+//!
+//! The control blocks of the threads that run are in a list, which
+//! [`stack_of`] reads to say where the stack of the calling thread is:
+//! the kernel keeps no such record. Reading takes no lock and may happen
+//! in a signal handler; what removes a block from the list waits until no
+//! reader is left before the mapping it is in may go.
 
 use core::ffi::c_void;
+use core::ops::Range;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 use crate::mem::{MapOptions, Protection};
 use crate::sys::{errno, mem, nr, syscall};
@@ -62,6 +69,95 @@ struct Control {
     len: usize,
     f: fn(usize),
     arg: usize,
+    /// The stack: from above the guard page to this block.
+    stack: Range<usize>,
+    /// The next block of the list of the threads that run.
+    next: AtomicPtr<Control>,
+}
+
+/// The first block of the list of the threads that run.
+static THREADS: AtomicPtr<Control> = AtomicPtr::new(core::ptr::null_mut());
+/// Whether a thread is changing the list: one at a time.
+static WRITING: AtomicBool = AtomicBool::new(false);
+/// How many threads are reading the list.
+static READERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Takes the right to change the list.
+fn lock() {
+    while WRITING
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        super::yield_now();
+    }
+}
+
+fn unlock() {
+    WRITING.store(false, Ordering::Release);
+}
+
+/// Puts a block, written whole, at the head of the list.
+///
+/// # Safety
+///
+/// The block stays mapped until [`unregister`] has returned for it.
+unsafe fn register(control: *mut Control) {
+    lock();
+    // SAFETY: the caller's contract; nobody reads the block before it is
+    // in the list.
+    unsafe {
+        (*control)
+            .next
+            .store(THREADS.load(Ordering::SeqCst), Ordering::SeqCst)
+    };
+    THREADS.store(control, Ordering::SeqCst);
+    unlock();
+}
+
+/// Takes a block out of the list if it is there, and waits until no
+/// reader can still be looking at it.
+fn unregister(control: *mut Control) {
+    lock();
+    let mut link = &THREADS;
+    loop {
+        let node = link.load(Ordering::SeqCst);
+        if node.is_null() {
+            break;
+        }
+        // SAFETY: a block in the list is mapped, and this thread holds
+        // the right to change the list.
+        let next = unsafe { &(*node).next };
+        if node == control {
+            link.store(next.load(Ordering::SeqCst), Ordering::SeqCst);
+            break;
+        }
+        link = next;
+    }
+    unlock();
+    // A reader that came before the block left the list may be on it.
+    // One that comes after cannot reach it.
+    while READERS.load(Ordering::SeqCst) != 0 {
+        super::yield_now();
+    }
+}
+
+/// The stack of the thread of [`spawn_raw`] that `address` is on.
+pub(crate) fn stack_of(address: usize) -> Option<Range<usize>> {
+    READERS.fetch_add(1, Ordering::SeqCst);
+    let mut found = None;
+    let mut node = THREADS.load(Ordering::SeqCst);
+    while !node.is_null() {
+        // SAFETY: a block that is or was in the list is not unmapped while
+        // a reader is counted.
+        let control = unsafe { &*node };
+        if control.stack.contains(&address) {
+            found = Some(control.stack.clone());
+            break;
+        }
+        node = control.next.load(Ordering::SeqCst);
+    }
+    READERS.fetch_sub(1, Ordering::SeqCst);
+    found
 }
 
 pub(crate) struct RawThread {
@@ -402,6 +498,8 @@ unsafe extern "C" fn start(control: *mut c_void) -> ! {
         )
     };
     f(arg);
+    // The stack is not one to look for any more.
+    unregister(control.cast_mut());
     // SAFETY: the control block is mapped for as long as the state says
     // the thread has not left.
     if unsafe { &(*control).state }.swap(EXITING, Ordering::AcqRel) == DETACHED {
@@ -454,7 +552,11 @@ pub(crate) unsafe fn spawn_raw(stack_size: usize, f: fn(usize), arg: usize) -> R
             len,
             f,
             arg,
+            stack: base.addr() + page..control.addr(),
+            next: AtomicPtr::new(core::ptr::null_mut()),
         });
+        // The thread finds its stack from its first instruction.
+        register(control);
         control
     };
 
@@ -485,6 +587,7 @@ pub(crate) unsafe fn spawn_raw(stack_size: usize, f: fn(usize), arg: usize) -> R
         tid
     };
     if tid < 0 {
+        unregister(control);
         // SAFETY: no thread was created: the mapping is still ours alone.
         let _ = unsafe { mem::unmap(base, len) };
         return Err(crate::Error::from_raw_os_error(-tid as i32));
@@ -505,6 +608,10 @@ impl RawThread {
 
     pub(crate) fn id(&self) -> u32 {
         self.tid
+    }
+
+    pub(crate) fn stack(&self) -> Range<usize> {
+        self.control().stack.clone()
     }
 
     pub(crate) fn is_finished(&self) -> bool {
@@ -538,6 +645,9 @@ impl RawThread {
             }
         }
         let (base, len) = (control.base, control.len);
+        // A thread that ended otherwise than by returning from its
+        // function left its block in the list.
+        unregister(self.control.as_ptr());
         // SAFETY: the thread is gone, and this handle was the only other
         // user of the mapping.
         unsafe { mem::unmap(base, len) }

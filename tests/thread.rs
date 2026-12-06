@@ -523,6 +523,39 @@ mod linux_raw {
         }
     }
 
+    /// Where the stack of a thread is: what its handle says, and what the
+    /// thread finds itself; for a thread of `std`, oscall does not know.
+    #[test]
+    fn stack_bounds() {
+        const STACK: usize = 64 << 10;
+        static LOCAL: AtomicUsize = AtomicUsize::new(0);
+        static START: AtomicUsize = AtomicUsize::new(0);
+        static END: AtomicUsize = AtomicUsize::new(0);
+        fn look(_: usize) {
+            let local = 0u8;
+            LOCAL.store(&raw const local as usize, Ordering::Release);
+            if let Ok(bounds) = thread::linux::stack_bounds() {
+                START.store(bounds.start, Ordering::Release);
+                END.store(bounds.end, Ordering::Release);
+            }
+        }
+        // SAFETY: `look` keeps to the contract: core, atomics and oscall.
+        let raw = unsafe { spawn_raw(STACK, look, 0) }.unwrap();
+        let bounds = raw.stack_bounds();
+        raw.join().unwrap();
+        let local = LOCAL.load(Ordering::Acquire);
+        assert!(bounds.contains(&local), "{local:#x} in {bounds:#x?}");
+        assert!(
+            (STACK..STACK + (64 << 10)).contains(&bounds.len()),
+            "{bounds:#x?}"
+        );
+        let found = START.load(Ordering::Acquire)..END.load(Ordering::Acquire);
+        assert_eq!(found, bounds);
+        // Not this thread, which `std` made.
+        let error = thread::linux::stack_bounds().unwrap_err();
+        assert_eq!(error.kind(), oscall::ErrorKind::Unsupported, "{error}");
+    }
+
     /// A stack that cannot be mapped is an error, not a thread.
     #[test]
     fn errors() {

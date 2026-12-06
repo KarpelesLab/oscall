@@ -78,12 +78,44 @@ mod linux {
         }
     }
 
+    /// Where the stack of the first thread is: the mapping the kernel
+    /// names, down to what the limit lets it grow to.
+    fn main_stack() {
+        let local = 0u8;
+        let address = &raw const local as usize;
+        let bounds = match oscall::thread::linux::stack_bounds() {
+            Ok(bounds) => bounds,
+            // qemu-user maps the stack of its guest itself, unnamed.
+            Err(error) if emulated() && error.kind() == ErrorKind::Unsupported => {
+                super::common::note(&format!("skipped: no [stack] under an emulator: {error}"));
+                return;
+            }
+            Err(error) => panic!("stack_bounds: {error:?}"),
+        };
+        assert!(bounds.contains(&address), "{address:#x} in {bounds:#x?}");
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        let line = maps.lines().find(|line| line.ends_with("[stack]")).unwrap();
+        let (low, high) = line.split(' ').next().unwrap().split_once('-').unwrap();
+        let low = usize::from_str_radix(low, 16).unwrap();
+        let high = usize::from_str_radix(high, 16).unwrap();
+        assert_eq!(bounds.end, high, "{line}");
+        assert!(bounds.start <= low, "{line}");
+        let limit = process::unix::limit(process::unix::Resource::Stack).unwrap();
+        match limit.soft {
+            Some(limit) if (limit as usize) < high => {
+                assert_eq!(bounds.start, low.min(high - limit as usize), "{bounds:#x?}");
+            }
+            _ => assert!(bounds.start <= low),
+        }
+    }
+
     pub fn main() {
         // Under qemu-user the process the kernel sees is the emulator,
         // which has threads of its own.
         if !emulated() {
             assert_eq!(status_field("Threads", 0), "1");
         }
+        main_stack();
         let (uid, gid) = effective_ids();
         let outside_host = host_name();
         let outside_user = namespace("user");
