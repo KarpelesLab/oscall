@@ -2490,6 +2490,75 @@ pub mod windows {
     pub fn recv_ecn<S: AsSocket + ?Sized>(socket: &S) -> Result<bool> {
         sys::net::told(raw(socket), sys::net::Told::Ecn)
     }
+
+    /// Makes a datagram socket tell, with each datagram it receives, the
+    /// time to live of IPv4 or the hop limit of IPv6 that the datagram
+    /// arrived with (`IP_RECVTTL`; on an IPv6 socket `IPV6_HOPLIMIT`,
+    /// which is what Windows calls `IPV6_RECVHOPLIMIT`, and `IP_RECVTTL`
+    /// as well unless it is IPv6 only), which
+    /// [`ControlMessage::hop_limit`](crate::io::windows::ControlMessage::hop_limit)
+    /// reads.
+    ///
+    /// Microsoft's documentation has `IP_RECVTTL` from Windows 10 on, and
+    /// `IPV6_HOPLIMIT` from Vista; a version that does not have them
+    /// refuses them, and msquic leaves them off on Windows Server 2022
+    /// (build 20348), where a fault of the system loses them.
+    pub fn set_recv_hop_limit<S: AsSocket + ?Sized>(socket: &S, enabled: bool) -> Result<()> {
+        sys::net::set_told(raw(socket), sys::net::Told::HopLimit, enabled)
+    }
+
+    /// Whether [`set_recv_hop_limit`] is in effect (for an IPv6 socket,
+    /// the IPv6 option).
+    pub fn recv_hop_limit<S: AsSocket + ?Sized>(socket: &S) -> Result<bool> {
+        sys::net::told(raw(socket), sys::net::Told::HopLimit)
+    }
+
+    /// Makes a datagram socket tell, with each datagram it receives, what
+    /// [`set_packet_info`] tells and the scope of the interface besides
+    /// (`IP_PKTINFO_EX`; on an IPv6 socket `IPV6_PKTINFO_EX`, and
+    /// `IP_PKTINFO_EX` as well unless it is IPv6 only), which
+    /// [`ControlMessage::packet_info_ex`](crate::io::windows::ControlMessage::packet_info_ex)
+    /// reads.
+    ///
+    /// The options are in the headers of the Windows SDK (51, "receive
+    /// extended packet information") and in no page of Microsoft's
+    /// documentation: that the message has the name of the option for its
+    /// type, as packet information has, is the headers' layout
+    /// (`IN_PKTINFO_EX`, `IN6_PKTINFO_EX`) and not a promise. A version of
+    /// Windows that does not have them refuses them.
+    pub fn set_packet_info_ex<S: AsSocket + ?Sized>(socket: &S, enabled: bool) -> Result<()> {
+        sys::net::set_told(raw(socket), sys::net::Told::PacketInfoEx, enabled)
+    }
+
+    /// Whether [`set_packet_info_ex`] is in effect (for an IPv6 socket,
+    /// the IPv6 option).
+    pub fn packet_info_ex<S: AsSocket + ?Sized>(socket: &S) -> Result<bool> {
+        sys::net::told(raw(socket), sys::net::Told::PacketInfoEx)
+    }
+
+    /// Makes a datagram socket tell the ICMP errors that come back for
+    /// what it sent, the address that sent the error, its type and its
+    /// code, as control data (`IP_RECVERR`; on an IPv6 socket
+    /// `IPV6_RECVERR`, and `IP_RECVERR` as well unless it is IPv6 only),
+    /// which
+    /// [`ControlMessage::icmp_error`](crate::io::windows::ControlMessage::icmp_error)
+    /// reads.
+    ///
+    /// The options are in the headers of the Windows SDK (75, "receive
+    /// ICMP errors"), and the structure of the message
+    /// (`ICMP_ERROR_INFO`) in Microsoft's documentation, from Windows 10
+    /// version 2004; the options themselves, and the type of the message
+    /// (taken to be the name of the option), are not. A version of
+    /// Windows that does not have them refuses them.
+    pub fn set_recv_errors<S: AsSocket + ?Sized>(socket: &S, enabled: bool) -> Result<()> {
+        sys::net::set_told(raw(socket), sys::net::Told::Errors, enabled)
+    }
+
+    /// Whether [`set_recv_errors`] is in effect (for an IPv6 socket, the
+    /// IPv6 option).
+    pub fn recv_errors<S: AsSocket + ?Sized>(socket: &S) -> Result<bool> {
+        sys::net::told(raw(socket), sys::net::Told::Errors)
+    }
 }
 
 #[cfg(test)]

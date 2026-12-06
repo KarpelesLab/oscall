@@ -744,6 +744,16 @@ const IP_ECN: i32 = 50;
 const IPV6_ECN: i32 = 50;
 const IP_RECVECN: i32 = 56;
 const IPV6_RECVECN: i32 = 56;
+// ws2ipdef.h: `IP_RECVTTL` is `IP_HOPLIMIT`, 21, as is `IPV6_HOPLIMIT`,
+// which is both the option and the message of IPv6 (Windows has no
+// `IPV6_RECVHOPLIMIT`).
+const IP_RECVTTL: i32 = 21;
+const IP_HOPLIMIT: i32 = 21;
+const IPV6_HOPLIMIT: i32 = 21;
+const IP_PKTINFO_EX: i32 = 51;
+const IPV6_PKTINFO_EX: i32 = 51;
+const IP_RECVERR: i32 = 75;
+const IPV6_RECVERR: i32 = 75;
 
 /// The levels and types of the control messages of packet information
 /// (`IN_PKTINFO`, `IN6_PKTINFO`).
@@ -755,6 +765,20 @@ pub(crate) const TCLASS_V6: (i32, i32) = (IPPROTO_IPV6, IPV6_TCLASS);
 /// Those of the codepoint of ECN, an `INT` each.
 pub(crate) const ECN_V4: (i32, i32) = (IPPROTO_IP, IP_ECN);
 pub(crate) const ECN_V6: (i32, i32) = (IPPROTO_IPV6, IPV6_ECN);
+/// Those of the time to live of IPv4: `IP_TTL` (as msquic reads it), or
+/// `IP_HOPLIMIT`, the name of the option; and of the hop limit of IPv6.
+/// An `INT` each.
+pub(crate) const TTL_V4: (i32, i32) = (IPPROTO_IP, IP_TTL);
+pub(crate) const HOPLIMIT_V4: (i32, i32) = (IPPROTO_IP, IP_HOPLIMIT);
+pub(crate) const HOPLIMIT_V6: (i32, i32) = (IPPROTO_IPV6, IPV6_HOPLIMIT);
+/// Those of the extended packet information, taken to be the names of
+/// the options (`IN_PKTINFO_EX`, `IN6_PKTINFO_EX`).
+pub(crate) const PKTINFO_EX_V4: (i32, i32) = (IPPROTO_IP, IP_PKTINFO_EX);
+pub(crate) const PKTINFO_EX_V6: (i32, i32) = (IPPROTO_IPV6, IPV6_PKTINFO_EX);
+/// Those of an ICMP error, taken to be the names of the options
+/// (`ICMP_ERROR_INFO`).
+pub(crate) const RECVERR_V4: (i32, i32) = (IPPROTO_IP, IP_RECVERR);
+pub(crate) const RECVERR_V6: (i32, i32) = (IPPROTO_IPV6, IPV6_RECVERR);
 
 /// What a socket can be asked to tell of each datagram it receives, as
 /// control data.
@@ -766,6 +790,12 @@ pub(crate) enum Told {
     Tos,
     /// `IP_RECVECN`, `IPV6_RECVECN`.
     Ecn,
+    /// `IP_RECVTTL`, `IPV6_HOPLIMIT`.
+    HopLimit,
+    /// `IP_PKTINFO_EX`, `IPV6_PKTINFO_EX`.
+    PacketInfoEx,
+    /// `IP_RECVERR`, `IPV6_RECVERR`.
+    Errors,
 }
 
 impl Told {
@@ -775,6 +805,9 @@ impl Told {
             Told::PacketInfo => (IP_PKTINFO, IPV6_PKTINFO),
             Told::Tos => (IP_RECVTOS, IPV6_RECVTCLASS),
             Told::Ecn => (IP_RECVECN, IPV6_RECVECN),
+            Told::HopLimit => (IP_RECVTTL, IPV6_HOPLIMIT),
+            Told::PacketInfoEx => (IP_PKTINFO_EX, IPV6_PKTINFO_EX),
+            Told::Errors => (IP_RECVERR, IPV6_RECVERR),
         }
     }
 }

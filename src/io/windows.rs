@@ -1984,6 +1984,47 @@ impl PacketInfo {
     }
 }
 
+/// What a socket tells of a datagram once
+/// [`net::windows::set_packet_info_ex`](crate::net::windows::set_packet_info_ex)
+/// is set: its [`PacketInfo`], and the scope of the interface
+/// (`IN_PKTINFO_EX`, `IN6_PKTINFO_EX`: the packet information and a
+/// `SCOPE_ID`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct PacketInfoEx {
+    /// The address the datagram was sent to, and the interface it came
+    /// in by.
+    pub info: PacketInfo,
+    /// The zone of the scope: for a link-local scope, the index of the
+    /// interface (the low 28 bits of `SCOPE_ID`).
+    pub zone: u32,
+    /// The level of the scope (the high 4 bits of `SCOPE_ID`:
+    /// `ScopeLevelInterface`, 1, `ScopeLevelLink`, 2, ...
+    /// `ScopeLevelGlobal`, 14).
+    pub level: u8,
+}
+
+/// An ICMP error that came back for what a socket sent, as the socket
+/// tells it once
+/// [`net::windows::set_recv_errors`](crate::net::windows::set_recv_errors)
+/// is set (`ICMP_ERROR_INFO`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct IcmpError {
+    /// Who sent the error; `None` if the system wrote an address of
+    /// neither family.
+    pub source: Option<IpAddr>,
+    /// The protocol of the error: `IPPROTO_ICMP` (1) or `IPPROTO_ICMPV6`
+    /// (58).
+    pub protocol: i32,
+    /// The type of the error: for ICMP, 3 for a destination that cannot
+    /// be reached, 11 for a time to live run out; for ICMPv6, 1 and 3.
+    pub kind: u8,
+    /// Its code: for ICMP's type 3, 3 for a port nobody listens on; for
+    /// ICMPv6's type 1, 4.
+    pub code: u8,
+}
+
 /// The alignment of control messages and of their data (`WSACMSGHDR`,
 /// `MAX_NATURAL_ALIGNMENT`): that of a pointer.
 const CMSG_ALIGN: usize = size_of::<usize>();
@@ -1993,6 +2034,13 @@ const CMSG_HEADER: usize = CMSG_ALIGN + 8;
 /// The length of `IN_PKTINFO` and of `IN6_PKTINFO`.
 const PKTINFO_V4_LEN: usize = 8;
 const PKTINFO_V6_LEN: usize = 20;
+/// The length of `SOCKADDR_INET`, the address of `ICMP_ERROR_INFO`, after
+/// which come the protocol (an `INT`), the type and the code; and the
+/// families it may hold.
+const SOCKADDR_INET_LEN: usize = 28;
+const ICMP_ERROR_LEN: usize = SOCKADDR_INET_LEN + 6;
+const AF_INET: u16 = 2;
+const AF_INET6: u16 = 23;
 
 const fn cmsg_align(len: usize) -> usize {
     (len + CMSG_ALIGN - 1) & !(CMSG_ALIGN - 1)
@@ -2244,6 +2292,78 @@ impl<'a> ControlMessage<'a> {
         } else {
             None
         }
+    }
+
+    /// The message as packet information with the scope of the interface
+    /// (`IP_PKTINFO_EX`, `IPV6_PKTINFO_EX`), if it is one: see
+    /// [`net::windows::set_packet_info_ex`](crate::net::windows::set_packet_info_ex).
+    pub fn packet_info_ex(&self) -> Option<PacketInfoEx> {
+        let what = (self.level, self.kind);
+        let (len, plain) = if what == sys_net::PKTINFO_EX_V4 {
+            (PKTINFO_V4_LEN, sys_net::PKTINFO_V4)
+        } else if what == sys_net::PKTINFO_EX_V6 {
+            (PKTINFO_V6_LEN, sys_net::PKTINFO_V6)
+        } else {
+            return None;
+        };
+        if self.data.len() < len + 4 {
+            return None;
+        }
+        let info = ControlMessage {
+            level: plain.0,
+            kind: plain.1,
+            data: &self.data[..len],
+        }
+        .packet_info()?;
+        let scope = read_u32(self.data, len);
+        Some(PacketInfoEx {
+            info,
+            zone: scope & 0x0fff_ffff,
+            level: (scope >> 28) as u8,
+        })
+    }
+
+    /// The message as the time to live of an IPv4 datagram (`IP_TTL`, or
+    /// `IP_HOPLIMIT`) or the hop limit of an IPv6 one (`IPV6_HOPLIMIT`),
+    /// if it is one: see
+    /// [`net::windows::set_recv_hop_limit`](crate::net::windows::set_recv_hop_limit).
+    pub fn hop_limit(&self) -> Option<u8> {
+        let what = (self.level, self.kind);
+        (what == sys_net::TTL_V4 || what == sys_net::HOPLIMIT_V4 || what == sys_net::HOPLIMIT_V6)
+            .then(|| self.byte())
+            .flatten()
+    }
+
+    /// The message as an ICMP error (`IP_RECVERR`, `IPV6_RECVERR`), if it
+    /// is one: see
+    /// [`net::windows::set_recv_errors`](crate::net::windows::set_recv_errors).
+    pub fn icmp_error(&self) -> Option<IcmpError> {
+        let what = (self.level, self.kind);
+        if (what != sys_net::RECVERR_V4 && what != sys_net::RECVERR_V6)
+            || self.data.len() < ICMP_ERROR_LEN
+        {
+            return None;
+        }
+        let data = self.data;
+        let source = match u16::from_ne_bytes([data[0], data[1]]) {
+            AF_INET => {
+                let mut addr = [0; 4];
+                addr.copy_from_slice(&data[4..8]);
+                Some(Ipv4Addr::from(addr).into())
+            }
+            AF_INET6 => {
+                let mut addr = [0; 16];
+                addr.copy_from_slice(&data[8..24]);
+                Some(Ipv6Addr::from(addr).into())
+            }
+            _ => None,
+        };
+        Some(IcmpError {
+            source,
+            protocol: read_u32(data, SOCKADDR_INET_LEN) as i32,
+            kind: data[SOCKADDR_INET_LEN + 4],
+            code: data[SOCKADDR_INET_LEN + 5],
+        })
     }
 
     /// The data as a byte the system wrote as an `INT`, or as one byte.
