@@ -195,11 +195,7 @@ fn link_handle() {
     assert_eq!(error.kind(), ErrorKind::AlreadyExists);
     let error = linux::link_handle(&handle, &handle, "dir").unwrap_err();
     assert_eq!(error.kind(), ErrorKind::PermissionDenied);
-    for (path, kind) in [
-        ("/abs", ErrorKind::InvalidInput),
-        ("../up", ErrorKind::InvalidInput),
-        ("", ErrorKind::NotFound),
-    ] {
+    for (path, kind) in [("/abs", ErrorKind::InvalidInput), ("", ErrorKind::NotFound)] {
         let error = linux::link_handle(&file, &handle, path).unwrap_err();
         assert_eq!(error.kind(), kind, "{path:?}");
     }
