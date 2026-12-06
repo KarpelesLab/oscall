@@ -95,6 +95,15 @@ fn decode(addr: &[u8], port: u16) -> Option<SocketAddr> {
     }
 }
 
+/// The database of services: the file `getservbyname` reads.
+pub(crate) fn services_path(buf: &mut [u8]) -> Result<usize> {
+    const PATH: &[u8] = b"/etc/services";
+    buf.get_mut(..PATH.len())
+        .ok_or(ErrorKind::BufferTooSmall)?
+        .copy_from_slice(PATH);
+    Ok(PATH.len())
+}
+
 pub(crate) fn resolve(
     host: &str,
     port: u16,

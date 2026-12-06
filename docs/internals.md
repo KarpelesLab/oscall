@@ -1131,6 +1131,11 @@ the same on every system, and the whole resolver of Linux.
   A response is held in 4 KiB on the stack; the one place memory can be
   wanted is a response over TCP longer than that, and `Cache`, which is
   behind `alloc`. No state is kept between calls: `rotate` draws.
+- **Services by name** (`net::service_port`, `net::service_name`) are
+  one reader of a `services` file for every system (`net.rs`, with the
+  parser in `net/dns/conf.rs`); each backend only says where the file
+  is (`sys::resolve::services_path`), and on Linux whether
+  `nsswitch.conf` lets it be read.
 - **IDNA** (`net/dns/idna.rs`) works on one label at a time in 252
   characters on the stack (63 times the longest canonical
   decomposition), so nothing is allocated. Its tables

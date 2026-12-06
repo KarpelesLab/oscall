@@ -515,7 +515,8 @@ and disabling it).
   RFC 6724 (`dns::sort`, with `/etc/gai.conf` and the state of the
   addresses the kernel gives). `net::dns` has records of every type, EDNS,
   the options of `resolv.conf` with `sortlist`, `LOCALDOMAIN` and
-  `RES_OPTIONS`, a `Query` that does not block, IDNA as UTS #46 has it
+  `RES_OPTIONS`, a `Query` that does not block, IDNA as UTS #46 has it,
+  services by name
   (`to_ascii`, `to_unicode`) and a `Cache` the program keeps. Not there:
   - *DNSSEC validation, and DNS over TLS or HTTPS*: they need the
     cryptography of signatures and TLS, which a crate without
@@ -557,10 +558,16 @@ and disabling it).
     differ.
   - *A cache inside `net::resolve`*: there would be state kept between
     calls, which the crate has none of; `dns::Cache` is the program's.
-  - *Services by name*, and a lookup that does not block through the
-    system resolvers of macOS and Windows: their asynchronous forms
-    (`GetAddrInfoExW`, `getaddrinfo_async_start`) share no shape. A
-    `dns::Query` does not block on any system.
+  - *A lookup that does not block through the system resolvers of macOS
+    and Windows*: their asynchronous forms (`GetAddrInfoExW`,
+    `getaddrinfo_async_start`) share no shape. A `dns::Query` does not
+    block on any system.
+  - *Services by name* are there (`net::service_port`,
+    `net::service_name`), from the `services` file of each system read
+    by oscall: `getservbyname` returns a structure the C library or
+    Winsock keeps for the thread or the process, and compares names in
+    its own way. Not followed: Winsock's `DataBasePath` in the registry,
+    and the sources of `services` in `nsswitch.conf` other than `files`.
 - **Where the stack of a thread is, on Linux, for a thread oscall did not
   make.** `thread::linux::stack_bounds` answers for the threads of
   `spawn_raw`, whose stacks oscall records, and for the first thread, from

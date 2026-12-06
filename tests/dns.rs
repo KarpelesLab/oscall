@@ -242,6 +242,55 @@ fn linux_dns_config() {
     }
 }
 
+/// Services by name, from the system's file: `http` is port 80 in every
+/// copy of it there is.
+#[test]
+#[cfg(not(target_family = "wasm"))]
+fn services() {
+    use oscall::net::Protocol;
+
+    // A minimal system (a container) may have no file at all; Windows
+    // always has one.
+    let has_file = cfg!(windows) || std::path::Path::new("/etc/services").exists();
+    match net::service_port("http", Protocol::Tcp) {
+        Ok(port) => assert_eq!(port, 80),
+        Err(error) => {
+            assert!(!has_file, "{error}");
+            assert_eq!(error.kind(), ErrorKind::NotFound);
+            return;
+        }
+    }
+    assert_eq!(net::service_port("HTTP", Protocol::Udp), Ok(80));
+    assert_eq!(net::service_port("http", Protocol::Default), Ok(80));
+    // Another name of the service.
+    assert_eq!(net::service_port("www", Protocol::Tcp), Ok(80));
+    assert_eq!(net::service_port("domain", Protocol::Udp), Ok(53));
+    let mut buf = [0u8; 64];
+    assert_eq!(net::service_name(80, Protocol::Tcp, &mut buf), Ok("http"));
+    assert_eq!(
+        net::service_name(53, Protocol::Default, &mut buf),
+        Ok("domain")
+    );
+    let error = net::service_name(80, Protocol::Tcp, &mut buf[..3]).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::BufferTooSmall);
+
+    for name in ["no-such-service-oscall", "80"] {
+        let error = net::service_port(name, Protocol::Tcp).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound, "{name}");
+    }
+    let error = net::service_name(0, Protocol::Tcp, &mut buf).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NotFound);
+    for (name, protocol) in [
+        ("", Protocol::Tcp),
+        ("a b", Protocol::Tcp),
+        ("http#", Protocol::Tcp),
+        ("http", Protocol::Icmpv4),
+    ] {
+        let error = net::service_port(name, protocol).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{name:?}");
+    }
+}
+
 /// `LOCALDOMAIN` and `RES_OPTIONS`, in the environment the process was
 /// started with: the test runs itself again with them.
 #[test]

@@ -13,3 +13,7 @@ pub(crate) fn resolve(_: &str, _: u16, _: IpVersion, _: &mut [SocketAddr]) -> Re
 pub(crate) fn reverse(_: IpAddr, _: &mut [u8]) -> Result<usize> {
     Err(ErrorKind::Unsupported.into())
 }
+
+pub(crate) fn services_path(_: &mut [u8]) -> Result<usize> {
+    Err(ErrorKind::Unsupported.into())
+}

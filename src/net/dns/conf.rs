@@ -134,6 +134,25 @@ fn sortlist_pair(word: &[u8]) -> Option<(Ipv4Addr, Ipv4Addr)> {
     Some((net & mask, mask))
 }
 
+/// A service as a line of `services` has it: a name, a port and a
+/// protocol (`http 80/tcp`), and the other names of the service.
+pub(crate) type Service<'a, I> = (&'a [u8], u16, &'a [u8], I);
+
+/// A line of `services`. `None` for a line that says nothing: empty, a
+/// comment, or not a service.
+pub(crate) fn services_line(line: &[u8]) -> Option<Service<'_, impl Iterator<Item = &[u8]>>> {
+    let mut words = words(line, b"#");
+    let name = words.next()?;
+    let entry = words.next()?;
+    let slash = entry.iter().position(|&byte| byte == b'/')?;
+    let port = core::str::from_utf8(&entry[..slash]).ok()?.parse().ok()?;
+    let protocol = &entry[slash + 1..];
+    if protocol.is_empty() {
+        return None;
+    }
+    Some((name, port, protocol, words))
+}
+
 /// A line of `hosts`: an address, and the names it has. `None` for a line
 /// that says nothing: empty, a comment, or not an address. The number of
 /// an interface after `%` is not kept.
@@ -323,13 +342,23 @@ fn actions(text: &[u8], ends: &mut u8) {
     allow(dead_code)
 )]
 pub(crate) fn hosts_switch(line: &[u8]) -> Option<Switch> {
+    switch(line, b"hosts")
+}
+
+/// The line of `database` in `nsswitch.conf`, if `line` is one: as
+/// [`hosts_switch`] reads the `hosts` line.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "fullrust")),
+    allow(dead_code)
+)]
+pub(crate) fn switch(line: &[u8], database: &[u8]) -> Option<Switch> {
     let end = line
         .iter()
         .position(|&byte| byte == b'#')
         .unwrap_or(line.len());
     let line = line[..end].trim_ascii();
     let colon = line.iter().position(|&byte| byte == b':')?;
-    if !line[..colon].trim_ascii().eq_ignore_ascii_case(b"hosts") {
+    if !line[..colon].trim_ascii().eq_ignore_ascii_case(database) {
         return None;
     }
     let mut switch = Switch {
@@ -669,5 +698,50 @@ mod tests {
             assert!(hosts_switch(other.as_bytes()).is_none(), "{other}");
         }
         assert_eq!(Switch::DEFAULT, hosts_switch(b"hosts: files dns").unwrap());
+
+        // The lines of other databases.
+        let services = switch(b"services: db files", b"services").unwrap();
+        let sources: Vec<_> = services.sources().map(|(source, _)| source).collect();
+        assert_eq!(sources, [Source::Other, Source::Files]);
+        assert!(switch(b"hosts: files", b"services").is_none());
+    }
+
+    #[test]
+    fn services() {
+        let line = |text: &'static str| {
+            services_line(text.as_bytes()).map(|(name, port, protocol, aliases)| {
+                (name, port, protocol, aliases.collect::<Vec<_>>())
+            })
+        };
+        assert_eq!(
+            line("http\t\t80/tcp\t\twww www-http\t# World Wide Web HTTP"),
+            Some((
+                &b"http"[..],
+                80,
+                &b"tcp"[..],
+                [&b"www"[..], b"www-http"].to_vec()
+            ))
+        );
+        assert_eq!(
+            line("  domain 53/udp"),
+            Some((&b"domain"[..], 53, &b"udp"[..], Vec::new()))
+        );
+        assert_eq!(
+            line("x 65535/sctp#comment"),
+            Some((&b"x"[..], 65535, &b"sctp"[..], Vec::new()))
+        );
+        for nothing in [
+            "",
+            "# http 80/tcp",
+            "http",
+            "http 80",
+            "http 80/",
+            "http /tcp",
+            "http 65536/tcp",
+            "http -1/tcp",
+            "http tcp/80",
+        ] {
+            assert!(line(nothing).is_none(), "{nothing:?}");
+        }
     }
 }

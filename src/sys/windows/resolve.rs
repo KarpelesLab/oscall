@@ -73,6 +73,33 @@ fn decode(addr: &[u8], port: u16) -> Option<SocketAddr> {
     }
 }
 
+dll!("kernel32.dll" {
+    fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+});
+
+/// The database of services: `drivers\etc\services` in the system
+/// directory, which is where Winsock's `DataBasePath` points unless the
+/// registry was changed.
+pub(crate) fn services_path(buf: &mut [u8]) -> Result<usize> {
+    const FILE: &[u8] = b"\\drivers\\etc\\services";
+    let mut wide = [0u16; 260];
+    // SAFETY: the function writes at most the size given, NUL included.
+    let len = unsafe { GetSystemDirectoryW(wide.as_mut_ptr(), wide.len() as u32) } as usize;
+    if len == 0 {
+        return Err(crate::sys::last_error());
+    }
+    // A longer directory: the size it needs, which is not a path.
+    let dir = wide
+        .get(..len)
+        .filter(|_| len < wide.len())
+        .ok_or(ErrorKind::BufferTooSmall)?;
+    let len = wide_to_wtf8(dir, buf).ok_or(ErrorKind::BufferTooSmall)?;
+    buf.get_mut(len..len + FILE.len())
+        .ok_or(ErrorKind::BufferTooSmall)?
+        .copy_from_slice(FILE);
+    Ok(len + FILE.len())
+}
+
 pub(crate) fn resolve(
     host: &str,
     port: u16,

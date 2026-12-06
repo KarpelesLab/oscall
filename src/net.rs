@@ -887,6 +887,150 @@ pub fn reverse(addr: IpAddr, buf: &mut [u8]) -> Result<&str> {
     }
 }
 
+/// The longest path of a database of services oscall reads.
+const SERVICES_PATH: usize = 1024;
+
+/// Calls `f` with each line of the system's database of services until
+/// it says to stop. A line longer than the buffer is left out: none of
+/// the file that means something is.
+fn services(mut f: impl FnMut(&[u8]) -> bool) -> Result<()> {
+    let mut path = [0u8; SERVICES_PATH];
+    let len = sys::resolve::services_path(&mut path)?;
+    let path = path.get(..len).ok_or(ErrorKind::Other)?;
+    let file = match crate::fs::open(path, &crate::fs::OpenOptions::new().read(true)) {
+        // No file: no service.
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        file => file?,
+    };
+    let mut buf = [0u8; 4096];
+    let mut filled = 0;
+    // Inside a line that did not fit: what is read belongs to it until
+    // its end.
+    let mut skipping = false;
+    loop {
+        let read = match crate::io::read(&file, &mut buf[filled..]) {
+            Ok(read) => read,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if read == 0 {
+            // The last line may have no end.
+            if filled != 0 && !skipping {
+                f(&buf[..filled]);
+            }
+            return Ok(());
+        }
+        filled += read;
+        let mut start = 0;
+        while let Some(len) = buf[start..filled].iter().position(|&byte| byte == b'\n') {
+            let line = &buf[start..start + len];
+            // Windows ends its lines with `\r\n`.
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if !skipping && !f(line) {
+                return Ok(());
+            }
+            skipping = false;
+            start += len + 1;
+        }
+        buf.copy_within(start..filled, 0);
+        filled -= start;
+        if filled == buf.len() {
+            skipping = true;
+            filled = 0;
+        }
+    }
+}
+
+/// The name of `protocol` in a database of services; `None` for any.
+fn service_protocol(protocol: Protocol) -> Result<Option<&'static [u8]>> {
+    match protocol {
+        Protocol::Default => Ok(None),
+        Protocol::Tcp => Ok(Some(b"tcp")),
+        Protocol::Udp => Ok(Some(b"udp")),
+        _ => Err(ErrorKind::InvalidInput.into()),
+    }
+}
+
+/// The port of the service `name` (`http`, `imaps`...) for `protocol`, as
+/// the system's database of services has it: the first line whose name
+/// or one of whose other names is `name`, without regard to case (as
+/// RFC 6335 has service names), and whose protocol is `protocol`, or any
+/// for [`Protocol::Default`].
+///
+/// The database is the same file everywhere, read by oscall the same
+/// way, so that a name means the same port on every system that has the
+/// same file:
+///
+/// - **Linux**: `/etc/services`, unless the `services` line of
+///   `/etc/nsswitch.conf` does not name `files` (the other sources of
+///   services, `db`, `sss`..., are taken as not installed).
+/// - **macOS**: `/etc/services`. Its `getservbyname` reads the same file,
+///   but returns a structure that is the C library's, shared by the
+///   threads of the process.
+/// - **Windows**: `drivers\etc\services` in the system directory
+///   (`GetSystemDirectoryW`), the file Winsock's `getservbyname` reads
+///   unless the registry sends it elsewhere (`DataBasePath`), which is
+///   not followed.
+///
+/// Fails with [`NotFound`](ErrorKind::NotFound) when no line has the
+/// name, or there is no file; with
+/// [`InvalidInput`](ErrorKind::InvalidInput) for an empty `name`, one
+/// with spaces or `#`, and a protocol that is neither TCP nor UDP; with
+/// the system's error when the file cannot be read; and with
+/// [`Unsupported`](ErrorKind::Unsupported) on WebAssembly.
+pub fn service_port(name: &str, protocol: Protocol) -> Result<u16> {
+    let wanted = service_protocol(protocol)?;
+    let name = name.as_bytes();
+    if name.is_empty()
+        || name
+            .iter()
+            .any(|&byte| byte.is_ascii_whitespace() || byte == b'#')
+    {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let mut found = None;
+    services(|line| {
+        if let Some((first, port, protocol, mut aliases)) = dns::conf::services_line(line)
+            && wanted.is_none_or(|wanted| protocol.eq_ignore_ascii_case(wanted))
+            && (first.eq_ignore_ascii_case(name)
+                || aliases.any(|alias| alias.eq_ignore_ascii_case(name)))
+        {
+            found = Some(port);
+        }
+        found.is_none()
+    })?;
+    found.ok_or_else(|| ErrorKind::NotFound.into())
+}
+
+/// The name of the service on `port` for `protocol` (any for
+/// [`Protocol::Default`]), as the system's database of services has it:
+/// the first name of the first line with that port and protocol, written
+/// to `buf`. See [`service_port`] for the database, and for the errors;
+/// a `buf` too small for the name fails with
+/// [`BufferTooSmall`](ErrorKind::BufferTooSmall).
+pub fn service_name(port: u16, protocol: Protocol, buf: &mut [u8]) -> Result<&str> {
+    let wanted = service_protocol(protocol)?;
+    let mut found: Option<Result<usize>> = None;
+    services(|line| {
+        if let Some((name, known, protocol, _)) = dns::conf::services_line(line)
+            && known == port
+            && wanted.is_none_or(|wanted| protocol.eq_ignore_ascii_case(wanted))
+            && core::str::from_utf8(name).is_ok()
+        {
+            found = Some(match buf.get_mut(..name.len()) {
+                Some(slot) => {
+                    slot.copy_from_slice(name);
+                    Ok(name.len())
+                }
+                None => Err(ErrorKind::BufferTooSmall.into()),
+            });
+        }
+        found.is_none()
+    })?;
+    let len = found.ok_or(ErrorKind::NotFound)??;
+    core::str::from_utf8(&buf[..len]).map_err(|_| ErrorKind::Other.into())
+}
+
 // ---------------------------------------------------------------------------
 // Creation
 // ---------------------------------------------------------------------------

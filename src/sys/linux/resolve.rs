@@ -489,6 +489,29 @@ fn myhostname_reverse(addr: IpAddr, buf: &mut [u8]) -> Option<Result<usize>> {
     gateway.then(|| copy(b"_gateway", buf))
 }
 
+/// The database of services: `/etc/services`, unless the `services` line
+/// of `/etc/nsswitch.conf` names other sources only, none of which
+/// oscall knows: then there is none (`NotFound`).
+pub(crate) fn services_path(buf: &mut [u8]) -> Result<usize> {
+    const PATH: &[u8] = b"/etc/services";
+    let mut files = true;
+    let _ = lines(c"/etc/nsswitch.conf", |line| {
+        match conf::switch(line, b"services") {
+            Some(switch) => {
+                files = switch.sources().any(|(source, _)| source == Source::Files);
+                false
+            }
+            None => true,
+        }
+    });
+    if !files {
+        return Err(ErrorKind::NotFound.into());
+    }
+    let slot = buf.get_mut(..PATH.len()).ok_or(ErrorKind::BufferTooSmall)?;
+    slot.copy_from_slice(PATH);
+    Ok(PATH.len())
+}
+
 pub(crate) fn reverse(addr: IpAddr, buf: &mut [u8]) -> Result<usize> {
     let mut said: Said = (Status::NotFound, None);
     for (source, ends) in switch().sources() {
