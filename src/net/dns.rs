@@ -92,6 +92,7 @@
 
 pub(crate) mod conf;
 pub(crate) mod message;
+mod sort;
 
 use core::net::{IpAddr, SocketAddr};
 use core::time::Duration;
@@ -502,6 +503,32 @@ pub(crate) fn is_name(host: &str) -> bool {
     Name::from_text(host.as_bytes()).is_some()
 }
 
+/// Puts `addrs` in the order to try them in: destination address
+/// selection as RFC 6724 has it, which is what the system resolvers of
+/// macOS and Windows do with what they return, and what
+/// [`resolve`](super::resolve) does on Linux.
+///
+/// Each address costs a datagram socket, connected to it and closed: that
+/// sends nothing, and tells the source address the system would use, or
+/// that it has no route. With that, of the rules of the RFC, these are
+/// applied: what cannot be reached goes last (rule 1); a source of the
+/// destination's scope (2) and of its label (5) are preferred; then the
+/// higher precedence (6), the smaller scope (8), and between two IPv6
+/// addresses the longer prefix shared with the source, up to 64 bits (9).
+/// The policy table is the RFC's default. Rules 3, 4 and 7 need what the
+/// system knows of the state of its addresses and of its tunnels, and are
+/// not applied; nor is a `/etc/gai.conf`. Addresses the rules do not tell
+/// apart keep their order.
+///
+/// The first 64 addresses are sorted without the heap; with the `alloc`
+/// feature a longer list is sorted whole, and without it the rest stays
+/// behind them in its order.
+///
+/// On WebAssembly nothing can be reached, and the order stays.
+pub fn sort(addrs: &mut [SocketAddr]) {
+    sort::sort(addrs);
+}
+
 /// Puts the IPv6 addresses before the others, each kind in its order.
 pub(crate) fn v6_first(addrs: &mut [SocketAddr]) {
     partition(addrs, SocketAddr::is_ipv6);
@@ -509,7 +536,7 @@ pub(crate) fn v6_first(addrs: &mut [SocketAddr]) {
 
 /// Puts the addresses `first` holds for before the others, each group in
 /// the order it had. The lists are short: this is an insertion.
-pub(crate) fn partition(addrs: &mut [SocketAddr], mut first: impl FnMut(&SocketAddr) -> bool) {
+fn partition(addrs: &mut [SocketAddr], mut first: impl FnMut(&SocketAddr) -> bool) {
     let mut front = 0;
     for i in 0..addrs.len() {
         if first(&addrs[i]) {

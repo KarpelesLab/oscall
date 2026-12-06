@@ -126,6 +126,28 @@ fn localhost() {
     }
 }
 
+/// RFC 6724, with what this machine has: the loopback of IPv6 first where
+/// there is one (precedence), then that of IPv4 (smaller scope), then an
+/// address of the Internet, which goes last also when it has no route.
+#[test]
+#[cfg(not(target_family = "wasm"))]
+fn sort() {
+    let has_v6 = std::net::UdpSocket::bind("[::1]:0").is_ok();
+    let mut addrs: Vec<SocketAddr> = ["192.0.2.1:80", "127.0.0.1:80", "[::1]:80"]
+        .iter()
+        .map(|addr| addr.parse().unwrap())
+        .collect();
+    net::dns::sort(&mut addrs);
+    let expected = if has_v6 {
+        ["[::1]:80", "127.0.0.1:80", "192.0.2.1:80"]
+    } else {
+        ["127.0.0.1:80", "192.0.2.1:80", "[::1]:80"]
+    };
+    let expected: Vec<SocketAddr> = expected.iter().map(|addr| addr.parse().unwrap()).collect();
+    assert_eq!(addrs, expected);
+    net::dns::sort(&mut []);
+}
+
 /// The name of the loopback address is the system's business; it has one
 /// or it does not, and what comes back is a name.
 #[test]

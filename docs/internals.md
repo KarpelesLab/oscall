@@ -837,10 +837,12 @@ numbers.
   has none, and the C library's is out of reach, so the Linux backend is
   `/etc/hosts`, then `net::dns` with the servers of `/etc/resolv.conf`.
   Both files are read a line at a time through a buffer on the stack. The
-  addresses are then ordered by connecting a datagram socket to each,
-  which sends nothing and fails when the machine has no route (how a
-  machine without IPv6 gets `127.0.0.1` before `::1`); it is only done
-  when there are addresses of both kinds.
+  addresses are then ordered by RFC 6724 (`net/dns/sort.rs`, public as
+  `dns::sort`): a datagram socket connected to each address sends
+  nothing, and its local address is the source the rules compare, or it
+  fails when the machine has no route (how a machine without IPv6 gets
+  `127.0.0.1` before `::1`). The comparison is an insertion sort of its
+  own, which needs nothing of the rules to be a total order.
 - A libc may be present in the process (plain Linux targets) and knows nothing
   of what oscall does. Do not touch what libc keeps state about: the program
   break, thread creation, `fork` without an immediate `exec`, signal

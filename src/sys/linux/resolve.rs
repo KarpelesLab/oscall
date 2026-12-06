@@ -7,8 +7,8 @@
 use core::ffi::CStr;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
+use crate::net::IpVersion;
 use crate::net::dns::{self, Config, conf};
-use crate::net::{Family, IpVersion, Protocol, Type};
 use crate::sys::{errno, syscall};
 use crate::{ErrorKind, Result};
 
@@ -90,35 +90,6 @@ fn wanted(version: IpVersion, addr: &IpAddr) -> bool {
     }
 }
 
-/// Whether the machine has a way to send to `addr`: what connecting a
-/// datagram socket finds out, without sending anything.
-fn routable(addr: &SocketAddr) -> bool {
-    let family = if addr.is_ipv4() {
-        Family::Ipv4
-    } else {
-        Family::Ipv6
-    };
-    // Port 0 is not one to connect to: any other does for a route.
-    let mut addr = *addr;
-    if addr.port() == 0 {
-        addr.set_port(53);
-    }
-    crate::net::socket(family, Type::Datagram, Protocol::Default)
-        .and_then(|socket| crate::net::connect(&socket, &addr.into()))
-        .is_ok()
-}
-
-/// The order `net::resolve` says: IPv6 first, and what cannot be reached
-/// last. With addresses of one kind only there is nothing to choose
-/// between, and nothing is asked of the kernel.
-fn order(addrs: &mut [SocketAddr]) {
-    dns::v6_first(addrs);
-    let mixed = addrs.iter().any(SocketAddr::is_ipv4) && addrs.iter().any(SocketAddr::is_ipv6);
-    if mixed {
-        dns::partition(addrs, routable);
-    }
-}
-
 pub(crate) fn resolve(
     host: &str,
     port: u16,
@@ -158,7 +129,7 @@ pub(crate) fn resolve(
         count = config()?.resolve(host, port, version, addrs)?;
     }
     let found = addrs.get_mut(..count).ok_or(ErrorKind::Other)?;
-    order(found);
+    dns::sort(found);
     Ok(count)
 }
 

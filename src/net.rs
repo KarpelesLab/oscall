@@ -795,11 +795,11 @@ pub enum IpVersion {
 ///   program that reads the file. `localhost` and the names under it are
 ///   this machine also when `/etc/hosts` does not say so.
 ///
-/// *The order* of the addresses is the system's on macOS and Windows,
-/// which sort them by what the machine can reach and prefers (RFC 6724).
-/// On Linux those of IPv6 come first, then those of IPv4, each in the
-/// order found, and behind them all those the machine has no route to
-/// (a host with no IPv6 connectivity gets the IPv4 addresses first).
+/// *The order* of the addresses is the one RFC 6724 gives: by what the
+/// machine can reach, and from which of its addresses, and prefers. The
+/// system resolvers of macOS and Windows sort what they return that way;
+/// on Linux oscall does it, as [`dns::sort`] says (a host with no IPv6
+/// connectivity gets the IPv4 addresses first).
 ///
 /// When the resolver could not find out for another reason than time, the
 /// error is the system's: see [`dns`] for Linux.
