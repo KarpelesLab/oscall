@@ -1201,3 +1201,204 @@ mod operation {
         release(fifo, &reads);
     }
 }
+
+/// `Block`: the same operations, in memory the caller provides. These need
+/// no `alloc`.
+mod block {
+    use std::pin::{Pin, pin};
+    use std::time::Duration;
+
+    use oscall::io::macos::{self, Block};
+    use oscall::{ErrorKind, fs, io};
+
+    use super::{common, serial};
+
+    /// A wait that is never meant to end by itself.
+    const LONG: Duration = Duration::from_secs(60);
+
+    /// A FIFO open for reading and for writing, whose read waits until
+    /// something is written: see `operation::Fifo`. Dropped, it writes
+    /// what ends every read of these tests. A test declares it after its
+    /// blocks, so that it is dropped before them: a block dropped in
+    /// flight waits for its operation for as long as that takes.
+    struct Fifo(oscall::OwnedHandle);
+
+    impl Fifo {
+        fn new(name: &str) -> Self {
+            let path = common::tmp_dir(name).join("fifo");
+            let path = path.to_str().unwrap();
+            fs::unix::mkfifo(path, 0o600).unwrap();
+            let options = fs::OpenOptions::new().read(true).write(true);
+            Self(fs::open(path, &options).unwrap())
+        }
+    }
+
+    impl Drop for Fifo {
+        fn drop(&mut self) {
+            let _ = io::set_nonblocking(&self.0, true);
+            let _ = io::write(&self.0, &[b'!'; 256]);
+        }
+    }
+
+    fn read_write() -> fs::OpenOptions {
+        fs::OpenOptions::new().read(true).write(true).create(true)
+    }
+
+    /// Waits for the block and returns its outcome.
+    fn finish(block: &Block) -> oscall::Result<usize> {
+        assert_eq!(macos::wait_blocks(&[block], Some(LONG)).unwrap(), Some(0));
+        assert!(!block.is_pending());
+        block.result().expect("the block is over")
+    }
+
+    #[test]
+    fn nothing_started() {
+        let _serial = serial();
+        let block = pin!(Block::new());
+        assert!(format!("{:?}", *block).starts_with("Block"));
+        assert!(!block.is_pending());
+        assert_eq!(block.result(), None);
+        assert_eq!(block.cancel(), Ok(false));
+        let err = macos::wait_blocks(&[&*block], Some(Duration::ZERO)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let err = macos::wait_blocks(&[], Some(Duration::ZERO)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        // A block that never started anything is dropped unpinned.
+        drop(Block::default());
+    }
+
+    #[test]
+    fn write_sync_read() {
+        let _serial = serial();
+        let path = common::tmp_dir("io_macos_block_file").join("file");
+        let file = fs::open(path.to_str().unwrap(), &read_write()).unwrap();
+        let data = *b"written from the stack";
+        let mut back = [0u8; 64];
+        let mut block = pin!(Block::new());
+
+        // SAFETY: `data` outlives the block and is not written.
+        unsafe { block.as_mut().write(&file, data.as_ptr(), data.len(), 3) }.unwrap();
+        assert_eq!(finish(&block), Ok(data.len()));
+        // Told again, until something else is started.
+        assert_eq!(block.result(), Some(Ok(data.len())));
+
+        block.as_mut().sync(&file, false).unwrap();
+        assert_eq!(finish(&block), Ok(0));
+        block.as_mut().sync(&file, true).unwrap();
+        assert_eq!(finish(&block), Ok(0));
+
+        // SAFETY: `back` outlives the block, and is only read once the
+        // read is over.
+        unsafe { block.as_mut().read(&file, back.as_mut_ptr(), back.len(), 0) }.unwrap();
+        assert_eq!(finish(&block), Ok(3 + data.len()));
+        assert_eq!(&back[..3], b"\0\0\0");
+        assert_eq!(back[3..3 + data.len()], data);
+        assert_eq!(std::fs::read(&path).unwrap()[3..], data);
+
+        // At the end of the file, nothing is read.
+        // SAFETY: as above.
+        unsafe {
+            block
+                .as_mut()
+                .read(&file, back.as_mut_ptr(), back.len(), 1000)
+        }
+        .unwrap();
+        assert_eq!(finish(&block), Ok(0));
+    }
+
+    #[test]
+    fn refused() {
+        let _serial = serial();
+        let (reader, _writer) = io::pipe().unwrap();
+        let path = common::tmp_dir("io_macos_block_refused").join("file");
+        let file = fs::open(path.to_str().unwrap(), &read_write()).unwrap();
+        let mut buf = [0u8; 8];
+        let mut block = pin!(Block::new());
+        // A pipe has no positions. Before macOS 26, every refusal is
+        // `WouldBlock`.
+        // SAFETY: `buf` outlives the block; nothing is started.
+        let err = unsafe { block.as_mut().read(&reader, buf.as_mut_ptr(), 8, 0) }.unwrap_err();
+        if err.kind() != ErrorKind::WouldBlock {
+            assert_eq!(err.kind(), ErrorKind::NotSeekable, "{err:?}");
+        }
+        assert!(!block.is_pending());
+        assert_eq!(block.result(), None);
+        // An offset the system cannot hold.
+        // SAFETY: as above.
+        let err = unsafe { block.as_mut().read(&file, buf.as_mut_ptr(), 8, u64::MAX) }.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn in_flight() {
+        let _serial = serial();
+        let mut buf = [0u8; 16];
+        let mut other = [0u8; 16];
+        let mut read = pin!(Block::new());
+        let idle = Block::new();
+        let fifo = Fifo::new("io_macos_block_in_flight");
+
+        // SAFETY: `buf` outlives the block and is only read once the read
+        // is over.
+        unsafe { read.as_mut().read(&fifo.0, buf.as_mut_ptr(), buf.len(), 0) }.unwrap();
+        assert!(read.is_pending());
+        assert_eq!(read.result(), None);
+        // SAFETY: nothing is started.
+        let err = unsafe { read.as_mut().read(&fifo.0, other.as_mut_ptr(), 16, 0) }.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ResourceBusy);
+        let err = read.as_mut().sync(&fifo.0, false).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ResourceBusy);
+        let list = [&idle, &*read];
+        assert_eq!(macos::wait_blocks(&list, Some(Duration::ZERO)), Ok(None));
+
+        io::write(&fifo.0, b"hello").unwrap();
+        assert_eq!(macos::wait_blocks(&list, Some(LONG)), Ok(Some(1)));
+        assert_eq!(read.result(), Some(Ok(5)));
+        assert_eq!(&buf[..5], b"hello");
+        // Told again, as long as it is listed.
+        assert_eq!(macos::wait_blocks(&list, None), Ok(Some(1)));
+    }
+
+    #[test]
+    fn dropped_in_flight_waits() {
+        let _serial = serial();
+        let fifo = Fifo::new("io_macos_block_dropped");
+        let mut buf = [0u8; 4];
+        std::thread::scope(|scope| {
+            let mut read = pin!(Block::new());
+            // SAFETY: `buf` outlives the block, which is dropped in this
+            // closure, and is read once the block is gone.
+            unsafe { read.as_mut().read(&fifo.0, buf.as_mut_ptr(), buf.len(), 0) }.unwrap();
+            assert!(read.is_pending());
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                io::write(&fifo.0, b"late").unwrap();
+            });
+            // The drop cancels what is queued, and waits for what runs
+            // for as long as it takes.
+        });
+        // Cancelled before it ran, or read: never in between.
+        assert!(buf == *b"late" || buf == [0; 4], "{buf:?}");
+        if buf == [0; 4] {
+            // The read was cancelled: the bytes are still in the FIFO.
+            let mut left = [0u8; 4];
+            assert_eq!(io::read(&fifo.0, &mut left), Ok(4));
+            assert_eq!(&left, b"late");
+        }
+    }
+
+    #[test]
+    fn boxed_and_moved() {
+        let _serial = serial();
+        let mut buf = [0u8; 8];
+        let mut reads: Vec<Pin<Box<Block>>> = (0..2).map(|_| Box::pin(Block::new())).collect();
+        let fifo = Fifo::new("io_macos_block_boxed");
+        // SAFETY: `buf` outlives the blocks and is read once they are over.
+        unsafe { reads[0].as_mut().read(&fifo.0, buf.as_mut_ptr(), 8, 0) }.unwrap();
+        // The box moves; the block does not.
+        let moved = reads.remove(0);
+        io::write(&fifo.0, b"boxed").unwrap();
+        assert_eq!(finish(&moved), Ok(5));
+        assert_eq!(&buf[..5], b"boxed");
+    }
+}

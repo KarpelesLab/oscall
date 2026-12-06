@@ -17,6 +17,9 @@
 //!   [`event::Poller`](crate::event::Poller) can wait for: see
 //!   [below](self#being-told-by-a-signal).
 //! - **[`limits`]**: how few operations the system takes.
+//! - **A [`Block`]**: the control block of an operation in memory the
+//!   caller provides, for a program without an allocator, with
+//!   [`wait_blocks`]: see [below](self#memory-the-caller-provides).
 //!
 //! ```no_run
 //! # #[cfg(feature = "alloc")]
@@ -193,6 +196,50 @@
 //! that is part of something larger, or that is not a `Vec`. Those are
 //! `unsafe`: the caller then answers for the memory until the operation
 //! is over, and the control block is still the `Operation`'s.
+//!
+//! # Memory the caller provides
+//!
+//! An `Operation` allocates its control block, once. A [`Block`] is the
+//! control block itself, in memory the caller provides (on the stack, in a
+//! structure of its own), and needs no allocator: it is there without the
+//! `alloc` feature.
+//!
+//! ```no_run
+//! # fn main() -> oscall::Result<()> {
+//! use core::pin::pin;
+//!
+//! use oscall::fs::{self, OpenOptions};
+//! use oscall::io::macos::{self, Block};
+//!
+//! let file = fs::open("data", &OpenOptions::new().read(true))?;
+//! let mut buf = [0u8; 4096];
+//! // Declared after `buf`, and so dropped before it.
+//! let mut block = pin!(Block::new());
+//! // SAFETY: nothing touches `buf` until the operation is over, and `buf`
+//! // outlives `block`, whose drop waits for the operation.
+//! unsafe { block.as_mut().read(&file, buf.as_mut_ptr(), buf.len(), 0)? };
+//!
+//! // ... the thread does something else, then wants it.
+//! macos::wait_blocks(&[&*block], None)?;
+//! let count = block.result().expect("it is over")?;
+//! let data = &buf[..count];
+//! # drop(data);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! The kernel knows the operation by the address of the block, so a block
+//! is **pinned** before it starts anything (`Pin<&mut Block>`), and Rust's
+//! promise for what is pinned is what makes it sound: its memory is not
+//! used for anything else until it is dropped, and **dropped in flight, a
+//! block cancels its operation and waits for it to be over, however long
+//! that takes**, where an `Operation` would give up after a few seconds and
+//! leak its memory. The buffer is not covered by that promise (a pinned
+//! block that is leaked is never dropped, and the buffer may then go):
+//! reads and writes are `unsafe`, with the contract of
+//! `Operation::read_kept`. A flush has no buffer, and is safe.
+//!
+//! A block has no [`Batch`] of its own: `lio_listio` is for `Operation`s.
 
 #[cfg(feature = "alloc")]
 use crate::ErrorKind;
@@ -245,31 +292,25 @@ pub const BATCH_MAX: usize = sys::LISTIO_MAX;
 #[cfg(feature = "alloc")]
 pub use operation::{Batch, Operation, wait};
 
-#[cfg(feature = "alloc")]
-mod operation {
-    use alloc::boxed::Box;
-    use alloc::vec::Vec;
+pub use block::{Block, wait_blocks};
+
+/// What an `Operation` and a [`Block`] have in common: the control block
+/// the kernel knows an operation by, and what became of the operation.
+mod core_block {
     use core::cell::{Cell, UnsafeCell};
-    use core::fmt;
-    use core::ptr::NonNull;
     use core::time::Duration;
 
-    use super::{BATCH_MAX, ErrorKind, Result, sys};
-    use crate::AsHandle;
-    use crate::process::Signal;
+    use super::{Result, sys};
+    use crate::ErrorKind;
     use crate::sys::aio::{Aiocb, Request};
     use crate::time::Clock;
 
-    /// How long a dropped operation is waited for, once cancelled, before
-    /// its memory is given up for lost.
-    const DROP_PATIENCE: Duration = Duration::from_secs(5);
-
-    /// How many operations [`wait`] lists without allocating: twice what a
+    /// How many operations a wait lists without allocating: twice what a
     /// process may have in flight by default.
-    const INLINE: usize = 32;
+    pub(super) const INLINE: usize = 32;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
-    enum State {
+    pub(super) enum State {
         /// Nothing was started, or the start was refused.
         Idle,
         /// The kernel has the operation, which holds a place.
@@ -279,25 +320,478 @@ mod operation {
         Done,
     }
 
-    /// What the kernel refers to while an operation runs. It lives on the
-    /// heap, at an address that does not change, until no operation is in
-    /// flight.
-    struct Inner {
+    /// The control block of one operation at a time, and its state. What
+    /// holds it keeps it at one address from the start of an operation
+    /// until its outcome was taken.
+    pub(super) struct Core {
         /// The kernel knows the operation by this address.
         cb: UnsafeCell<Aiocb>,
-        state: Cell<State>,
+        pub(super) state: Cell<State>,
         /// What the operation came to, once `state` is `Done`.
         outcome: Cell<Option<Result<usize>>>,
         /// The descriptor the operation was started on, which `aio_cancel`
         /// wants.
-        fd: i32,
+        fd: Cell<i32>,
+        /// The signal that tells of a completion, if one was asked for.
+        pub(super) notice: Cell<Option<i32>>,
+    }
+
+    impl Core {
+        pub(super) const fn new() -> Self {
+            Self {
+                cb: UnsafeCell::new(Aiocb::new()),
+                state: Cell::new(State::Idle),
+                outcome: Cell::new(None),
+                fd: Cell::new(-1),
+                notice: Cell::new(None),
+            }
+        }
+
+        /// The block, as the kernel is given it.
+        pub(super) fn cb(&self) -> *mut Aiocb {
+            self.cb.get()
+        }
+
+        /// The block, for an operation that is not in flight.
+        #[cfg(feature = "alloc")]
+        pub(super) fn cb_mut(&mut self) -> &mut Aiocb {
+            self.cb.get_mut()
+        }
+
+        /// Whether the kernel still has an operation whose outcome was
+        /// not taken.
+        pub(super) fn in_flight(&self) -> bool {
+            self.state.get() == State::InFlight
+        }
+
+        /// Whether an operation was started and is not over yet.
+        pub(super) fn is_pending(&self) -> bool {
+            self.result().is_none() && self.in_flight()
+        }
+
+        /// The outcome, taken from the kernel the first time it is there.
+        pub(super) fn result(&self) -> Option<Result<usize>> {
+            match self.state.get() {
+                State::Idle => None,
+                State::Done => self.outcome.get(),
+                State::InFlight => {
+                    // SAFETY: the block is the one the operation in flight
+                    // was started with, and its outcome was not taken: the
+                    // state says both.
+                    let outcome = unsafe { sys::take(self.cb()) }?;
+                    self.outcome.set(Some(outcome));
+                    self.state.set(State::Done);
+                    Some(outcome)
+                }
+            }
+        }
+
+        pub(super) fn cancel(&self) -> Result<bool> {
+            if !self.is_pending() {
+                return Ok(false);
+            }
+            // SAFETY: the block is the one of an operation in flight.
+            unsafe { sys::cancel(self.fd.get(), self.cb()) }
+        }
+
+        /// Describes an operation in the block, without starting it: `len`
+        /// bytes at `ptr`. Fails if one is in flight.
+        pub(super) fn prepare(
+            &mut self,
+            fd: i32,
+            request: Request,
+            ptr: *mut u8,
+            len: usize,
+            offset: i64,
+        ) -> Result<()> {
+            if self.is_pending() {
+                return Err(ErrorKind::ResourceBusy.into());
+            }
+            self.state.set(State::Idle);
+            self.outcome.set(None);
+            self.fd.set(fd);
+            let notice = self.notice.get();
+            let cb = self.cb.get_mut();
+            cb.set(fd, ptr, len, offset);
+            cb.set_notice(notice);
+            cb.set_listed(request);
+            Ok(())
+        }
+
+        /// Starts what [`prepare`](Self::prepare) described.
+        ///
+        /// # Safety
+        ///
+        /// The block must stay where it is, and the memory it names must
+        /// stay the kernel's, until the outcome was taken.
+        pub(super) unsafe fn submit(&mut self, request: Request) -> Result<()> {
+            // SAFETY: the caller's contract.
+            unsafe { sys::submit(self.cb.get_mut(), request) }?;
+            self.state.set(State::InFlight);
+            Ok(())
+        }
+
+        /// Cancels the operation in flight, if there is one, and waits
+        /// until it is over: for `patience` at most, or with `None` for as
+        /// long as it takes. Whether it is over.
+        pub(super) fn finish(&self, patience: Option<Duration>) -> bool {
+            if !self.is_pending() {
+                return true;
+            }
+            // Whatever this says, the operation has to be over before the
+            // memory goes.
+            let _ = self.cancel();
+            let list = [self.cb().cast_const()];
+            let start = Clock::Monotonic.now();
+            while self.result().is_none() {
+                let left = match patience {
+                    None => None,
+                    Some(patience) => {
+                        let left = match (start, Clock::Monotonic.now()) {
+                            (Ok(start), Ok(now)) => patience.checked_sub(now.saturating_sub(start)),
+                            _ => None,
+                        };
+                        match left.filter(|left| !left.is_zero()) {
+                            Some(left) => Some(left),
+                            None => return false,
+                        }
+                    }
+                };
+                // SAFETY: the operation of the block is in flight. A wait
+                // that a signal interrupted is started again.
+                let _ = unsafe { sys::suspend(&list, left) };
+            }
+            true
+        }
+    }
+
+    /// What has a [`Core`]: what [`wait_on`] waits for.
+    pub(super) trait Listed {
+        fn core(&self) -> &Core;
+    }
+
+    /// Waits until one of `items` is over, or `timeout` passes: what
+    /// `wait` and `wait_blocks` say.
+    pub(super) fn wait_on<T: Listed>(
+        items: &[&T],
+        timeout: Option<Duration>,
+    ) -> Result<Option<usize>> {
+        let mut inline = [core::ptr::null::<Aiocb>(); INLINE];
+        #[cfg(feature = "alloc")]
+        let mut spilled = alloc::vec::Vec::new();
+        let mut count = 0;
+        for (index, item) in items.iter().enumerate() {
+            let core = item.core();
+            if core.result().is_some() {
+                return Ok(Some(index));
+            }
+            if !core.in_flight() {
+                continue;
+            }
+            let cb = core.cb().cast_const();
+            if count < INLINE {
+                inline[count] = cb;
+            } else {
+                // More than a process has by default: the limit was
+                // raised.
+                #[cfg(feature = "alloc")]
+                {
+                    if spilled.is_empty() {
+                        spilled.extend_from_slice(&inline);
+                    }
+                    spilled.push(cb);
+                }
+                #[cfg(not(feature = "alloc"))]
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            count += 1;
+        }
+        if count == 0 {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        #[cfg(feature = "alloc")]
+        let list = if count <= INLINE {
+            &inline[..count]
+        } else {
+            &spilled[..]
+        };
+        #[cfg(not(feature = "alloc"))]
+        let list = &inline[..count];
+        // SAFETY: every block of the list is the one of an operation in
+        // flight, whose outcome was not taken.
+        if !unsafe { sys::suspend(list, timeout) }? {
+            return Ok(None);
+        }
+        Ok(items.iter().position(|item| item.core().result().is_some()))
+    }
+}
+
+mod block {
+    use core::fmt;
+    use core::marker::PhantomPinned;
+    use core::pin::Pin;
+    use core::time::Duration;
+
+    use super::Result;
+    use super::core_block::{Core, Listed, wait_on};
+    use crate::process::Signal;
+    use crate::sys::aio::Request;
+    use crate::{AsHandle, ErrorKind};
+
+    /// The control block of one asynchronous operation at a time, in
+    /// memory the caller provides: an operation that allocates nothing.
+    /// See the [module documentation](super#memory-the-caller-provides).
+    ///
+    /// A `Block` is made anywhere ([`new`](Self::new) is `const`) and
+    /// **pinned** before it starts anything, which every start asks for
+    /// (`self: Pin<&mut Self>`): `core::pin::pin!` on the stack, or
+    /// `Box::pin` on the heap. From
+    /// then on it does not move, and Rust promises that its memory is not
+    /// used for anything else before it is dropped. **Dropped in flight, it
+    /// cancels its operation and waits for it to be over, for as long as
+    /// that takes**: an `Operation` gives up after a few seconds and leaks
+    /// its memory, which a `Block` cannot do with memory that is not its
+    /// own. A read of a FIFO that nobody writes to holds the thread that
+    /// drops it forever.
+    ///
+    /// So the block itself is sound without `unsafe`, and a flush, which
+    /// has no memory, is safe. A read or a write is not: the buffer is the
+    /// caller's to keep, as for `Operation::read_kept`.
+    ///
+    /// Starting an operation while the previous one is in flight fails
+    /// with [`ResourceBusy`](ErrorKind::ResourceBusy). It is `Send` and not
+    /// `Sync`, as an `Operation`.
+    pub struct Block {
+        core: Core,
+        _pinned: PhantomPinned,
+    }
+
+    // SAFETY: the kernel does not care which thread started an operation
+    // or asks about it; the memory a read or a write names is the
+    // caller's, by the contract of the function that started it.
+    unsafe impl Send for Block {}
+
+    impl Listed for Block {
+        fn core(&self) -> &Core {
+            &self.core
+        }
+    }
+
+    impl Block {
+        /// A block that has started nothing. This asks nothing of the
+        /// system.
+        pub const fn new() -> Self {
+            Self {
+                core: Core::new(),
+                _pinned: PhantomPinned,
+            }
+        }
+
+        /// Asks for `signal` to be sent to the process each time an
+        /// operation this block starts from now on is over, or with `None`
+        /// for nothing to be sent: as `Operation::set_notice`.
+        ///
+        /// `SIGEV_SIGNAL` in the `aio_sigevent` of the control block.
+        pub fn set_notice(self: Pin<&mut Self>, signal: Option<Signal>) {
+            self.core.notice.set(signal.map(|signal| signal.0));
+        }
+
+        fn start(
+            self: Pin<&mut Self>,
+            handle: impl AsHandle,
+            request: Request,
+            ptr: *mut u8,
+            len: usize,
+            offset: u64,
+        ) -> Result<()> {
+            let fd = handle.as_handle().as_raw();
+            let offset = i64::try_from(offset).map_err(|_| ErrorKind::InvalidInput)?;
+            // SAFETY: nothing is moved out of the block, whose core is
+            // changed in place.
+            let core = unsafe { &mut self.get_unchecked_mut().core };
+            core.prepare(fd, request, ptr, len, offset)?;
+            // SAFETY: the block is pinned: it stays where it is until it
+            // is dropped, and its `Drop` waits until the operation is
+            // over. The memory is the caller's, by the contract of the
+            // function that took it.
+            unsafe { core.submit(request) }
+        }
+
+        /// Starts reading from `handle` into the `len` bytes at `ptr`, at
+        /// `offset` bytes from the start of the file. The outcome is the
+        /// count of bytes the kernel wrote there: 0 at or after the end of
+        /// the file.
+        ///
+        /// Everything else is as for `Operation::read`: the position of
+        /// the handle, the refusals (a null pointer, whatever the length,
+        /// is one: [`InvalidInput`](ErrorKind::InvalidInput), or
+        /// [`WouldBlock`](ErrorKind::WouldBlock) before macOS 26), and
+        /// [`ResourceBusy`](ErrorKind::ResourceBusy) while the previous
+        /// operation is in flight.
+        ///
+        /// `aio_read`.
+        ///
+        /// # Safety
+        ///
+        /// The `len` bytes at `ptr` must be writable, and nothing else may
+        /// read or write them, from this call until the operation is over:
+        /// until [`result`](Self::result) is not `None`,
+        /// [`is_pending`](Self::is_pending) is false, this returned an
+        /// error, or the `Block` was dropped, which waits for it. A block
+        /// that is never dropped (a `Box::pin` that was leaked or
+        /// forgotten) keeps that hold for as long as its operation runs.
+        pub unsafe fn read(
+            self: Pin<&mut Self>,
+            handle: impl AsHandle,
+            ptr: *mut u8,
+            len: usize,
+            offset: u64,
+        ) -> Result<()> {
+            self.start(handle, Request::Read, ptr, len, offset)
+        }
+
+        /// Starts writing the `len` bytes at `ptr` to `handle`, at
+        /// `offset` bytes from the start of the file, as
+        /// `Operation::write` does. The outcome is the count of bytes
+        /// written.
+        ///
+        /// `aio_write`.
+        ///
+        /// # Safety
+        ///
+        /// The `len` bytes at `ptr` must be readable, and nothing may write
+        /// them, from this call until the operation is over, as for
+        /// [`read`](Self::read).
+        pub unsafe fn write(
+            self: Pin<&mut Self>,
+            handle: impl AsHandle,
+            ptr: *const u8,
+            len: usize,
+            offset: u64,
+        ) -> Result<()> {
+            self.start(handle, Request::Write, ptr.cast_mut(), len, offset)
+        }
+
+        /// Starts writing what the system holds of the file to its
+        /// storage, as `Operation::sync` does: the handle must be open for
+        /// writing, and this is `fsync`, not `F_FULLFSYNC`. The outcome is
+        /// 0.
+        ///
+        /// `aio_fsync`, with `O_SYNC` or `O_DSYNC`.
+        pub fn sync(self: Pin<&mut Self>, handle: impl AsHandle, data_only: bool) -> Result<()> {
+            let request = if data_only {
+                Request::SyncData
+            } else {
+                Request::Sync
+            };
+            self.start(handle, request, core::ptr::null_mut(), 0, 0)
+        }
+
+        /// The outcome of the operation: `None` while it is in flight, or
+        /// if none was started; then the count of bytes transferred, or
+        /// the error ([`Canceled`](ErrorKind::Canceled) for an operation
+        /// that was cancelled).
+        ///
+        /// As `Operation::result`, the first call that finds the operation
+        /// over takes its outcome from the kernel, which frees the place
+        /// it held among the few a process has; the outcome is told again
+        /// until another operation is started.
+        ///
+        /// `aio_error`, then `aio_return` the first time the operation is
+        /// over.
+        pub fn result(&self) -> Option<Result<usize>> {
+            self.core.result()
+        }
+
+        /// Whether an operation was started and is not over yet: the
+        /// kernel may still read or write its memory. This asks the
+        /// kernel, as [`result`](Self::result) does.
+        pub fn is_pending(&self) -> bool {
+            self.core.is_pending()
+        }
+
+        /// Asks the kernel to give up the operation in flight: as
+        /// `Operation::cancel`. `Ok(true)` if it did; `Ok(false)` if there
+        /// is nothing to cancel, or if a thread of the kernel has started
+        /// on it.
+        ///
+        /// `aio_cancel`.
+        pub fn cancel(&self) -> Result<bool> {
+            self.core.cancel()
+        }
+    }
+
+    impl Default for Block {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl Drop for Block {
+        fn drop(&mut self) {
+            // The block has been pinned if it started anything: its memory
+            // stays until this returns, and this returns once the kernel
+            // is done with it.
+            self.core.finish(None);
+        }
+    }
+
+    impl fmt::Debug for Block {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("Block")
+                .field("result", &self.result())
+                .finish_non_exhaustive()
+        }
+    }
+
+    /// Waits until one of `blocks` is over, or `timeout` passes, and
+    /// returns its place in the slice: `None` means the timeout passed.
+    /// Everything is as for `wait`, which this is for [`Block`]s: the
+    /// first block that is over is told, and told again while it is
+    /// listed; a block that has started nothing is passed over, and a list
+    /// with nothing in flight or over fails with
+    /// [`InvalidInput`](ErrorKind::InvalidInput).
+    ///
+    /// Without the `alloc` feature, at most 32 blocks in flight are
+    /// listed, twice what a process has by default
+    /// ([`limits`](super::limits)): more fails with
+    /// [`InvalidInput`](ErrorKind::InvalidInput).
+    ///
+    /// `aio_suspend`, once, unless a block is over already.
+    pub fn wait_blocks(blocks: &[&Block], timeout: Option<Duration>) -> Result<Option<usize>> {
+        wait_on(blocks, timeout)
+    }
+}
+
+#[cfg(feature = "alloc")]
+mod operation {
+    use alloc::boxed::Box;
+    use alloc::vec::Vec;
+    use core::fmt;
+    use core::ptr::NonNull;
+    use core::time::Duration;
+
+    use super::core_block::{Core, Listed, State, wait_on};
+    use super::{BATCH_MAX, ErrorKind, Result, sys};
+    use crate::AsHandle;
+    use crate::process::Signal;
+    use crate::sys::aio::{Aiocb, Request};
+
+    /// How long a dropped operation is waited for, once cancelled, before
+    /// its memory is given up for lost.
+    const DROP_PATIENCE: Duration = Duration::from_secs(5);
+
+    /// What the kernel refers to while an operation runs. It lives on the
+    /// heap, at an address that does not change, until no operation is in
+    /// flight.
+    struct Inner {
+        /// The control block and the state of the operation.
+        core: Core,
         request: Request,
         buf: Vec<u8>,
         /// Whether `buf` is a buffer the caller gave and has not taken
         /// back.
         has_buf: bool,
-        /// The signal that tells of a completion, if one was asked for.
-        notice: Option<i32>,
     }
 
     /// The memory an operation reads into or writes from.
@@ -338,14 +832,10 @@ mod operation {
         /// allocates, and asks nothing of the system.
         pub fn new() -> Self {
             let inner = Box::new(Inner {
-                cb: UnsafeCell::new(Aiocb::new()),
-                state: Cell::new(State::Idle),
-                outcome: Cell::new(None),
-                fd: -1,
+                core: Core::new(),
                 request: Request::Read,
                 buf: Vec::new(),
                 has_buf: false,
-                notice: None,
             });
             Self(NonNull::from(Box::leak(inner)))
         }
@@ -374,11 +864,9 @@ mod operation {
         ///
         /// `SIGEV_SIGNAL` in the `aio_sigevent` of the control block.
         pub fn set_notice(&mut self, signal: Option<Signal>) {
-            let signal = signal.map(|signal| signal.0);
-            // SAFETY: only this member is touched, which the kernel knows
-            // nothing of: the block of an operation in flight is left
-            // alone.
-            unsafe { (*self.0.as_ptr()).notice = signal };
+            // The kernel knows nothing of this member: the block of an
+            // operation in flight is left alone.
+            self.inner().core.notice.set(signal.map(|signal| signal.0));
         }
 
         fn inner(&self) -> &Inner {
@@ -388,18 +876,12 @@ mod operation {
             unsafe { self.0.as_ref() }
         }
 
-        /// Whether the kernel still has an operation whose outcome was
-        /// not taken.
-        fn in_flight(&self) -> bool {
-            self.inner().state.get() == State::InFlight
-        }
-
         /// Whether an operation was started and is not over yet: the
         /// kernel may still read or write the buffer.
         ///
         /// This asks the kernel, as [`result`](Self::result) does.
         pub fn is_pending(&self) -> bool {
-            self.result().is_none() && self.in_flight()
+            self.inner().core.is_pending()
         }
 
         /// What the kernel does not touch, for an operation that is not
@@ -426,9 +908,6 @@ mod operation {
             let fd = handle.as_handle().as_raw();
             let offset = i64::try_from(offset).map_err(|_| ErrorKind::InvalidInput)?;
             let inner = self.idle()?;
-            inner.state.set(State::Idle);
-            inner.outcome.set(None);
-            inner.fd = fd;
             inner.request = request;
             inner.has_buf = matches!(memory, Memory::Owned(_));
             let (ptr, len) = match memory {
@@ -449,11 +928,7 @@ mod operation {
                     (ptr, len)
                 }
             };
-            let notice = inner.notice;
-            let cb = inner.cb.get_mut();
-            cb.set(fd, ptr, len, offset);
-            cb.set_notice(notice);
-            cb.set_listed(request);
+            inner.core.prepare(fd, request, ptr, len, offset)?;
             Ok(inner)
         }
 
@@ -470,9 +945,7 @@ mod operation {
             // was taken: `Drop` sees to it. Memory the caller keeps is
             // the caller's to keep, by the contract of the function that
             // took it.
-            unsafe { sys::submit(inner.cb.get_mut(), request) }?;
-            inner.state.set(State::InFlight);
-            Ok(())
+            unsafe { inner.core.submit(request) }
         }
 
         /// Starts reading from `handle` into `buf`, at `offset` bytes from
@@ -602,20 +1075,7 @@ mod operation {
         /// `aio_error`, then `aio_return` the first time the operation is
         /// over.
         pub fn result(&self) -> Option<Result<usize>> {
-            let inner = self.inner();
-            match inner.state.get() {
-                State::Idle => None,
-                State::Done => inner.outcome.get(),
-                State::InFlight => {
-                    // SAFETY: the block is the one the operation in flight
-                    // was started with, and its outcome was not taken: the
-                    // state says both.
-                    let outcome = unsafe { sys::take(inner.cb.get()) }?;
-                    inner.outcome.set(Some(outcome));
-                    inner.state.set(State::Done);
-                    Some(outcome)
-                }
-            }
+            self.inner().core.result()
         }
 
         /// Asks the kernel to give up the operation in flight. `Ok(true)`
@@ -627,13 +1087,7 @@ mod operation {
         ///
         /// `aio_cancel`.
         pub fn cancel(&self) -> Result<bool> {
-            if !self.is_pending() {
-                return Ok(false);
-            }
-            let inner = self.inner();
-            // SAFETY: the block is allocated, and is the one of an
-            // operation in flight.
-            unsafe { sys::cancel(inner.fd, inner.cb.get()) }
+            self.inner().core.cancel()
         }
 
         /// The buffer of the operation, once it is not in flight: `None`
@@ -731,7 +1185,7 @@ mod operation {
             let inner = operation.prepare(handle, request, memory, offset)?;
             // The notice of a list is the list's: none of its
             // operations is told of by itself.
-            inner.cb.get_mut().set_notice(None);
+            inner.core.cb_mut().set_notice(None);
             self.operations[self.count] = Some(operation);
             self.count += 1;
             Ok(())
@@ -819,7 +1273,7 @@ mod operation {
             }
             let mut list = [core::ptr::null_mut::<Aiocb>(); BATCH_MAX];
             for (place, operation) in list.iter_mut().zip(self.operations.iter().flatten()) {
-                *place = operation.inner().cb.get();
+                *place = operation.inner().core.cb();
             }
             let notice = notice.map(|signal| signal.0);
             // SAFETY: each block is the one of an `Operation`, prepared
@@ -831,8 +1285,8 @@ mod operation {
             for operation in self.operations.iter().flatten() {
                 let inner = operation.inner();
                 // SAFETY: the block is allocated.
-                if unsafe { sys::submitted(inner.cb.get()) } {
-                    inner.state.set(State::InFlight);
+                if unsafe { sys::submitted(inner.core.cb()) } {
+                    inner.core.state.set(State::InFlight);
                 }
             }
             submitted
@@ -907,28 +1361,10 @@ mod operation {
 
     impl Drop for Operation {
         fn drop(&mut self) {
-            if self.is_pending() {
-                // Whatever this says, the operation has to be over before
-                // the memory goes.
-                let _ = self.cancel();
-                let list = [self.inner().cb.get().cast_const()];
-                let start = Clock::Monotonic.now();
-                while self.result().is_none() {
-                    let left = match (start, Clock::Monotonic.now()) {
-                        (Ok(start), Ok(now)) => {
-                            DROP_PATIENCE.checked_sub(now.saturating_sub(start))
-                        }
-                        _ => None,
-                    };
-                    let Some(left) = left.filter(|left| !left.is_zero()) else {
-                        // The kernel still refers to the buffer: it is
-                        // its own from now on.
-                        return;
-                    };
-                    // SAFETY: the operation of the block is in flight. A
-                    // wait that a signal interrupted is started again.
-                    let _ = unsafe { sys::suspend(&list, Some(left)) };
-                }
+            if !self.inner().core.finish(Some(DROP_PATIENCE)) {
+                // The kernel still refers to the buffer: it is its own
+                // from now on.
+                return;
             }
             // SAFETY: the allocation was made by `Box` in `new`, nothing
             // is in flight, and nothing else refers to it.
@@ -966,44 +1402,12 @@ mod operation {
     ///
     /// `aio_suspend`, once, unless an operation is over already.
     pub fn wait(operations: &[&Operation], timeout: Option<Duration>) -> Result<Option<usize>> {
-        let mut inline = [core::ptr::null::<Aiocb>(); INLINE];
-        let mut spilled = Vec::new();
-        let mut count = 0;
-        for (index, operation) in operations.iter().enumerate() {
-            if operation.result().is_some() {
-                return Ok(Some(index));
-            }
-            if !operation.in_flight() {
-                continue;
-            }
-            let cb = operation.inner().cb.get().cast_const();
-            if count < INLINE {
-                inline[count] = cb;
-            } else {
-                // More than a process has by default: the limit was
-                // raised.
-                if spilled.is_empty() {
-                    spilled.extend_from_slice(&inline);
-                }
-                spilled.push(cb);
-            }
-            count += 1;
+        wait_on(operations, timeout)
+    }
+
+    impl Listed for Operation {
+        fn core(&self) -> &Core {
+            &self.inner().core
         }
-        if count == 0 {
-            return Err(ErrorKind::InvalidInput.into());
-        }
-        let list = if count <= INLINE {
-            &inline[..count]
-        } else {
-            &spilled[..]
-        };
-        // SAFETY: every block of the list is the one of an operation in
-        // flight, whose outcome was not taken.
-        if !unsafe { sys::suspend(list, timeout) }? {
-            return Ok(None);
-        }
-        Ok(operations
-            .iter()
-            .position(|operation| operation.result().is_some()))
     }
 }
