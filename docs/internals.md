@@ -1585,7 +1585,21 @@ the same on every system, and the whole resolver of Linux.
     options that ask for them are `IP_RECVTOS` and `IPV6_RECVTCLASS`
     (40), `IP_RECVECN` and `IPV6_RECVECN` (56), set on both families of
     a dual-stack socket as `IP_PKTINFO` is; the messages are `IP_TOS`
-    (3), `IPV6_TCLASS` (39), `IP_ECN` and `IPV6_ECN` (50).
+    (3), `IPV6_TCLASS` (39), `IP_ECN` and `IPV6_ECN` (50). The same goes
+    for the time to live and hop limit (`IP_RECVTTL`, which is
+    `IP_HOPLIMIT`, and `IPV6_HOPLIMIT`, all 21; Windows has no
+    `IPV6_RECVHOPLIMIT`), whose message of IPv4 is read as `IP_TTL` (4,
+    as msquic reads it) or `IP_HOPLIMIT`, and of IPv6 as
+    `IPV6_HOPLIMIT`; for `IP_PKTINFO_EX` and `IPV6_PKTINFO_EX` (51:
+    `IN_PKTINFO_EX` and `IN6_PKTINFO_EX`, the packet information and a
+    `SCOPE_ID`, its zone in the low 28 bits and its level in the high
+    4, as MSVC lays out bit-fields); and for `IP_RECVERR` and
+    `IPV6_RECVERR` (75: `ICMP_ERROR_INFO`, a `SOCKADDR_INET` of 28
+    bytes, an `INT` for the protocol, the type and the code). The values
+    are those of `ws2ipdef.h` (checked against mingw-w64's copy); the
+    options of 51 and 75 are in no page of Microsoft's, and the types of
+    their messages are taken to be the names of the options: by
+    documentation and headers only, until CI says otherwise.
   - *`TF_REUSE_SOCKET`* goes with `TF_DISCONNECT` (Microsoft's
     documentation has it valid only so), and `TF_WRITE_BEHIND` with
     neither: those are refused before the call. The operation owns the
@@ -1605,8 +1619,12 @@ the same on every system, and the whole resolver of Linux.
     self-relative descriptor (`SECURITY_DESCRIPTOR_RELATIVE`, 20 bytes
     on every target, the `ACL` after it, each `ACE` eight bytes and its
     SID) into memory of `LocalAlloc`, so that `LocalFree` frees it as it
-    frees one from SDDL; `IsValidSecurityDescriptor` checks it. The user
-    of the process is the `TokenUser` of its token.
+    frees one from SDDL; `IsValidSecurityDescriptor` checks it. The
+    owner and the group, when there are, come after the header and
+    before the list (a SID is a multiple of four bytes, which keeps the
+    list aligned), their offsets in the header; the flags of inheritance
+    are the `AceFlags` byte of each entry. The user of the process is
+    the `TokenUser` of its token.
   - *The room of a `PinnedOperation`* is a field of the pinned value, so
     the system's pointers into it (the addresses of `AcceptEx`, the
     `WSAMSG` and its `WSABUF`s, `TRANSMIT_FILE_BUFFERS` and the elements
@@ -1640,7 +1658,9 @@ the same on every system, and the whole resolver of Linux.
     impersonation, `RIO` and its groups, and the room of a pinned
     operation) has tests in `tests/io_windows.rs` (and, for pages
     scattered and gathered by a pinned operation and `RIO` on memory of
-    the program's, `tests/io_windows_pinned_more.rs`) that were written
+    the program's, `tests/io_windows_pinned_more.rs`; the options of
+    receives and the owners and inheritance of access lists in
+    `tests/io_windows_options.rs`) that were written
     without a Windows machine at hand: what they assert is Microsoft's
     documentation, and what it does not say they report (`note!`)
     rather than assert. Measure, then move what was measured here.

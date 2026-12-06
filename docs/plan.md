@@ -248,7 +248,7 @@ descriptor),
 `io::windows` (handles and pipes
 opened for overlapped operation, files opened without the system's cache,
 named pipes and their servers, with an access list from its text or
-built from typed entries, and a server that acts as its client; a
+built from typed entries with an owner, a group and inheritance, and a server that acts as its client; a
 completion port and what a handle tells it; an operation that owns the
 memory the system writes to, or is given memory the caller keeps: reads
 and writes, into one buffer or into pages, receives and sends with one
@@ -294,7 +294,8 @@ among them, `getxattrat` and its kin, Linux 6.13),
 `net::unix`
 (socket pairs, handle passing, peer credentials), `net::linux`,
 `net::windows` (Windows' own `SO_REUSEADDR`, and the control data a
-datagram is received with: packet information, type of service, ECN),
+datagram is received with: packet information, also with the scope,
+type of service, ECN, the time to live or hop limit, ICMP errors),
 `event::unix` (polling any handle), `event::windows` (waiting
 for any waitable handle), `thread::linux` (affinity, the nice value of a
 thread, and `spawn_raw`: a thread made with `clone` on a stack with a
@@ -526,12 +527,21 @@ and disabling it).
     Windows 8 and does not say beyond.
   - *Control data on a send* is built (`ControlBuilder`: packet
     information, `IP_TOS`, `IPV6_TCLASS`, `IP_ECN`, `IPV6_ECN`, or any
-    message) and the options that ask for the type of service and ECN on
-    a receive are set (`net::windows::set_recv_tos`, `set_recv_ecn`);
-    the others (`IP_RECVTTL`, `IPV6_HOPLIMIT`, `IP_PKTINFO_EX`,
-    `IP_RECVERR`...) are set with `raw`, and their messages read as
-    bytes (`ControlMessage::data`). Which messages a send is allowed is
-    the system's to say; the tests report what it took.
+    message), and the options of a receive are set, with typed readers
+    of their messages: packet information, the type of service, ECN, the
+    time to live or hop limit (`set_recv_hop_limit`, `IP_RECVTTL` and
+    `IPV6_HOPLIMIT`), packet information with the scope
+    (`set_packet_info_ex`, `IP_PKTINFO_EX`) and ICMP errors
+    (`set_recv_errors`, `IP_RECVERR`). The last two are in the SDK's
+    headers and not in Microsoft's documentation of the options, so the
+    type of their messages is taken to be the name of the option until a
+    run on CI says otherwise. Left with `raw` and `ControlMessage::data`:
+    the options Windows has besides (`IP_RECVIF`,
+    `IP_ORIGINAL_ARRIVAL_IF`, the redirect records of WFP, the
+    coalescing of UDP), which no one has asked for, and a hop limit on a
+    send, which Microsoft's documentation does not have among the
+    messages of `WSASendMsg`. Which messages a send is allowed is the
+    system's to say; the tests report what it took.
   - *`TF_REUSE_SOCKET` on memory the caller keeps, for an `Operation`*:
     a kept send (`send_file_kept`, `send_packets_kept`) and then
     `disconnect_for_reuse` do it in two operations; one form for each
@@ -543,10 +553,16 @@ and disabling it).
     `WriteFileGather`) are there on an `Operation`, which keeps the
     array of pages in its allocation, and on a `PinnedOperation`, which
     keeps it in its room (`ScatterRoom`).
-  - *Access lists* built from typed entries
-    (`SecurityDescriptor::from_entries`) have no owner, group, system
-    list, inheritance of entries or conditions: SDDL has all of them
-    (`SecurityDescriptor::from_sddl`).
+  - *Access lists* built from typed entries have an owner and a group
+    (`SecurityDescriptor::from_parts`) and the inheritance of each entry
+    (`AccessEntry::inheritance`), and the descriptor goes to a call
+    oscall does not make (`as_raw`: a directory created with it). Not
+    built: the system list (auditing, labels of integrity, which want
+    `SeSecurityPrivilege` or concern the integrity of processes) and the
+    entries with conditions or of objects (`XA`, `OA`...), whose
+    conditions are a language of their own to encode: SDDL has them
+    (`SecurityDescriptor::from_sddl`). A list is always protected from
+    its parent's entries, as one for a new object wants.
 - **More of name resolution.** `net::resolve` asks the system's resolver
   on macOS and Windows, and on Linux, where the kernel has none and the C
   library's is out of reach, a resolver of oscall's own, which follows
