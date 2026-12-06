@@ -580,7 +580,9 @@ numbers.
     the tail less the head. The array of indexes the kernel reads entries
     through is written once, as the identity.
   - `Setup` has no option that changes who owns the memory of the
-    queues or how they are indexed (`NO_SQARRAY`, `NO_MMAP`). The sizes of
+    queues (`NO_MMAP`); without the array of indexes (`NO_SQARRAY`) the
+    submission ring is its counters, mapped with the completions, and
+    nothing is written to an array. The sizes of
     the entries can be doubled (`SQE128`, `CQE32`): the ring keeps a shift
     for each queue, maps and bounds the arrays by it, and every index goes
     through it; an ordinary `push` zeroes the second half of a wide entry.
@@ -612,9 +614,14 @@ numbers.
     finds it wrong; `or_unsupported` makes that `Unsupported` when an
     operation that came with the same release is missing (`MSG_RING` for
     registered ring descriptors, 5.18; `SOCKET` for rings of buffers and
-    sparse tables, 5.19; `MKDIRAT` for the limit on workers, 5.15). The
-    affinity of workers came with 5.14, which brought no operation: the
-    witness is the feature `RSRC_TAGS` (5.13), one release early. None of
+    sparse tables, 5.19; `MKDIRAT` for the limit on workers, 5.15;
+    `SEND_ZC` for the range of direct descriptors, 6.0; `FTRUNCATE` for
+    busy polling, 6.9). The affinity of workers came with 5.14, which
+    brought no operation: the witness is the feature `RSRC_TAGS` (5.13),
+    one release early. Linux 6.12 (the clock of waits, cloned buffers,
+    incremental rings of buffers) brought none either, and its witness is
+    the feature `MIN_TIMEOUT` of the same release; 6.13 (resizing) is told
+    from 6.12 by nothing, and says `EINVAL` there. None of
     this could be run on an old kernel: every machine at hand, and CI,
     has 6.x.
   - **`Sqe::flags` drops `FIXED_FILE` and `BUFFER_SELECT`.** With the
@@ -644,6 +651,50 @@ numbers.
     notification follows: the kernel had started on it. Over the loopback
     interface the kernel copies what a zero-copy send was given
     (`IORING_NOTIF_USAGE_ZC_COPIED`), and still posts both completions.
+  - **Updates and direct descriptors**, as read in the sources of Linux
+    6.18 and measured there: updating a *link* timeout takes
+    `IORING_TIMEOUT_UPDATE` as well as `IORING_LINK_TIMEOUT_UPDATE` (the
+    kernel takes an entry without the first for a removal, and answers
+    `ENOENT`); updating a poll changes what it waits for, never whether
+    it is a multishot one (only the low 16 bits of the events are
+    replaced), so `poll_update` takes no such flag. The kernel refuses
+    `O_CLOEXEC`/`SOCK_CLOEXEC` with a direct descriptor, so the direct
+    forms leave it out (`OpenHow::direct` for `openat2`, whose structure
+    is the caller's); a multishot accept into the table only takes "any
+    place". "Any place" is looked for from after the last place filled,
+    not from the first free one. `FIXED_FD_INSTALL` refuses an entry with
+    a personality (`EPERM`). `openat2`, `bind`, `epoll_ctl`, `setxattr`
+    and the timespec of an update are copied when the entry is
+    submitted; `getxattr` and `epoll_wait` write at completion, which is
+    what their contracts say.
+  - **Rings of buffers keep a map of where each buffer was put.** A
+    bundle is taken from the head of the ring, in order, from the buffer
+    the completion names: `take_bundle` looks that buffer's position up,
+    reads which buffer it put at each following place, and checks that
+    each is still the one put there and still the kernel's before taking
+    any. The count is the bytes over the size of a buffer, rounded up:
+    the kernel fills each before the next, and since 6.18 does not go on
+    after a buffer it mapped short (`IORING_RECV_PARTIAL_MAP`). Measured:
+    a bundle of 40 bytes on a Unix stream came as 32 and 8, two
+    completions, not one. An incremental group (`IOU_PBUF_RING_INC`)
+    moves the address and the length of the entry in the ring as it
+    uses a buffer, and posts `IORING_CQE_F_BUF_MORE` while it keeps it;
+    the offset of a piece is counted by the program. In the locked path
+    the kernel commits the length it read, in a worker the length it was
+    asked for: with a length of 0 that is the rest of the buffer, which
+    ends it, and the count stays right; hence the contract of
+    `IncBufRing::take`. The bookkeeping of both kinds lives in the
+    mapping, after the ring, where the kernel never looks.
+  - **Resizing** (`IORING_REGISTER_RESIZE_RINGS`, Linux 6.13, rings that
+    defer their work): the kernel writes back the offsets of the new
+    queues but not that of the array of indexes, which it neither fills
+    nor copies; writing the identity at offset 0, as a first version did,
+    overwrote the heads and tails (measured: a completion read back as
+    zeros). So only a ring without the array (`NO_SQARRAY`) is resized.
+    The kernel copies what is queued and not taken, and sets
+    `IORING_SQ_NEED_WAKEUP`, which only matters to a thread that submits,
+    which such a ring cannot have. The ring maps the queues again at the
+    same offsets and drops the old mappings.
   - **The limit on unbounded workers reads as 0 when there is none**:
     it starts as `RLIMIT_NPROC`, which the kernel keeps in an `int`
     (measured: 0 for root in the privileged container, where the limit
