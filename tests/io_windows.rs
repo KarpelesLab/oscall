@@ -1984,6 +1984,122 @@ mod more {
     }
 
     #[test]
+    fn named_pipes_with_security() {
+        use oscall::io::windows::{SecurityDescriptor, pipe_server_with_security};
+
+        let both = PipeOptions::new().read(true).write(true);
+        let first = both.first_instance(true);
+
+        // Text that is no descriptor, and text with a NUL.
+        let err = SecurityDescriptor::from_sddl("D:(this is not SDDL").unwrap_err();
+        note!("SDDL that is not: {err:?}");
+        assert_eq!(
+            SecurityDescriptor::from_sddl("D:\0").unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+
+        // Everyone denied everything: the creator too.
+        let deny = SecurityDescriptor::from_sddl("D:P(D;;GA;;;WD)").unwrap();
+        assert!(format!("{deny:?}").starts_with("SecurityDescriptor"));
+        let name = pipe_name("denied");
+        let server = pipe_server_with_security(name.as_str(), &first, &deny).unwrap();
+        assert!(!io::is_inheritable(&server).unwrap());
+        let err = pipe_client(name.as_str(), &both).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied, "{err:?}");
+        // A second instance is a right the list denies as well.
+        let err = pipe_server(name.as_str(), &both).unwrap_err();
+        note!("a second instance of a pipe that denies everything: {err:?}");
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied, "{err:?}");
+        drop(server);
+
+        // Everyone allowed everything, the descriptor used twice and sent
+        // to another thread.
+        let allow = SecurityDescriptor::from_sddl("D:P(A;;GA;;;WD)").unwrap();
+        let allow = std::thread::spawn(move || allow).join().unwrap();
+        for what in ["allowed", "allowed again"] {
+            let name = pipe_name(what);
+            let server = pipe_server_with_security(name.as_str(), &first, &allow).unwrap();
+            let client = pipe_client(name.as_str(), &both).unwrap();
+            assert_eq!(io::write(&client, b"in").unwrap(), 2);
+            let mut buf = [0u8; 4];
+            assert_eq!(io::read(&server, &mut buf).unwrap(), 2);
+        }
+    }
+
+    #[test]
+    fn named_pipes_and_their_clients() {
+        use oscall::io::windows::{
+            impersonate_pipe_client, pipe_client_process_id, pipe_client_session_id,
+            pipe_server_process_id, pipe_server_session_id,
+        };
+
+        /// Opens a file that exists, as the thread is.
+        fn open_a_file() -> std::io::Result<std::fs::File> {
+            std::fs::File::open(std::env::current_exe().unwrap())
+        }
+        const ERROR_BAD_IMPERSONATION_LEVEL: i32 = 1346;
+        const ERROR_CANNOT_IMPERSONATE: i32 = 1368;
+
+        let both = PipeOptions::new().read(true).write(true);
+        let name = pipe_name("clients");
+        let server = pipe_server(name.as_str(), &both.first_instance(true)).unwrap();
+        let client = pipe_client(name.as_str(), &both).unwrap();
+
+        // Both ends are this process.
+        let me = std::process::id();
+        assert_eq!(pipe_client_process_id(&server).unwrap(), me);
+        assert_eq!(pipe_server_process_id(&client).unwrap(), me);
+        assert_eq!(
+            pipe_client_session_id(&server).unwrap(),
+            pipe_server_session_id(&client).unwrap()
+        );
+
+        // Nothing read yet: nobody to act as, by Microsoft's
+        // documentation.
+        match impersonate_pipe_client(&server) {
+            Err(error) => {
+                note!("acting as a client before reading: {error:?}");
+                assert_eq!(error.raw_os_error(), ERROR_CANNOT_IMPERSONATE);
+            }
+            Ok(impersonation) => {
+                note!("acting as a client before reading: allowed");
+                impersonation.revert().unwrap();
+            }
+        }
+
+        // A client that lets itself be identified, and no more: the
+        // thread acts as it, and may open nothing.
+        assert_eq!(io::write(&client, b"who").unwrap(), 3);
+        let mut buf = [0u8; 8];
+        assert_eq!(io::read(&server, &mut buf).unwrap(), 3);
+        let impersonation = impersonate_pipe_client(&server).unwrap();
+        assert!(format!("{impersonation:?}").starts_with("Impersonation"));
+        let err = open_a_file().unwrap_err();
+        drop(impersonation);
+        assert_eq!(
+            err.raw_os_error(),
+            Some(ERROR_BAD_IMPERSONATION_LEVEL),
+            "{err:?}"
+        );
+        // Itself again.
+        open_a_file().unwrap();
+        drop((server, client));
+
+        // A client that lets the server act as it: the same user, which
+        // may then open what it may.
+        let name = pipe_name("impersonated");
+        let server = pipe_server(name.as_str(), &both.first_instance(true)).unwrap();
+        let client = pipe_client(name.as_str(), &both.impersonation(true)).unwrap();
+        assert_eq!(io::write(&client, b"me").unwrap(), 2);
+        assert_eq!(io::read(&server, &mut buf).unwrap(), 2);
+        let impersonation = impersonate_pipe_client(&server).unwrap();
+        let opened = open_a_file();
+        impersonation.revert().unwrap();
+        opened.unwrap();
+        open_a_file().unwrap();
+    }
+
+    #[test]
     fn named_pipes_of_messages() {
         let name = pipe_name("messages");
         let name = name.as_str();

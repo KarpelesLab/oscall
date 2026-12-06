@@ -602,6 +602,7 @@ pub struct PipeOptions {
     remote: bool,
     instances: u8,
     buffer: u32,
+    impersonation: bool,
 }
 
 impl PipeOptions {
@@ -617,6 +618,7 @@ impl PipeOptions {
             remote: false,
             instances: 0,
             buffer: 64 * 1024,
+            impersonation: false,
         }
     }
 
@@ -694,6 +696,17 @@ impl PipeOptions {
         self
     }
 
+    /// For a client: whether the server may act as it
+    /// ([`impersonate_pipe_client`]) and use what it may use, its files
+    /// and the rest (`SECURITY_IMPERSONATION`). Without it, the server
+    /// may learn who the client is, and act as it in nothing
+    /// (`SECURITY_IDENTIFICATION`).
+    #[inline]
+    pub const fn impersonation(mut self, allow: bool) -> Self {
+        self.impersonation = allow;
+        self
+    }
+
     fn settings(&self) -> Result<sys::PipeSettings> {
         if !(self.read || self.write) {
             return Err(ErrorKind::InvalidInput.into());
@@ -706,6 +719,7 @@ impl PipeOptions {
             remote: self.remote,
             instances: self.instances,
             buffer: self.buffer,
+            impersonation: self.impersonation,
         })
     }
 }
@@ -734,14 +748,198 @@ impl Default for PipeOptions {
 /// The pipe has the access list the system gives by default: by
 /// Microsoft's documentation, its creator, the administrators and the
 /// system may do everything, and everyone may read from it.
+/// [`pipe_server_with_security`] gives it another.
 ///
 /// Fails with [`InvalidInput`](ErrorKind::InvalidInput) for options that
 /// neither read nor write. `CreateNamedPipeW`.
 pub fn pipe_server<P: AsPath + ?Sized>(name: &P, options: &PipeOptions) -> Result<OwnedHandle> {
     let settings = options.settings()?;
     crate::path::with_wide(name.as_path_bytes(), |name| {
-        sys::pipe_server(name, settings)
+        // SAFETY: no security descriptor is the default one.
+        unsafe { sys::pipe_server(name, settings, core::ptr::null_mut()) }
     })
+}
+
+/// [`pipe_server`], with the owner and the access list of `security`
+/// rather than the default ones: who may open the pipe, and for what.
+///
+/// What the first instance of a pipe was given is the pipe's: the
+/// instances made after it must be allowed by it (to create an instance
+/// is a right, `FILE_CREATE_PIPE_INSTANCE`, which the creator of the
+/// first holds unless the list denies it), and what they are given
+/// themselves is not looked at. A client that the list does not allow is
+/// refused ([`PermissionDenied`](ErrorKind::PermissionDenied)).
+///
+/// ```no_run
+/// # fn main() -> oscall::Result<()> {
+/// use oscall::io::windows::{self, PipeOptions, SecurityDescriptor};
+///
+/// // Everything for the system and the administrators, reading and
+/// // writing for the users who are logged on interactively.
+/// let security = SecurityDescriptor::from_sddl("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)")?;
+/// let options = PipeOptions::new().read(true).write(true).first_instance(true);
+/// let server = windows::pipe_server_with_security(r"\\.\pipe\example", &options, &security)?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// `CreateNamedPipeW`, with `SECURITY_ATTRIBUTES`.
+pub fn pipe_server_with_security<P: AsPath + ?Sized>(
+    name: &P,
+    options: &PipeOptions,
+    security: &SecurityDescriptor,
+) -> Result<OwnedHandle> {
+    let settings = options.settings()?;
+    crate::path::with_wide(name.as_path_bytes(), |name| {
+        // SAFETY: the descriptor is one the system made, and lives until
+        // `security` is dropped.
+        unsafe { sys::pipe_server(name, settings, security.0.as_ptr()) }
+    })
+}
+
+/// A security descriptor: an owner, a group and access lists, as the
+/// system keeps them, to give what is created ([`pipe_server_with_security`]).
+///
+/// It is made from its form in text, the Security Descriptor Definition
+/// Language of Windows (SDDL): `D:` and the entries of the access list,
+/// each `(A;;rights;;;who)` to allow or `(D;;rights;;;who)` to deny, the
+/// rights as `GA` (all), `GR`, `GW`, `GX`, and who as an abbreviation
+/// (`WD` everyone, `SY` the system, `BA` the administrators, `AU` the
+/// users who have logged on, `OW` the owner) or a SID (`S-1-5-...`).
+/// `P` after `D:` keeps the list from inheriting entries. Microsoft's
+/// documentation has the whole of it.
+///
+/// It is the system's memory, freed when this is dropped (`LocalFree`).
+pub struct SecurityDescriptor(core::ptr::NonNull<core::ffi::c_void>);
+
+// SAFETY: the descriptor is memory of the process that nothing changes:
+// the system reads it.
+unsafe impl Send for SecurityDescriptor {}
+// SAFETY: as above.
+unsafe impl Sync for SecurityDescriptor {}
+
+impl SecurityDescriptor {
+    /// The descriptor `sddl` describes.
+    ///
+    /// Fails with [`InvalidInput`](ErrorKind::InvalidInput) for a text
+    /// with a NUL, and with what the system says of one it cannot read
+    /// (`ERROR_INVALID_PARAMETER`, or a code of its own such as
+    /// `ERROR_INVALID_ACL`, 1336, or `ERROR_NONE_MAPPED`, 1332, for a
+    /// name of no account).
+    ///
+    /// `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
+    pub fn from_sddl(sddl: &str) -> Result<Self> {
+        let descriptor = crate::path::with_wide(sddl.as_bytes(), sys::security_from_sddl)?;
+        core::ptr::NonNull::new(descriptor)
+            .map(Self)
+            .ok_or_else(|| ErrorKind::InvalidInput.into())
+    }
+}
+
+impl Drop for SecurityDescriptor {
+    fn drop(&mut self) {
+        // SAFETY: the memory was allocated by the system, to be freed so,
+        // and nothing refers to it any more.
+        unsafe { sys::local_free(self.0.as_ptr()) }
+    }
+}
+
+impl fmt::Debug for SecurityDescriptor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("SecurityDescriptor").field(&self.0).finish()
+    }
+}
+
+/// The calling thread acting as the client of a named pipe: see
+/// [`impersonate_pipe_client`]. Dropped, it makes the thread act as its
+/// process again (`RevertToSelf`).
+///
+/// It belongs to the thread, and can be neither sent to another nor
+/// shared with one. One is enough: the system keeps no stack of them, and
+/// the first that is dropped ends what every other started.
+#[must_use = "the thread acts as the client until this is dropped"]
+pub struct Impersonation {
+    /// Not `Send`, not `Sync`.
+    _thread: core::marker::PhantomData<*const ()>,
+}
+
+impl Impersonation {
+    /// Makes the thread act as its process again, and says if the system
+    /// failed to: then **the thread still acts as the client**, and
+    /// Microsoft's documentation has the process end rather than go on.
+    /// Dropping does the same and cannot say.
+    ///
+    /// `RevertToSelf`.
+    pub fn revert(self) -> Result<()> {
+        // What dropping would do, but saying how it went.
+        core::mem::forget(self);
+        sys::revert_to_self()
+    }
+}
+
+impl Drop for Impersonation {
+    fn drop(&mut self) {
+        let _ = sys::revert_to_self();
+    }
+}
+
+impl fmt::Debug for Impersonation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Impersonation").finish_non_exhaustive()
+    }
+}
+
+/// Makes the calling thread act as the client of the named pipe of
+/// `server`, a server's end: what the thread does from now on, until
+/// the [`Impersonation`] is dropped, it does with the identity and the
+/// rights of the client (its access token).
+///
+/// How far is the client's to say. A client of [`pipe_client`] lets the
+/// server identify it and nothing more, unless it was opened with
+/// [`PipeOptions::impersonation`]: this succeeds all the same, and what
+/// the thread then asks of the system that checks access (opening a file)
+/// fails with `ERROR_BAD_IMPERSONATION_LEVEL` (1346). And the system
+/// only lets a process act fully as a client that is the same user, or
+/// if it holds `SeImpersonatePrivilege` (which services do).
+///
+/// The identity is that of the last message read from the pipe: the
+/// server must have read something first, or this fails with
+/// `ERROR_CANNOT_IMPERSONATE` (1368).
+///
+/// `ImpersonateNamedPipeClient`.
+pub fn impersonate_pipe_client(server: impl AsHandle) -> Result<Impersonation> {
+    sys::impersonate_pipe_client(server.as_handle().as_raw())?;
+    Ok(Impersonation {
+        _thread: core::marker::PhantomData,
+    })
+}
+
+/// The process of the client of the named pipe of `server`, a server's
+/// end: the one that opened the pipe, which the system recorded.
+///
+/// `GetNamedPipeClientProcessId`.
+pub fn pipe_client_process_id(server: impl AsHandle) -> Result<u32> {
+    sys::pipe_peer(server.as_handle().as_raw(), sys::PipePeer::ClientProcess)
+}
+
+/// The session (of Terminal Services) of the client of the named pipe of
+/// `server`. `GetNamedPipeClientSessionId`.
+pub fn pipe_client_session_id(server: impl AsHandle) -> Result<u32> {
+    sys::pipe_peer(server.as_handle().as_raw(), sys::PipePeer::ClientSession)
+}
+
+/// The process of the server of the named pipe of `client`, a client's
+/// end: the one that created the instance it is connected to.
+///
+/// `GetNamedPipeServerProcessId`.
+pub fn pipe_server_process_id(client: impl AsHandle) -> Result<u32> {
+    sys::pipe_peer(client.as_handle().as_raw(), sys::PipePeer::ServerProcess)
+}
+
+/// The session of the server of the named pipe of `client`.
+/// `GetNamedPipeServerSessionId`.
+pub fn pipe_server_session_id(client: impl AsHandle) -> Result<u32> {
+    sys::pipe_peer(client.as_handle().as_raw(), sys::PipePeer::ServerSession)
 }
 
 /// Opens the client's end of the named pipe `name`, for overlapped
@@ -755,7 +953,8 @@ pub fn pipe_server<P: AsPath + ?Sized>(name: &P, options: &PipeOptions) -> Resul
 ///
 /// The server may learn who the client is and may not act in its name
 /// (`SECURITY_IDENTIFICATION`), which is not what `CreateFileW` gives a
-/// client by default.
+/// client by default, unless the options allow it
+/// ([`PipeOptions::impersonation`]).
 ///
 /// `CreateFileW`.
 pub fn pipe_client<P: AsPath + ?Sized>(name: &P, options: &PipeOptions) -> Result<OwnedHandle> {

@@ -62,6 +62,11 @@ dll!("kernel32.dll" {
         security: *const c_void,
     ) -> *mut c_void;
     fn GetCurrentProcessId() -> u32;
+    fn LocalFree(memory: *mut c_void) -> *mut c_void;
+    fn GetNamedPipeClientProcessId(pipe: *mut c_void, id: *mut u32) -> i32;
+    fn GetNamedPipeClientSessionId(pipe: *mut c_void, id: *mut u32) -> i32;
+    fn GetNamedPipeServerProcessId(pipe: *mut c_void, id: *mut u32) -> i32;
+    fn GetNamedPipeServerSessionId(pipe: *mut c_void, id: *mut u32) -> i32;
     fn GetModuleHandleW(name: *const u16) -> *mut c_void;
     fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
     fn SetFileCompletionNotificationModes(handle: *mut c_void, flags: u8) -> i32;
@@ -74,6 +79,17 @@ dll!("kernel32.dll" {
         max_collection: *const u32,
         collect_timeout: *const u32,
     ) -> i32;
+});
+
+dll!("advapi32.dll" {
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl: *const u16,
+        revision: u32,
+        descriptor: *mut *mut c_void,
+        size: *mut u32,
+    ) -> i32;
+    fn ImpersonateNamedPipeClient(pipe: *mut c_void) -> i32;
+    fn RevertToSelf() -> i32;
 });
 
 dll!("ntdll.dll" {
@@ -136,9 +152,12 @@ const PIPE_READMODE_MESSAGE: u32 = 2;
 const PIPE_UNLIMITED_INSTANCES: u32 = 255;
 const GENERIC_READ: u32 = 0x8000_0000;
 const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
-/// The server of the pipe may learn who the client is, and not act as it.
+/// The server of the pipe may learn who the client is, and not act as it;
+/// or, with the client's leave, act as it.
 const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
 const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
+const SECURITY_IMPERSONATION: u32 = 0x0002_0000;
+const SDDL_REVISION_1: u32 = 1;
 const NMPWAIT_WAIT_FOREVER: u32 = u32::MAX;
 const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
 const PIPE_REJECT_REMOTE_CLIENTS: u32 = 8;
@@ -617,11 +636,30 @@ pub(crate) struct PipeSettings {
     /// How many instances the pipe may have, 0 for no limit.
     pub(crate) instances: u8,
     pub(crate) buffer: u32,
+    /// For a client: whether the server may act as it.
+    pub(crate) impersonation: bool,
+}
+
+/// `SECURITY_ATTRIBUTES`.
+#[repr(C)]
+struct SecurityAttributes {
+    len: u32,
+    descriptor: *mut c_void,
+    inherit: i32,
 }
 
 /// `CreateNamedPipeW`: an instance of the pipe `name`, open for overlapped
-/// operation and not inheritable.
-pub(crate) fn pipe_server(name: &[u16], settings: PipeSettings) -> Result<OwnedHandle> {
+/// operation and not inheritable, with the security descriptor `security`
+/// or, null, the default one.
+///
+/// # Safety
+///
+/// `security` is null or a valid security descriptor.
+pub(crate) unsafe fn pipe_server(
+    name: &[u16],
+    settings: PipeSettings,
+    security: *mut c_void,
+) -> Result<OwnedHandle> {
     let mut open_mode = crate::sys::fs::FILE_FLAG_OVERLAPPED;
     if settings.read {
         open_mode |= PIPE_ACCESS_INBOUND;
@@ -643,8 +681,14 @@ pub(crate) fn pipe_server(name: &[u16], settings: PipeSettings) -> Result<OwnedH
         0 | 255 => PIPE_UNLIMITED_INSTANCES,
         instances => instances.into(),
     };
-    // SAFETY: the name is NUL-terminated. Without security attributes the
-    // handle is not inheritable.
+    let attributes = SecurityAttributes {
+        len: size_of::<SecurityAttributes>() as u32,
+        descriptor: security,
+        inherit: 0,
+    };
+    // SAFETY: the name is NUL-terminated, the attributes are read by the
+    // call and their descriptor is the caller's to vouch for. The handle is
+    // not inheritable.
     let pipe = unsafe {
         CreateNamedPipeW(
             name.as_ptr(),
@@ -654,7 +698,7 @@ pub(crate) fn pipe_server(name: &[u16], settings: PipeSettings) -> Result<OwnedH
             settings.buffer,
             settings.buffer,
             0,
-            ptr::null(),
+            (&raw const attributes).cast(),
         )
     };
     if pipe == INVALID_HANDLE_VALUE {
@@ -682,7 +726,13 @@ pub(crate) fn pipe_client(name: &[u16], settings: PipeSettings) -> Result<OwnedH
         name,
         access,
         OPEN_EXISTING,
-        crate::sys::fs::FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+        crate::sys::fs::FILE_FLAG_OVERLAPPED
+            | SECURITY_SQOS_PRESENT
+            | if settings.impersonation {
+                SECURITY_IMPERSONATION
+            } else {
+                SECURITY_IDENTIFICATION
+            },
     )?;
     if settings.message && settings.read {
         let mode = PIPE_READMODE_MESSAGE;
@@ -728,6 +778,76 @@ pub(crate) fn wait_pipe(name: &[u16], timeout: Option<Duration>) -> Result<bool>
             return Err(error);
         }
     }
+}
+
+/// A security descriptor made from its form in text, SDDL
+/// (`ConvertStringSecurityDescriptorToSecurityDescriptorW`): to be freed
+/// with [`local_free`].
+pub(crate) fn security_from_sddl(sddl: &[u16]) -> Result<*mut c_void> {
+    let mut descriptor = ptr::null_mut();
+    // SAFETY: the text is NUL-terminated; the call writes one pointer, and
+    // no size is asked for.
+    cvt(unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &raw mut descriptor,
+            ptr::null_mut(),
+        )
+    })?;
+    if descriptor.is_null() {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    Ok(descriptor)
+}
+
+/// `LocalFree`.
+///
+/// # Safety
+///
+/// `memory` was allocated by the system for the process to free with
+/// `LocalFree`, and is not used afterwards.
+pub(crate) unsafe fn local_free(memory: *mut c_void) {
+    // SAFETY: the caller's contract.
+    unsafe { LocalFree(memory) };
+}
+
+/// `ImpersonateNamedPipeClient`: the calling thread acts as the client of
+/// the pipe of `server`.
+pub(crate) fn impersonate_pipe_client(server: RawHandle) -> Result<()> {
+    // SAFETY: no memory is involved.
+    cvt(unsafe { ImpersonateNamedPipeClient(server) })
+}
+
+/// `RevertToSelf`: the calling thread acts as its process again.
+pub(crate) fn revert_to_self() -> Result<()> {
+    // SAFETY: no memory is involved.
+    cvt(unsafe { RevertToSelf() })
+}
+
+/// What [`pipe_peer`] asks of a pipe.
+#[derive(Clone, Copy)]
+pub(crate) enum PipePeer {
+    ClientProcess,
+    ClientSession,
+    ServerProcess,
+    ServerSession,
+}
+
+/// The process or the session of either end of a named pipe
+/// (`GetNamedPipeClientProcessId` and the three others).
+pub(crate) fn pipe_peer(pipe: RawHandle, what: PipePeer) -> Result<u32> {
+    let mut id = 0;
+    // SAFETY: each writes one `ULONG`.
+    cvt(unsafe {
+        match what {
+            PipePeer::ClientProcess => GetNamedPipeClientProcessId(pipe, &raw mut id),
+            PipePeer::ClientSession => GetNamedPipeClientSessionId(pipe, &raw mut id),
+            PipePeer::ServerProcess => GetNamedPipeServerProcessId(pipe, &raw mut id),
+            PipePeer::ServerSession => GetNamedPipeServerSessionId(pipe, &raw mut id),
+        }
+    })?;
+    Ok(id)
 }
 
 /// A name for a pipe, that nothing else has: the process, a count, and
