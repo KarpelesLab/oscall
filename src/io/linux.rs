@@ -303,7 +303,7 @@ mod bufs;
 mod ops;
 mod register;
 
-pub use bufs::{Buf, BufRing, Bundle, BundleBytes, IncBufRing, Piece};
+pub use bufs::{Buf, BufRing, Bundle, BundleBytes, IncBufRing, Piece, SendBuf, SendBufRing};
 pub use register::Cancel;
 
 pub use ops::{
@@ -912,7 +912,7 @@ pub enum Opcode {
     Fadvise = 24,
     /// [`Sqe::madvise`].
     Madvise = 25,
-    /// [`Sqe::send`].
+    /// [`Sqe::send`], [`Sqe::send_bundle`].
     Send = 26,
     /// [`Sqe::recv`], [`Sqe::recv_multishot`].
     Recv = 27,
@@ -1918,6 +1918,36 @@ impl Sqe {
         unsafe { Self(raw).buffer_select(group) }
     }
 
+    /// Sends from `socket` what is queued in the [`SendBufRing`] of the
+    /// group `group`, in the order it was queued: all of it, buffer after
+    /// buffer, as one send (`IORING_OP_SEND` with
+    /// `IORING_RECVSEND_BUNDLE`, Linux 6.10: [`Features::RECVSEND_BUNDLE`];
+    /// `InvalidInput` in the completion before). The completion has the
+    /// count of bytes sent and names the first buffer;
+    /// [`SendBufRing::complete`] makes the buffers the program's again.
+    ///
+    /// While there is more queued when a send is done, the kernel goes on
+    /// with it: the entry then has several completions, as a
+    /// [multishot](self#multishot) one does, each with [`Cqe::has_more`]
+    /// but the last. A send that is short ends the entry: on a stream it
+    /// takes an error for that, and what the kernel picked and did not send
+    /// is lost.
+    ///
+    /// (To send one buffer at a time, [`send`](Self::send) with a null
+    /// pointer and a length of 0, and [`buffer_select`](Self::buffer_select).)
+    ///
+    /// # Safety
+    ///
+    /// As [`buffer_select`](Self::buffer_select).
+    #[inline]
+    pub unsafe fn send_bundle(socket: impl AsSocket, group: u16, flags: SendFlags) -> Self {
+        let mut raw = Self::op(Opcode::Send, socket_fd(socket));
+        raw.op_flags = crate::sys::net::send_flags(flags) as u32;
+        raw.ioprio = sys::IORING_RECVSEND_BUNDLE;
+        // SAFETY: the caller's contract.
+        unsafe { Self(raw).buffer_select(group) }
+    }
+
     /// [`recv_multishot`](Self::recv_multishot), each completion of which
     /// is a [bundle](Self::recv_bundle) (Linux 6.10).
     ///
@@ -1989,7 +2019,9 @@ impl Sqe {
     /// entry was made with (make it with a null pointer; its length is
     /// then the most to transfer). For
     /// [`read`](Self::read), [`recv`](Self::recv) and
-    /// [`recvmsg`](Self::recvmsg). See
+    /// [`recvmsg`](Self::recvmsg), and for [`send`](Self::send) from a
+    /// [`SendBufRing`] (Linux 6.10; with a length of 0, which sends the
+    /// whole of the first buffer queued). See
     /// [the module documentation](self#buffers-the-kernel-picks).
     ///
     /// The completion names the buffer ([`Cqe::buffer_id`]); with none

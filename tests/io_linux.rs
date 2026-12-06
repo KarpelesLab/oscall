@@ -30,8 +30,8 @@ use oscall::fs::{self, OpenOptions};
 use oscall::io::linux::{
     Advice, BufRing, CURRENT_POSITION, Cancel, DirectSlot, EpollEvent, EpollOp, FallocateMode,
     Features, FileSlot, FutexWaitv, IncBufRing, MsgHdr, Opcode, OpenHow, RawSqe, RecvMsgOut,
-    RegisterOp, RenameFlags, ResolveFlags, Restriction, Ring, Setup, SockAddr, SpliceFlags, Sqe,
-    SqeFlags, Statx, SyncRangeFlags, Timespec, WaitInfo,
+    RegisterOp, RenameFlags, ResolveFlags, Restriction, Ring, SendBufRing, Setup, SockAddr,
+    SpliceFlags, Sqe, SqeFlags, Statx, SyncRangeFlags, Timespec, WaitInfo,
 };
 use oscall::io::{self, IoSlice, IoSliceMut, SeekFrom};
 use oscall::net::{self, Address, Family, OwnedSocket, Protocol, RecvFlags, SendFlags, Type};
@@ -4440,4 +4440,160 @@ fn napi_by_identifier() {
     let err = ring.napi_remove_id(ID + 1).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::NotFound);
     ring.unregister_napi().unwrap();
+}
+
+#[test]
+fn sending_from_a_group() {
+    const GROUP: u16 = 6;
+    let Some(mut ring) = ring(8) else { return };
+    let mut bufs = match SendBufRing::new(&ring, GROUP, 8, 16) {
+        Ok(bufs) => bufs,
+        Err(error) if too_old("rings of buffers", (5, 19), &error) => return,
+        Err(error) => panic!("SendBufRing::new: {error}"),
+    };
+    assert_eq!((bufs.available(), bufs.queued()), (8, 0));
+    let (near, far) = stream_pair();
+    let receive = |len: usize| {
+        let mut data = vec![0u8; len];
+        let mut got = 0;
+        while got < len {
+            got += net::recv(&far, &mut data[got..], RecvFlags::empty()).unwrap();
+        }
+        data
+    };
+    // One buffer a send: the first queued, whole.
+    let data: Vec<u8> = (0..40u8).collect();
+    assert_eq!(bufs.queue_bytes(&data), 40);
+    assert_eq!((bufs.available(), bufs.queued()), (5, 3));
+    for (round, len) in [16, 16, 8].into_iter().enumerate() {
+        // SAFETY: `bufs` outlives the completion, taken below; one entry
+        // at a time sends from it.
+        let send = unsafe {
+            Sqe::send(&near, std::ptr::null(), 0, SendFlags::empty()).buffer_select(GROUP)
+        };
+        ring.push(send.user_data(1)).unwrap();
+        let cqe = reap(&mut ring, 1)[0];
+        match cqe.result() {
+            Ok(count) => assert_eq!(count, len),
+            Err(error) if round == 0 && too_old("sending from a group", (6, 10), &error) => {
+                return;
+            }
+            Err(error) => panic!("send: {error}"),
+        }
+        // SAFETY: as above.
+        assert_eq!(unsafe { bufs.complete(&cqe) }, Some(1));
+    }
+    assert_eq!(receive(40), data);
+    assert_eq!((bufs.available(), bufs.queued()), (8, 0));
+
+    // Bundles: everything queued, in one send, many times round the ring.
+    let mut most = 0;
+    for round in 0..10u32 {
+        let len = 20 + (round as usize * 13) % 100;
+        let data: Vec<u8> = (0..len).map(|i| (i as u32 * 7 + round) as u8).collect();
+        assert_eq!(bufs.queue_bytes(&data), len);
+        let buffers = len.div_ceil(16) as u16;
+        assert_eq!(bufs.queued(), buffers);
+        // SAFETY: as above.
+        let send = unsafe { Sqe::send_bundle(&near, GROUP, SendFlags::empty()) };
+        ring.push(send.user_data(2)).unwrap();
+        let mut sent = 0;
+        let mut released = 0;
+        loop {
+            let cqe = reap(&mut ring, 1)[0];
+            match cqe.result() {
+                Ok(count) => sent += count as usize,
+                Err(error) if round == 0 && too_old("bundles of sends", (6, 10), &error) => {
+                    return;
+                }
+                Err(error) => panic!("send_bundle: {error}"),
+            }
+            // SAFETY: as above.
+            let count = unsafe { bufs.complete(&cqe) }.unwrap();
+            most = most.max(count);
+            released += count;
+            if !cqe.has_more() {
+                break;
+            }
+        }
+        assert_eq!((sent, released), (len, buffers));
+        assert_eq!(receive(len), data);
+        assert_eq!((bufs.available(), bufs.queued()), (8, 0));
+    }
+    assert!(most > 1, "no send took more than one buffer");
+
+    // Filled by hand; given back unsent.
+    let mut buf = bufs.get().unwrap();
+    bufs.buf_mut(&mut buf)[..3].copy_from_slice(b"abc");
+    let id = buf.id();
+    bufs.queue(buf, 3);
+    let mut empty = bufs.get().unwrap();
+    assert_ne!(empty.id(), id);
+    assert_eq!(bufs.buf_mut(&mut empty).len(), 16);
+    bufs.queue(empty, 0);
+    assert_eq!((bufs.available(), bufs.queued()), (7, 1));
+    // SAFETY: as above.
+    let send = unsafe { Sqe::send_bundle(&near, GROUP, SendFlags::empty()) };
+    ring.push(send.user_data(3)).unwrap();
+    let cqe = reap(&mut ring, 1)[0];
+    assert_eq!(cqe.result().unwrap(), 3);
+    // SAFETY: as above; given twice on purpose: the second is refused.
+    assert_eq!(unsafe { bufs.complete(&cqe) }, Some(1));
+    assert_eq!(unsafe { bufs.complete(&cqe) }, None);
+    assert_eq!(receive(3), b"abc");
+    // Nothing queued: no buffer, and nothing to give back.
+    // SAFETY: as above.
+    let send = unsafe { Sqe::send_bundle(&near, GROUP, SendFlags::empty()) };
+    ring.push(send.user_data(4)).unwrap();
+    let cqe = reap(&mut ring, 1)[0];
+    assert_eq!(cqe.result().unwrap_err().raw_os_error(), ENOBUFS);
+    // SAFETY: as above.
+    assert_eq!(unsafe { bufs.complete(&cqe) }, None);
+    // Every buffer taken: none to get.
+    let held: Vec<_> = std::iter::from_fn(|| bufs.get()).collect();
+    assert_eq!(held.len(), 8);
+    for (i, buf) in held.into_iter().enumerate() {
+        bufs.queue(buf, if i < 4 { 16 } else { 0 });
+    }
+    assert_eq!((bufs.available(), bufs.queued()), (4, 4));
+
+    // A send that fails: the kernel took the buffers it picked, which the
+    // program has back with the next completion...
+    drop(far);
+    // SAFETY: as above.
+    let send = unsafe { Sqe::send_bundle(&near, GROUP, SendFlags::empty()) };
+    ring.push(send.user_data(5)).unwrap();
+    let cqe = reap(&mut ring, 1)[0];
+    assert!(cqe.result().is_err());
+    // SAFETY: as above.
+    assert_eq!(unsafe { bufs.complete(&cqe) }, Some(0));
+    assert_eq!(bufs.queued(), 4);
+    let (near, far) = stream_pair();
+    assert_eq!(bufs.queue_bytes(b"again"), 5);
+    // SAFETY: as above.
+    let send = unsafe { Sqe::send_bundle(&near, GROUP, SendFlags::empty()) };
+    ring.push(send.user_data(6)).unwrap();
+    let cqe = reap(&mut ring, 1)[0];
+    assert_eq!(cqe.result().unwrap(), 5);
+    // SAFETY: as above.
+    assert_eq!(unsafe { bufs.complete(&cqe) }, Some(5));
+    assert_eq!((bufs.available(), bufs.queued()), (8, 0));
+    let mut got = [0u8; 5];
+    net::recv(&far, &mut got, RecvFlags::empty()).unwrap();
+    assert_eq!(&got, b"again");
+    // ...or once it asks where the kernel is.
+    drop(far);
+    assert_eq!(bufs.queue_bytes(&[1; 40]), 40);
+    // SAFETY: as above.
+    let send = unsafe { Sqe::send_bundle(&near, GROUP, SendFlags::empty()) };
+    ring.push(send.user_data(7)).unwrap();
+    let cqe = reap(&mut ring, 1)[0];
+    assert!(cqe.result().is_err());
+    // SAFETY: as above.
+    assert_eq!(unsafe { bufs.complete(&cqe) }, Some(0));
+    // SAFETY: no entry sends from the group any more.
+    assert_eq!(unsafe { bufs.reclaim() }.unwrap(), 3);
+    assert_eq!(unsafe { bufs.reclaim() }.unwrap(), 0);
+    assert_eq!((bufs.available(), bufs.queued()), (8, 0));
+    assert_eq!(ring.in_flight(), 0);
 }

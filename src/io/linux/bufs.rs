@@ -1,6 +1,8 @@
 //! Rings of buffers the kernel picks from: [`BufRing`], whose buffers are
-//! handed out whole, one a completion or several ([`Bundle`]), and
-//! [`IncBufRing`], whose buffers are handed out in pieces.
+//! handed out whole, one a completion or several ([`Bundle`]),
+//! [`IncBufRing`], whose buffers are handed out in pieces, and
+//! [`SendBufRing`], whose buffers the program fills for the kernel to
+//! send.
 
 use core::fmt;
 use core::mem::ManuallyDrop;
@@ -61,7 +63,16 @@ unsafe impl Sync for Group {}
 const IOU_PBUF_RING_INC: u16 = 2;
 
 impl Group {
-    fn new(ring: &Ring, group: u16, count: u16, buf_len: u32, flags: u16) -> Result<Self> {
+    /// A group of `count` buffers of `buf_len` bytes; with `fill`, all of
+    /// them the kernel's to pick.
+    fn new(
+        ring: &Ring,
+        group: u16,
+        count: u16,
+        buf_len: u32,
+        flags: u16,
+        fill: bool,
+    ) -> Result<Self> {
         if !count.is_power_of_two() || count > 1 << 15 || buf_len == 0 {
             return Err(ErrorKind::InvalidInput.into());
         }
@@ -138,8 +149,10 @@ impl Group {
             bufs,
             map: ManuallyDrop::new(map),
         };
-        for id in 0..count {
-            this.add(id);
+        if fill {
+            for id in 0..count {
+                this.add(id);
+            }
         }
         Ok(this)
     }
@@ -183,6 +196,12 @@ impl Group {
     /// Makes the buffer `id`, which the kernel does not have, the next it
     /// will pick, whole.
     fn add(&mut self, id: u16) {
+        self.add_len(id, self.buf_len);
+    }
+
+    /// Makes the first `len` bytes of the buffer `id`, which the kernel
+    /// does not have, the next it will pick.
+    fn add_len(&mut self, id: u16, len: u32) {
         let place = self.tail & (self.count - 1);
         let addr = self.bufs.addr().get() + usize::from(id) * self.buf_len as usize;
         // SAFETY: the place is within the ring. The kernel reads the
@@ -193,7 +212,7 @@ impl Group {
         unsafe {
             let entry = self.entries.add(usize::from(place)).as_ptr();
             (&raw mut (*entry).addr).write(addr as u64);
-            (&raw mut (*entry).len).write(self.buf_len);
+            (&raw mut (*entry).len).write(len);
             (&raw mut (*entry).bid).write(id);
         }
         self.set(self.position, id, self.tail);
@@ -393,7 +412,7 @@ impl BufRing {
     /// [`AlreadyExists`](ErrorKind::AlreadyExists) if the ring has a
     /// group of that number.
     pub fn new(ring: &Ring, group: u16, count: u16, buf_len: u32) -> Result<Self> {
-        Group::new(ring, group, count, buf_len, 0).map(Self)
+        Group::new(ring, group, count, buf_len, 0, true).map(Self)
     }
 
     /// The number of the group, for
@@ -624,7 +643,7 @@ impl IncBufRing {
     /// [`Unsupported`](ErrorKind::Unsupported) on a kernel older than
     /// 6.12.
     pub fn new(ring: &Ring, group: u16, count: u16, buf_len: u32) -> Result<Self> {
-        Group::new(ring, group, count, buf_len, IOU_PBUF_RING_INC).map(Self)
+        Group::new(ring, group, count, buf_len, IOU_PBUF_RING_INC, true).map(Self)
     }
 
     /// The number of the group, for
@@ -736,6 +755,299 @@ impl fmt::Debug for IncBufRing {
             .field("count", &self.0.count)
             .field("buf_len", &self.0.buf_len)
             .field("held", &self.0.held)
+            .finish_non_exhaustive()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Buffers to send from
+// ---------------------------------------------------------------------------
+
+/// A buffer of a [`SendBufRing`] the program fills: [`SendBufRing::get`]
+/// makes it, [`SendBufRing::buf_mut`] writes it and
+/// [`SendBufRing::queue`] hands it to the kernel.
+#[derive(Debug)]
+pub struct SendBuf {
+    id: u16,
+}
+
+impl SendBuf {
+    /// The number of the buffer in its group.
+    #[inline]
+    pub const fn id(&self) -> u16 {
+        self.id
+    }
+}
+
+/// The states of a buffer of a [`SendBufRing`].
+const FREE: u8 = 0;
+const HELD: u8 = 1;
+const QUEUED: u8 = 2;
+/// The end of the list of free buffers.
+const NONE: u16 = u16::MAX;
+
+/// A group of buffers the kernel *sends from*, which owns their memory:
+/// the reverse of a [`BufRing`]. The program fills a buffer and queues it,
+/// and an entry that sends from the group
+/// ([`Sqe::send`](super::Sqe::send) with
+/// [`buffer_select`](super::Sqe::buffer_select), or
+/// [`Sqe::send_bundle`](super::Sqe::send_bundle); Linux 6.10) sends what
+/// was queued, in the order it was, when it runs. A ring of buffers
+/// shared with the kernel, as `BufRing` is (`IORING_REGISTER_PBUF_RING`).
+///
+/// The point is order: data queued while a send is in flight goes after
+/// it, with no second entry racing the first, and a
+/// [bundle](super::Sqe::send_bundle) sends all that is queued at once.
+///
+/// [`get`](Self::get) gives a buffer that is the program's,
+/// [`buf_mut`](Self::buf_mut) writes it, [`queue`](Self::queue) makes it
+/// the kernel's to send (a write to shared memory, no system call), and
+/// [`complete`](Self::complete) makes the buffers a completion says were
+/// sent the program's again. ([`queue_bytes`](Self::queue_bytes) does the
+/// first three with a copy.)
+///
+/// What the kernel says is how many bytes it sent and which buffer it
+/// started with; it takes the buffers it picks from the ring when it picks
+/// them. So a buffer is the program's again once a completion counts it
+/// among the bytes sent, or a completion names a buffer queued after it:
+/// what a send that failed or stopped short had picked and not sent comes
+/// back with the next completion, or with [`reclaim`](Self::reclaim). The
+/// data of those buffers is not sent: on a stream, that is a stream the
+/// kernel has given up on (a send ends short on an error only).
+///
+/// Dropping it takes the group from the ring and frees the memory, as a
+/// `BufRing` does; the entries that send from the group are what must not
+/// outlive it.
+pub struct SendBufRing {
+    group: Group,
+    /// The oldest position of the ring whose buffer is not the program's.
+    done: u16,
+    /// The first free buffer, and how many there are.
+    free: u16,
+    available: u16,
+}
+
+impl SendBufRing {
+    /// Makes the group `group` of `ring`: `count` buffers of `buf_len`
+    /// bytes each, all of them the program's to fill. `count` must be a
+    /// power of two, at most 32768. Fails as [`BufRing::new`] does.
+    pub fn new(ring: &Ring, group: u16, count: u16, buf_len: u32) -> Result<Self> {
+        let mut group = Group::new(ring, group, count, buf_len, 0, false)?;
+        // Every buffer free, each linked to the next.
+        for id in 0..count {
+            group.set(group.next, id, if id + 1 < count { id + 1 } else { NONE });
+        }
+        Ok(Self {
+            group,
+            done: 0,
+            free: 0,
+            available: count,
+        })
+    }
+
+    /// The number of the group, for
+    /// [`Sqe::buffer_select`](super::Sqe::buffer_select) and
+    /// [`Sqe::send_bundle`](super::Sqe::send_bundle).
+    #[inline]
+    pub fn group(&self) -> u16 {
+        self.group.group
+    }
+
+    /// How many buffers the group has.
+    #[inline]
+    pub fn count(&self) -> u16 {
+        self.group.count
+    }
+
+    /// The size of each buffer.
+    #[inline]
+    pub fn buf_len(&self) -> u32 {
+        self.group.buf_len
+    }
+
+    /// How many buffers [`get`](Self::get) can give.
+    #[inline]
+    pub fn available(&self) -> u16 {
+        self.available
+    }
+
+    /// How many buffers are queued and not yet counted as sent.
+    #[inline]
+    pub fn queued(&self) -> u16 {
+        self.group.tail.wrapping_sub(self.done)
+    }
+
+    /// A buffer to fill, if one is free.
+    pub fn get(&mut self) -> Option<SendBuf> {
+        let group = &mut self.group;
+        let id = self.free;
+        if group.get(group.state, id)? != FREE {
+            return None;
+        }
+        self.free = group.get(group.next, id)?;
+        self.available -= 1;
+        group.set(group.state, id, HELD);
+        Some(SendBuf { id })
+    }
+
+    /// The memory of a buffer [`get`](Self::get) gave: [`buf_len`](Self::buf_len)
+    /// bytes, as the program last left them. Empty for a buffer that is
+    /// not one this group has given out.
+    pub fn buf_mut(&mut self, buf: &mut SendBuf) -> &mut [u8] {
+        let group = &mut self.group;
+        if group.get(group.state, buf.id) != Some(HELD) {
+            return &mut [];
+        }
+        let start = usize::from(buf.id) * group.buf_len as usize;
+        // SAFETY: the buffer is the program's: the kernel has not been
+        // given it, or is done with it. It is borrowed with `self`.
+        unsafe {
+            core::slice::from_raw_parts_mut(group.bufs.add(start).as_ptr(), group.buf_len as usize)
+        }
+    }
+
+    /// Queues the first `len` bytes of a buffer, after what is queued
+    /// already: the next send from the group sends them. A write to shared
+    /// memory, and no system call. With `len` 0 the buffer is free again,
+    /// and nothing is queued; a `len` beyond the buffer is the buffer.
+    pub fn queue(&mut self, buf: SendBuf, len: u32) {
+        let group = &mut self.group;
+        if group.get(group.state, buf.id) != Some(HELD) {
+            // Not one this group has given out.
+            return;
+        }
+        if len == 0 {
+            self.release(buf.id);
+            return;
+        }
+        let len = len.min(group.buf_len);
+        group.set(group.state, buf.id, QUEUED);
+        group.add_len(buf.id, len);
+        group.set(group.used, buf.id, len);
+    }
+
+    /// Copies as much of `data` as free buffers take into them, and
+    /// queues them: returns how many bytes it took.
+    pub fn queue_bytes(&mut self, data: &[u8]) -> usize {
+        let mut taken = 0;
+        while taken < data.len() {
+            let Some(mut buf) = self.get() else { break };
+            let room = self.buf_mut(&mut buf);
+            let len = room.len().min(data.len() - taken);
+            room[..len].copy_from_slice(&data[taken..taken + len]);
+            taken += len;
+            self.queue(buf, len as u32);
+        }
+        taken
+    }
+
+    /// Makes the buffer `id` free.
+    fn release(&mut self, id: u16) {
+        let group = &mut self.group;
+        group.set(group.state, id, FREE);
+        group.set(group.next, id, self.free);
+        self.free = id;
+        self.available += 1;
+    }
+
+    /// Makes the buffers from the oldest queued to the position `to` (not
+    /// included) free: the kernel is done with them.
+    fn release_to(&mut self, to: u16) -> u16 {
+        let mut released = 0;
+        while self.done != to {
+            let group = &self.group;
+            let place = self.done & (group.count - 1);
+            if let Some(id) = group.get(group.slot, place)
+                && group.get(group.state, id) == Some(QUEUED)
+            {
+                self.release(id);
+                released += 1;
+            }
+            self.done = self.done.wrapping_add(1);
+        }
+        released
+    }
+
+    /// Makes the buffers a completion of a send from this group says the
+    /// kernel is done with the program's again, and returns how many
+    /// there were: those it sent the bytes of (the last perhaps in part),
+    /// and those queued before the buffer the completion names, which an
+    /// earlier send picked and did not send. `None` if the completion
+    /// names no buffer queued here (a send that found none, `ENOBUFS`).
+    ///
+    /// # Safety
+    ///
+    /// `cqe` must be a completion of an entry that sent from this group,
+    /// on the ring the group was made for, given here once, and in the
+    /// order they came. **One entry at a time may send from the group**:
+    /// the buffers before the one a completion names are counted as done
+    /// with, which those another entry still sends from are not.
+    pub unsafe fn complete(&mut self, cqe: &Cqe) -> Option<u16> {
+        let group = &self.group;
+        let first = cqe.buffer_id()?;
+        if group.get(group.state, first)? != QUEUED {
+            return None;
+        }
+        let start = group.get(group.position, first)?;
+        let queued = group.tail.wrapping_sub(self.done);
+        if start.wrapping_sub(self.done) >= queued {
+            return None;
+        }
+        let mut released = self.release_to(start);
+        // The buffers whose bytes were sent, from the first.
+        let mut left = cqe.raw_result().max(0) as u32;
+        while left > 0 && self.done != self.group.tail {
+            let group = &self.group;
+            let id = group.get(group.slot, self.done & (group.count - 1))?;
+            left = left.saturating_sub(group.get(group.used, id)?);
+            released += self.release_to(self.done.wrapping_add(1));
+        }
+        Some(released)
+    }
+
+    /// Asks the kernel how far it has taken buffers from the ring, and
+    /// makes those it took the program's again: what a send that failed
+    /// or stopped short picked and did not send. Returns how many
+    /// (`IORING_REGISTER_PBUF_STATUS`, Linux 6.8; every kernel that sends
+    /// from a group has it).
+    ///
+    /// # Safety
+    ///
+    /// No entry that sends from the group may be in flight: the kernel
+    /// takes a buffer when it picks it, not when it is done with it.
+    pub unsafe fn reclaim(&mut self) -> Result<u16> {
+        let mut status = sys::BufStatus {
+            buf_group: u32::from(self.group.group),
+            head: 0,
+            resv: [0; 8],
+        };
+        // SAFETY: the operation reads one structure and writes the head to
+        // it.
+        unsafe {
+            sys::register(
+                self.group.fd.as_raw(),
+                sys::IORING_REGISTER_PBUF_STATUS,
+                (&raw mut status).cast(),
+                1,
+            )
+        }?;
+        // The kernel's head is the 16 bits of a position.
+        let head = status.head as u16;
+        if head.wrapping_sub(self.done) > self.queued() {
+            return Err(ErrorKind::Other.into());
+        }
+        Ok(self.release_to(head))
+    }
+}
+
+impl fmt::Debug for SendBufRing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SendBufRing")
+            .field("group", &self.group.group)
+            .field("count", &self.group.count)
+            .field("buf_len", &self.group.buf_len)
+            .field("available", &self.available)
+            .field("queued", &self.queued())
             .finish_non_exhaustive()
     }
 }
