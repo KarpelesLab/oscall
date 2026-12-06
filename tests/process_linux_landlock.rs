@@ -114,6 +114,13 @@ fn rights() {
         format!("{flags:?}"),
         "RestrictFlags(LOG_SAME_EXEC_OFF | LOG_NEW_EXEC_ON | LOG_SUBDOMAINS_OFF)"
     );
+    assert!(RestrictFlags::for_abi(6).is_empty());
+    assert_eq!(RestrictFlags::for_abi(7), flags);
+    assert_eq!(
+        RestrictFlags::for_abi(8),
+        flags | RestrictFlags::ALL_THREADS
+    );
+    assert_eq!(RestrictFlags::for_abi(u32::MAX), RestrictFlags::for_abi(8));
 }
 
 /// What a ruleset takes and refuses. No thread is restricted: a ruleset
@@ -401,6 +408,35 @@ mod children {
         before.join().unwrap();
         assert!(denied.join("by-a-thread").exists());
 
+        // Every thread at once (version 8): one that was there before is
+        // restricted with the caller.
+        let (ask, asked) = std::sync::mpsc::channel::<PathBuf>();
+        let (answer, answered) = std::sync::mpsc::channel();
+        let other = std::thread::spawn(move || {
+            for path in asked {
+                answer.send(std::fs::write(path, "")).unwrap();
+            }
+        });
+        let all_threads = abi >= 8;
+        if all_threads {
+            landlock::restrict_self(&ruleset, RestrictFlags::ALL_THREADS).unwrap();
+            ask.send(denied.join("by-another-thread")).unwrap();
+            let error = answered.recv().unwrap().unwrap_err();
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "{error:?}"
+            );
+            ask.send(allowed.join("by-another-thread")).unwrap();
+            answered.recv().unwrap().unwrap();
+        } else {
+            let error = landlock::restrict_self(&ruleset, RestrictFlags::ALL_THREADS).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+            common::note("skipped: no restriction of every thread before Landlock version 8");
+        }
+        drop(ask);
+        other.join().unwrap();
+
         // Ports, and other processes: a second layer.
         let net = AccessNet::for_abi(abi) & AccessNet::BIND_TCP;
         let scopes = Scope::for_abi(abi) & Scope::SIGNAL;
@@ -462,7 +498,7 @@ mod children {
         }
         std::fs::write(allowed.join("last"), "").unwrap();
         // Sixteen layers, and no more.
-        let mut layers = 3 - usize::from(net.is_empty());
+        let mut layers = 3 - usize::from(net.is_empty()) + usize::from(all_threads);
         let error = loop {
             match landlock::restrict_self(&listing, RestrictFlags::empty()) {
                 Ok(()) => layers += 1,

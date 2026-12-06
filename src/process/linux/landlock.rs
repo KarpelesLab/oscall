@@ -35,7 +35,9 @@
 //! filter it wants a thread that may not gain privileges
 //! ([`set_no_new_privileges`](super::set_no_new_privileges)), or
 //! `CAP_SYS_ADMIN`. [`ConfineExt::landlock`](super::ConfineExt::landlock)
-//! restricts a child alone, before its program starts.
+//! restricts a child alone, before its program starts, and
+//! [`RestrictFlags::ALL_THREADS`] (version 8) every thread of the process
+//! at once.
 //!
 //! Files that are open stay open, with what they could do: a restriction
 //! is about what is opened from then on. (Truncating and the `ioctl`s of
@@ -53,7 +55,8 @@
 //! refuses ([`InvalidInput`](crate::ErrorKind::InvalidInput)) a ruleset
 //! that handles a kind of access it does not know, since it could not
 //! enforce it; [`AccessFs::for_abi`], [`AccessNet::for_abi`] and
-//! [`Scope::for_abi`] are what a version knows, to mask a ruleset with.
+//! [`Scope::for_abi`] are what a version knows, to mask a ruleset with,
+//! and [`RestrictFlags::for_abi`] the flags it takes.
 //! What an older kernel cannot restrict is then not restricted: a program
 //! decides whether that is good enough for it.
 //!
@@ -65,7 +68,8 @@
 //! | 4 | 6.7 | TCP ports: [`AccessNet`] |
 //! | 5 | 6.10 | [`AccessFs::IOCTL_DEV`] |
 //! | 6 | 6.12 | [`Scope`] |
-//! | 7 | 6.15 | [`RestrictFlags`] |
+//! | 7 | 6.15 | [`RestrictFlags`] of the log |
+//! | 8 | 7.0 | [`RestrictFlags::ALL_THREADS`] |
 //!
 //! # What is needed of the system
 //!
@@ -198,9 +202,10 @@ impl Scope {
 }
 
 crate::macros::flags! {
-    /// What is logged of a restriction: the flags of [`restrict_self`]
-    /// (version 7). A denied access is written to the audit log of the
-    /// system, by default until the thread runs another program.
+    /// How [`restrict_self`] restricts: what is logged of it (version
+    /// 7), and which threads (version 8). A denied access is written to
+    /// the audit log of the system, by default until the thread runs
+    /// another program.
     pub struct RestrictFlags: u32 {
         /// Nothing is logged of what the thread is denied before it runs
         /// another program (`LANDLOCK_RESTRICT_SELF_LOG_SAME_EXEC_OFF`).
@@ -211,6 +216,28 @@ crate::macros::flags! {
         /// Nothing is logged of what restrictions added later, on top of
         /// this one, deny (`LANDLOCK_RESTRICT_SELF_LOG_SUBDOMAINS_OFF`).
         const LOG_SUBDOMAINS_OFF = 1 << 2;
+        /// Every thread of the process is restricted, not the caller
+        /// alone, as if each had called with the same ruleset and flags,
+        /// at once (`LANDLOCK_RESTRICT_SELF_TSYNC`, version 8, Linux 7.0):
+        /// what a program that has threads already, a Rust program with
+        /// `std` among them, means by restricting itself. Whatever
+        /// restrictions the other threads had are replaced by the
+        /// caller's, with this one on top; a caller that may not gain
+        /// privileges ([`set_no_new_privileges`](super::set_no_new_privileges))
+        /// makes the others so too.
+        const ALL_THREADS = 1 << 3;
+    }
+}
+
+impl RestrictFlags {
+    /// The flags that version `abi` of Landlock takes ([`abi_version`]):
+    /// none before 7, all of them for a version newer than oscall knows.
+    pub const fn for_abi(abi: u32) -> Self {
+        Self(match abi {
+            0..=6 => 0,
+            7 => 0b111,
+            _ => 0b1111,
+        })
     }
 }
 
@@ -318,7 +345,11 @@ pub fn add_port_rule<R: AsHandle + ?Sized>(
 /// [`set_no_new_privileges`](super::set_no_new_privileges) nor
 /// `CAP_SYS_ADMIN`; `E2BIG` for a seventeenth layer;
 /// [`InvalidInput`](crate::ErrorKind::InvalidInput) for flags the kernel
-/// does not know.
+/// does not know (mask with [`RestrictFlags::for_abi`]). With
+/// [`RestrictFlags::ALL_THREADS`],
+/// [`OutOfMemory`](crate::ErrorKind::OutOfMemory) when the other threads
+/// could not all be restricted, and then none of them is, the caller
+/// included.
 pub fn restrict_self<R: AsHandle + ?Sized>(ruleset: &R, flags: RestrictFlags) -> Result<()> {
     sys::process::landlock::restrict_self(ruleset.as_handle(), flags)
 }
