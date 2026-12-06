@@ -243,7 +243,8 @@ asynchronous I/O for files: an operation that owns the memory of a read, a
 write or a flush, or is given memory the caller keeps, several started
 with one call, waiting for one of several, being told by a signal that a
 poller waits for, cancelling, and the limits of the system),
-`fs::unix` (owners, FIFOs, extended attributes), `fs::windows` (file
+`fs::unix` (owners, FIFOs, permission checks for the real user, extended
+attributes; the owner, FIFOs and checks under a directory too), `fs::windows` (file
 attributes, the right to execute a file that is opened),
 `fs::linux` (mounting by type, bind mounts, remounting, propagation, moving
 and unmounting, `pivot_root`, `chroot`; and the same on handles: a
@@ -531,6 +532,16 @@ and disabling it).
   (`fs::unix`), with names that mean different things; Windows has
   alternate data streams, which are files within a file, opened and read
   like files, and not values: nothing is made of them.
+- **Extended attributes under a directory.** Linux 6.13 has
+  `getxattrat`, `setxattrat`, `listxattrat` and `removexattrat`; macOS has
+  nothing of the kind, so they would be `fs::linux` alone. They are left
+  out while the kernels in use are older (`ENOSYS`, with nothing to fall
+  back on that keeps the lookup under the directory), and because what
+  they add is small: a regular file or a directory is opened with
+  `fs::open_at` and its attributes read on the handle (`fget_xattr`...),
+  and on Linux the files that cannot be opened that way (links, FIFOs,
+  devices) have no `user.` attributes. `raw::linux` makes the calls
+  meanwhile.
 - **A root directory as an option of `Command`.** Building a root is a
   sequence of mounts that depends on what is built and can fail half-way,
   where the child of `spawn` makes a fixed list of system calls. The way is

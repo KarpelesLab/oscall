@@ -255,6 +255,16 @@ numbers.
   write the maps of a child it spawns: the identifier `spawn` got names
   someone else there. The helper of `tests/fs_linux.rs` that spawns a
   child in a user namespace is therefore not given a process namespace.
+- **`faccessat` has no flags** (`fs::unix::access`): the kernel's call
+  takes three arguments, and `AT_EACCESS` and `AT_SYMLINK_NOFOLLOW` need
+  `faccessat2` (Linux 5.8). The C libraries make up the flags with `stat`
+  and a check of the bits of their own on older kernels; oscall does not
+  (that check knows neither access control lists nor capabilities), and
+  calls `faccessat2` only for what needs it: not without flags, and not
+  for `AT_EACCESS` when the real and effective identifiers are the same,
+  where it changes nothing. Some container runtimes of 2020 filtered
+  `faccessat2` with `EPERM` rather than `ENOSYS`, which is what broke
+  glibc 2.33 there.
 - **The mount calls on handles** (`fs::linux`), as measured on Linux 6.18:
   - `fspick` wants the root of a mount: a directory under one is
     `EINVAL`.
@@ -671,6 +681,9 @@ a `Result`.
 - The oldest macOS supported is 11. Do not use functions newer than that
   without a fallback: look them up with `dlsym(RTLD_DEFAULT, ..)` when
   first needed, as `sys/apple/sync.rs` does, never by declaring them.
+  `mkfifoat` (macOS 13, for `fs::unix::mkfifo_at`) is one: without it the
+  call fails with `ENOSYS`, as no other way keeps the lookup under the
+  directory.
 - Structure layouts are the same on x86_64 and aarch64, but verify each one
   against Apple's headers (the `libc` crate's `src/unix/bsd/apple` is a good
   transcription).
