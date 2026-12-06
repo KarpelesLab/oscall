@@ -29,8 +29,9 @@ use oscall::fs::unix::XattrMode;
 use oscall::fs::{self, OpenOptions};
 use oscall::io::linux::{
     Advice, BufRing, CURRENT_POSITION, DirectSlot, EpollEvent, EpollOp, FallocateMode, Features,
-    FileSlot, MsgHdr, Opcode, OpenHow, RawSqe, RegisterOp, RenameFlags, ResolveFlags, Restriction,
-    Ring, Setup, SockAddr, SpliceFlags, Sqe, SqeFlags, Statx, SyncRangeFlags, Timespec, WaitInfo,
+    FileSlot, IncBufRing, MsgHdr, Opcode, OpenHow, RawSqe, RegisterOp, RenameFlags, ResolveFlags,
+    Restriction, Ring, Setup, SockAddr, SpliceFlags, Sqe, SqeFlags, Statx, SyncRangeFlags,
+    Timespec, WaitInfo,
 };
 use oscall::io::{self, IoSlice, IoSliceMut, SeekFrom};
 use oscall::net::{self, Address, Family, OwnedSocket, Protocol, RecvFlags, SendFlags, Type};
@@ -3726,4 +3727,272 @@ fn napi_clocks_and_cloned_buffers() {
     ring.unregister_buffers().unwrap();
     other.unregister_buffers().unwrap();
     assert_eq!(&memory[..6], b"cloned");
+}
+
+#[test]
+fn bundles() {
+    const GROUP: u16 = 3;
+    let Some(mut ring) = ring(8) else { return };
+    let mut bufs = match BufRing::new(&ring, GROUP, 8, 16) {
+        Ok(bufs) => bufs,
+        Err(error) if too_old("rings of buffers", (5, 19), &error) => return,
+        Err(error) => panic!("BufRing::new: {error}"),
+    };
+    let (near, far) = stream_pair();
+    // What a bundle has fills its buffers one after the other, in the
+    // order the ring has them, from the one the completion names: all of
+    // each but the last.
+    let check = |bufs: &mut BufRing, cqe: &oscall::io::linux::Cqe, into: &mut Vec<u8>| {
+        let count = cqe.result().unwrap() as usize;
+        // SAFETY: the completion is of an entry that selected from `bufs`.
+        let bundle = unsafe { bufs.take_bundle(cqe) }.unwrap();
+        assert_eq!(bundle.len(), count);
+        assert_eq!(usize::from(bundle.count()), count.div_ceil(16).max(1));
+        assert_eq!(bufs.held(), bundle.count());
+        let pieces: Vec<&[u8]> = bufs.bundle_bytes(&bundle).collect();
+        assert_eq!(pieces.len(), usize::from(bundle.count()));
+        for piece in &pieces[..pieces.len() - 1] {
+            assert_eq!(piece.len(), 16);
+        }
+        into.extend(pieces.concat());
+        let count = bundle.count();
+        bufs.give_back_bundle(bundle);
+        assert_eq!(bufs.held(), 0);
+        count
+    };
+    // Many times round a ring of eight.
+    let mut most = 0;
+    for round in 0..8u8 {
+        let data: Vec<u8> = (0..40u32)
+            .map(|i| (u32::from(round) * 40 + i) as u8)
+            .collect();
+        net::send(&far, &data, SendFlags::empty()).unwrap();
+        let mut received = Vec::new();
+        while received.len() < data.len() {
+            // SAFETY: `bufs` outlives the completion, taken below.
+            let entry = unsafe { Sqe::recv_bundle(&near, GROUP, RecvFlags::empty()) };
+            ring.push(entry.user_data(1)).unwrap();
+            let cqe = reap(&mut ring, 1)[0];
+            match cqe.result() {
+                Ok(_) => {}
+                Err(error) if round == 0 && too_old("bundles", (6, 10), &error) => {
+                    assert!(!ring.features().contains(Features::RECVSEND_BUNDLE));
+                    return;
+                }
+                Err(error) => panic!("recv_bundle: {error}"),
+            }
+            assert!(ring.features().contains(Features::RECVSEND_BUNDLE));
+            most = most.max(check(&mut bufs, &cqe, &mut received));
+        }
+        assert_eq!(received, data);
+    }
+    assert!(most > 1, "no completion had more than one buffer");
+    // An ordinary receive is a bundle of one.
+    net::send(&far, b"one", SendFlags::empty()).unwrap();
+    // SAFETY: as above.
+    let entry = unsafe { Sqe::recv(&near, std::ptr::null_mut(), 16, RecvFlags::empty()) };
+    // SAFETY: as above.
+    ring.push(unsafe { entry.buffer_select(GROUP) }).unwrap();
+    let cqe = reap(&mut ring, 1)[0];
+    // SAFETY: as above.
+    let bundle = unsafe { bufs.take_bundle(&cqe) }.unwrap();
+    assert_eq!(bundle.count(), 1);
+    assert_eq!(bufs.bundle_bytes(&bundle).collect::<Vec<_>>(), [b"one"]);
+    // SAFETY: deliberately given twice: refused, as the buffer is held.
+    assert!(unsafe { bufs.take_bundle(&cqe) }.is_none());
+    bufs.give_back_bundle(bundle);
+
+    // As a multishot receive, until it is cancelled.
+    // SAFETY: as above.
+    let entry = unsafe { Sqe::recv_multishot_bundle(&near, GROUP, RecvFlags::empty()) };
+    ring.push(entry.user_data(2)).unwrap();
+    ring.submit().unwrap();
+    net::send(&far, &[7; 40], SendFlags::empty()).unwrap();
+    let mut received = Vec::new();
+    while received.len() < 40 {
+        let cqe = reap(&mut ring, 1)[0];
+        assert_eq!(cqe.user_data(), 2);
+        assert!(cqe.has_more());
+        check(&mut bufs, &cqe, &mut received);
+    }
+    assert_eq!(received, [7; 40]);
+    ring.push(Sqe::cancel(2)).unwrap();
+    let done = reap(&mut ring, 2);
+    assert!(!of(&done, 2).has_more());
+    assert_eq!(ring.in_flight(), 0);
+    assert_eq!(bufs.held(), 0);
+}
+
+#[test]
+fn buffers_in_pieces() {
+    const GROUP: u16 = 4;
+    let Some(mut ring) = ring(8) else { return };
+    let mut bufs = match IncBufRing::new(&ring, GROUP, 2, 64) {
+        Ok(bufs) => bufs,
+        Err(error) if too_old("incremental rings of buffers", (6, 12), &error) => return,
+        Err(error) => panic!("IncBufRing::new: {error}"),
+    };
+    assert!(format!("{bufs:?}").contains("IncBufRing"));
+    let (near, far) = stream_pair();
+    // SAFETY: `bufs` outlives the last completion of the entry; it is the
+    // one entry of the group, with a length of 0, and its completions are
+    // taken in order.
+    let entry = unsafe { Sqe::recv_multishot(&near, GROUP, RecvFlags::empty()) };
+    ring.push(entry.user_data(1)).unwrap();
+    ring.submit().unwrap();
+    let receive = |data: &[u8], ring: &mut Ring| {
+        net::send(&far, data, SendFlags::empty()).unwrap();
+        let cqe = reap(ring, 1)[0];
+        assert!(cqe.has_more());
+        cqe
+    };
+
+    // Pieces of one buffer, one after the other.
+    let cqe = receive(b"abc", &mut ring);
+    assert!(cqe.buffer_more());
+    // SAFETY: as above.
+    let first = unsafe { bufs.take(&cqe) }.unwrap();
+    assert_eq!((first.offset(), first.len()), (0, 3));
+    let cqe = receive(b"defgh", &mut ring);
+    // SAFETY: as above.
+    let second = unsafe { bufs.take(&cqe) }.unwrap();
+    assert_eq!(second.id(), first.id());
+    assert_eq!((second.offset(), second.len()), (3, 5));
+    assert_eq!(bufs.bytes(&first), b"abc");
+    assert_eq!(bufs.bytes(&second), b"defgh");
+    assert_eq!(bufs.held(), 1);
+    bufs.give_back(first);
+    // The rest of it, filled: the kernel is done with it, and what did not
+    // fit goes to the next buffer.
+    let cqe = receive(&[b'x'; 60], &mut ring);
+    assert_eq!(cqe.result().unwrap(), 56);
+    assert!(!cqe.buffer_more());
+    // SAFETY: as above.
+    let third = unsafe { bufs.take(&cqe) }.unwrap();
+    assert_eq!(
+        (third.id(), third.offset(), third.len()),
+        (second.id(), 8, 56)
+    );
+    assert_eq!(bufs.bytes(&third), [b'x'; 56]);
+    let cqe = reap(&mut ring, 1)[0];
+    assert_eq!(cqe.result().unwrap(), 4);
+    // SAFETY: as above.
+    let fourth = unsafe { bufs.take(&cqe) }.unwrap();
+    assert_ne!(fourth.id(), second.id());
+    assert_eq!((fourth.offset(), fourth.len()), (0, 4));
+    assert_eq!(bufs.held(), 2);
+    // Every piece back, the full buffer is the kernel's again, whole.
+    bufs.give_back(second);
+    assert_eq!(bufs.held(), 2);
+    bufs.give_back(third);
+    assert_eq!(bufs.held(), 1);
+    bufs.give_back(fourth);
+    assert_eq!(bufs.held(), 0);
+    net::send(&far, &[b'y'; 64], SendFlags::empty()).unwrap();
+    let mut got = 0;
+    while got < 64 {
+        let cqe = reap(&mut ring, 1)[0];
+        assert!(cqe.has_more());
+        // SAFETY: as above.
+        let piece = unsafe { bufs.take(&cqe) }.unwrap();
+        assert!(bufs.bytes(&piece).iter().all(|byte| *byte == b'y'));
+        got += piece.len();
+        bufs.give_back(piece);
+    }
+    assert_eq!(got, 64);
+
+    ring.push(Sqe::cancel(1)).unwrap();
+    let done = reap(&mut ring, 2);
+    assert!(!of(&done, 1).has_more());
+    assert_eq!(ring.in_flight(), 0);
+}
+
+#[test]
+fn no_array_of_indexes() {
+    let setup = Setup::new().no_sqarray(true);
+    let Some(mut ring) = ring_since(4, &setup, "rings without an array of indexes", (6, 6)) else {
+        return;
+    };
+    // Several times round the queue, in order.
+    for round in 0..4u64 {
+        for i in 0..3 {
+            ring.push(Sqe::nop().user_data(round * 3 + i)).unwrap();
+        }
+        let done = reap(&mut ring, 3);
+        let order: Vec<u64> = done.iter().map(|cqe| cqe.user_data()).collect();
+        assert_eq!(order, [round * 3, round * 3 + 1, round * 3 + 2]);
+    }
+    // With entries of twice the size too.
+    let setup = setup.sqe128(true);
+    let Some(mut wide) = ring_since(2, &setup, "rings without an array of indexes", (6, 6)) else {
+        return;
+    };
+    for user_data in 0..5 {
+        wide.push_wide(Sqe::nop().user_data(user_data), &[0; 64])
+            .unwrap();
+        assert_eq!(reap(&mut wide, 1)[0].user_data(), user_data);
+    }
+}
+
+#[test]
+fn resizing() {
+    // Only a ring that defers its work can be resized.
+    let Some(mut plain) = ring(4) else { return };
+    let err = plain.resize(8, None).unwrap_err();
+    assert!(matches!(
+        err.kind(),
+        ErrorKind::InvalidInput | ErrorKind::Unsupported
+    ));
+    // Nor one with an array of indexes.
+    let setup = Setup::new().defer_taskrun(true);
+    let Some(mut ring) = ring_since(4, &setup, "deferred work", (6, 1)) else {
+        return;
+    };
+    let err = ring.resize(8, None).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert_eq!(ring.sq_entries(), 4);
+    let setup = setup.no_sqarray(true);
+    let Some(mut ring) = ring_since(4, &setup, "rings without an array of indexes", (6, 6)) else {
+        return;
+    };
+    assert_eq!((ring.sq_entries(), ring.cq_entries()), (4, 8));
+    // A completion not taken, and an entry not submitted, move with the
+    // queues.
+    ring.push(Sqe::nop().user_data(1)).unwrap();
+    ring.wait(1, None).unwrap();
+    ring.push(Sqe::nop().user_data(2)).unwrap();
+    match ring.resize(16, None) {
+        Ok(()) => {}
+        Err(error) if too_old("resizing", (6, 13), &error) => return,
+        Err(error) => panic!("resize: {error}"),
+    }
+    assert_eq!((ring.sq_entries(), ring.cq_entries()), (16, 32));
+    assert_eq!(ring.unsubmitted(), 1);
+    assert_eq!(ring.pop().unwrap().user_data(), 1);
+    assert_eq!(reap(&mut ring, 1)[0].user_data(), 2);
+    // Room for sixteen at once, and more completions than before.
+    for user_data in 0..16 {
+        ring.push(Sqe::nop().user_data(user_data)).unwrap();
+    }
+    let done = reap(&mut ring, 16);
+    assert_eq!(done.len(), 16);
+    assert_eq!(ring.in_flight(), 0);
+
+    // A completion queue of its own size, and back down.
+    ring.resize(2, Some(64)).unwrap();
+    assert_eq!((ring.sq_entries(), ring.cq_entries()), (2, 64));
+    for user_data in 0..3 {
+        ring.push(Sqe::nop().user_data(user_data))
+            .unwrap_or_else(|_| {
+                ring.submit().unwrap();
+                ring.push(Sqe::nop().user_data(user_data)).unwrap();
+            });
+    }
+    ring.submit().unwrap();
+    // Too small for what is queued.
+    ring.wait(3, None).unwrap();
+    let err = ring.resize(1, Some(2)).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert_eq!(reap(&mut ring, 3).len(), 3);
+    assert_eq!(ring.in_flight(), 0);
 }

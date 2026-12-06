@@ -176,6 +176,19 @@
 //! completion into a buffer ([`BufRing::take`]) says the completion is of
 //! that group: the number in it is all there is to go by.
 //!
+//! A completion can also cover several buffers, or part of one:
+//!
+//! - a *bundle* ([`Sqe::recv_bundle`], Linux 6.10) fills as many buffers
+//!   of a [`BufRing`] as what there is to receive takes, one after the
+//!   other in the order the kernel picks them, and names the first.
+//!   [`BufRing::take_bundle`] finds the others where it put them in the
+//!   ring, and makes them a [`Bundle`];
+//! - an [`IncBufRing`] (Linux 6.12) is a group whose buffers the kernel
+//!   fills in pieces, keeping a buffer for the next completion until it is
+//!   full ([`Cqe::buffer_more`]). Where a piece starts is not in the
+//!   completion: [`IncBufRing::take`] counts it from the pieces before,
+//!   which is why it must see every completion of the group, in order.
+//!
 //! # Zero-copy sends
 //!
 //! [`Sqe::send_zc`] and [`Sqe::sendmsg_zc`] send from the program's pages
@@ -216,15 +229,15 @@
 //!
 //! # What is not here
 //!
-//! - *Bundles* and *incremental* buffer rings (`IORING_RECVSEND_BUNDLE`,
-//!   `IOU_PBUF_RING_INC`), where a completion covers several buffers or
-//!   part of one: a [`BufRing`] hands out whole buffers, one a completion.
 //! - `recvmsg` as a multishot, whose buffers start with a header of the
-//!   kernel's.
+//!   kernel's; sending from a group of buffers (bundles of sends).
+//! - Receiving without a copy (`IORING_OP_RECV_ZC`), which needs a queue
+//!   of a network card that splits headers from data, given to the ring
+//!   by an administrator.
 //! - Polling the device for completions (`IORING_SETUP_IOPOLL`), rings
-//!   on memory the program supplies (`IORING_SETUP_NO_MMAP`) or without
-//!   the array of indexes (`IORING_SETUP_NO_SQARRAY`), resizing, and
-//!   NAPI.
+//!   on memory the program supplies (`IORING_SETUP_NO_MMAP`) or with no
+//!   descriptor (`IORING_SETUP_REGISTERED_FD_ONLY`), and the regions of
+//!   memory a wait reads its arguments from.
 //!
 //! # Where there is no io_uring
 //!
@@ -273,7 +286,7 @@ use core::ffi::{CStr, c_void};
 use core::fmt;
 use core::marker::PhantomData;
 use core::ptr::{self, NonNull};
-use core::sync::atomic::{AtomicU16, AtomicU32, Ordering, fence};
+use core::sync::atomic::{AtomicU32, Ordering, fence};
 use core::time::Duration;
 
 use crate::event::{Interest, Readiness};
@@ -286,8 +299,11 @@ use crate::net::{
 use crate::sys::uring as sys;
 use crate::{AsHandle, BorrowedHandle, Error, ErrorKind, OwnedHandle, Result};
 
+mod bufs;
 mod ops;
 mod register;
+
+pub use bufs::{Buf, BufRing, Bundle, BundleBytes, IncBufRing, Piece};
 
 pub use ops::{DirectSlot, EpollEvent, EpollOp, OpenHow, ResolveFlags, SyncRangeFlags};
 
@@ -763,6 +779,8 @@ pub enum RegisterOp {
     Clock = 29,
     /// [`Ring::clone_buffers`].
     CloneBuffers = 30,
+    /// [`Ring::resize`].
+    ResizeRings = 33,
 }
 
 /// One thing a ring is allowed once it is
@@ -1020,7 +1038,8 @@ flags! {
         /// A [personality](Ring::register_personality) is taken when the
         /// entry is submitted, not when a worker runs it (Linux 5.6).
         const CUR_PERSONALITY = 1 << 4;
-        /// Receiving into several buffers at once (Linux 6.10).
+        /// Receiving into several buffers at once,
+        /// [`Sqe::recv_bundle`] (Linux 6.10).
         const RECVSEND_BUNDLE = 1 << 14;
         /// [`Ring::wait`] can be given a shortest wait (Linux 6.12); here
         /// it says that the registrations of that release are there.
@@ -1864,6 +1883,43 @@ impl Sqe {
         unsafe { Self(raw).buffer_select(group) }
     }
 
+    /// [`recv`](Self::recv) into as many buffers of the group `group` as
+    /// what the socket has fills, in the order the kernel picks them
+    /// (`IORING_RECVSEND_BUNDLE`, Linux 6.10: [`Features::RECVSEND_BUNDLE`];
+    /// `InvalidInput` in the completion before): a *bundle*. The
+    /// completion has the count of bytes and names the first buffer;
+    /// [`BufRing::take_bundle`] makes them all the program's.
+    ///
+    /// # Safety
+    ///
+    /// As [`buffer_select`](Self::buffer_select).
+    #[inline]
+    pub unsafe fn recv_bundle(socket: impl AsSocket, group: u16, flags: RecvFlags) -> Self {
+        let mut raw = Self::op(Opcode::Recv, socket_fd(socket));
+        raw.op_flags = crate::sys::net::recv_flags(flags) as u32;
+        raw.ioprio = sys::IORING_RECVSEND_BUNDLE;
+        // SAFETY: the caller's contract.
+        unsafe { Self(raw).buffer_select(group) }
+    }
+
+    /// [`recv_multishot`](Self::recv_multishot), each completion of which
+    /// is a [bundle](Self::recv_bundle) (Linux 6.10).
+    ///
+    /// # Safety
+    ///
+    /// As [`buffer_select`](Self::buffer_select).
+    #[inline]
+    pub unsafe fn recv_multishot_bundle(
+        socket: impl AsSocket,
+        group: u16,
+        flags: RecvFlags,
+    ) -> Self {
+        // SAFETY: the caller's contract.
+        let mut sqe = unsafe { Self::recv_multishot(socket, group, flags) };
+        sqe.0.ioprio |= sys::IORING_RECVSEND_BUNDLE;
+        sqe
+    }
+
     /// Reads from `handle` again and again, as
     /// [`recv_multishot`](Self::recv_multishot) receives (Linux 6.7). The
     /// handle must be one that can be polled (a pipe, a socket, a
@@ -2187,6 +2243,14 @@ impl Cqe {
         }
     }
 
+    /// For a buffer of an [`IncBufRing`]: whether the kernel keeps the
+    /// buffer this completion filled a piece of, to fill the rest
+    /// (`IORING_CQE_F_BUF_MORE`, Linux 6.12).
+    #[inline]
+    pub const fn buffer_more(&self) -> bool {
+        self.flags & sys::IORING_CQE_F_BUF_MORE != 0
+    }
+
     /// Whether this is the notification of a
     /// [zero-copy send](self#zero-copy-sends): the kernel is done with the
     /// memory that was sent. Its result means nothing.
@@ -2384,6 +2448,16 @@ impl Setup {
         self
     }
 
+    /// Leaves out the array of indexes the kernel reads entries through
+    /// (Linux 6.6: `IORING_SETUP_NO_SQARRAY`): the ring indexes the
+    /// entries in the order they are pushed, which is what it does anyway,
+    /// with one indirection and one array less.
+    #[inline]
+    pub const fn no_sqarray(mut self, enabled: bool) -> Self {
+        self.flags = set(self.flags, sys::IORING_SETUP_NO_SQARRAY, enabled);
+        self
+    }
+
     /// Asks for submission entries of 128 bytes instead of 64 (Linux
     /// 5.19: `IORING_SETUP_SQE128`), which some
     /// [commands](Sqe::uring_cmd) need: [`Ring::push_wide`] fills the
@@ -2491,6 +2565,8 @@ pub struct Ring {
     probe: Probe,
     /// Whether a thread of the kernel reads the submission queue.
     sqpoll: bool,
+    /// Whether the kernel reads the entries through an array of indexes.
+    sq_array: bool,
     /// The index the descriptor is registered at, for the thread that
     /// registered it.
     ring_index: Option<u32>,
@@ -2548,6 +2624,95 @@ impl fmt::Debug for Probe {
     }
 }
 
+/// The queues of a ring, mapped as the kernel describes them in the
+/// parameters it wrote back: when the ring is made, and when it is
+/// [resized](Ring::resize).
+struct Queues {
+    sq_head: NonNull<AtomicU32>,
+    sq_tail: NonNull<AtomicU32>,
+    sq_flags: NonNull<AtomicU32>,
+    sqes: NonNull<RawSqe>,
+    cq_head: NonNull<AtomicU32>,
+    cq_tail: NonNull<AtomicU32>,
+    cq_overflow: NonNull<AtomicU32>,
+    cqes: NonNull<Cqe>,
+    sq_map: Map,
+    cq_map: Option<Map>,
+    sqes_map: Map,
+}
+
+impl Queues {
+    fn map(
+        fd: BorrowedHandle<'_>,
+        params: &sys::Params,
+        sqe_shift: u32,
+        cqe_shift: u32,
+    ) -> Result<Self> {
+        let sq = &params.sq_off;
+        let cq = &params.cq_off;
+        let no_array = params.flags & sys::IORING_SETUP_NO_SQARRAY != 0;
+        let (sq_entries, cq_entries) = (params.sq_entries as usize, params.cq_entries as usize);
+        // How many 64-byte and 16-byte places the entries take.
+        let (sqe_places, cqe_places) = (sq_entries << sqe_shift, cq_entries << cqe_shift);
+        let (Some(sq_len), Some(cq_len), Some(sqes_len)) = (
+            sq_entries
+                .checked_mul(size_of::<u32>())
+                .and_then(|len| len.checked_add(sq.array as usize)),
+            cqe_places
+                .checked_mul(size_of::<Cqe>())
+                .and_then(|len| len.checked_add(cq.cqes as usize)),
+            sqe_places.checked_mul(size_of::<RawSqe>()),
+        ) else {
+            return Err(ErrorKind::Other.into());
+        };
+        if !params.sq_entries.is_power_of_two() || !params.cq_entries.is_power_of_two() {
+            return Err(ErrorKind::Other.into());
+        }
+        let (sq_map, cq_map) = if params.features & sys::IORING_FEAT_SINGLE_MMAP != 0 {
+            // Without the array, the submission ring is its counters,
+            // which come before the completions.
+            let len = if no_array { cq_len } else { sq_len.max(cq_len) };
+            (Map::new(fd, sys::IORING_OFF_SQ_RING, len)?, None)
+        } else if no_array {
+            // Every kernel that has the option has a single mapping.
+            return Err(ErrorKind::Other.into());
+        } else {
+            (
+                Map::new(fd, sys::IORING_OFF_SQ_RING, sq_len)?,
+                Some(Map::new(fd, sys::IORING_OFF_CQ_RING, cq_len)?),
+            )
+        };
+        let sqes_map = Map::new(fd, sys::IORING_OFF_SQES, sqes_len)?;
+        let cq_ring = cq_map.as_ref().unwrap_or(&sq_map);
+
+        if !no_array {
+            // The kernel submits `sqes[array[i]]`: make the indirection
+            // the identity, once and for all. (Without the array, it
+            // submits `sqes[i]`.)
+            let array = sq_map.at::<u32>(sq.array as usize, sq_entries)?;
+            for index in 0..params.sq_entries {
+                // SAFETY: `at` checked that the array has that many
+                // entries; the kernel reads none of them before the ring
+                // is entered, which takes `&mut` of the ring this is for.
+                unsafe { array.add(index as usize).write(index) };
+            }
+        }
+        Ok(Self {
+            sq_head: sq_map.at(sq.head as usize, 1)?,
+            sq_tail: sq_map.at(sq.tail as usize, 1)?,
+            sq_flags: sq_map.at(sq.flags as usize, 1)?,
+            sqes: sqes_map.at(0, sqe_places)?,
+            cq_head: cq_ring.at(cq.head as usize, 1)?,
+            cq_tail: cq_ring.at(cq.tail as usize, 1)?,
+            cq_overflow: cq_ring.at(cq.overflow as usize, 1)?,
+            cqes: cq_ring.at(cq.cqes as usize, cqe_places)?,
+            sq_map,
+            cq_map,
+            sqes_map,
+        })
+    }
+}
+
 impl Ring {
     /// Creates a ring whose submission queue holds `entries` entries,
     /// rounded up to a power of two (at most 32768), and whose completion
@@ -2580,75 +2745,36 @@ impl Ring {
         let fd = sys::setup(entries, &mut params)?;
         let sqe_shift = u32::from(setup.flags & sys::IORING_SETUP_SQE128 != 0);
         let cqe_shift = u32::from(setup.flags & sys::IORING_SETUP_CQE32 != 0);
-        let sq = &params.sq_off;
-        let cq = &params.cq_off;
-        let (sq_entries, cq_entries) = (params.sq_entries as usize, params.cq_entries as usize);
-        // How many 64-byte and 16-byte places the entries take.
-        let (sqe_places, cqe_places) = (sq_entries << sqe_shift, cq_entries << cqe_shift);
-        let (Some(sq_len), Some(cq_len), Some(sqes_len)) = (
-            sq_entries
-                .checked_mul(size_of::<u32>())
-                .and_then(|len| len.checked_add(sq.array as usize)),
-            cqe_places
-                .checked_mul(size_of::<Cqe>())
-                .and_then(|len| len.checked_add(cq.cqes as usize)),
-            sqe_places.checked_mul(size_of::<RawSqe>()),
-        ) else {
-            return Err(ErrorKind::Other.into());
-        };
-        if !params.sq_entries.is_power_of_two() || !params.cq_entries.is_power_of_two() {
-            return Err(ErrorKind::Other.into());
-        }
-        let handle = fd.as_handle();
-        let (sq_map, cq_map) = if params.features & sys::IORING_FEAT_SINGLE_MMAP != 0 {
-            let len = sq_len.max(cq_len);
-            (Map::new(handle, sys::IORING_OFF_SQ_RING, len)?, None)
-        } else {
-            (
-                Map::new(handle, sys::IORING_OFF_SQ_RING, sq_len)?,
-                Some(Map::new(handle, sys::IORING_OFF_CQ_RING, cq_len)?),
-            )
-        };
-        let sqes_map = Map::new(handle, sys::IORING_OFF_SQES, sqes_len)?;
-        let cq_ring = cq_map.as_ref().unwrap_or(&sq_map);
-
-        // The kernel submits `sqes[array[i]]`: make the indirection the
-        // identity, once and for all.
-        let array = sq_map.at::<u32>(sq.array as usize, sq_entries)?;
-        for index in 0..params.sq_entries {
-            // SAFETY: `at` checked that the array has that many entries;
-            // the kernel reads no further than the tail, which is still
-            // where it started.
-            unsafe { array.add(index as usize).write(index) };
-        }
+        let queues = Queues::map(fd.as_handle(), &params, sqe_shift, cqe_shift)?;
         let mut ring = Self {
-            sq_head: sq_map.at(sq.head as usize, 1)?,
-            sq_tail: sq_map.at(sq.tail as usize, 1)?,
-            sq_flags: sq_map.at(sq.flags as usize, 1)?,
+            sq_head: queues.sq_head,
+            sq_tail: queues.sq_tail,
+            sq_flags: queues.sq_flags,
             sq_mask: params.sq_entries - 1,
             sq_entries: params.sq_entries,
             sqe_shift,
-            sqes: sqes_map.at(0, sqe_places)?,
-            cq_head: cq_ring.at(cq.head as usize, 1)?,
-            cq_tail: cq_ring.at(cq.tail as usize, 1)?,
-            cq_overflow: cq_ring.at(cq.overflow as usize, 1)?,
+            sqes: queues.sqes,
+            cq_head: queues.cq_head,
+            cq_tail: queues.cq_tail,
+            cq_overflow: queues.cq_overflow,
             cq_mask: params.cq_entries - 1,
             cq_entries: params.cq_entries,
             cqe_shift,
-            cqes: cq_ring.at(cq.cqes as usize, cqe_places)?,
+            cqes: queues.cqes,
             features: Features(params.features),
             probe: Probe {
                 last: 0,
                 supported: [0; 8],
             },
             sqpoll: setup.flags & sys::IORING_SETUP_SQPOLL != 0,
+            sq_array: setup.flags & sys::IORING_SETUP_NO_SQARRAY == 0,
             ring_index: None,
             pushed: 0,
             completed: 0,
             fd,
-            _sq_map: sq_map,
-            _cq_map: cq_map,
-            _sqes_map: sqes_map,
+            _sq_map: queues.sq_map,
+            _cq_map: queues.cq_map,
+            _sqes_map: queues.sqes_map,
         };
         ring.probe = ring.ask_probe()?;
         Ok(ring)
@@ -3322,321 +3448,6 @@ impl fmt::Debug for Ring {
             .field("sq_entries", &self.sq_entries)
             .field("cq_entries", &self.cq_entries)
             .field("features", &self.features)
-            .finish_non_exhaustive()
-    }
-}
-
-// ---------------------------------------------------------------------------
-// A ring of buffers
-// ---------------------------------------------------------------------------
-
-/// A buffer the kernel picked from a [`BufRing`] and filled:
-/// [`BufRing::take`] makes it, [`BufRing::bytes`] reads it and
-/// [`BufRing::give_back`] ends it.
-#[derive(Debug)]
-pub struct Buf {
-    id: u16,
-    len: u32,
-}
-
-impl Buf {
-    /// The number of the buffer in its group.
-    #[inline]
-    pub const fn id(&self) -> u16 {
-        self.id
-    }
-
-    /// How many bytes the kernel put there.
-    #[inline]
-    pub const fn len(&self) -> usize {
-        self.len as usize
-    }
-
-    /// Whether the kernel put nothing there.
-    #[inline]
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-}
-
-/// A group of buffers the kernel picks from, which owns their memory: a
-/// *ring of buffers* shared with the kernel
-/// (`IORING_REGISTER_PBUF_RING`, Linux 5.19). See
-/// [the module documentation](self#buffers-the-kernel-picks).
-///
-/// Every buffer is the kernel's to pick from the start. An entry made
-/// with [`Sqe::buffer_select`] (or [`Sqe::recv_multishot`]) for
-/// [`group`](Self::group) picks one when it has data; its completion says
-/// which, [`take`](Self::take) makes the buffer the program's,
-/// [`bytes`](Self::bytes) reads it, and [`give_back`](Self::give_back)
-/// makes it the kernel's again, with no system call.
-///
-/// Dropping it takes the group from the ring and frees the memory. The
-/// entries that select from the group are what must not outlive it: that
-/// is the promise of [`Sqe::buffer_select`]. (If the kernel refuses to
-/// forget the group, as it does to a thread that is not the one a ring of
-/// [one thread](Setup::single_issuer) belongs to, the memory is kept
-/// mapped for the life of the process rather than freed under it.)
-pub struct BufRing {
-    /// A handle of the ring's own, to take the group back with.
-    fd: OwnedHandle,
-    group: u16,
-    count: u16,
-    buf_len: u32,
-    /// The next place of the ring to write.
-    tail: u16,
-    /// How many buffers the program holds.
-    held: u16,
-    /// The ring the kernel reads: `count` entries, the tail among them.
-    entries: NonNull<sys::Buf>,
-    /// A byte a buffer: 1 while the program holds it.
-    state: NonNull<u8>,
-    /// `count` buffers of `buf_len` bytes.
-    bufs: NonNull<u8>,
-    map: core::mem::ManuallyDrop<Map>,
-}
-
-// SAFETY: the pointers are into a mapping the group owns, shared with the
-// kernel alone; it is changed through `&mut self`.
-unsafe impl Send for BufRing {}
-// SAFETY: what `&self` gives is reads of buffers the program holds, which
-// the kernel does not write.
-unsafe impl Sync for BufRing {}
-
-impl BufRing {
-    /// Makes the group `group` of `ring`: `count` buffers of `buf_len`
-    /// bytes each, all of them the kernel's to pick. `count` must be a
-    /// power of two, at most 32768.
-    ///
-    /// One anonymous mapping holds the ring and the buffers; the
-    /// registration is `io_uring_register` with
-    /// `IORING_REGISTER_PBUF_RING`. Fails with
-    /// [`Unsupported`](ErrorKind::Unsupported) on a kernel older than
-    /// 5.19, with [`InvalidInput`](ErrorKind::InvalidInput) for sizes
-    /// that cannot be, and with
-    /// [`AlreadyExists`](ErrorKind::AlreadyExists) if the ring has a
-    /// group of that number.
-    pub fn new(ring: &Ring, group: u16, count: u16, buf_len: u32) -> Result<Self> {
-        if !count.is_power_of_two() || count > 1 << 15 || buf_len == 0 {
-            return Err(ErrorKind::InvalidInput.into());
-        }
-        let page = crate::sys::mem::page_size();
-        let entries = usize::from(count);
-        // The ring must start a page, and the buffers start one too.
-        let ring_len = (entries * size_of::<sys::Buf>() + entries).next_multiple_of(page);
-        let len = entries
-            .checked_mul(buf_len as usize)
-            .and_then(|bufs| bufs.checked_add(ring_len))
-            .filter(|len| *len <= isize::MAX as usize)
-            .ok_or(ErrorKind::InvalidInput)?;
-        let fd = crate::sys::io::duplicate(ring.as_handle())?;
-        let map = Map::anonymous(len)?;
-        let ring_entries: NonNull<sys::Buf> = map.at(0, entries)?;
-        let state = map.at(entries * size_of::<sys::Buf>(), entries)?;
-        let bufs = map.at(ring_len, len - ring_len)?;
-        let registration = sys::BufReg {
-            ring_addr: ring_entries.addr().get() as u64,
-            ring_entries: u32::from(count),
-            bgid: group,
-            flags: 0,
-            resv: [0; 3],
-        };
-        // SAFETY: the operation reads one structure; the ring it names is
-        // the mapping, which lives until the group is taken back. (If it
-        // fails the kernel knows nothing of the memory, which goes.)
-        unsafe {
-            ring.register(
-                sys::IORING_REGISTER_PBUF_RING,
-                (&raw const registration).cast(),
-                1,
-            )
-        }
-        .map_err(|error| ring.or_unsupported(error, Opcode::Socket))?;
-        let mut this = Self {
-            fd,
-            group,
-            count,
-            buf_len,
-            tail: 0,
-            held: 0,
-            entries: ring_entries,
-            state,
-            bufs,
-            map: core::mem::ManuallyDrop::new(map),
-        };
-        for id in 0..count {
-            this.add(id);
-        }
-        Ok(this)
-    }
-
-    /// The number of the group, for [`Sqe::buffer_select`].
-    #[inline]
-    pub fn group(&self) -> u16 {
-        self.group
-    }
-
-    /// How many buffers the group has.
-    #[inline]
-    pub fn count(&self) -> u16 {
-        self.count
-    }
-
-    /// The size of each buffer.
-    #[inline]
-    pub fn buf_len(&self) -> u32 {
-        self.buf_len
-    }
-
-    /// How many buffers the program holds: taken, and not given back.
-    /// When it is all of them the kernel has none to pick.
-    #[inline]
-    pub fn held(&self) -> u16 {
-        self.held
-    }
-
-    fn ring_tail(&self) -> &AtomicU16 {
-        // SAFETY: the tail is two bytes of the first entry of the ring,
-        // aligned for it, which the program and the kernel only access as
-        // an atomic.
-        unsafe {
-            self.entries
-                .cast::<u8>()
-                .add(sys::BUF_RING_TAIL)
-                .cast::<AtomicU16>()
-                .as_ref()
-        }
-    }
-
-    /// Makes the buffer `id`, which the kernel does not have, the next it
-    /// will pick.
-    fn add(&mut self, id: u16) {
-        let place = usize::from(self.tail & (self.count - 1));
-        let addr = self.bufs.addr().get() + usize::from(id) * self.buf_len as usize;
-        // SAFETY: the place is within the ring. The kernel reads the
-        // places between its head and the tail: a buffer is there once at
-        // most, so they are fewer than the ring has, and this one is not
-        // among them. The members are written one by one because the last
-        // two bytes of the first entry are the tail.
-        unsafe {
-            let entry = self.entries.add(place).as_ptr();
-            (&raw mut (*entry).addr).write(addr as u64);
-            (&raw mut (*entry).len).write(self.buf_len);
-            (&raw mut (*entry).bid).write(id);
-        }
-        self.tail = self.tail.wrapping_add(1);
-        // `Release`: the kernel's load of the tail sees the entry.
-        self.ring_tail().store(self.tail, Ordering::Release);
-    }
-
-    fn state(&self, id: u16) -> Option<NonNull<u8>> {
-        // SAFETY: there is a byte for each buffer.
-        (id < self.count).then(|| unsafe { self.state.add(usize::from(id)) })
-    }
-
-    /// Makes the buffer a completion names the program's. `None` if the
-    /// completion names none (it failed, or the stream ended), or one
-    /// the program holds already.
-    ///
-    /// # Safety
-    ///
-    /// `cqe` must be a completion of an entry that selected from this
-    /// group, on the ring the group was made for, and must be given here
-    /// once: the kernel is taken at its word that the buffer is not its
-    /// own any more.
-    pub unsafe fn take(&mut self, cqe: &Cqe) -> Option<Buf> {
-        let id = cqe.buffer_id()?;
-        let state = self.state(id)?;
-        // SAFETY: a byte of the mapping, which only this type reads and
-        // writes.
-        unsafe {
-            if state.read() != 0 {
-                return None;
-            }
-            state.write(1);
-        }
-        self.held += 1;
-        Some(Buf {
-            id,
-            len: (cqe.raw_result().max(0) as u32).min(self.buf_len),
-        })
-    }
-
-    /// What the kernel put in a buffer. Empty for a buffer that is not
-    /// one this group has given out.
-    pub fn bytes(&self, buf: &Buf) -> &[u8] {
-        match self.state(buf.id) {
-            // SAFETY: the program holds the buffer, so the kernel does
-            // not write it, and it is within the mapping; it is not given
-            // back while `self` is borrowed.
-            Some(state) if unsafe { state.read() } != 0 => unsafe {
-                let start = self.bufs.add(usize::from(buf.id) * self.buf_len as usize);
-                core::slice::from_raw_parts(start.as_ptr(), buf.len.min(self.buf_len) as usize)
-            },
-            _ => &[],
-        }
-    }
-
-    /// Makes a buffer the kernel's to pick again, after the others it
-    /// has: a write to shared memory, and no system call.
-    pub fn give_back(&mut self, buf: Buf) {
-        let Some(state) = self.state(buf.id) else {
-            return;
-        };
-        // SAFETY: as in `take`.
-        unsafe {
-            if state.read() == 0 {
-                // Not one the program holds: of another group.
-                return;
-            }
-            state.write(0);
-        }
-        self.held -= 1;
-        self.add(buf.id);
-    }
-}
-
-impl Drop for BufRing {
-    fn drop(&mut self) {
-        let registration = sys::BufReg {
-            ring_addr: 0,
-            ring_entries: 0,
-            bgid: self.group,
-            flags: 0,
-            resv: [0; 3],
-        };
-        // SAFETY: the operation reads one structure.
-        let gone = unsafe {
-            sys::register(
-                self.fd.as_raw(),
-                sys::IORING_UNREGISTER_PBUF_RING,
-                (&raw const registration).cast(),
-                1,
-            )
-        };
-        match gone {
-            Ok(_) => {}
-            // The ring has no such group: it never knew the memory, or
-            // forgot it.
-            Err(error) if error.raw_os_error() == crate::sys::errno::ENOENT => {}
-            // The kernel still has the group, and may write to its
-            // buffers: the memory stays.
-            Err(_) => return,
-        }
-        // SAFETY: dropped once, here; the kernel has no group that names
-        // the memory, and the entries that picked from it are over by the
-        // promise of `Sqe::buffer_select`.
-        unsafe { core::mem::ManuallyDrop::drop(&mut self.map) };
-    }
-}
-
-impl fmt::Debug for BufRing {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BufRing")
-            .field("group", &self.group)
-            .field("count", &self.count)
-            .field("buf_len", &self.buf_len)
-            .field("held", &self.held)
             .finish_non_exhaustive()
     }
 }

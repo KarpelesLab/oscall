@@ -1,15 +1,15 @@
 //! The registrations of io_uring that came after the common ones:
 //! personalities, the range direct descriptors are allocated from, busy
-//! polling (NAPI), the clock of waits, and buffers cloned from another
-//! ring.
+//! polling (NAPI), the clock of waits, buffers cloned from another ring,
+//! and new sizes for the queues.
 
 use core::ptr;
 use core::time::Duration;
 
-use super::{Features, Opcode, Ring};
+use super::{Features, Opcode, Queues, Ring};
 use crate::sys::uring as sys;
 use crate::time::Clock;
-use crate::{Error, ErrorKind, Result};
+use crate::{AsHandle, Error, ErrorKind, Result};
 
 /// `CLOCK_MONOTONIC` and `CLOCK_BOOTTIME`.
 const CLOCK_MONOTONIC: u32 = 1;
@@ -189,5 +189,75 @@ impl Ring {
         }
         .map(drop)
         .map_err(|error| self.or_unsupported_612(error))
+    }
+
+    /// Gives the queues new sizes: `entries` submissions, rounded up to a
+    /// power of two, and twice as many completions, or `cq_entries`
+    /// (`IORING_REGISTER_RESIZE_RINGS`, Linux 6.13). What is queued and
+    /// not taken yet, either way, is moved to the new queues, which must
+    /// have room for it ([`InvalidInput`](ErrorKind::InvalidInput)
+    /// otherwise, as for sizes the kernel refuses). The sizes of the
+    /// entries and the [array of indexes](super::Setup::no_sqarray) are as
+    /// the ring was made.
+    ///
+    /// Only a ring made with [`Setup::defer_taskrun`](super::Setup::defer_taskrun)
+    /// and [`Setup::no_sqarray`](super::Setup::no_sqarray) can be resized;
+    /// another fails with [`InvalidInput`](ErrorKind::InvalidInput), as
+    /// does any ring on Linux 6.12 and
+    /// [`Unsupported`](ErrorKind::Unsupported) before. (The kernel does
+    /// not say where the array of indexes of the new queue is, nor fill
+    /// it: it would read every entry from the first place.)
+    ///
+    /// The kernel moves the queues, and the ring maps them again where
+    /// they now are: if that fails (memory), the ring is no use any more,
+    /// and is to be dropped.
+    pub fn resize(&mut self, entries: u32, cq_entries: Option<u32>) -> Result<()> {
+        if self.sq_array {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let mut params = sys::Params {
+            sq_entries: entries,
+            cq_entries: cq_entries.unwrap_or(0),
+            flags: if cq_entries.is_some() {
+                sys::IORING_SETUP_CQSIZE
+            } else {
+                0
+            },
+            ..sys::Params::default()
+        };
+        // SAFETY: the operation reads one structure, and writes the new
+        // sizes and offsets to it.
+        let resized = unsafe {
+            self.register(
+                sys::IORING_REGISTER_RESIZE_RINGS,
+                (&raw mut params).cast(),
+                1,
+            )
+        };
+        resized.map_err(|error| match error.raw_os_error() {
+            // Too much queued for the new sizes.
+            crate::sys::errno::EOVERFLOW => ErrorKind::InvalidInput.into(),
+            _ => self.or_unsupported_612(error),
+        })?;
+        // The kernel leaves the features out of what it writes back.
+        params.features = self.features.bits();
+        let queues = Queues::map(self.fd.as_handle(), &params, self.sqe_shift, self.cqe_shift)?;
+        self.sq_head = queues.sq_head;
+        self.sq_tail = queues.sq_tail;
+        self.sq_flags = queues.sq_flags;
+        self.sq_mask = params.sq_entries - 1;
+        self.sq_entries = params.sq_entries;
+        self.sqes = queues.sqes;
+        self.cq_head = queues.cq_head;
+        self.cq_tail = queues.cq_tail;
+        self.cq_overflow = queues.cq_overflow;
+        self.cq_mask = params.cq_entries - 1;
+        self.cq_entries = params.cq_entries;
+        self.cqes = queues.cqes;
+        // The old mappings go, now that nothing points into them.
+        self._sq_map = queues.sq_map;
+        self._cq_map = queues.cq_map;
+        self._sqes_map = queues.sqes_map;
+        Ok(())
     }
 }

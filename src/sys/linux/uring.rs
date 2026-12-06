@@ -202,6 +202,7 @@ pub(crate) const IORING_SETUP_SQE128: u32 = 1 << 10;
 pub(crate) const IORING_SETUP_CQE32: u32 = 1 << 11;
 pub(crate) const IORING_SETUP_SINGLE_ISSUER: u32 = 1 << 12;
 pub(crate) const IORING_SETUP_DEFER_TASKRUN: u32 = 1 << 13;
+pub(crate) const IORING_SETUP_NO_SQARRAY: u32 = 1 << 16;
 
 pub(crate) const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
 
@@ -243,6 +244,7 @@ pub(crate) const IORING_REGISTER_NAPI: u32 = 27;
 pub(crate) const IORING_UNREGISTER_NAPI: u32 = 28;
 pub(crate) const IORING_REGISTER_CLOCK: u32 = 29;
 pub(crate) const IORING_REGISTER_CLONE_BUFFERS: u32 = 30;
+pub(crate) const IORING_REGISTER_RESIZE_RINGS: u32 = 33;
 
 pub(crate) const IORING_RSRC_REGISTER_SPARSE: u32 = 1 << 0;
 
@@ -275,6 +277,8 @@ pub(crate) const IORING_TIMEOUT_UPDATE: u32 = 1 << 1;
 pub(crate) const IORING_LINK_TIMEOUT_UPDATE: u32 = 1 << 4;
 pub(crate) const IORING_POLL_UPDATE_EVENTS: u32 = 1 << 1;
 pub(crate) const IORING_POLL_UPDATE_USER_DATA: u32 = 1 << 2;
+pub(crate) const IORING_RECVSEND_BUNDLE: u16 = 1 << 4;
+pub(crate) const IORING_CQE_F_BUF_MORE: u32 = 1 << 4;
 
 /// `IORING_FILE_INDEX_ALLOC`: any free place of the table of registered
 /// files, which the completion then names.
