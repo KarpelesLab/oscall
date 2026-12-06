@@ -510,14 +510,15 @@ and disabling it).
 - **More of name resolution.** `net::resolve` asks the system's resolver
   on macOS and Windows, and on Linux, where the kernel has none and the C
   library's is out of reach, a resolver of oscall's own, which follows
-  the `hosts` line of `/etc/nsswitch.conf` (`files`, `dns`, `myhostname`,
-  and `resolve`, which is `systemd-resolved` over varlink) and sorts by
-  RFC 6724 (`dns::sort`, with `/etc/gai.conf` and the state of the
-  addresses the kernel gives). `net::dns` has records of every type, EDNS,
-  the options of `resolv.conf` with `sortlist`, `LOCALDOMAIN` and
-  `RES_OPTIONS`, a `Query` that does not block, IDNA as UTS #46 has it,
-  services by name
-  (`to_ascii`, `to_unicode`) and a `Cache` the program keeps. Not there:
+  the `hosts` line of `/etc/nsswitch.conf` (`files`, `dns`, `myhostname`
+  with `_gateway` and `_outbound`, and `resolve`, which is
+  `systemd-resolved` over varlink) and sorts by RFC 6724 (`dns::sort`,
+  with `/etc/gai.conf` and the state of the addresses the kernel gives).
+  `net::dns` has records of every type, EDNS, the options of
+  `resolv.conf` with `sortlist`, `LOCALDOMAIN` and `RES_OPTIONS`, a
+  `Query` that does not block, IDNA as UTS #46 has it (`to_ascii`,
+  `to_unicode`) and a `Cache` the program keeps; `net::service_port`
+  and `net::service_name` give services by name. Not there:
   - *DNSSEC validation, and DNS over TLS or HTTPS*: they need the
     cryptography of signatures and TLS, which a crate without
     dependencies (rule 1) would have to carry itself, and that is not
