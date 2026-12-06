@@ -350,6 +350,22 @@ numbers.
     With `O_EXCL` (`tmpfile_no_link`) the file is not `I_LINKABLE`:
     `linkat` is `ENOENT` with `AT_EMPTY_PATH` and through `/proc` alike,
     whatever the capabilities.
+- **Extended attributes under a directory** (`fs::linux::get_xattr_at`
+  and its kin, `sys/linux/fs/xattr.rs`): `getxattrat`, `setxattrat`,
+  `listxattrat` and `removexattrat` (Linux 6.13), 463 to 466 on every
+  architecture, the table of x86 and of 32-bit ARM included. The first
+  two take the value in `struct xattr_args` (an `__aligned_u64` pointer,
+  a `__u32` size and `__u32` flags: 16 bytes everywhere) and its size;
+  `getxattrat` refuses flags (`EINVAL`), `setxattrat` takes
+  `XATTR_CREATE`/`XATTR_REPLACE` there. The `AT_` flags are
+  `AT_SYMLINK_NOFOLLOW` and `AT_EMPTY_PATH` alone (`EINVAL` for others).
+  An empty path with `AT_EMPTY_PATH` is the `f` call on the handle, so a
+  handle of a path alone is `EBADF` there, as for `fgetxattr`, while it
+  is a directory to look a path up from like any. Measured on 6.18,
+  x86_64 and i686, on btrfs and on a `tmpfs` (as root): a link's own
+  attributes read none and refuse `user.` ones (`EPERM`). An older
+  kernel is `ENOSYS`, `Unsupported`, with no fallback: none keeps the
+  lookup under the directory for what cannot be opened.
 - **What is mounted** (`fs::linux`: `statmount`, `listmount`), as
   measured on Linux 6.18:
   - The unique identifiers start above 2³¹, to be no short identifier of
@@ -437,7 +453,19 @@ numbers.
     waits, the event's handle reads the file without an event of its
     own, `FAN_DENY` makes the open fail with `EPERM`, a second answer is
     `ENOENT`, `FAN_DENY_ERRNO` is `EINVAL` in a group of the content
-    class, and closing the group lets what waits go on. File handles:
+    class, and closing the group lets what waits go on. An answer with
+    `FAN_AUDIT` needs a group of `FAN_ENABLE_AUDIT` (`EINVAL`), which
+    takes `CAP_AUDIT_WRITE` (`EPERM`) and a kernel with
+    `CONFIG_AUDITSYSCALL` (`EINVAL` of the flag otherwise). `FAN_INFO`
+    (6.3) adds `struct fanotify_response_info_audit_rule` after the
+    response: 16 bytes, a header of type 1, pad 0 and length 16, then
+    the rule and the two trusts, `__u32`s; the write must be exactly
+    that long, and answers 24. The kernel checks the record before it
+    looks for the event: a handle of none is `ENOENT` for a record it
+    takes and `EINVAL` before 6.3, which is how the test tells them
+    apart. With no context of the audit subsystem for the call (no
+    `auditd` rule, audit off) nothing is recorded and nothing fails;
+    the test checks the answers, not the records. File handles:
     `open_by_handle_at` of a directory (`O_DIRECTORY`) succeeds for root
     of the user namespace that mounted the filesystem (`may_decode_fh`,
     Linux 6.10), and of a file needs `CAP_DAC_READ_SEARCH` of the initial

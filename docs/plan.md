@@ -287,7 +287,10 @@ their permissions and times changed by the portable calls, and files created
 without a name, `O_TMPFILE`, named once complete or never; being told what
 happens to files, by `inotify` and by `fanotify`, with marks of files,
 mounts and filesystems, events with open handles or with file handles,
-and permission events answered; file handles, asked for and opened),
+and permission events answered, with a record of the audit subsystem and
+the rule of the answer or without; file handles, asked for and opened;
+extended attributes of a path under a directory handle, a link's own
+among them, `getxattrat` and its kin, Linux 6.13),
 `net::unix`
 (socket pairs, handle passing, peer credentials), `net::linux`,
 `net::windows` (Windows' own `SO_REUSEADDR`, and the control data a
@@ -675,24 +678,13 @@ and disabling it).
   writes them); a tracer that follows every thread of a process (the
   requests are there, `ptrace` says how; which threads exist is the
   program's to keep, from the events it waits for, and a list kept by
-  oscall would be one more thing to agree with them); hardware breakpoints on RISC-V, whose kernel gives a tracer none; and
-  the answer of a permission event with an audit record (`FAN_INFO`),
-  which is for the audit subsystem alone. `raw::linux` makes those calls
+  oscall would be one more thing to agree with them); and hardware
+  breakpoints on RISC-V, whose kernel gives a tracer none. `raw::linux` makes those calls
   meanwhile.
 - **Extended attributes as a portable thing.** Linux and macOS have them
   (`fs::unix`), with names that mean different things; Windows has
   alternate data streams, which are files within a file, opened and read
   like files, and not values: nothing is made of them.
-- **Extended attributes under a directory.** Linux 6.13 has
-  `getxattrat`, `setxattrat`, `listxattrat` and `removexattrat`; macOS has
-  nothing of the kind, so they would be `fs::linux` alone. They are left
-  out while the kernels in use are older (`ENOSYS`, with nothing to fall
-  back on that keeps the lookup under the directory), and because what
-  they add is small: a regular file or a directory is opened with
-  `fs::open_at` and its attributes read on the handle (`fget_xattr`...),
-  and on Linux the files that cannot be opened that way (links, FIFOs,
-  devices) have no `user.` attributes. `raw::linux` makes the calls
-  meanwhile.
 - **A root directory as an option of `Command`.** Building a root is a
   sequence of mounts that depends on what is built and can fail half-way,
   where the child of `spawn` makes a fixed list of system calls. The way is
