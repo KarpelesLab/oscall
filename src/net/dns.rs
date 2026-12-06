@@ -121,8 +121,11 @@
 //! - [`Unsupported`](ErrorKind::Unsupported) on WebAssembly, which cannot
 //!   create a socket.
 
+#[cfg(feature = "alloc")]
+mod cache;
 pub(crate) mod conf;
 mod exchange;
+mod idna;
 pub(crate) mod message;
 mod record;
 mod sort;
@@ -130,7 +133,10 @@ mod sort;
 use core::net::{IpAddr, SocketAddr};
 use core::time::Duration;
 
+#[cfg(feature = "alloc")]
+pub use self::cache::Cache;
 use self::exchange::{Buf, Exchange, Retired};
+pub use self::idna::{to_ascii, to_unicode};
 use self::message::{Answer, Name, TYPE_A, TYPE_AAAA, TYPE_PTR};
 pub use self::record::{DomainName, Record, RecordData, RecordType, Response, Soa, Txt};
 use super::{BorrowedSocket, IpVersion};
@@ -580,17 +586,7 @@ impl Config {
     ///
     /// This is a [`Query`] that is waited for.
     pub fn query(&self, name: &str, rtype: RecordType) -> Result<Response> {
-        let mut query = Query::new(self, name, rtype)?;
-        loop {
-            if let Some(response) = query.advance()? {
-                return Ok(response);
-            }
-            let (Some(socket), Some(deadline)) = (query.exchange.owned_socket(), query.deadline())
-            else {
-                return Err(ErrorKind::Other.into());
-            };
-            wait(&mut [PollEntry::new(socket, query.interest())], deadline)?;
-        }
+        wait_for(&mut Query::new(self, name, rtype)?)
     }
 }
 
@@ -689,6 +685,20 @@ fn wait(entries: &mut [PollEntry<'_>], deadline: Duration) -> Result<()> {
     }
 }
 
+/// Takes `query` to its end.
+fn wait_for(query: &mut Query) -> Result<Response> {
+    loop {
+        if let Some(response) = query.advance()? {
+            return Ok(response);
+        }
+        let (Some(socket), Some(deadline)) = (query.exchange.owned_socket(), query.deadline())
+        else {
+            return Err(ErrorKind::Other.into());
+        };
+        wait(&mut [PollEntry::new(socket, query.interest())], deadline)?;
+    }
+}
+
 /// Takes `exchanges` (one or two) to their end together, waiting on their
 /// sockets. The first error is the result.
 fn run(exchanges: &mut [Option<Exchange>]) -> Result<()> {
@@ -768,6 +778,9 @@ pub struct Query {
     exchange: Exchange,
     retired: Retired,
     over: bool,
+    /// For how long the answer that the name has no record of the type
+    /// may be kept, so far: `None` once a name said nothing of it.
+    negative_ttl: Option<u32>,
 }
 
 impl Query {
@@ -785,6 +798,7 @@ impl Query {
             exchange: Exchange::new(config, first, rtype.code())?,
             retired: Retired::default(),
             over: false,
+            negative_ttl: Some(u32::MAX),
         })
     }
 
@@ -833,7 +847,11 @@ impl Query {
                     )));
                 }
             }
-            // No such name, or no record of the type: the next name.
+            // No such name, or no record of the type: the next name. How
+            // long that may be remembered is what the zone says, of each
+            // name tried (RFC 2308).
+            let ttl = message::negative_ttl(exchange.buf.as_slice(), &header);
+            self.negative_ttl = self.negative_ttl.zip(ttl).map(|(a, b)| a.min(b));
             let Some(name) = self.candidates.next(&self.config) else {
                 return Err(ErrorKind::NotFound.into());
             };
@@ -859,6 +877,13 @@ impl Query {
     /// `None` when there is no socket.
     pub fn deadline(&self) -> Option<Duration> {
         self.exchange.socket().map(|_| self.exchange.deadline())
+    }
+
+    /// After [`NotFound`](ErrorKind::NotFound), the seconds for which
+    /// that may be kept, as the zones said.
+    #[cfg(feature = "alloc")]
+    pub(crate) fn negative_ttl(&self) -> Option<u32> {
+        self.negative_ttl
     }
 
     /// The socket the query waited on before the last call to

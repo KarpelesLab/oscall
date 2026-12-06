@@ -557,6 +557,13 @@ mod client {
             // A server that does not know EDNS, and says so.
             ("old.test.", A) if edns => reply(FORMAT_ERROR, &[]),
             ("old.test.", A) => reply(OK, &[v4(5)]),
+            // An answer not to be kept.
+            ("ttl0.test.", A) => {
+                let mut msg = response(query, question_len, OK, &[v4(8)]);
+                let ttl = msg.len() - 10;
+                msg[ttl..ttl + 4].fill(0);
+                vec![msg]
+            }
             // An answer the server says it validated.
             ("secure.test.", A) => reply(AUTHENTIC, &[v4(3)]),
             // `AAAA` answered late (see `late`).
@@ -1513,5 +1520,82 @@ mod client {
             ready.dedup();
         }
         assert_eq!(answers, [1, 40, 2, 1]);
+    }
+
+    /// A cache the test keeps: what is asked twice is asked once, but for
+    /// what may not be kept.
+    #[test]
+    #[cfg(feature = "alloc")]
+    fn cache() {
+        use oscall::net::dns::Cache;
+
+        let server = server();
+        let mut cache = Cache::new(server.config(), 3);
+        assert!(cache.is_empty());
+        let mut addrs = [NO_ADDR; 8];
+        for _ in 0..3 {
+            let count = cache
+                .resolve("host.test", 80, IpVersion::Any, &mut addrs)
+                .unwrap();
+            assert_eq!(
+                addrs[..count]
+                    .iter()
+                    .map(SocketAddr::ip)
+                    .collect::<Vec<_>>(),
+                [ip("2001:db8::1"), ip("192.0.2.1"), ip("192.0.2.2")]
+            );
+        }
+        assert_eq!(server.asked().len(), 2);
+        assert_eq!(cache.len(), 2);
+        // The case of letters does not count.
+        let response = cache.query("HOST.test", RecordType::A).unwrap();
+        assert_eq!(response.answers().count(), 2);
+        assert!(server.asked().is_empty());
+        assert_eq!(cache.resolve("host.test", 1, IpVersion::V4, &mut []), Ok(0));
+
+        // That a name has no record of a type is kept as long as its
+        // zone says; that it does not exist, without a `SOA`, is not.
+        for _ in 0..2 {
+            let error = cache.query("nodata.test", RecordType::MX).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::NotFound);
+        }
+        assert_eq!(server.asked().len(), 1);
+        for _ in 0..2 {
+            let error = cache
+                .resolve("missing.test", 1, IpVersion::V4, &mut addrs)
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::NotFound);
+        }
+        assert_eq!(server.asked().len(), 2);
+        // A time to live of zero.
+        for _ in 0..2 {
+            cache.query("ttl0.test", RecordType::A).unwrap();
+        }
+        assert_eq!(server.asked().len(), 2);
+
+        // Full: the one that expires first goes, and comes back.
+        assert_eq!(cache.len(), 3);
+        cache.query("mx.test", RecordType::MX).unwrap();
+        assert_eq!(cache.len(), 3);
+        server.asked();
+        cache.query("mx.test", RecordType::MX).unwrap();
+        assert!(server.asked().is_empty());
+        cache.clear();
+        cache.query("mx.test", RecordType::MX).unwrap();
+        assert_eq!(server.asked().len(), 1);
+        assert!(format!("{cache:?}").contains("capacity: 3"));
+        // Errors are not kept, and an address is nobody's question.
+        let mut quiet = Cache::new(server.config().with_attempts(1), 4);
+        for _ in 0..2 {
+            let error = quiet.query("failure.test", RecordType::A).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Other);
+        }
+        assert_eq!(server.asked().len(), 2);
+        assert_eq!(
+            quiet.resolve("192.0.2.9", 1, IpVersion::Any, &mut addrs),
+            Ok(1)
+        );
+        assert!(quiet.is_empty());
+        assert_eq!(quiet.config().attempts(), 1);
     }
 }

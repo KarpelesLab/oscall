@@ -61,6 +61,15 @@ impl Buf {
         Ok(())
     }
 
+    /// A copy of `msg`.
+    #[cfg(feature = "alloc")]
+    pub(crate) fn from_message(msg: &[u8]) -> Result<Self> {
+        let mut buf = Self::new();
+        buf.room(msg.len())?;
+        buf.as_mut_slice().copy_from_slice(msg);
+        Ok(buf)
+    }
+
     pub(crate) fn as_slice(&self) -> &[u8] {
         if self.len <= BUFFER {
             &self.stack[..self.len]

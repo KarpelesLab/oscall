@@ -599,6 +599,22 @@ pub(crate) fn walk(
     Some((answer, target))
 }
 
+/// For how many seconds the answer of `msg`, that a name does not exist
+/// or has no record of a type, may be kept: the least of the time to live
+/// of the zone's `SOA`, in the authority section, and of its minimum (RFC
+/// 2308, section 5). `None` without a `SOA`: then it is not kept.
+pub(crate) fn negative_ttl(msg: &[u8], header: &Header) -> Option<u32> {
+    section(msg, header, Section::Authority)
+        .map_while(|record| record)
+        .filter(|record| record.rtype == TYPE_SOA && record.class == CLASS_IN)
+        .find_map(
+            |record| match Data::parse(msg, TYPE_SOA, record.data_at, record.data)? {
+                Data::Soa(_, _, numbers) => Some(record.ttl.min(numbers[4])),
+                _ => None,
+            },
+        )
+}
+
 /// Gives `found` the addresses `msg` has for `name`: its `A` records or
 /// its `AAAA` records, as `qtype` says. `None` if the message is
 /// malformed.

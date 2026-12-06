@@ -349,6 +349,11 @@ impl Response {
         }
     }
 
+    #[cfg(feature = "alloc")]
+    pub(crate) fn parts(&self) -> (&Header, &Name, bool) {
+        (&self.header, &self.name, self.authentic)
+    }
+
     /// The name that was asked: the one given, or the one the search list
     /// made of it.
     pub fn name(&self) -> DomainName {
