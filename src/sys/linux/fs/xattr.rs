@@ -143,3 +143,152 @@ pub(crate) fn flist(handle: BorrowedHandle<'_>, buf: &mut [u8]) -> Result<usize>
     // SAFETY: the kernel writes at most `buf.len()` bytes to `buf`.
     unsafe { syscall!(FLISTXATTR, handle.as_raw(), buf.as_mut_ptr(), buf.len()) }
 }
+
+/// `struct xattr_args` (Linux 6.13), what `setxattrat` and `getxattrat`
+/// take the value in: a `__aligned_u64` and two `__u32`, 16 bytes on every
+/// architecture.
+#[repr(C, align(8))]
+struct XattrArgs {
+    value: u64,
+    size: u32,
+    flags: u32,
+}
+
+/// `AT_SYMLINK_NOFOLLOW` and `AT_EMPTY_PATH` of `flags`.
+fn at_flags(flags: crate::fs::linux::XattrAtFlags) -> usize {
+    use crate::fs::linux::XattrAtFlags;
+    let mut at_flags = 0;
+    if flags.contains(XattrAtFlags::NO_FOLLOW) {
+        at_flags |= super::AT_SYMLINK_NOFOLLOW;
+    }
+    if flags.contains(XattrAtFlags::EMPTY_PATH) {
+        at_flags |= super::AT_EMPTY_PATH;
+    }
+    at_flags
+}
+
+pub(crate) fn get_at(
+    dir: BorrowedHandle<'_>,
+    path: &[u8],
+    flags: crate::fs::linux::XattrAtFlags,
+    name: &[u8],
+    buf: &mut [u8],
+) -> Result<Option<usize>> {
+    let at_flags = at_flags(flags);
+    // The kernel writes no more than 64 KiB: a longer buffer is as good
+    // as one of the most the structure holds.
+    let len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+    let args = XattrArgs {
+        value: buf.as_mut_ptr() as usize as u64,
+        size: len,
+        flags: 0,
+    };
+    with_cstr(path, |path| {
+        with_cstr(name, |name| {
+            let args = core::ptr::from_ref(&args);
+            // SAFETY: both strings are NUL-terminated, `args` is a
+            // `struct xattr_args` of the size given, and the kernel writes
+            // at most `size` bytes, no more than `buf` has, to its value
+            // (none when it is empty: it then only says how long the value
+            // is).
+            value_len(unsafe {
+                syscall!(
+                    GETXATTRAT,
+                    dir.as_raw(),
+                    path.as_ptr(),
+                    at_flags,
+                    name.as_ptr(),
+                    args,
+                    size_of::<XattrArgs>()
+                )
+            })
+        })
+    })
+}
+
+pub(crate) fn set_at(
+    dir: BorrowedHandle<'_>,
+    path: &[u8],
+    flags: crate::fs::linux::XattrAtFlags,
+    name: &[u8],
+    value: &[u8],
+    mode: XattrMode,
+) -> Result<()> {
+    let at_flags = at_flags(flags);
+    // A length past what the structure holds is past what the kernel
+    // takes (64 KiB), which it refuses (`E2BIG`).
+    let len = u32::try_from(value.len()).unwrap_or(u32::MAX);
+    let args = XattrArgs {
+        value: value.as_ptr() as usize as u64,
+        size: len,
+        flags: self::flags(mode) as u32,
+    };
+    with_cstr(path, |path| {
+        with_cstr(name, |name| {
+            let args = core::ptr::from_ref(&args);
+            // SAFETY: both strings are NUL-terminated, `args` is a
+            // `struct xattr_args` of the size given, and the kernel reads
+            // `size` bytes of its value, which `value` has.
+            unsafe {
+                syscall!(
+                    SETXATTRAT,
+                    dir.as_raw(),
+                    path.as_ptr(),
+                    at_flags,
+                    name.as_ptr(),
+                    args,
+                    size_of::<XattrArgs>()
+                )
+            }
+            .map(drop)
+        })
+    })
+}
+
+pub(crate) fn list_at(
+    dir: BorrowedHandle<'_>,
+    path: &[u8],
+    flags: crate::fs::linux::XattrAtFlags,
+    buf: &mut [u8],
+) -> Result<usize> {
+    let at_flags = at_flags(flags);
+    with_cstr(path, |path| {
+        let (names, len) = (buf.as_mut_ptr(), buf.len());
+        // SAFETY: the path is a NUL-terminated string, and the kernel
+        // writes at most `len` bytes to `buf`.
+        unsafe {
+            syscall!(
+                LISTXATTRAT,
+                dir.as_raw(),
+                path.as_ptr(),
+                at_flags,
+                names,
+                len
+            )
+        }
+    })
+}
+
+pub(crate) fn remove_at(
+    dir: BorrowedHandle<'_>,
+    path: &[u8],
+    flags: crate::fs::linux::XattrAtFlags,
+    name: &[u8],
+) -> Result<()> {
+    let at_flags = at_flags(flags);
+    with_cstr(path, |path| {
+        with_cstr(name, |name| {
+            // SAFETY: both strings are NUL-terminated.
+            unsafe {
+                syscall!(
+                    REMOVEXATTRAT,
+                    dir.as_raw(),
+                    path.as_ptr(),
+                    at_flags,
+                    name.as_ptr()
+                )
+            }
+            .map(drop)
+        })
+    })
+}

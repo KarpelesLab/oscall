@@ -201,6 +201,17 @@
 //! names: [`file_handle`] asks for one, and [`open_by_handle`] opens the
 //! file it stands for (`name_to_handle_at`, `open_by_handle_at`).
 //!
+//! # Extended attributes under a directory
+//!
+//! [`get_xattr_at`], [`set_xattr_at`], [`list_xattr_at`] and
+//! [`remove_xattr_at`] are the extended attributes of
+//! [`fs::unix`](crate::fs::unix) with a path looked up from a directory
+//! handle (Linux 6.13): of what cannot be opened to be read through its
+//! handle, a symbolic link's own among them, without a path from the
+//! current directory. An older kernel answers
+//! [`Unsupported`](crate::ErrorKind::Unsupported), with nothing to fall
+//! back on that keeps the lookup under the directory.
+//!
 //! # Not covered
 //!
 //! `statmount` of a mount by a handle of it (`STATMOUNT_BY_FD`, after
@@ -1138,4 +1149,121 @@ pub fn link_handle<P: AsPath + ?Sized>(
 ) -> Result<()> {
     let link = crate::fs::relative(link.as_path_bytes())?;
     sys::fs::link_handle(handle.as_handle(), dir.as_handle(), link)
+}
+
+crate::macros::flags! {
+    /// How the extended attributes under a directory
+    /// ([`get_xattr_at`]...) look their path up.
+    pub struct XattrAtFlags: u32 {
+        /// Does not follow a symbolic link in the last component of the
+        /// path: the attributes are the link's own (`AT_SYMLINK_NOFOLLOW`).
+        const NO_FOLLOW = 1;
+        /// An empty path names the handle `dir` itself, which may then be
+        /// of any file opened for reading or writing (`AT_EMPTY_PATH`):
+        /// what [`unix::fget_xattr`](crate::fs::unix::fget_xattr) and its
+        /// kin do.
+        const EMPTY_PATH = 1 << 1;
+    }
+}
+
+/// The path of an extended attribute under a directory: relative, or empty
+/// with [`XattrAtFlags::EMPTY_PATH`].
+fn xattr_path(path: &[u8], flags: XattrAtFlags) -> Result<&[u8]> {
+    if path.is_empty() && flags.contains(XattrAtFlags::EMPTY_PATH) {
+        return Ok(path);
+    }
+    crate::fs::relative(path)
+}
+
+/// As [`unix::get_xattr`](crate::fs::unix::get_xattr), with `path`
+/// relative to the open directory `dir` (see
+/// [`fs`](crate::fs#working-under-a-directory) for what the path may be,
+/// `..` included): reads the extended attribute `name` of what is there
+/// into `buf`, and returns the length of the value, or `None` if there is
+/// no such attribute. An empty `buf` asks for the length.
+///
+/// `getxattrat` (Linux 6.13), which is all the kernel has to look the
+/// path up from a directory: an older kernel fails with
+/// [`Unsupported`](crate::ErrorKind::Unsupported) (`ENOSYS`). A regular
+/// file or a directory can be opened with
+/// [`open_at`](crate::fs::open_at) and read with
+/// [`unix::fget_xattr`](crate::fs::unix::fget_xattr) there.
+///
+/// # Errors
+///
+/// As [`unix::get_xattr`](crate::fs::unix::get_xattr), and
+/// [`InvalidInput`](crate::ErrorKind::InvalidInput) for a path that may
+/// not be given there, an absolute one first of all.
+pub fn get_xattr_at<P: AsPath + ?Sized>(
+    dir: impl AsHandle,
+    path: &P,
+    name: &str,
+    buf: &mut [u8],
+    flags: XattrAtFlags,
+) -> Result<Option<usize>> {
+    let path = xattr_path(path.as_path_bytes(), flags)?;
+    sys::fs::xattr::get_at(dir.as_handle(), path, flags, name.as_bytes(), buf)
+}
+
+/// As [`unix::set_xattr`](crate::fs::unix::set_xattr), with `path`
+/// relative to the open directory `dir`: sets the extended attribute
+/// `name` of what is there to `value`, which may be empty.
+///
+/// `setxattrat` (Linux 6.13): see [`get_xattr_at`].
+///
+/// # Errors
+///
+/// As [`unix::set_xattr`](crate::fs::unix::set_xattr) and
+/// [`get_xattr_at`].
+pub fn set_xattr_at<P: AsPath + ?Sized>(
+    dir: impl AsHandle,
+    path: &P,
+    name: &str,
+    value: &[u8],
+    mode: crate::fs::unix::XattrMode,
+    flags: XattrAtFlags,
+) -> Result<()> {
+    let path = xattr_path(path.as_path_bytes(), flags)?;
+    sys::fs::xattr::set_at(dir.as_handle(), path, flags, name.as_bytes(), value, mode)
+}
+
+/// As [`unix::remove_xattr`](crate::fs::unix::remove_xattr), with `path`
+/// relative to the open directory `dir`.
+///
+/// `removexattrat` (Linux 6.13): see [`get_xattr_at`].
+///
+/// # Errors
+///
+/// `ENODATA` when there is no such attribute; as [`get_xattr_at`]
+/// otherwise.
+pub fn remove_xattr_at<P: AsPath + ?Sized>(
+    dir: impl AsHandle,
+    path: &P,
+    name: &str,
+    flags: XattrAtFlags,
+) -> Result<()> {
+    let path = xattr_path(path.as_path_bytes(), flags)?;
+    sys::fs::xattr::remove_at(dir.as_handle(), path, flags, name.as_bytes())
+}
+
+/// As [`unix::list_xattr`](crate::fs::unix::list_xattr), with `path`
+/// relative to the open directory `dir`: writes into `buf` the names of
+/// the extended attributes of what is there, each followed by a NUL byte,
+/// and returns the number of bytes written. An empty `buf` asks for the
+/// length.
+///
+/// `listxattrat` (Linux 6.13): see [`get_xattr_at`].
+///
+/// # Errors
+///
+/// As [`unix::list_xattr`](crate::fs::unix::list_xattr) and
+/// [`get_xattr_at`].
+pub fn list_xattr_at<P: AsPath + ?Sized>(
+    dir: impl AsHandle,
+    path: &P,
+    buf: &mut [u8],
+    flags: XattrAtFlags,
+) -> Result<usize> {
+    let path = xattr_path(path.as_path_bytes(), flags)?;
+    sys::fs::xattr::list_at(dir.as_handle(), path, flags, buf)
 }

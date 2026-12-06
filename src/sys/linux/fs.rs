@@ -58,7 +58,7 @@ pub(crate) const AT_FDCWD: i32 = -100;
 pub(crate) const AT_SYMLINK_NOFOLLOW: usize = 0x100;
 pub(crate) const AT_REMOVEDIR: usize = 0x200;
 const AT_SYMLINK_FOLLOW: usize = 0x400;
-const AT_EMPTY_PATH: usize = 0x1000;
+pub(crate) const AT_EMPTY_PATH: usize = 0x1000;
 
 const STATX_BASIC_STATS: u32 = 0x7ff;
 const STATX_BTIME: u32 = 0x800;
