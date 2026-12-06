@@ -1,16 +1,18 @@
-//! Name resolution on Linux, where the kernel has none: `/etc/hosts`, then
-//! the name servers of `/etc/resolv.conf`, asked by `net::dns`.
-//!
-//! This is what a C library does when `/etc/nsswitch.conf` says `files
-//! dns`, which is its default; the file itself is not read.
+//! Name resolution on Linux, where the kernel has none: the sources the
+//! `hosts` line of `/etc/nsswitch.conf` names, in its order and with its
+//! actions, as far as oscall knows them: `files` (`/etc/hosts`), `dns`
+//! (the name servers of `/etc/resolv.conf`, asked by `net::dns`),
+//! `myhostname`, and `resolve` (`systemd-resolved`, over varlink). The
+//! others are taken as not installed. Without the line, `files dns`.
 
 use core::ffi::CStr;
-use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 
 use crate::net::IpVersion;
+use crate::net::dns::conf::{Source, Status, Switch};
 use crate::net::dns::{self, Config, conf};
 use crate::sys::{errno, syscall};
-use crate::{ErrorKind, Result};
+use crate::{Error, ErrorKind, Result};
 
 const AT_FDCWD: i32 = -100;
 const O_RDONLY: usize = 0;
@@ -82,11 +84,140 @@ pub(crate) fn config() -> Result<Config> {
     Ok(config.or_local())
 }
 
-fn wanted(version: IpVersion, addr: &IpAddr) -> bool {
-    match version {
-        IpVersion::Any => true,
-        IpVersion::V4 => addr.is_ipv4(),
-        IpVersion::V6 => addr.is_ipv6(),
+/// The `hosts` line of `/etc/nsswitch.conf`, or `files dns` without one.
+fn switch() -> Switch {
+    let mut found = None;
+    let _ = lines(c"/etc/nsswitch.conf", |line| {
+        found = conf::hosts_switch(line);
+        found.is_none()
+    });
+    found.unwrap_or(Switch::DEFAULT)
+}
+
+/// Where the addresses found are written.
+struct Found<'a> {
+    addrs: &'a mut [SocketAddr],
+    count: usize,
+    /// Whether there was an address of the kind asked for, written or
+    /// not: with nowhere to write, the name is known all the same.
+    known: bool,
+    port: u16,
+    version: IpVersion,
+}
+
+impl Found<'_> {
+    /// Writes `addr`, if it is of the kind asked for and there is room,
+    /// with `interface` as its scope when it is of a link.
+    fn push(&mut self, addr: IpAddr, interface: u32) {
+        let wanted = match self.version {
+            IpVersion::Any => true,
+            IpVersion::V4 => addr.is_ipv4(),
+            IpVersion::V6 => addr.is_ipv6(),
+        };
+        if !wanted {
+            return;
+        }
+        self.known = true;
+        if let Some(slot) = self.addrs.get_mut(self.count) {
+            *slot = match addr {
+                IpAddr::V6(v6) if link_local(&addr) => {
+                    SocketAddr::V6(SocketAddrV6::new(v6, self.port, 0, interface))
+                }
+                _ => SocketAddr::new(addr, self.port),
+            };
+            self.count += 1;
+        }
+    }
+
+    /// Forgets what a source that did not succeed wrote.
+    fn clear(&mut self) {
+        self.count = 0;
+        self.known = false;
+    }
+
+    /// The addresses, in the order to try them in.
+    fn finish(self) -> Result<usize> {
+        let found = self.addrs.get_mut(..self.count).ok_or(ErrorKind::Other)?;
+        dns::sort(found);
+        Ok(self.count)
+    }
+}
+
+fn link_local(addr: &IpAddr) -> bool {
+    match addr {
+        IpAddr::V4(addr) => addr.is_link_local(),
+        IpAddr::V6(addr) => addr.segments()[0] & 0xffc0 == 0xfe80,
+    }
+}
+
+/// What a source said: its status, and the error that goes with it.
+type Said = (Status, Option<Error>);
+
+/// The status a lookup of the name servers ends with.
+fn dns_status(error: Error) -> Said {
+    match error.kind() {
+        ErrorKind::NotFound => (Status::NotFound, None),
+        ErrorKind::TimedOut => (Status::TryAgain, Some(error)),
+        _ => (Status::Unavailable, Some(error)),
+    }
+}
+
+/// The addresses `/etc/hosts` has for `name`. A file that is not there
+/// is a source that is not available; one that cannot be read knows no
+/// name.
+fn files(name: &[u8], found: &mut Found<'_>) -> Said {
+    let read = lines(c"/etc/hosts", |line| {
+        if let Some((addr, mut names)) = conf::hosts_line(line)
+            && names.any(|known| conf::same_host(known, name))
+        {
+            found.push(addr, 0);
+        }
+        true
+    });
+    match read {
+        _ if found.known => (Status::Success, None),
+        Err(error) if error.kind() == ErrorKind::NotFound => (Status::Unavailable, Some(error)),
+        _ => (Status::NotFound, None),
+    }
+}
+
+/// The name of the machine, as the kernel has it (`uname`).
+fn hostname(buf: &mut [u8; 65]) -> Option<&[u8]> {
+    let names = crate::sys::process::cred::uname().ok()?;
+    *buf = names[1];
+    let len = buf.iter().position(|&byte| byte == 0).unwrap_or(buf.len());
+    (len != 0).then(|| &buf[..len])
+}
+
+/// Whether `addr` is one of the machine's own that `myhostname` gives for
+/// its name: of an interface, not of the loopback nor of a link.
+fn own(addr: &IpAddr) -> bool {
+    !addr.is_loopback() && !link_local(addr)
+}
+
+/// What `nss-myhostname` says of `name`: the name of the machine has its
+/// addresses, or `127.0.0.2` and `::1` when it has none. (`localhost` is
+/// answered before any source; `_gateway` and `_outbound`, which need
+/// the routes, are not known.)
+fn myhostname(name: &[u8], found: &mut Found<'_>) -> Said {
+    let mut buf = [0u8; 65];
+    match hostname(&mut buf) {
+        Some(host) if conf::same_host(host, name) => {}
+        _ => return (Status::NotFound, None),
+    }
+    let _ = crate::net::interface_addrs(|interface| {
+        if own(&interface.addr()) {
+            found.push(interface.addr(), interface.interface());
+        }
+    });
+    if !found.known {
+        found.push(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 0);
+        found.push(IpAddr::V6(Ipv6Addr::LOCALHOST), 0);
+    }
+    if found.known {
+        (Status::Success, None)
+    } else {
+        (Status::NotFound, None)
     }
 }
 
@@ -97,62 +228,150 @@ pub(crate) fn resolve(
     addrs: &mut [SocketAddr],
 ) -> Result<usize> {
     let name = host.as_bytes();
-    // How many addresses were written, and whether there was any to
-    // write: with nowhere to write, the name is known all the same.
-    let mut count = 0;
-    let mut known = false;
-    let mut push = |count: &mut usize, addr: IpAddr| {
-        if wanted(version, &addr) {
-            known = true;
-            if let Some(slot) = addrs.get_mut(*count) {
-                *slot = SocketAddr::new(addr, port);
-                *count += 1;
-            }
-        }
+    let mut found = Found {
+        addrs,
+        count: 0,
+        known: false,
+        port,
+        version,
     };
-    // A file that is not there, or cannot be read, knows no name.
-    let _ = lines(c"/etc/hosts", |line| {
-        if let Some((addr, mut names)) = conf::hosts_line(line)
-            && names.any(|known| conf::same_host(known, name))
-        {
-            push(&mut count, addr);
+    // `localhost` is this machine, whatever any source says (RFC 6761):
+    // the addresses `/etc/hosts` gives it, or the loopback.
+    if conf::is_localhost(name) {
+        files(name, &mut found);
+        if !found.known {
+            found.push(IpAddr::V6(Ipv6Addr::LOCALHOST), 0);
+            found.push(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
         }
-        true
-    });
-    if count == 0 && conf::is_localhost(name) {
-        push(&mut count, IpAddr::V6(Ipv6Addr::LOCALHOST));
-        push(&mut count, IpAddr::V4(Ipv4Addr::LOCALHOST));
+        return found.finish();
     }
-    if !known {
-        // A name `/etc/hosts` has, with no address of the kind asked for,
-        // is still asked of the servers: so does glibc.
-        count = config()?.resolve(host, port, version, addrs)?;
+    let mut said: Said = (Status::NotFound, None);
+    for (source, ends) in switch().sources() {
+        found.clear();
+        said = match source {
+            Source::Files => files(name, &mut found),
+            // A name `/etc/hosts` has, with no address of the kind asked
+            // for, is still asked of the servers: so does glibc.
+            Source::Dns => {
+                match config().and_then(|config| config.resolve(host, port, version, found.addrs)) {
+                    Ok(count) => {
+                        found.count = count;
+                        (Status::Success, None)
+                    }
+                    Err(error) => dns_status(error),
+                }
+            }
+            Source::MyHostname => myhostname(name, &mut found),
+            Source::Resolve => {
+                let asked = dns::varlink::hostname(
+                    dns::varlink::SOCKET,
+                    host,
+                    version,
+                    &mut |addr, interface| {
+                        found.push(addr, interface);
+                    },
+                );
+                match asked {
+                    Ok(()) if found.known => (Status::Success, None),
+                    Ok(()) => (Status::NotFound, None),
+                    Err((status, error)) => (status, Some(error)),
+                }
+            }
+            // Not asked: as if it were not installed.
+            Source::Other => (Status::Unavailable, None),
+        };
+        // Whatever the file says, a success ends the lookup: addresses
+        // are not merged from several sources.
+        if said.0 == Status::Success || ends(said.0) {
+            break;
+        }
     }
-    let found = addrs.get_mut(..count).ok_or(ErrorKind::Other)?;
-    dns::sort(found);
-    Ok(count)
+    match said {
+        (Status::Success, _) => found.finish(),
+        (_, Some(error)) if said.0 != Status::NotFound => Err(error),
+        _ => Err(ErrorKind::NotFound.into()),
+    }
 }
 
-pub(crate) fn reverse(addr: IpAddr, buf: &mut [u8]) -> Result<usize> {
+/// Writes `name` to `buf`.
+fn copy(name: &[u8], buf: &mut [u8]) -> Result<usize> {
+    let slot = buf.get_mut(..name.len()).ok_or(ErrorKind::BufferTooSmall)?;
+    slot.copy_from_slice(name);
+    Ok(name.len())
+}
+
+/// The first name `/etc/hosts` gives `addr`.
+fn files_reverse(addr: IpAddr, buf: &mut [u8]) -> Option<Result<usize>> {
     let mut found = None;
     let _ = lines(c"/etc/hosts", |line| {
         if let Some((known, mut names)) = conf::hosts_line(line)
             && known == addr
             && let Some(name) = names.next()
         {
-            found = Some(match buf.get_mut(..name.len()) {
-                Some(slot) => {
-                    slot.copy_from_slice(name);
-                    Ok(name.len())
-                }
-                None => Err(ErrorKind::BufferTooSmall.into()),
-            });
+            found = Some(copy(name, buf));
             return false;
         }
         true
     });
-    match found {
-        Some(result) => result,
-        None => Ok(config()?.reverse(addr, buf)?.len()),
+    found
+}
+
+/// What `nss-myhostname` says of `addr`: the loopback is `localhost`, and
+/// the machine's own addresses and `127.0.0.2` are its name.
+fn myhostname_reverse(addr: IpAddr, buf: &mut [u8]) -> Option<Result<usize>> {
+    if addr == Ipv4Addr::LOCALHOST || addr == Ipv6Addr::LOCALHOST {
+        return Some(copy(b"localhost", buf));
+    }
+    let mut mine = addr == Ipv4Addr::new(127, 0, 0, 2);
+    if !mine && own(&addr) {
+        let _ = crate::net::interface_addrs(|interface| mine |= interface.addr() == addr);
+    }
+    let mut name = [0u8; 65];
+    let host = hostname(&mut name).filter(|_| mine)?;
+    Some(copy(host, buf))
+}
+
+pub(crate) fn reverse(addr: IpAddr, buf: &mut [u8]) -> Result<usize> {
+    let mut said: Said = (Status::NotFound, None);
+    for (source, ends) in switch().sources() {
+        let result = match source {
+            Source::Files => files_reverse(addr, buf).ok_or((Status::NotFound, None)),
+            Source::Dns => match config().and_then(|config| Ok(config.reverse(addr, buf)?.len())) {
+                Ok(len) => Ok(Ok(len)),
+                Err(error) if error.kind() == ErrorKind::BufferTooSmall => Ok(Err(error)),
+                Err(error) => Err(dns_status(error)),
+            },
+            Source::MyHostname => myhostname_reverse(addr, buf).ok_or((Status::NotFound, None)),
+            Source::Resolve => {
+                let mut written = None;
+                let asked = dns::varlink::address(dns::varlink::SOCKET, addr, &mut |name| {
+                    // The first that is a host name.
+                    match core::str::from_utf8(name) {
+                        Ok(text) if dns::is_name(text) => {
+                            written = Some(copy(name, buf));
+                            false
+                        }
+                        _ => true,
+                    }
+                });
+                match (asked, written) {
+                    (Ok(()), Some(result)) => Ok(result),
+                    (Ok(()), None) => Err((Status::NotFound, None)),
+                    (Err((status, error)), _) => Err((status, Some(error))),
+                }
+            }
+            Source::Other => Err((Status::Unavailable, None)),
+        };
+        match result {
+            Ok(result) => return result,
+            Err(status) => said = status,
+        }
+        if ends(said.0) {
+            break;
+        }
+    }
+    match said {
+        (status, Some(error)) if status != Status::NotFound => Err(error),
+        _ => Err(ErrorKind::NotFound.into()),
     }
 }

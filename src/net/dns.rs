@@ -129,6 +129,8 @@ mod idna;
 pub(crate) mod message;
 mod record;
 mod sort;
+#[cfg(any(target_os = "linux", target_os = "fullrust"))]
+pub(crate) mod varlink;
 
 use core::net::{IpAddr, SocketAddr};
 use core::time::Duration;

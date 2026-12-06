@@ -1,5 +1,5 @@
-//! The two text files a resolver reads on Linux, a line at a time:
-//! `resolv.conf` and `hosts`. Nothing here opens a file.
+//! The text files a resolver reads on Linux, a line at a time:
+//! `resolv.conf`, `hosts` and `nsswitch.conf`. Nothing here opens a file.
 
 use core::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use core::time::Duration;
@@ -129,6 +129,211 @@ pub(crate) fn is_localhost(host: &[u8]) -> bool {
     let dot = host.len().checked_sub(b".localhost".len());
     host.eq_ignore_ascii_case(b"localhost")
         || dot.is_some_and(|dot| host[dot..].eq_ignore_ascii_case(b".localhost"))
+}
+
+/// A source of names `nsswitch.conf` may name for `hosts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "fullrust")),
+    allow(dead_code)
+)]
+pub(crate) enum Source {
+    /// `/etc/hosts`.
+    Files,
+    /// The name servers of `resolv.conf`.
+    Dns,
+    /// The name of the machine, and its addresses (`nss-myhostname`).
+    MyHostname,
+    /// `systemd-resolved`, over varlink (`nss-resolve`).
+    Resolve,
+    /// Another (`mdns4_minimal`, `mymachines`, `ldap`, `wins`...), which
+    /// is not asked: it is as if it were not installed.
+    Other,
+}
+
+/// What a source says, as `nsswitch.conf(5)` names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "fullrust")),
+    allow(dead_code)
+)]
+pub(crate) enum Status {
+    Success = 0,
+    NotFound = 1,
+    Unavailable = 2,
+    TryAgain = 3,
+}
+
+/// The most sources of a `hosts` line that are kept.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "fullrust")),
+    allow(dead_code)
+)]
+const MAX_SOURCES: usize = 8;
+
+/// The `hosts` line of `nsswitch.conf`: the sources, in order, each with
+/// the statuses after which the lookup ends there (a bit for each).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "fullrust")),
+    allow(dead_code)
+)]
+pub(crate) struct Switch {
+    sources: [(Source, u8); MAX_SOURCES],
+    count: usize,
+}
+
+/// By default, only success ends a lookup.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "fullrust")),
+    allow(dead_code)
+)]
+const RETURN_ON_SUCCESS: u8 = 1 << Status::Success as u8;
+
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "fullrust")),
+    allow(dead_code)
+)]
+impl Switch {
+    /// What a lookup does without a `hosts` line: `files dns`, which is
+    /// what musl does always and the files of nearly every distribution
+    /// say. (glibc's own default is `dns [!UNAVAIL=return] files`.)
+    pub(crate) const DEFAULT: Self = {
+        let mut sources = [(Source::Other, RETURN_ON_SUCCESS); MAX_SOURCES];
+        sources[0].0 = Source::Files;
+        sources[1].0 = Source::Dns;
+        Self { sources, count: 2 }
+    };
+
+    /// The sources, each with whether `status` ends the lookup there.
+    pub(crate) fn sources(&self) -> impl Iterator<Item = (Source, impl Fn(Status) -> bool)> {
+        self.sources[..self.count].iter().map(|&(source, ends)| {
+            (source, move |status: Status| {
+                ends & (1 << status as u8) != 0
+            })
+        })
+    }
+}
+
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "fullrust")),
+    allow(dead_code)
+)]
+fn status(word: &[u8]) -> Option<Status> {
+    [
+        (&b"success"[..], Status::Success),
+        (b"notfound", Status::NotFound),
+        (b"unavail", Status::Unavailable),
+        (b"tryagain", Status::TryAgain),
+    ]
+    .into_iter()
+    .find_map(|(name, status)| word.eq_ignore_ascii_case(name).then_some(status))
+}
+
+/// Applies the actions between brackets (`!UNAVAIL=return NOTFOUND =
+/// continue`) to the statuses that end a lookup, `ends`. What cannot be
+/// read is left out.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "fullrust")),
+    allow(dead_code)
+)]
+fn actions(text: &[u8], ends: &mut u8) {
+    let mut rest = text;
+    loop {
+        rest = rest.trim_ascii_start();
+        let Some(eq) = rest.iter().position(|&byte| byte == b'=') else {
+            return;
+        };
+        let what = rest[..eq].trim_ascii();
+        let after = rest[eq + 1..].trim_ascii_start();
+        let len = after
+            .iter()
+            .position(u8::is_ascii_whitespace)
+            .unwrap_or(after.len());
+        let action = &after[..len];
+        rest = &after[len..];
+        let (negated, what) = match what.strip_prefix(b"!") {
+            Some(what) => (true, what),
+            None => (false, what),
+        };
+        let Some(status) = status(what) else {
+            continue;
+        };
+        let bits = if negated {
+            !(1u8 << status as u8) & 0xf
+        } else {
+            1 << status as u8
+        };
+        // `merge` is for groups, and continues here.
+        if action.eq_ignore_ascii_case(b"return") {
+            *ends |= bits;
+        } else if action.eq_ignore_ascii_case(b"continue") || action.eq_ignore_ascii_case(b"merge")
+        {
+            *ends &= !bits;
+        }
+    }
+}
+
+/// The `hosts` line of `nsswitch.conf`, if `line` is one (`hosts:`, then
+/// sources and actions; `#` starts a comment). A source after the first
+/// eight is left out.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "fullrust")),
+    allow(dead_code)
+)]
+pub(crate) fn hosts_switch(line: &[u8]) -> Option<Switch> {
+    let end = line
+        .iter()
+        .position(|&byte| byte == b'#')
+        .unwrap_or(line.len());
+    let line = line[..end].trim_ascii();
+    let colon = line.iter().position(|&byte| byte == b':')?;
+    if !line[..colon].trim_ascii().eq_ignore_ascii_case(b"hosts") {
+        return None;
+    }
+    let mut switch = Switch {
+        sources: [(Source::Other, RETURN_ON_SUCCESS); MAX_SOURCES],
+        count: 0,
+    };
+    let mut rest = &line[colon + 1..];
+    loop {
+        rest = rest.trim_ascii_start();
+        match rest.first() {
+            None => break,
+            Some(b'[') => {
+                let close = rest
+                    .iter()
+                    .position(|&byte| byte == b']')
+                    .unwrap_or(rest.len());
+                if let Some(last) = switch.count.checked_sub(1) {
+                    actions(&rest[1..close], &mut switch.sources[last].1);
+                }
+                rest = rest.get(close + 1..).unwrap_or_default();
+            }
+            Some(_) => {
+                let len = rest
+                    .iter()
+                    .position(|&byte| byte.is_ascii_whitespace() || byte == b'[')
+                    .unwrap_or(rest.len());
+                let name = &rest[..len];
+                let source = [
+                    (&b"files"[..], Source::Files),
+                    (b"dns", Source::Dns),
+                    (b"myhostname", Source::MyHostname),
+                    (b"resolve", Source::Resolve),
+                ]
+                .into_iter()
+                .find_map(|(known, source)| name.eq_ignore_ascii_case(known).then_some(source))
+                .unwrap_or(Source::Other);
+                if let Some(slot) = switch.sources.get_mut(switch.count) {
+                    *slot = (source, RETURN_ON_SUCCESS);
+                    switch.count += 1;
+                }
+                rest = &rest[len..];
+            }
+        }
+    }
+    Some(switch)
 }
 
 #[cfg(test)]
@@ -310,5 +515,64 @@ mod tests {
         ] {
             assert!(!is_localhost(name.as_bytes()), "{name}");
         }
+    }
+
+    #[test]
+    fn nsswitch() {
+        let sources = |line: &str| -> Vec<(Source, [bool; 4])> {
+            let switch = hosts_switch(line.as_bytes()).unwrap();
+            switch
+                .sources()
+                .map(|(source, ends)| {
+                    let statuses = [
+                        Status::Success,
+                        Status::NotFound,
+                        Status::Unavailable,
+                        Status::TryAgain,
+                    ];
+                    (source, statuses.map(&ends))
+                })
+                .collect()
+        };
+        const DEFAULT: [bool; 4] = [true, false, false, false];
+        assert_eq!(
+            sources("hosts: files dns"),
+            [(Source::Files, DEFAULT), (Source::Dns, DEFAULT)]
+        );
+        assert_eq!(
+            sources("hosts:files mymachines resolve [!UNAVAIL=return] myhostname dns # comment"),
+            [
+                (Source::Files, DEFAULT),
+                (Source::Other, DEFAULT),
+                (Source::Resolve, [true, true, false, true]),
+                (Source::MyHostname, DEFAULT),
+                (Source::Dns, DEFAULT),
+            ]
+        );
+        assert_eq!(
+            sources("  HOSTS : files mdns4_minimal[NOTFOUND = return  TRYAGAIN=return] DNS"),
+            [
+                (Source::Files, DEFAULT),
+                (Source::Other, [true, true, false, true]),
+                (Source::Dns, DEFAULT),
+            ]
+        );
+        // Actions that continue, that mean nothing here, or that are not
+        // actions; brackets before any source, or not closed.
+        assert_eq!(
+            sources(
+                "hosts: [NOTFOUND=return] dns [SUCCESS=continue nonsense=return x] files [UNAVAIL=return"
+            ),
+            [
+                (Source::Dns, [false, false, false, false]),
+                (Source::Files, [true, false, true, false]),
+            ]
+        );
+        assert_eq!(sources("hosts:"), []);
+        assert_eq!(sources("hosts: a b c d e f g h i j").len(), 8);
+        for other in ["passwd: files", "# hosts: dns", "", "hosts files"] {
+            assert!(hosts_switch(other.as_bytes()).is_none(), "{other}");
+        }
+        assert_eq!(Switch::DEFAULT, hosts_switch(b"hosts: files dns").unwrap());
     }
 }

@@ -63,9 +63,6 @@
 //!
 //! # Not here
 //!
-//! - **Name resolution** (DNS, `/etc/hosts`): on Linux it is not a service
-//!   of the operating system but of the C library, and oscall has none.
-//!   Addresses are numeric.
 //! - Ancillary data other than handles, which [`unix`] passes between
 //!   processes.
 //! - Readiness polling: see [`event`](crate::event), which builds on
@@ -783,17 +780,22 @@ pub enum IpVersion {
 ///   `hosts` file, the name servers of each interface, its cache, and
 ///   falls back on multicast DNS, LLMNR and NetBIOS for short names.
 /// - **Linux**: there is no resolver in the system, only in its C
-///   library, which oscall does not use. oscall's own does what a C
-///   library does by default: `/etc/hosts`, then the name servers of
-///   `/etc/resolv.conf` ([`dns::Config`], which says exactly what is
-///   done with them), asked every time. It does not read
-///   `/etc/nsswitch.conf` and so knows none of the other sources that
-///   file can name (multicast DNS, LDAP, the machines of
-///   `systemd-machined`...), and it does not talk to `systemd-resolved`
-///   over D-Bus or varlink; where that service runs, `/etc/resolv.conf`
-///   names its local server, and names resolve through it as for any
-///   program that reads the file. `localhost` and the names under it are
-///   this machine also when `/etc/hosts` does not say so.
+///   library, which oscall does not use. oscall's own reads the `hosts`
+///   line of `/etc/nsswitch.conf` (`files dns` without one) and asks
+///   the sources it names in their order, with the actions it gives
+///   (`[NOTFOUND=return]`, `[!UNAVAIL=return]`...): `files` is
+///   `/etc/hosts`; `dns` the name servers of `/etc/resolv.conf`
+///   ([`dns::Config`], which says exactly what is done with them), asked
+///   every time; `myhostname` the name of the machine (`uname`), which
+///   has the addresses of its interfaces but those of the loopback and
+///   of a link, or `127.0.0.2` and `::1`; `resolve` is
+///   `systemd-resolved`, asked over varlink on its socket, and not
+///   available where the socket is not. The other sources (multicast DNS,
+///   LDAP, the machines of `systemd-machined`...) are taken as not
+///   installed, as a C library takes a module it cannot load. The first
+///   source that has the name gives all the addresses: none are merged.
+///   `localhost` and the names under it are this machine whatever the
+///   sources say: what `/etc/hosts` gives them, or the loopback.
 ///
 /// *The order* of the addresses is the one RFC 6724 gives: by what the
 /// machine can reach, and from which of its addresses, and prefers. The
@@ -862,9 +864,12 @@ pub fn resolve_vec(
 /// bytes hold any.
 ///
 /// What differs is what [`resolve`] says: who is asked. macOS:
-/// `getnameinfo`. Windows: `GetNameInfoW`. Linux: `/etc/hosts`, where the
-/// name is the first of the address's line, and then the name servers
-/// ([`dns::Config::reverse`]). For this machine's own addresses the
+/// `getnameinfo`. Windows: `GetNameInfoW`. Linux: the sources of
+/// `/etc/nsswitch.conf` in their order: in `/etc/hosts` the name is the
+/// first of the address's line, the name servers are asked for it
+/// ([`dns::Config::reverse`]), `systemd-resolved` gives its first that
+/// is a host name, and `myhostname` calls the loopback `localhost` and
+/// the machine's own addresses by its name. For this machine's own addresses the
 /// systems do not agree either: `127.0.0.1` is `localhost` where
 /// `/etc/hosts` says so, and the name of the computer on Windows.
 ///
@@ -2210,8 +2215,9 @@ pub mod linux {
     }
 
     /// The name servers and the search list of the system, as
-    /// `/etc/resolv.conf` has them: what [`resolve`] asks
-    /// when `/etc/hosts` does not know. A file that is missing, or names
+    /// `/etc/resolv.conf` has them: what [`resolve`] asks when
+    /// `/etc/nsswitch.conf` names `dns` (or there is no such line) and
+    /// the sources before it do not know. A file that is missing, or names
     /// no server, gives the server of the machine itself (`127.0.0.1`),
     /// as it does to a C library.
     ///
