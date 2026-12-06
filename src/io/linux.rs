@@ -195,11 +195,27 @@
 //! regardless. It pays for large sends on real devices only: each one
 //! pins pages and posts a second completion.
 //!
+//! # Direct descriptors
+//!
+//! An operation that makes a file (an accept, an open, a socket, a pipe)
+//! can put it straight into the table of
+//! [registered files](Ring::register_files_sparse) instead of giving it a
+//! number: a *direct descriptor*, which only entries of the ring name
+//! ([`Sqe::fixed_file`]), and which costs the process no descriptor and
+//! the kernel no look-up. Each such constructor has a second form for it
+//! ([`Sqe::accept_direct`], [`Sqe::accept_multishot_direct`],
+//! [`Sqe::openat_direct`], [`Sqe::openat2_direct`],
+//! [`Sqe::socket_direct`], [`Sqe::pipe_direct`]), which takes the place
+//! to fill ([`DirectSlot`]): a given index, whose completion has 0, or
+//! any free one, whose completion has the index the kernel picked
+//! ([`Ring::register_file_alloc_range`] says where it looks).
+//!
+//! The ring owns the file from then on: [`Sqe::close_direct`] or
+//! [`Ring::register_files_update`] closes it, and
+//! [`Sqe::fixed_fd_install`] gives it a number after all.
+//!
 //! # What is not here
 //!
-//! - *Direct descriptors*: operations that put the file they make
-//!   (accept, open, socket) straight into the table of registered files.
-//!   [`Sqe::from_raw`] makes them (`file_index`).
 //! - *Bundles* and *incremental* buffer rings (`IORING_RECVSEND_BUNDLE`,
 //!   `IOU_PBUF_RING_INC`), where a completion covers several buffers or
 //!   part of one: a [`BufRing`] hands out whole buffers, one a completion.
@@ -269,6 +285,11 @@ use crate::net::{
 };
 use crate::sys::uring as sys;
 use crate::{AsHandle, BorrowedHandle, Error, ErrorKind, OwnedHandle, Result};
+
+mod ops;
+mod register;
+
+pub use ops::{DirectSlot, EpollEvent, EpollOp, OpenHow, ResolveFlags, SyncRangeFlags};
 
 // ---------------------------------------------------------------------------
 // Entries
@@ -728,6 +749,20 @@ pub enum RegisterOp {
     PbufRing = 22,
     /// Dropping a [`BufRing`].
     UnregisterPbufRing = 23,
+    /// [`Ring::register_personality`].
+    Personality = 9,
+    /// [`Ring::unregister_personality`].
+    UnregisterPersonality = 10,
+    /// [`Ring::register_file_alloc_range`].
+    FileAllocRange = 25,
+    /// [`Ring::register_napi`].
+    Napi = 27,
+    /// [`Ring::unregister_napi`].
+    UnregisterNapi = 28,
+    /// [`Ring::register_clock`].
+    Clock = 29,
+    /// [`Ring::clone_buffers`].
+    CloneBuffers = 30,
 }
 
 /// One thing a ring is allowed once it is
@@ -812,17 +847,20 @@ pub enum Opcode {
     WriteFixed = 5,
     /// [`Sqe::poll_add`], [`Sqe::poll_multishot`].
     PollAdd = 6,
-    /// [`Sqe::poll_remove`].
+    /// [`Sqe::poll_remove`], [`Sqe::poll_update`].
     PollRemove = 7,
+    /// [`Sqe::sync_file_range`].
+    SyncFileRange = 8,
     /// [`Sqe::sendmsg`].
     Sendmsg = 9,
     /// [`Sqe::recvmsg`].
     Recvmsg = 10,
     /// [`Sqe::timeout`], [`Sqe::timeout_multishot`].
     Timeout = 11,
-    /// [`Sqe::timeout_remove`].
+    /// [`Sqe::timeout_remove`], [`Sqe::timeout_update`],
+    /// [`Sqe::link_timeout_update`].
     TimeoutRemove = 12,
-    /// [`Sqe::accept`], [`Sqe::accept_multishot`].
+    /// [`Sqe::accept`], [`Sqe::accept_multishot`] and their direct forms.
     Accept = 13,
     /// [`Sqe::cancel`] and its kin.
     AsyncCancel = 14,
@@ -832,9 +870,9 @@ pub enum Opcode {
     Connect = 16,
     /// [`Sqe::fallocate`].
     Fallocate = 17,
-    /// [`Sqe::openat`].
+    /// [`Sqe::openat`], [`Sqe::openat_direct`].
     Openat = 18,
-    /// [`Sqe::close`].
+    /// [`Sqe::close`], [`Sqe::close_direct`].
     Close = 19,
     /// [`Sqe::statx`].
     Statx = 21,
@@ -850,8 +888,10 @@ pub enum Opcode {
     Send = 26,
     /// [`Sqe::recv`], [`Sqe::recv_multishot`].
     Recv = 27,
-    /// `openat2`.
+    /// [`Sqe::openat2`], [`Sqe::openat2_direct`].
     Openat2 = 28,
+    /// [`Sqe::epoll_ctl`].
+    EpollCtl = 29,
     /// [`Sqe::splice`].
     Splice = 30,
     /// [`Sqe::provide_buffers`].
@@ -874,7 +914,15 @@ pub enum Opcode {
     Linkat = 39,
     /// [`Sqe::msg_ring`] (Linux 5.18).
     MsgRing = 40,
-    /// [`Sqe::socket`] (Linux 5.19).
+    /// [`Sqe::fsetxattr`] (Linux 5.19).
+    Fsetxattr = 41,
+    /// [`Sqe::setxattr`] (Linux 5.19).
+    Setxattr = 42,
+    /// [`Sqe::fgetxattr`] (Linux 5.19).
+    Fgetxattr = 43,
+    /// [`Sqe::getxattr`] (Linux 5.19).
+    Getxattr = 44,
+    /// [`Sqe::socket`], [`Sqe::socket_direct`] (Linux 5.19).
     Socket = 45,
     /// [`Sqe::uring_cmd`] (Linux 5.19).
     UringCmd = 46,
@@ -890,6 +938,18 @@ pub enum Opcode {
     FutexWait = 51,
     /// [`Sqe::futex_wake`] (Linux 6.7).
     FutexWake = 52,
+    /// [`Sqe::fixed_fd_install`] (Linux 6.8).
+    FixedFdInstall = 54,
+    /// [`Sqe::ftruncate`] (Linux 6.9).
+    Ftruncate = 55,
+    /// [`Sqe::bind`] (Linux 6.11).
+    Bind = 56,
+    /// [`Sqe::listen`] (Linux 6.11).
+    Listen = 57,
+    /// [`Sqe::epoll_wait`] (Linux 6.15).
+    EpollWait = 59,
+    /// [`Sqe::pipe`], [`Sqe::pipe_direct`] (Linux 6.16).
+    Pipe = 62,
 }
 
 flags! {
@@ -957,6 +1017,14 @@ flags! {
         const RSRC_TAGS = 1 << 10;
         /// [`SqeFlags::CQE_SKIP_SUCCESS`] (Linux 5.17).
         const CQE_SKIP = 1 << 11;
+        /// A [personality](Ring::register_personality) is taken when the
+        /// entry is submitted, not when a worker runs it (Linux 5.6).
+        const CUR_PERSONALITY = 1 << 4;
+        /// Receiving into several buffers at once (Linux 6.10).
+        const RECVSEND_BUNDLE = 1 << 14;
+        /// [`Ring::wait`] can be given a shortest wait (Linux 6.12); here
+        /// it says that the registrations of that release are there.
+        const MIN_TIMEOUT = 1 << 15;
     }
 }
 

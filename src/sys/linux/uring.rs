@@ -133,7 +133,50 @@ pub(crate) struct BufReg {
     pub(crate) resv: [u64; 3],
 }
 
+/// `struct io_uring_file_index_range`: what
+/// `IORING_REGISTER_FILE_ALLOC_RANGE` takes.
+#[repr(C)]
+pub(crate) struct FileIndexRange {
+    pub(crate) off: u32,
+    pub(crate) len: u32,
+    pub(crate) resv: u64,
+}
+
+/// `struct io_uring_napi`: what `IORING_REGISTER_NAPI` takes, and writes
+/// back the settings it replaced to.
+#[repr(C)]
+pub(crate) struct Napi {
+    pub(crate) busy_poll_to: u32,
+    pub(crate) prefer_busy_poll: u8,
+    pub(crate) opcode: u8,
+    pub(crate) pad: [u8; 2],
+    pub(crate) op_param: u32,
+    pub(crate) resv: u32,
+}
+
+/// `struct io_uring_clock_register`.
+#[repr(C)]
+pub(crate) struct ClockRegister {
+    pub(crate) clockid: u32,
+    pub(crate) resv: [u32; 3],
+}
+
+/// `struct io_uring_clone_buffers`.
+#[repr(C)]
+pub(crate) struct CloneBuffers {
+    pub(crate) src_fd: u32,
+    pub(crate) flags: u32,
+    pub(crate) src_off: u32,
+    pub(crate) dst_off: u32,
+    pub(crate) nr: u32,
+    pub(crate) pad: [u32; 3],
+}
+
 const _: () = {
+    assert!(size_of::<FileIndexRange>() == 16);
+    assert!(size_of::<Napi>() == 16);
+    assert!(size_of::<ClockRegister>() == 16);
+    assert!(size_of::<CloneBuffers>() == 32);
     assert!(size_of::<RsrcUpdate>() == 16);
     assert!(size_of::<RsrcRegister>() == 32);
     assert!(size_of::<Buf>() == 16);
@@ -193,6 +236,13 @@ pub(crate) const IORING_REGISTER_RING_FDS: u32 = 20;
 pub(crate) const IORING_UNREGISTER_RING_FDS: u32 = 21;
 pub(crate) const IORING_REGISTER_PBUF_RING: u32 = 22;
 pub(crate) const IORING_UNREGISTER_PBUF_RING: u32 = 23;
+pub(crate) const IORING_REGISTER_PERSONALITY: u32 = 9;
+pub(crate) const IORING_UNREGISTER_PERSONALITY: u32 = 10;
+pub(crate) const IORING_REGISTER_FILE_ALLOC_RANGE: u32 = 25;
+pub(crate) const IORING_REGISTER_NAPI: u32 = 27;
+pub(crate) const IORING_UNREGISTER_NAPI: u32 = 28;
+pub(crate) const IORING_REGISTER_CLOCK: u32 = 29;
+pub(crate) const IORING_REGISTER_CLONE_BUFFERS: u32 = 30;
 
 pub(crate) const IORING_RSRC_REGISTER_SPARSE: u32 = 1 << 0;
 
@@ -221,6 +271,22 @@ pub(crate) const IORING_ASYNC_CANCEL_FD: u32 = 1 << 1;
 pub(crate) const IORING_ASYNC_CANCEL_ANY: u32 = 1 << 2;
 pub(crate) const IORING_RECV_MULTISHOT: u16 = 1 << 1;
 pub(crate) const IORING_ACCEPT_MULTISHOT: u16 = 1 << 0;
+pub(crate) const IORING_TIMEOUT_UPDATE: u32 = 1 << 1;
+pub(crate) const IORING_LINK_TIMEOUT_UPDATE: u32 = 1 << 4;
+pub(crate) const IORING_POLL_UPDATE_EVENTS: u32 = 1 << 1;
+pub(crate) const IORING_POLL_UPDATE_USER_DATA: u32 = 1 << 2;
+
+/// `IORING_FILE_INDEX_ALLOC`: any free place of the table of registered
+/// files, which the completion then names.
+pub(crate) const IORING_FILE_INDEX_ALLOC: u32 = !0;
+
+/// `O_CLOEXEC`, `O_CREAT` and `__O_TMPFILE`, the same on every
+/// architecture oscall has (`include/uapi/asm-generic/fcntl.h`): a direct
+/// descriptor must not have the first, and `openat2` refuses a mode
+/// without one of the other two.
+pub(crate) const O_CLOEXEC: u32 = 0o2000000;
+pub(crate) const O_CREAT: u32 = 0o100;
+pub(crate) const O_TMPFILE: u32 = 0o20000000;
 
 /// `FUTEX2_SIZE_U32 | FUTEX2_PRIVATE` (`include/uapi/linux/futex.h`): a
 /// 32-bit futex of this process.
