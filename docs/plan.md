@@ -247,18 +247,21 @@ cancelling in the calling thread, the workers and the ring's own
 descriptor),
 `io::windows` (handles and pipes
 opened for overlapped operation, files opened without the system's cache,
-named pipes and their servers, with an access list, and a server that
-acts as its client; a completion port and what a handle tells it; an
-operation that owns the memory the system writes to, or is given memory
-the caller keeps: reads and writes, into one buffer or into pages,
-receives and sends with one buffer or several and with addresses,
-datagrams with their control data (packet information), accepting and
-connecting, sending a file on a socket with what comes before and after
-it, and sequences of buffers and parts of files (`TransmitPackets`),
-waiting for the client of a pipe, and for changes in a directory, in
-plain or extended records; an operation on memory the caller pins, which
-does not allocate; and registered I/O, `RIO`, on a socket that owns its
-queues and its registered slots), `io::macos` (POSIX
+named pipes and their servers, with an access list from its text or
+built from typed entries, and a server that acts as its client; a
+completion port and what a handle tells it; an operation that owns the
+memory the system writes to, or is given memory the caller keeps: reads
+and writes, into one buffer or into pages, receives and sends with one
+buffer or several and with addresses, datagrams with their control data
+(read, and built for sends), accepting and connecting, sending a file on
+a socket with what comes before and after it, and sequences of buffers
+and parts of files (`TransmitPackets`), with their flags and a socket
+handed back for reuse, waiting for the client of a pipe, and for changes
+in a directory, in plain, extended or full records; an operation on
+memory the caller pins, with room of its own for what the system needs
+besides, which does not allocate; and registered I/O, `RIO`, on a socket
+that owns its queues and its registered slots, or on a group of sockets
+that share a completion queue and pools of slots), `io::macos` (POSIX
 asynchronous I/O for files: an operation that owns the memory of a read, a
 write or a flush, or is given memory the caller keeps, several started
 with one call, waiting for one of several, being told by a signal that a
@@ -287,7 +290,9 @@ mounts and filesystems, events with open handles or with file handles,
 and permission events answered; file handles, asked for and opened),
 `net::unix`
 (socket pairs, handle passing, peer credentials), `net::linux`,
-`net::windows`, `event::unix` (polling any handle), `event::windows` (waiting
+`net::windows` (Windows' own `SO_REUSEADDR`, and the control data a
+datagram is received with: packet information, type of service, ECN),
+`event::unix` (polling any handle), `event::windows` (waiting
 for any waitable handle), `thread::linux` (affinity, the nice value of a
 thread, and `spawn_raw`: a thread made with `clone` on a stack with a
 guard page, joined or detached, for code that needs no runtime; where the

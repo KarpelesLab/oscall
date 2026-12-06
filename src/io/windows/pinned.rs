@@ -85,7 +85,7 @@ enum Kind {
 ///
 /// | room | for |
 /// |---|---|
-/// | `()` ([`new`](Self::new)) | reads, writes, receives, sends, [`connect`](Self::connect), [`send_file`](Self::send_file), [`send_file_and_reuse`](Self::send_file_and_reuse) |
+/// | `()` ([`new`](Self::new)) | reads, writes, receives, sends, [`connect`](Self::connect), [`connect_pipe`](Self::connect_pipe), [`send_file`](Self::send_file), [`send_file_and_reuse`](Self::send_file_and_reuse) |
 /// | [`AcceptRoom`] | [`accept`](PinnedOperation::accept): the two addresses `AcceptEx` writes |
 /// | [`TransmitRoom<N>`](TransmitRoom) | [`send_file_with`](PinnedOperation::send_file_with) and [`send_packets`](PinnedOperation::send_packets) of up to `N` elements |
 /// | [`MessageRoom<BUFS, CONTROL>`](MessageRoom) | [`recv_msg`](PinnedOperation::recv_msg), [`send_msg`](PinnedOperation::send_msg): the message, up to `BUFS` buffers and `CONTROL` bytes of control data |
@@ -558,6 +558,26 @@ impl<R> PinnedOperation<R> {
             sys_net::connect_overlapped(socket, &addr, (&raw mut this.overlapped).cast())
         };
         this.started(Kind::Connect, started)
+    }
+
+    /// Starts waiting for a client to connect to `server`, an instance
+    /// of a named pipe: see
+    /// [`Operation::connect_pipe`](super::Operation::connect_pipe), whose
+    /// outcomes these are. `Ok(false)`: a client is connected already,
+    /// and nothing was started.
+    ///
+    /// `ConnectNamedPipe`.
+    pub fn connect_pipe(self: Pin<&mut Self>, server: impl AsHandle) -> Result<bool> {
+        let server = server.as_handle().as_raw();
+        let this = self.prepare(server)?;
+        // SAFETY: the structure is pinned and lives until the operation
+        // is complete.
+        match unsafe { sys::connect_pipe(server, &raw mut this.overlapped) } {
+            Ok(sys::PipeConnect::Complete) => this.started(Kind::Transfer, Ok(true)).map(|()| true),
+            Ok(sys::PipeConnect::Pending) => this.started(Kind::Transfer, Ok(false)).map(|()| true),
+            Ok(sys::PipeConnect::Connected) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// What is left to do once an accept or a connect has completed.

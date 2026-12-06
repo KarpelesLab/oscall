@@ -613,6 +613,19 @@ fn pinned_operations_with_room() {
     .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
 
+    // Waiting for the client of a named pipe, which needs no room.
+    let name = format!(r"\\.\pipe\oscall-pinned-room-{}", std::process::id());
+    let both = windows::PipeOptions::new().read(true).write(true);
+    let pipe = windows::pipe_server(name.as_str(), &both.first_instance(true)).unwrap();
+    let mut wait_client = pin!(PinnedOperation::new().unwrap());
+    assert!(wait_client.as_mut().connect_pipe(&pipe).unwrap());
+    let pipe_client = windows::pipe_client(name.as_str(), &both).unwrap();
+    assert_eq!(wait(&wait_client).unwrap(), 0);
+    // Connected already: nothing is started.
+    assert!(!wait_client.as_mut().connect_pipe(&pipe).unwrap());
+    assert!(!wait_client.is_pending());
+    drop((pipe, pipe_client));
+
     // A watch, whose records are in the room.
     let watched = dir.join("watched");
     std::fs::create_dir(&watched).unwrap();
