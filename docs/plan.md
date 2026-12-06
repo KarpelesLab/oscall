@@ -256,7 +256,9 @@ and unmounting, `pivot_root`, `chroot`; and the same on handles: a
 filesystem configured in steps and mounted nowhere, a tree opened or
 copied, attached and moved, the settings of a whole tree changed at once,
 and mounts that map the owners of files; what is mounted, by the calls
-that list mounts and describe one; handles of a path alone, `O_PATH`, a
+that list mounts and describe one, in the caller's mount namespace or
+another, and being told when mounts are attached and detached; handles of
+a path alone, `O_PATH`, a
 symbolic link's own among them, read and linked through the handle, and
 their permissions and times changed by the portable calls, and files created
 without a name, `O_TMPFILE`, named once complete or never), `net::unix`
@@ -264,7 +266,8 @@ without a name, `O_TMPFILE`, named once complete or never), `net::unix`
 `net::windows`, `event::unix` (polling any handle), `event::windows` (waiting
 for any waitable handle), `thread::linux` (affinity, the nice value of a
 thread, and `spawn_raw`: a thread made with `clone` on a stack with a
-guard page, joined or detached, for code that needs no runtime),
+guard page, joined or detached, for code that needs no runtime; where the
+stack is, for those threads and the first one),
 `thread::macos` and `thread::windows` (creating threads, from a closure or
 from a function and a number without allocating, with a name and a stack
 size, joined or detached; where the stack is; a quality of service class
@@ -272,7 +275,8 @@ on macOS, a priority and affinity on Windows), `process::unix` (signals, groups 
 limits of the process and of a child, the user, groups and file creation
 mask of a child, `fork`), `process::linux` (namespaces, the maps of a
 user namespace and the clock offsets of a time namespace, process
-descriptors, starting a child in new namespaces or
+descriptors, the identifiers of namespaces, starting a child in new
+namespaces or
 in a cgroup, `prctl` attributes, a signal for the child whose parent goes
 away; capabilities: the sets of a thread, the bounding and ambient sets,
 the secure bits, what a child keeps of them, and those of a program
@@ -280,9 +284,12 @@ file; `seccomp`: filters and
 strict mode for a thread, a filter for a child, a writer of allow and
 deny lists, and a supervisor that answers the calls a filter hands it,
 for a thread or for a child; Landlock: rulesets for files, ports and
-scopes, for a thread or for a child; `ptrace`: a child traced from its
-start, a thread taken while it runs, its stops, registers, memory and
-system calls, and the calls a filter hands to a tracer; a wait that
+scopes, for a thread, every thread of the process or a child;
+`ptrace`: a child traced from its start, a thread taken while it runs, its
+stops, registers (the floating-point ones as structures of each
+architecture), memory and system calls, which the tracer may change,
+hardware breakpoints and watchpoints, the filters of the tracee, and the
+calls a filter hands to a tracer; a wait that
 reports stops, for one child or any; the memory and the handles of
 another process; the user and groups of the calling thread; `uname`),
 `process::windows` (console groups and events, job objects: limits
@@ -461,13 +468,14 @@ and disabling it).
   and Windows have asynchronous forms (`GetAddrInfoExW`,
   `getaddrinfo_async_start`) that share no shape, and the DNS client
   waits on one socket at a time.
-- **Where the stack of a thread is, on Linux.** macOS and Windows record
-  it (`thread::macos::stack_bounds`, `thread::windows::stack_bounds`). The
-  Linux kernel does not: a C library remembers what it allocated, and for
-  the first thread reads `/proc/self/maps`. `mem::linux::query` on the
-  address of a local variable answers the same question the same way: it
-  gives the mapping the stack is in, which is not the stack when the
-  kernel has merged it with a neighbour.
+- **Where the stack of a thread is, on Linux, for a thread oscall did not
+  make.** `thread::linux::stack_bounds` answers for the threads of
+  `spawn_raw`, whose stacks oscall records, and for the first thread, from
+  its `[stack]` mapping and `RLIMIT_STACK`. The kernel keeps nothing for
+  the others: the C library or the runtime that made the thread knows
+  (`pthread_getattr_np`), and oscall calls neither. `mem::linux::query`
+  on the address of a local variable gives the mapping the stack is in,
+  which is not the stack when the kernel has merged it with a neighbour.
 - **A portable priority for a thread.** A nice value (Linux, per thread
   there), a quality of service class (macOS) and a priority within a
   priority class (Windows) are three scales with no meaning in common:
@@ -522,19 +530,17 @@ and disabling it).
 - **What is left of a container on Linux.** `process::linux` and
   `fs::linux` have the namespaces, the cgroup of a child, capabilities,
   system call filters with their supervisors and their tracers, Landlock,
-  `ptrace`, and mounts, by paths and by handles, listed and described,
-  that a container is made of. Not there: anything that manages cgroups
-  (they are files: `fs` reads and writes them); the mounts of *another*
-  mount namespace (`statmount` and `listmount` take one since Linux 6.11)
-  and being told when mounts change; of `ptrace`, what one architecture
-  alone has (hardware breakpoints and watchpoints, the register sets
-  beyond the general ones as structures: they are read as bytes), a
-  tracer that follows every thread of a process (the requests are there;
-  the bookkeeping is the program's), changing the call a tracee is about
-  to make other than through its registers (`PTRACE_SET_SYSCALL_INFO`,
-  Linux 6.16), and reading the filters of a tracee; Landlock for every
-  thread of a process at once, which Linux 6.18 has no flag for.
-  `raw::linux` makes those calls meanwhile.
+  `ptrace`, and mounts, by paths and by handles, listed and described, in
+  any mount namespace, and watched, that a container is made of. Not
+  there: anything that manages cgroups (they are files: `fs` reads and
+  writes them); a tracer that follows every thread of a process (the
+  requests are there, `ptrace` says how; which threads exist is the
+  program's to keep, from the events it waits for, and a list kept by
+  oscall would be one more thing to agree with them); the register sets
+  whose length the processor decides (`xsave`'s, SVE's and RISC-V's
+  vectors: read as bytes, where each part is is the processor's to say);
+  hardware breakpoints on RISC-V, whose kernel gives a tracer none; and
+  `fanotify` beyond mounts. `raw::linux` makes those calls meanwhile.
 - **Extended attributes as a portable thing.** Linux and macOS have them
   (`fs::unix`), with names that mean different things; Windows has
   alternate data streams, which are files within a file, opened and read
@@ -639,7 +645,14 @@ still change between 0.x releases, as what uses it shows what is missing.
     container and on its own kernel in a virtual machine, riscv64 and
     riscv32 in theirs. A single step is taken on the x86_64 and aarch64
     kernels, by their 32-bit programs too, and refused by the kernels
-    of the three virtual machines. `tests/process_linux_trace.rs`
+    of the three virtual machines. The floating-point registers, a
+    hardware watchpoint and a system call changed by
+    `PTRACE_SET_SYSCALL_INFO` (6.16) are tested in the same places: the
+    watchpoint by the debug registers on x86_64 and i686 and by the
+    register sets on aarch64; the requests of 32-bit ARM are built and
+    not tested, and RISC-V has no watchpoint to set. The filters of a
+    tracee are shown only to root with no filter of its own: the
+    privileged container and the virtual machines. `tests/process_linux_trace.rs`
     has no harness: a tracer and its tracee are threads, the first of
     their processes here.
   - The memory of another process in the same places; its handles
@@ -648,10 +661,16 @@ still change between 0.x releases, as what uses it shows what is missing.
   - Landlock wherever the kernel runs it, Docker's default filter
     included: files, ports and signals are refused to a helper process
     that restricted itself, and to a child restricted by its command.
-    The kernels of the virtual machines are built with it.
+    The kernels of the virtual machines are built with it. Every thread
+    restricted at once where the kernel is Linux 7.0 or later (Landlock
+    version 8), and refused, as the kernel does, before.
   - `statmount` and `listmount` on what is mounted where the tests run
     (Linux 6.8), compared with `/proc/self/mountinfo`, and on mounts
-    made for the purpose wherever the mounts by handles run;
+    made for the purpose wherever the mounts by handles run; in the
+    mount namespace of a child, by its identifier (6.11) and by a handle
+    (6.18), wherever a child can be made in one; mounts watched by
+    `fanotify` (6.15) and by `/proc/self/mountinfo` where the mounts by
+    handles run;
     `open_tree_attr` there too, on a kernel that has it (6.15), as
     those of the runners, of the developer machine and of the virtual
     machines are.
@@ -670,5 +689,8 @@ still change between 0.x releases, as what uses it shows what is missing.
   architecture: x86_64 and i686 natively, aarch64, arm and riscv64 under
   qemu-user and natively where CI has the processor, the four fullrust
   targets, and riscv32 in `tests/freestanding`, a program with no runtime
-  at all.
+  at all. Where its stack is, and where the first thread's is, in the
+  same jobs (the emulator writes the `/proc/self/maps` of its guest
+  itself: where it names no `[stack]`, the test of the first thread says
+  it skipped).
 - The MSRV (1.95) is checked on every push.

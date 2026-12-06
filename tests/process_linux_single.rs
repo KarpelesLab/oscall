@@ -85,7 +85,8 @@ mod linux {
         let address = &raw const local as usize;
         let bounds = match oscall::thread::linux::stack_bounds() {
             Ok(bounds) => bounds,
-            // qemu-user maps the stack of its guest itself, unnamed.
+            // An emulator writes the maps of its guest itself, and may
+            // name no `[stack]`.
             Err(error) if emulated() && error.kind() == ErrorKind::Unsupported => {
                 super::common::note(&format!("skipped: no [stack] under an emulator: {error}"));
                 return;

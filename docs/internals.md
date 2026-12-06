@@ -375,7 +375,48 @@ numbers.
   - `open_tree_attr` without `OPEN_TREE_CLONE` changes the mount that is
     at the path, as `mount_setattr` would, and returns a handle of the
     place.
+  - *Another mount namespace* (`statmount_in`, `listmount_in`): the
+    request grows to `MNT_ID_REQ_SIZE_VER1` (32 bytes) only when a
+    namespace is named, so that the caller's is asked in the form every
+    kernel takes. A kernel before 6.11 says `E2BIG` of the larger form,
+    read as `Unsupported`; 6.11 to 6.17 say `EINVAL` of a handle, which
+    sits where `spare` was. The member `mnt_ns_fd` is 0 for none, so the
+    handle 0 cannot be passed: it is refused before the call. The kernel
+    checks `CAP_SYS_ADMIN` over a namespace named by its identifier and
+    not one named by a handle, which was opened with a check of its own.
+    The paths of another namespace are from the first mount on its root
+    (`grab_requested_root`), not from the caller's root. The identifier
+    of `NS_GET_MNTNS_ID` (6.11) and of `NS_GET_ID` (6.18) is the same
+    number (`ns_common.ns_id`), and the one `statmount` gives as
+    `mnt_ns_id`. The test makes a child in a copy of its namespace, as
+    root of a user namespace where it is not root: the creator of a user
+    namespace has the capability over what is made there, and the copy
+    has the same mount points under other identifiers.
+  - *Mount events* (`watch_mounts`, Linux 6.15): `fanotify_init` with
+    `FAN_REPORT_MNT` takes no privilege of the caller's user namespace
+    (it is among the notification groups a user may make), and
+    `fanotify_mark` with `FAN_MARK_MNTNS` wants `CAP_SYS_ADMIN` in the
+    user namespace of the group and in the one owning the mount
+    namespace: root of a user namespace watches the mount namespaces
+    made there, measured on 6.18. The record of a mount
+    (`fanotify_event_info_mnt`) is a header of 4 bytes and a `__u64`:
+    16 bytes where that number is aligned to 8, 12 for a kernel of
+    32-bit x86, so the identifier is read as the last 8 bytes of the
+    record; `fanotify_event_metadata` has an `__aligned_u64` and one
+    layout. The mask of `fanotify_mark` is two registers on a 32-bit
+    architecture, the low half first, in the third and fourth, which no
+    architecture aligns. A read too short for the first event is
+    `EINVAL`. A move within the namespace is one event with both bits.
+  - *`/proc/self/mountinfo` and `POLLPRI`*: the file records the event
+    count of its namespace when opened, and a `poll` that finds it
+    changed answers `POLLPRI | POLLERR` and records the new count: the
+    wait needs no read in between, and says once per change.
 - **Landlock** (`process::linux::landlock`), as measured (version 7):
+  - `LANDLOCK_RESTRICT_SELF_TSYNC` (version 8, Linux 7.0, read in the
+    sources of 7.2) gives the other threads the caller's domain and the
+    new layer, replacing theirs, and "no new privileges" if the caller
+    has it; on version 7 it is an unknown flag, `EINVAL`, which the test
+    checks where it cannot check the rest.
   - A restriction is the calling thread's, and of what it creates: a
     thread that existed before goes on writing where the thread that
     restricted itself no longer may. A seventeenth layer is `E2BIG`.
@@ -420,6 +461,47 @@ numbers.
   - *A filter's `SECCOMP_RET_TRACE` is about the thread that makes the
     call*: without a tracer of that thread that asked
     (`PTRACE_O_TRACESECCOMP`), `ENOSYS`.
+  - *The registers beyond the general ones.* `NT_PRFPREG` is the
+    `fxsave` image on x86_64 (512 bytes), the `fsave` one on x86 (108;
+    `NT_PRXFPREG` has the `fxsave` one), `user_fpsimd_state` on aarch64
+    (528) and the D extension on RISC-V (33 slots of 8 bytes, `fcsr` in
+    the last). On 32-bit ARM it is the FPA, which no processor has had
+    for decades: the VFP registers are `NT_ARM_VFP`, of
+    `ARM_VFPREGS_SIZE` (260) bytes, which the structure pads to 264.
+    `xsave`'s set (`NT_X86_XSTATE`) has its first 512 bytes in the
+    layout of `fxsave` (measured: the same `mxcsr`), and the header at
+    512.
+  - *The debug registers of x86* are reached through `struct user`:
+    `u_debugreg` is at 848 on x86_64 and at 252 on x86 (measured with the
+    C library's `sys/user.h`), and a 32-bit tracer on a 64-bit kernel
+    gets the 32-bit offsets. The kernel validates `DR7` when it is
+    written (alignment of the address to the length, a breakpoint of
+    length 1) and puts the old value back when it refuses; it reads `DR7`
+    back with the *global* enable bits where the tracer wrote local
+    ones. A write watchpoint stops after the write (`TRAP_HWBKPT` in
+    `si_code`, the bit of the register in `DR6`); on aarch64 a
+    watchpoint stops before the access, read in the sources.
+  - *aarch64's break and watch sets* (`user_hwdebug_state`): the read
+    gives as many registers as the buffer holds, zeroes past what the
+    processor has; the write takes registers in order, and one past what
+    the processor has would be a breakpoint to reserve: oscall writes as
+    many as `dbg_info` says. The control is `DBGBCR`/`DBGWCR`: byte
+    select at 5, kind at 3, privilege at 1 (EL0 = 2), enable at 0; 32-bit
+    ARM's `PTRACE_SETHBPREGS` takes the same.
+  - *`PTRACE_SET_SYSCALL_INFO`* (6.16) wants the kind of stop the tracee
+    is at (`EINVAL` otherwise), zero `flags` and `reserved`, and a size of
+    at least the structure; the instruction and stack pointers it is
+    given are not written. Measured on 6.18: the number of the call
+    changed at its entry is the call made, and the value at its exit is
+    what the tracee gets. `EIO` before.
+  - *`PTRACE_SECCOMP_GET_FILTER` is told no length*: it writes the whole
+    filter where it is pointed. A filter has at most `BPF_MAXINSNS`
+    (4096) instructions, and oscall takes a buffer of exactly that, so
+    that no filter, however the list changed between two calls, can
+    overrun it. Filter 0 is the first installed (`get_nth_filter` counts
+    from the oldest). It wants `CAP_SYS_ADMIN` of the initial namespace,
+    a tracer with no filter of its own (`EACCES` otherwise), and
+    `CONFIG_CHECKPOINT_RESTORE` (`EINVAL` without).
   - Docker's default filter lets `ptrace`, `process_vm_readv` and
     `process_vm_writev` through and refuses `pidfd_getfd` (`EPERM`);
     qemu-user has no `ptrace` (`ENOSYS`: a child that is to trace itself
@@ -686,6 +768,20 @@ numbers.
     riscv select). The stack is aligned
     to 16 bytes at the call of the thread's function on every
     architecture (8 on arm, which wants no more).
+  - *Where its stack is* (`thread::linux::stack_bounds`): the control
+    blocks of the threads that run are a list, which the thread asking
+    reads for the one whose stack holds the address of a local variable.
+    Readers count themselves and take no lock, so that a signal handler
+    may ask (the question a handler of `SIGSEGV` has, for an overflow);
+    changes take a spin lock, and a block taken out waits for the count
+    to be 0 before its mapping may go: a reader that started before it
+    left the list may be on it, one that started after cannot reach it
+    (sequentially consistent operations on both sides). The thread
+    takes itself out when its function returns, before anything may
+    unmap, and the joiner does it again, for a thread that ended another
+    way. The first thread's stack is the mapping the kernel names
+    `[stack]` (`PROCMAP_QUERY` or the text of `/proc/self/maps`), down to
+    the soft `RLIMIT_STACK`.
 - **Name resolution** (`net::resolve`, `sys/linux/resolve.rs`): the kernel
   has none, and the C library's is out of reach, so the Linux backend is
   `/etc/hosts`, then `net::dns` with the servers of `/etc/resolv.conf`.
