@@ -451,7 +451,7 @@ fn pinned_operations_with_room() {
     net::listen(&listener, 1).unwrap();
     let addr = net::local_addr(&listener).unwrap();
     let mut accept = pin!(PinnedOperation::with_room(AcceptRoom::new()).unwrap());
-    assert!(format!("{:?}", accept.room()).contains("AcceptRoom"));
+    assert!(format!("{:?}", AcceptRoom::new()).contains("AcceptRoom"));
     assert!(accept.as_mut().take_accepted().is_none());
     accept.as_mut().accept(&listener, tcp()).unwrap();
     let client = tcp();

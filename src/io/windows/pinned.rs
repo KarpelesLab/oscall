@@ -251,12 +251,6 @@ impl<R> PinnedOperation<R> {
         unsafe { sys::cancel(self.target, &raw const self.overlapped) }
     }
 
-    /// The room of the operation, to look at.
-    #[inline]
-    pub fn room(&self) -> &R {
-        &self.room
-    }
-
     /// The address the datagram of a [`recv_from`](Self::recv_from) or a
     /// [`recv_msg`](PinnedOperation::recv_msg) came from: `None` while it
     /// is in flight, if it failed or was another kind of operation, and
