@@ -2525,7 +2525,9 @@ pub mod windows {
     /// documentation: that the message has the name of the option for its
     /// type, as packet information has, is the headers' layout
     /// (`IN_PKTINFO_EX`, `IN6_PKTINFO_EX`) and not a promise. A version of
-    /// Windows that does not have them refuses them.
+    /// Windows that does not have them refuses them. While they are on,
+    /// [`set_packet_info`] is refused (`InvalidInput`, measured on the CI
+    /// runners): what this tells has the packet information in it.
     pub fn set_packet_info_ex<S: AsSocket + ?Sized>(socket: &S, enabled: bool) -> Result<()> {
         sys::net::set_told(raw(socket), sys::net::Told::PacketInfoEx, enabled)
     }

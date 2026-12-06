@@ -197,11 +197,11 @@ mod sockets {
         let any = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
         let receiver = bound(Family::Ipv4, any).unwrap();
         let [hops, extended, _] = options("IPv4", &receiver);
-        net::windows::set_packet_info(&receiver, true).unwrap();
+        let plain = packet_info("IPv4", &receiver, extended);
         let to = net::local_addr(&receiver).unwrap();
         let sender = bound(Family::Ipv4, any).unwrap();
         net::set_ttl(&sender, 42).unwrap();
-        exchange("IPv4", &receiver, &sender, &to, hops, extended, 42);
+        exchange("IPv4", &receiver, &sender, &to, hops, extended, plain, 42);
 
         // IPv6, IPv6 only and dual-stack.
         let loopback = SocketAddr::from((Ipv6Addr::LOCALHOST, 0));
@@ -209,11 +209,11 @@ mod sockets {
             return;
         };
         let [hops, extended, _] = options("IPv6", &receiver);
-        net::windows::set_packet_info(&receiver, true).unwrap();
+        let plain = packet_info("IPv6", &receiver, extended);
         let to = net::local_addr(&receiver).unwrap();
         let sender = bound(Family::Ipv6, loopback).unwrap();
         net::set_hop_limit(&sender, 17).unwrap();
-        exchange("IPv6", &receiver, &sender, &to, hops, extended, 17);
+        exchange("IPv6", &receiver, &sender, &to, hops, extended, plain, 17);
 
         let dual = net::socket(Family::Ipv6, Type::Datagram, Protocol::Default).unwrap();
         net::set_only_v6(&dual, false).unwrap();
@@ -221,9 +221,23 @@ mod sockets {
         options("dual-stack IPv6", &dual);
     }
 
+    /// Asks `socket` for packet information besides: refused, on the CI
+    /// runners, while the extended form is on (`WSAEINVAL`), which tells
+    /// as much and more. Returns whether it took it.
+    fn packet_info(what: &str, socket: &OwnedSocket, extended: bool) -> bool {
+        let set = net::windows::set_packet_info(socket, true);
+        note!("{what}: packet information, the extended form on: {extended}: {set:?}");
+        match set {
+            Ok(()) => true,
+            Err(error) if extended && error.kind() == ErrorKind::InvalidInput => false,
+            Err(error) => panic!("{what}: {error:?}"),
+        }
+    }
+
     /// Sends a datagram from `sender` to `receiver`, and checks what the
     /// receiver tells of it: the time to live or hop limit `hops` if it
     /// took the option, the extended packet information if it took that.
+    #[allow(clippy::too_many_arguments)]
     fn exchange(
         what: &str,
         receiver: &OwnedSocket,
@@ -231,6 +245,7 @@ mod sockets {
         to: &Address,
         hops_taken: bool,
         extended_taken: bool,
+        plain_taken: bool,
         hops: u8,
     ) {
         let mut recv = Operation::new().unwrap();
@@ -268,8 +283,13 @@ mod sockets {
             assert!(extended_taken);
             assert!(ex.info.addr.is_loopback(), "{what}: {ex:?}");
         }
-        let plain = recv.packet_info().expect("the socket tells where");
-        assert!(plain.addr.is_loopback(), "{what}: {plain:?}");
+        if plain_taken {
+            let plain = recv.packet_info().expect("the socket tells where");
+            assert!(plain.addr.is_loopback(), "{what}: {plain:?}");
+        } else {
+            // Then the extended form is all there is to tell where.
+            assert!(ex.is_some(), "{what}: {messages:?}");
+        }
     }
 
     #[test]
