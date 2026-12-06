@@ -848,7 +848,11 @@ fn u32_at(bytes: &[u8], at: usize) -> u32 {
 /// Asks the kernel for the dump `request` (`RTM_GET*`, whose own header is
 /// `body` zero bytes) and calls `each` with the type and the payload of
 /// every message of the answer.
-fn netlink_dump(request: u16, body: usize, each: &mut dyn FnMut(u16, &[u8])) -> Result<()> {
+pub(super) fn netlink_dump(
+    request: u16,
+    body: usize,
+    each: &mut dyn FnMut(u16, &[u8]),
+) -> Result<()> {
     const SEQUENCE: u32 = 1;
     // SAFETY: socket takes three integers.
     let fd = unsafe { syscall!(SOCKET, AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE) }?;
@@ -934,7 +938,7 @@ fn netlink_dump(request: u16, body: usize, each: &mut dyn FnMut(u16, &[u8])) -> 
 /// The value of the attribute `wanted` among `attrs`: `struct rtattr`s (a
 /// length that includes the four bytes of the header, and a type), each
 /// aligned to four bytes.
-fn attribute(mut attrs: &[u8], wanted: u16) -> Option<&[u8]> {
+pub(super) fn attribute(mut attrs: &[u8], wanted: u16) -> Option<&[u8]> {
     while attrs.len() >= 4 {
         let len = u16_at(attrs, 0) as usize;
         if len < 4 || len > attrs.len() {

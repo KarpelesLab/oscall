@@ -54,6 +54,7 @@ pub(crate) mod net;
 pub(crate) mod process;
 pub(crate) mod rand;
 pub(crate) mod resolve;
+pub(crate) mod route;
 pub(crate) mod sync;
 pub(crate) mod thread;
 pub(crate) mod time;

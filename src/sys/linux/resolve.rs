@@ -10,7 +10,9 @@ use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 
 use crate::net::IpVersion;
 use crate::net::dns::conf::{Source, Status, Switch};
+use crate::net::dns::sort::{self, Policy, Replaced};
 use crate::net::dns::{self, Config, conf};
+use crate::sys::route;
 use crate::sys::{errno, syscall};
 use crate::{Error, ErrorKind, Result};
 
@@ -108,6 +110,55 @@ pub(crate) fn config() -> Result<Config> {
         });
     }
     Ok(config.or_local())
+}
+
+/// The policy of RFC 6724: that of `/etc/gai.conf`, as far as the file
+/// has one, and the default otherwise.
+pub(crate) fn policy() -> Policy {
+    let mut policy = Policy::DEFAULT;
+    let mut replaced = Replaced::default();
+    let _ = lines(c"/etc/gai.conf", |line| {
+        policy.gai_line(line, &mut replaced);
+        true
+    });
+    policy.finish(&replaced);
+    policy
+}
+
+/// Says of each source of `sources` whether it is deprecated, whether it
+/// is a home address, and whether its interface is a tunnel, as the
+/// kernel has them. What cannot be found out is left as it is: no
+/// difference.
+pub(crate) fn source_states(sources: &mut [sort::Source]) {
+    // Nothing to tell apart.
+    if sources
+        .iter()
+        .filter(|source| source.addr.is_some())
+        .count()
+        < 2
+    {
+        return;
+    }
+    let _ = route::addresses(&mut |addr, interface, flags| {
+        for source in sources.iter_mut() {
+            // An address on several interfaces: the first.
+            if source.addr == Some(addr) && source.interface == 0 {
+                source.interface = interface;
+                source.deprecated = flags & route::IFA_F_DEPRECATED != 0;
+                source.home = flags & route::IFA_F_HOMEADDRESS != 0;
+            }
+        }
+    });
+    if sources.iter().all(|source| source.interface == 0) {
+        return;
+    }
+    let _ = route::tunnels(&mut |index, tunnel| {
+        for source in sources.iter_mut() {
+            if source.interface == index {
+                source.tunnel = tunnel;
+            }
+        }
+    });
 }
 
 /// The `hosts` line of `/etc/nsswitch.conf`, or `files dns` without one.

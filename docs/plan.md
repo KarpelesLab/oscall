@@ -512,7 +512,8 @@ and disabling it).
   library's is out of reach, a resolver of oscall's own, which follows
   the `hosts` line of `/etc/nsswitch.conf` (`files`, `dns`, `myhostname`,
   and `resolve`, which is `systemd-resolved` over varlink) and sorts by
-  RFC 6724 (`dns::sort`). `net::dns` has records of every type, EDNS,
+  RFC 6724 (`dns::sort`, with `/etc/gai.conf` and the state of the
+  addresses the kernel gives). `net::dns` has records of every type, EDNS,
   the options of `resolv.conf` with `sortlist`, `LOCALDOMAIN` and
   `RES_OPTIONS`, a `Query` that does not block, IDNA
   (`to_ascii`, `to_unicode`) and a `Cache` the program keeps. Not there:
@@ -526,9 +527,14 @@ and disabling it).
     a service of its own. `myhostname` does not know `_gateway` and
     `_outbound`, which need the routing table; `systemd-resolved` is not
     asked over D-Bus.
-  - *Of RFC 6724*, rules 3, 4 and 7 (deprecated addresses, home
-    addresses, native transport) need the state of the system's
-    addresses and tunnels; `/etc/gai.conf` is not read.
+  - *Of RFC 6724*, on macOS and Windows, rules 3, 4 and 7 (deprecated
+    addresses, home addresses, native transport) and the policy of the
+    system: their resolvers apply them to what they return, and
+    `dns::sort` there would need `SIOCGIFAFLAG_IN6` and
+    `GetAdaptersAddresses` for what only a program sorting the answers
+    of its own `dns::Config` would see. On Linux the kernel tells
+    (netlink) and `/etc/gai.conf` is read; a tunnel run by a program
+    (a `tun` device: Teredo, VPNs) is not known as one.
   - *Of `resolv.conf`*: options other than `ndots`, `timeout`,
     `attempts`, `rotate` (a server drawn at random: the C libraries'
     turn kept between calls would be global state), `edns0`,

@@ -848,8 +848,13 @@ numbers.
   datagram socket connected to each address sends nothing, and its local
   address is the source the rules compare, or it fails when the machine
   has no route (how a machine without IPv6 gets `127.0.0.1` before
-  `::1`). The comparison is an insertion sort of its own, which needs
-  nothing of the rules to be a total order.
+  `::1`). On Linux two netlink dumps (`sys/linux/route.rs`, on the
+  `NETLINK_ROUTE` socket of `sys/linux/net.rs`) say which sources are
+  deprecated or home addresses and which interfaces are tunnels (rules
+  3, 4 and 7), and `/etc/gai.conf` gives the policy table (`Policy` in
+  `sort.rs`: fixed tables of 32 entries, longest prefix wins). The
+  comparison is an insertion sort of its own, which needs nothing of the
+  rules to be a total order.
 - A libc may be present in the process (plain Linux targets) and knows nothing
   of what oscall does. Do not touch what libc keeps state about: the program
   break, thread creation, `fork` without an immediate `exec`, signal

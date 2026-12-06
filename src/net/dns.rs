@@ -128,7 +128,7 @@ mod exchange;
 mod idna;
 pub(crate) mod message;
 mod record;
-mod sort;
+pub(crate) mod sort;
 #[cfg(any(target_os = "linux", target_os = "fullrust"))]
 pub(crate) mod varlink;
 
@@ -1058,15 +1058,27 @@ pub(crate) fn is_name(host: &str) -> bool {
 ///
 /// Each address costs a datagram socket, connected to it and closed: that
 /// sends nothing, and tells the source address the system would use, or
-/// that it has no route. With that, of the rules of the RFC, these are
-/// applied: what cannot be reached goes last (rule 1); a source of the
-/// destination's scope (2) and of its label (5) are preferred; then the
-/// higher precedence (6), the smaller scope (8), and between two IPv6
+/// that it has no route. With that, the rules of the RFC are applied:
+/// what cannot be reached goes last (rule 1); a source of the
+/// destination's scope (2), one that is not deprecated (3), a home
+/// address (4) and a source of the destination's label (5) are
+/// preferred; then the higher precedence (6), a destination reached
+/// without a tunnel (7), the smaller scope (8), and between two IPv6
 /// addresses the longer prefix shared with the source, up to 64 bits (9).
-/// The policy table is the RFC's default. Rules 3, 4 and 7 need what the
-/// system knows of the state of its addresses and of its tunnels, and are
-/// not applied; nor is a `/etc/gai.conf`. Addresses the rules do not tell
-/// apart keep their order.
+/// Addresses the rules do not tell apart keep their order.
+///
+/// What rules 3, 4 and 7 need is what the system knows of its addresses
+/// and interfaces. On Linux the kernel tells it (over netlink: the flags
+/// `IFA_F_DEPRECATED` and `IFA_F_HOMEADDRESS` of the source address, and
+/// whether its interface is one the kernel encapsulates in: `sit`,
+/// `ipip`, `ip6tnl`, GRE; a tunnel of a program, through a `tun`
+/// device, is not known as one), and the policy table, and the scopes of
+/// IPv4 addresses, are those of `/etc/gai.conf` where it has `label`,
+/// `precedence` or `scopev4` lines, read as glibc reads them (the first
+/// line of a kind replaces the default table of that kind, and a table
+/// with no entry for every address gets one). Elsewhere the table is the
+/// RFC's default and the three rules tell nothing apart: macOS and
+/// Windows apply them in their own resolvers, to what those return.
 ///
 /// The first 64 addresses are sorted without the heap; with the `alloc`
 /// feature a longer list is sorted whole, and without it the rest stays
