@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.5](https://github.com/KarpelesLab/oscall/compare/v0.1.4...v0.1.5) - 2026-12-06
+
+### Other
+
+- :windows: packet information is refused while its extended form is on
+- :windows: the control messages of a RIO receive start after the RIO_CMSG_BUFFER
+- a pseudo-terminal sized once its slave is open, and no disk in the virtual machines
+- :windows: a closed socket's RIO requests do complete; the test sent to the wrong socket
+- :windows: a RIO request on a closed socket need not complete; files sent by offset want an overlapped handle
+
 ## [0.1.4](https://github.com/KarpelesLab/oscall/compare/v0.1.3...v0.1.4) - 2026-12-06
 
 ### Other
