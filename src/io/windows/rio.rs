@@ -36,13 +36,11 @@
 //! any slot, while the slot is its own. Those are `unsafe`, as the forms
 //! of [`Operation`](super::Operation) on memory the caller keeps are: the
 //! program answers for the memory being there, and used by nothing else,
-//! until it is given back. Dropped, the object that has such memory
-//! closes its sockets and waits a few seconds for the completions of the
-//! requests that name it, which need not come (a request on a socket that
-//! was closed did not complete in a minute on the CI runners); memory
-//! that a request still names when it gives up is the system's for good,
-//! and so is all of it when the object is forgotten. A program that takes
-//! every completion before the drop has its memory back.
+//! until it is given back. Dropped, the object that has such memory waits
+//! for the requests that name it for as long as it takes, as a
+//! [`PinnedOperation`](super::PinnedOperation) does, rather than leak
+//! what is not its own; but an object that is forgotten never gives the
+//! memory back.
 //!
 //! # Groups
 //!
@@ -77,9 +75,8 @@
 //!
 //! Dropped, a group starts what was deferred, closes its sockets, which
 //! ends their requests, and takes their completions before it frees
-//! anything; or leaks it all if they do not come in a few seconds, and
-//! leaves to the system the pools of the program's that a request still
-//! names (the others are deregistered, and the program's again).
+//! anything; or leaks it all if they do not come, but for the pools of
+//! the program's, whose requests it waits for as long as it takes.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -296,14 +293,9 @@ impl RegisteredSocket {
     /// (forgotten, leaked): the system writes and reads them while the
     /// requests that name them are in flight, and Microsoft's
     /// documentation makes undefined a buffer freed or deregistered under
-    /// a request. Dropping this closes the socket and waits a few seconds
-    /// for the completions of the requests in flight, and gives the
-    /// memory back once they came; they need not come (on the CI
-    /// runners, a receive in flight on a socket that was closed did not
-    /// complete in a minute), and a drop that gives up leaves the memory
-    /// to the system for good. Take the completions of every request
-    /// before dropping this, and the memory is the program's again when
-    /// the drop returns.
+    /// a request. Dropping this waits for that, for as long as it takes:
+    /// it closes the socket, which ends the requests, and gives the
+    /// memory back once their completions came.
     pub unsafe fn with_memory(
         socket: OwnedSocket,
         memory: *mut u8,
@@ -582,20 +574,29 @@ impl Drop for RegisteredSocket {
         unsafe { ManuallyDrop::drop(&mut self.socket) };
         if self.in_flight > 0 {
             let mut completions = [Completion::EMPTY; 16];
-            // Not for ever: a request on a socket that was closed need not
-            // complete, and a drop that never returns is worse than
-            // memory left to the system (the program's, by the contract
-            // of `with_memory`).
-            let deadline = crate::sys::time::unbiased()
-                .saturating_add(crate::sys::time::to_units(DROP_PATIENCE));
+            // Memory of the program's is waited for as long as it takes:
+            // it is not this object's to leak.
+            let deadline = self.owned.then(|| {
+                crate::sys::time::unbiased()
+                    .saturating_add(crate::sys::time::to_units(DROP_PATIENCE))
+            });
             while self.in_flight > 0 {
-                let left = deadline.saturating_sub(crate::sys::time::unbiased());
-                if left == 0 {
-                    break;
-                }
-                let wait = Duration::from_nanos(left.saturating_mul(100));
-                if self.complete(&mut completions, Some(wait)).is_err() {
-                    break;
+                let wait = match deadline {
+                    None => None,
+                    Some(deadline) => {
+                        let left = deadline.saturating_sub(crate::sys::time::unbiased());
+                        if left == 0 {
+                            break;
+                        }
+                        Some(Duration::from_nanos(left.saturating_mul(100)))
+                    }
+                };
+                if self.complete(&mut completions, wait).is_err() {
+                    if self.owned {
+                        break;
+                    }
+                    // SAFETY: no memory is involved.
+                    unsafe { crate::sys::io::Sleep(1) };
                 }
             }
             if self.in_flight > 0 {
@@ -1134,14 +1135,9 @@ impl Group {
     /// leaked): the system writes and reads them while the requests that
     /// name them are in flight, and Microsoft's documentation makes
     /// undefined a buffer freed or deregistered under a request. A pool
-    /// with a slot lent is not deregistered. Dropping the group closes its
-    /// sockets and waits a few seconds for the completions of the
-    /// requests in flight; they need not come (on the CI runners, a
-    /// receive in flight on a socket that was closed did not complete in
-    /// a minute), and a pool that still has a slot lent when the drop
-    /// gives up is the system's for good. Take the completions of every
-    /// request before dropping the group, and every pool is the
-    /// program's again when the drop returns.
+    /// with a slot lent is not deregistered, and dropping the group waits
+    /// for the requests that name memory of the program's for as long as
+    /// it takes.
     pub unsafe fn register_memory(
         &mut self,
         memory: *mut u8,
@@ -1419,14 +1415,11 @@ impl Group {
         Some(self.member(socket)?.socket.as_ref()?.as_socket())
     }
 
-    /// Closes the socket `socket`, and with it its request queue. Its
-    /// requests in flight end, by Microsoft's documentation of
-    /// `RIOReceive` (with `WSA_OPERATION_ABORTED`), but their completions
-    /// need not come: on the CI runners, that of a receive on a socket of
-    /// datagrams did not, in a minute. Until one does, the slots of a
-    /// request stay lent and the socket keeps its room in the completion
-    /// queue and its number; take the completions of a socket's requests
-    /// before closing it to have them back at once.
+    /// Closes the socket `socket`, and with it its request queue: its
+    /// requests in flight end (with `WSA_OPERATION_ABORTED`, by
+    /// Microsoft's documentation of `RIOReceive`), and their completions
+    /// still come, give their slots back and free the room the socket
+    /// had in the completion queue. Its number is then free.
     ///
     /// Fails with [`InvalidInput`](ErrorKind::InvalidInput) for no such
     /// socket, or one closed already.
@@ -1897,11 +1890,14 @@ impl Drop for Group {
             crate::sys::time::unbiased().saturating_add(crate::sys::time::to_units(DROP_PATIENCE));
         let mut completions = [RequestCompletion::EMPTY; 16];
         while self.in_flight > 0 {
-            // Not for ever: a request on a socket that was closed need not
-            // complete, and a drop that never returns is worse than
-            // memory left to the system (the program's, by the contract
-            // of `register_memory`).
-            if crate::sys::time::unbiased() >= deadline {
+            // Memory of the program's is waited for as long as it takes:
+            // it is not the group's to leak.
+            let program = self
+                .pools
+                .iter()
+                .flatten()
+                .any(|pool| !pool.owned && pool.lent_count > 0);
+            if !program && crate::sys::time::unbiased() >= deadline {
                 break;
             }
             match self.take(&mut completions) {
@@ -1917,19 +1913,15 @@ impl Drop for Group {
                     Notice::Port { .. } => unsafe { crate::sys::io::Sleep(1) },
                 },
                 Ok(_) => {}
+                // SAFETY: no memory is involved.
+                Err(_) if program => unsafe { crate::sys::io::Sleep(1) },
                 Err(_) => break,
             }
         }
         if self.in_flight > 0 {
-            // The pools of the program's that have no slot lent are
-            // deregistered, and theirs again; the others are the
-            // system's.
-            for pool in self
-                .pools
-                .iter()
-                .flatten()
-                .filter(|pool| !pool.owned && pool.lent_count == 0)
-            {
+            // The pools of the program's have no slot lent: they are
+            // deregistered, and theirs again.
+            for pool in self.pools.iter().flatten().filter(|pool| !pool.owned) {
                 // SAFETY: no request in flight names the buffer.
                 unsafe { self.rio.deregister(pool.id) };
             }

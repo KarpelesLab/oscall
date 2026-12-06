@@ -3830,47 +3830,30 @@ mod more {
             ErrorKind::InvalidInput
         );
         assert_eq!(group.reserved(), reserved);
-        // Its completion need not come (it did not, in a minute, on the
-        // CI runners); if it does, it gives the slot and the room back.
-        let mut batch = [RequestCompletion::EMPTY; 4];
-        let taken = group
-            .complete(&mut batch, Some(Duration::from_secs(2)))
-            .unwrap();
-        note!(
-            "completions of a receive whose socket was closed, in 2 s: {:?}",
-            &batch[..taken]
+        let ended = of(&complete(&mut group, 1), pending);
+        note!("a receive whose socket was closed: {:?}", ended.result());
+        assert!(ended.result().is_err());
+        assert!(group.reserved() < reserved);
+        group.deregister(data).unwrap();
+        assert_eq!(
+            group.deregister(data).unwrap_err().kind(),
+            ErrorKind::InvalidInput
         );
-        if taken > 0 {
-            let ended = of(&batch[..taken], pending);
-            assert!(ended.result().is_err());
-            assert!(group.reserved() < reserved);
-            group.deregister(data).unwrap();
-            assert_eq!(
-                group.deregister(data).unwrap_err().kind(),
-                ErrorKind::InvalidInput
-            );
-            assert!(group.slot(slot(data, 0)).is_none());
-        } else {
-            // A pool with a slot lent is not deregistered.
-            assert_eq!(group.in_flight(), 1);
-            assert_eq!(
-                group.deregister(data).unwrap_err().kind(),
-                ErrorKind::ResourceBusy
-            );
-        }
+        assert!(group.slot(slot(data, 0)).is_none());
 
         // Control data, flags, and two parts to a request, on a socket
         // that asks for packet information.
         let data = group.register(4, 128).unwrap();
         let (c, c_addr) = rio_udp();
         net::windows::set_packet_info(&c, true).unwrap();
-        let c = match group.add_socket(c, 1, 1, 2) {
-            Ok(c) => c,
+        // Refused, the socket is closed: another, with its own address.
+        let (c, c_addr) = match group.add_socket(c, 1, 1, 2) {
+            Ok(c) => (c, c_addr),
             Err(error) => {
                 note!("a request queue of two parts to a request: {error:?}");
-                let (c, _) = rio_udp();
+                let (c, c_addr) = rio_udp();
                 net::windows::set_packet_info(&c, true).unwrap();
-                group.add_socket(c, 1, 1, 1).unwrap()
+                (group.add_socket(c, 1, 1, 1).unwrap(), c_addr)
             }
         };
         let two = [Part::new(slot(data, 0), 4), Part::new(slot(data, 1), 64)];
@@ -3892,15 +3875,7 @@ mod more {
         };
         let (sender, sender_addr) = udp();
         net::send_to(&sender, b"in two parts", &c_addr, SendFlags::empty()).unwrap();
-        // The completion of the receive on the closed socket may come
-        // late, before this one.
-        let mut done = complete(&mut group, 1);
-        while !done
-            .iter()
-            .any(|completion| completion.request() == received)
-        {
-            done.extend(complete(&mut group, 1));
-        }
+        let done = complete(&mut group, 1);
         let outcome = of(&done, received).result();
         note!("a receive with control data: {outcome:?}");
         assert_eq!(outcome.unwrap(), 12);
