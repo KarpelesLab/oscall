@@ -316,6 +316,25 @@ numbers.
     without a path, `fsync`, `flock`, `fgetxattr` and `getdents64` are
     `EBADF`. `readlinkat` with an empty path reads a link's handle, and
     is `ENOENT` (not `EINVAL`, as for a path) for any other handle.
+    `fchdir` takes the handle of a directory, and is `ENOTDIR` for any
+    other.
+  - `fchmodat2` (6.6) and `utimensat` (5.8) with `AT_EMPTY_PATH` and an
+    empty path work on such a handle, so `set_handle_permissions` and
+    `set_handle_times` make them when `fchmod` or `utimensat` without a
+    path is `EBADF`: the portable functions then do the same whatever
+    the handle, and a handle that is not one at all is `EBADF` again.
+    Before those versions the calls are `ENOSYS` and `EINVAL`, and the
+    same call is made on `/proc/self/fd/<n>`, which follows the magic
+    link to what the handle names and no further (a file without a name
+    left included); `ENOENT` there means no `/proc`, reported as the
+    first `EBADF`. On a link's handle, `fchmodat2` is `EOPNOTSUPP`, with
+    or without `AT_SYMLINK_NOFOLLOW`, and so is `fchmodat` through
+    `/proc` on 6.18; an older kernel may change the mode of the link
+    itself there, so the fallback asks `statx` first and says
+    `EOPNOTSUPP` for a link. `utimensat` changes a link's own times both
+    ways. The fallbacks are tested by a `seccomp` filter on a thread
+    that makes `fchmodat2` `ENOSYS` and `utimensat` with `AT_EMPTY_PATH`
+    `EINVAL`, as an older kernel does.
   - `linkat` with `AT_EMPTY_PATH` works without `CAP_DAC_READ_SEARCH`
     when the handle was opened with the very credentials of the calling
     thread (Linux 6.10): a `capset` that changes nothing is enough for it
@@ -328,6 +347,9 @@ numbers.
   - `O_TMPFILE` is `__O_TMPFILE | O_DIRECTORY`, so the second differs by
     architecture as `O_DIRECTORY` does; with `O_CREAT` it is `EINVAL`,
     and without write access too, which the options refuse first.
+    With `O_EXCL` (`tmpfile_no_link`) the file is not `I_LINKABLE`:
+    `linkat` is `ENOENT` with `AT_EMPTY_PATH` and through `/proc` alike,
+    whatever the capabilities.
 - **What is mounted** (`fs::linux`: `statmount`, `listmount`), as
   measured on Linux 6.18:
   - The unique identifiers start above 2³¹, to be no short identifier of

@@ -244,7 +244,10 @@ write or a flush, or is given memory the caller keeps, several started
 with one call, waiting for one of several, being told by a signal that a
 poller waits for, cancelling, and the limits of the system),
 `fs::unix` (owners, FIFOs, permission checks for the real user, extended
-attributes; the owner, FIFOs and checks under a directory too), `fs::windows` (file
+attributes; the owner, FIFOs and checks under a directory too; the
+current directory set to a directory handle, `fchdir`, which Windows, whose
+current directory is a path, cannot do without looking the handle's path
+up again), `fs::windows` (file
 attributes, the right to execute a file that is opened),
 `fs::linux` (mounting by type, bind mounts, remounting, propagation, moving
 and unmounting, `pivot_root`, `chroot`; and the same on handles: a
@@ -253,7 +256,8 @@ copied, attached and moved, the settings of a whole tree changed at once,
 and mounts that map the owners of files; what is mounted, by the calls
 that list mounts and describe one; handles of a path alone, `O_PATH`, a
 symbolic link's own among them, read and linked through the handle, and
-files created without a name, `O_TMPFILE`, named once complete), `net::unix`
+their permissions and times changed by the portable calls, and files created
+without a name, `O_TMPFILE`, named once complete or never), `net::unix`
 (socket pairs, handle passing, peer credentials), `net::linux`,
 `net::windows`, `event::unix` (polling any handle), `event::windows` (waiting
 for any waitable handle), `thread::linux` (affinity, the nice value of a
