@@ -1515,13 +1515,24 @@ mod overlapped {
         len: u32,
         buffers: Option<*const TransmitBuffers>,
         overlapped: *mut c_void,
+        flags: u32,
     ) -> Result<bool> {
         let buffers = buffers.unwrap_or(ptr::null());
         // SAFETY: the caller's contract. The system chooses the size of
         // each send.
-        let ok = unsafe { ws2::TransmitFile(socket, file, len, 0, overlapped, buffers.cast(), 0) };
+        let ok =
+            unsafe { ws2::TransmitFile(socket, file, len, 0, overlapped, buffers.cast(), flags) };
         started(ok != 0)
     }
+
+    /// The flags of `TransmitFile` (`TF_*`) and of `TransmitPackets`
+    /// (`TP_*`, the same values, but for `TF_WRITE_BEHIND`, which it has
+    /// not).
+    pub(crate) const TF_DISCONNECT: u32 = 0x01;
+    pub(crate) const TF_REUSE_SOCKET: u32 = 0x02;
+    pub(crate) const TF_WRITE_BEHIND: u32 = 0x04;
+    pub(crate) const TF_USE_SYSTEM_THREAD: u32 = 0x10;
+    pub(crate) const TF_USE_KERNEL_APC: u32 = 0x20;
 
     /// `TP_ELEMENT_MEMORY`, `TP_ELEMENT_FILE` and `TP_ELEMENT_EOP`.
     pub(crate) const TP_ELEMENT_MEMORY: u32 = 1;
@@ -1586,6 +1597,7 @@ mod overlapped {
         packets: *const PacketElement,
         count: u32,
         overlapped: *mut c_void,
+        flags: u32,
     ) -> Result<bool> {
         let function = extension(socket, &WSAID_TRANSMITPACKETS)?;
         // SAFETY: the function the provider gave for that GUID, which has
@@ -1594,7 +1606,7 @@ mod overlapped {
             unsafe { core::mem::transmute::<*mut c_void, TransmitPackets>(function) };
         // SAFETY: the caller's contract. The system chooses the size of
         // each send.
-        let ok = unsafe { transmit_packets(socket, packets, count, 0, overlapped, 0) };
+        let ok = unsafe { transmit_packets(socket, packets, count, 0, overlapped, flags) };
         started(ok != 0)
     }
 

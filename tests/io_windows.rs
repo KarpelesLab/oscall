@@ -1899,6 +1899,201 @@ mod more {
     }
 
     #[test]
+    fn send_file_flags_and_reuse() {
+        use oscall::AsHandle;
+        use oscall::io::windows::{FilePart, KeptPacket, Packet, TransmitFlags};
+
+        let dir = common::tmp_dir("io_windows_send_flags");
+        let path = dir.join("data");
+        let content: Vec<u8> = (0..20_000u32).map(|i| (i % 249) as u8).collect();
+        std::fs::write(&path, &content).unwrap();
+        let file = fs::open(path.to_str().unwrap(), &OpenOptions::new().read(true)).unwrap();
+        let part =
+            |offset: u64, len: u32| FilePart::new(file.as_handle(), offset, NonZeroU32::new(len));
+        let mut send = Operation::new().unwrap();
+        // Reads from `server` until `len` bytes came or the stream ended.
+        let receive = |server: &OwnedSocket, len: usize| {
+            let mut received = vec![0u8; len];
+            let mut got = 0;
+            while got < len {
+                let count = net::recv(server, &mut received[got..], RecvFlags::empty())
+                    .unwrap_or_else(|error| panic!("after {got} of {len} bytes: {error:?}"));
+                if count == 0 {
+                    break;
+                }
+                got += count;
+            }
+            received.truncate(got);
+            received
+        };
+
+        // The ways of the system's threads, and a send that completes
+        // before the peer has acknowledged it.
+        let (client, server) = tcp_pair();
+        net::set_recv_timeout(&server, Some(Duration::from_secs(20))).unwrap();
+        for flags in [
+            TransmitFlags::empty(),
+            TransmitFlags::SYSTEM_THREAD,
+            TransmitFlags::KERNEL_APC,
+            TransmitFlags::WRITE_BEHIND,
+        ] {
+            send.send_file_flags(
+                &client,
+                Some(part(10, 990)),
+                b"<".to_vec(),
+                b">".to_vec(),
+                flags,
+            )
+            .unwrap();
+            let expected = [&b"<"[..], &content[10..1000], b">"].concat();
+            assert!(receive(&server, expected.len()) == expected, "{flags:?}");
+            assert_eq!(finish(&send).unwrap(), expected.len(), "{flags:?}");
+        }
+        assert!(format!("{:?}", TransmitFlags::KERNEL_APC).contains("KERNEL_APC"));
+        // What Microsoft's documentation does not have together, refused
+        // before anything is started.
+        let refused = send
+            .send_file_flags(
+                &client,
+                None,
+                Vec::new(),
+                b"x".to_vec(),
+                TransmitFlags::WRITE_BEHIND | TransmitFlags::DISCONNECT,
+            )
+            .unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::InvalidInput);
+        let refused = send
+            .send_packets_flags(
+                &client,
+                vec![Packet::memory(b"x".to_vec())],
+                TransmitFlags::WRITE_BEHIND,
+            )
+            .unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::InvalidInput);
+        assert!(send.result().is_none());
+
+        // Memory the caller keeps: a head and a tail, and packets.
+        let (head, tail) = (*b"[kept ", *b" kept]");
+        // SAFETY: the arrays outlive the operation, which is waited for.
+        unsafe {
+            send.send_file_kept(
+                &client,
+                Some(part(0, 100)),
+                io::IoSlice::new(&head),
+                io::IoSlice::new(&tail),
+                TransmitFlags::empty(),
+            )
+        }
+        .unwrap();
+        let expected = [&head[..], &content[..100], &tail[..]].concat();
+        assert!(receive(&server, expected.len()) == expected);
+        assert_eq!(finish(&send).unwrap(), expected.len());
+        assert!(send.take_buffers().is_none());
+        let words = *b"packets of kept memory";
+        let packets = [
+            KeptPacket::memory(&words[..8]),
+            KeptPacket::file(part(5, 5)).end_of_packet(),
+            KeptPacket::memory(&words[8..]),
+        ];
+        assert!(format!("{packets:?}").contains("Memory"));
+        // SAFETY: as above.
+        unsafe { send.send_packets_kept(&client, &packets, TransmitFlags::empty()) }.unwrap();
+        let expected = [&words[..8], &content[5..10], &words[8..]].concat();
+        assert!(receive(&server, expected.len()) == expected);
+        assert_eq!(finish(&send).unwrap(), expected.len());
+
+        // A disconnect once all is sent: the peer reads the end.
+        send.send_packets_flags(
+            &client,
+            vec![Packet::memory(b"last words".to_vec())],
+            TransmitFlags::DISCONNECT,
+        )
+        .unwrap();
+        assert_eq!(finish(&send).unwrap(), 10);
+        assert_eq!(receive(&server, 64), b"last words");
+        assert!(send.take_reusable().is_none());
+        drop((client, server));
+
+        // A file served on an accepted socket, which is then handed back
+        // and accepts the next connection.
+        let listener = net::socket(Family::Ipv4, Type::Stream, Protocol::Default).unwrap();
+        net::bind(&listener, &v4(0)).unwrap();
+        net::listen(&listener, 2).unwrap();
+        let addr = net::local_addr(&listener).unwrap();
+        let mut accept = Operation::new().unwrap();
+        let fresh = net::socket(Family::Ipv4, Type::Stream, Protocol::Default).unwrap();
+        accept.accept(&listener, fresh).unwrap();
+        let client = net::socket(Family::Ipv4, Type::Stream, Protocol::Default).unwrap();
+        net::connect(&client, &addr).unwrap();
+        net::set_recv_timeout(&client, Some(Duration::from_secs(20))).unwrap();
+        finish(&accept).unwrap();
+        let (served, _) = accept.take_accepted().unwrap().unwrap();
+        send.send_file_and_reuse(
+            served,
+            Some(part(0, 3000)),
+            b"HEAD ".to_vec(),
+            Vec::new(),
+            TransmitFlags::empty(),
+        )
+        .unwrap();
+        let expected = [&b"HEAD "[..], &content[..3000]].concat();
+        assert!(receive(&client, expected.len() + 1) == expected);
+        drop(client);
+        // A socket that disconnected first may wait out TIME_WAIT before
+        // it is ready again, which Microsoft's documentation leaves
+        // open: what was seen is told.
+        let outcome = send.wait(Some(Duration::from_secs(10)));
+        note!("a send of a file that reuses its socket: {outcome:?}");
+        let Some(outcome) = outcome else {
+            assert!(send.cancel().is_ok());
+            return;
+        };
+        assert_eq!(outcome.unwrap(), expected.len());
+        let reusable = send.take_reusable().unwrap().unwrap();
+        assert!(send.take_reusable().is_none());
+        assert!(format!("{reusable:?}").starts_with("ReusableSocket"));
+        let started = accept.accept(&listener, reusable);
+        note!("an accept on a socket handed back: {started:?}");
+        started.unwrap();
+        let client = net::socket(Family::Ipv4, Type::Stream, Protocol::Default).unwrap();
+        net::connect(&client, &addr).unwrap();
+        net::set_recv_timeout(&client, Some(Duration::from_secs(20))).unwrap();
+        let accepted = accept.wait(Some(Duration::from_secs(20)));
+        note!("and its outcome: {accepted:?}");
+        accepted.expect("the accept completes").unwrap();
+        let (served, _) = accept.take_accepted().unwrap().unwrap();
+        assert_eq!(net::send(&served, b"again", SendFlags::empty()).unwrap(), 5);
+        assert_eq!(receive(&client, 5), b"again");
+
+        // Disconnected for reuse with nothing sent, then failed: the
+        // socket goes with the error.
+        send.disconnect_for_reuse(served).unwrap();
+        assert_eq!(receive(&client, 1), b"");
+        drop(client);
+        let outcome = send.wait(Some(Duration::from_secs(10)));
+        note!("a disconnect for reuse: {outcome:?}");
+        if outcome.is_none() {
+            assert!(send.cancel().is_ok());
+            finish(&send).ok();
+        }
+        let reusable = send.take_reusable().unwrap();
+        note!("and the socket: {reusable:?}");
+        let unconnected = net::socket(Family::Ipv4, Type::Stream, Protocol::Default).unwrap();
+        match send.disconnect_for_reuse(unconnected) {
+            Err(error) => {
+                note!("a disconnect for reuse of a socket never connected: {error:?}");
+                assert!(send.take_reusable().is_none());
+            }
+            Ok(()) => {
+                let outcome = finish(&send);
+                note!("a disconnect for reuse of a socket never connected, started: {outcome:?}");
+                let reusable = send.take_reusable().unwrap();
+                assert_eq!(reusable.is_ok(), outcome.is_ok());
+            }
+        }
+    }
+
+    #[test]
     fn send_file_with_buffers_and_packets() {
         use oscall::AsHandle;
         use oscall::io::windows::Packet;

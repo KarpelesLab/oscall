@@ -1795,6 +1795,187 @@ impl<'a> Iterator for ControlMessages<'a> {
     }
 }
 
+flags! {
+    /// How the system sends a file or packets (`TransmitFile`,
+    /// `TransmitPackets`): see `Operation::send_file_flags`.
+    pub struct TransmitFlags: u32 {
+        /// Shuts the connection down once everything is sent, as
+        /// [`net::shutdown`](crate::net::shutdown) does for both ways
+        /// (`TF_DISCONNECT`): the operation completes when it is.
+        const DISCONNECT = sys_net::TF_DISCONNECT;
+        /// Completes the operation once the system has taken the data,
+        /// without waiting for the peer to acknowledge it
+        /// (`TF_WRITE_BEHIND`). For a file alone: `TransmitPackets` has
+        /// no such flag, and it goes with neither
+        /// [`DISCONNECT`](Self::DISCONNECT) nor a reuse of the socket.
+        const WRITE_BEHIND = sys_net::TF_WRITE_BEHIND;
+        /// Has the work done by a thread of the system
+        /// (`TF_USE_SYSTEM_THREAD`), which Microsoft's documentation
+        /// advises for long transfers.
+        const SYSTEM_THREAD = sys_net::TF_USE_SYSTEM_THREAD;
+        /// Has the work done by asynchronous procedure calls of the
+        /// kernel (`TF_USE_KERNEL_APC`), which Microsoft's documentation
+        /// advises when the file is in the cache. Without either flag the
+        /// system chooses.
+        const KERNEL_APC = sys_net::TF_USE_KERNEL_APC;
+    }
+}
+
+/// The flags of a send of a file (`packets` false) or of packets, with or
+/// without `TF_REUSE_SOCKET` (`reuse`).
+#[cfg_attr(not(feature = "alloc"), allow(dead_code))]
+fn transmit_flags(flags: TransmitFlags, packets: bool, reuse: bool) -> Result<u32> {
+    if flags.contains(TransmitFlags::WRITE_BEHIND)
+        && (packets || reuse || flags.contains(TransmitFlags::DISCONNECT))
+    {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    Ok(if reuse {
+        flags.bits() | sys_net::TF_DISCONNECT | sys_net::TF_REUSE_SOCKET
+    } else {
+        flags.bits()
+    })
+}
+
+/// A part of a file to send on a socket: `len` bytes from `offset`, or
+/// with `None` everything from `offset` to the end. The handle is open
+/// for reading and stays open until the operation is complete: see
+/// `Operation::send_file`.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(feature = "alloc"), allow(dead_code))]
+pub struct FilePart<'a> {
+    file: BorrowedHandle<'a>,
+    offset: u64,
+    len: Option<core::num::NonZeroU32>,
+}
+
+impl<'a> FilePart<'a> {
+    /// `len` bytes of `file` from `offset`, or everything from `offset`.
+    #[inline]
+    pub fn new(file: BorrowedHandle<'a>, offset: u64, len: Option<core::num::NonZeroU32>) -> Self {
+        Self { file, offset, len }
+    }
+
+    /// The whole of `file`.
+    #[inline]
+    pub fn whole(file: BorrowedHandle<'a>) -> Self {
+        Self::new(file, 0, None)
+    }
+}
+
+/// One element of what a send of packets on memory the caller keeps sends
+/// (`Operation::send_packets_kept`, `PinnedOperation::send_packets`): a
+/// part of memory, or a part of a file, as `Packet` is for
+/// `Operation::send_packets`.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(feature = "alloc"), allow(dead_code))]
+pub struct KeptPacket<'a> {
+    data: KeptData<'a>,
+    end: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(feature = "alloc"), allow(dead_code))]
+enum KeptData<'a> {
+    Memory(&'a [u8]),
+    File(FilePart<'a>),
+}
+
+impl<'a> KeptPacket<'a> {
+    /// The bytes of `buf` (`TP_ELEMENT_MEMORY`). The borrow ends with the
+    /// call that starts the operation, and the system's does not: what
+    /// the start that takes this demands is that the memory stay as it
+    /// is until the operation is complete.
+    #[inline]
+    pub fn memory(buf: &'a [u8]) -> Self {
+        Self {
+            data: KeptData::Memory(buf),
+            end: false,
+        }
+    }
+
+    /// A part of a file (`TP_ELEMENT_FILE`).
+    #[inline]
+    pub fn file(part: FilePart<'a>) -> Self {
+        Self {
+            data: KeptData::File(part),
+            end: false,
+        }
+    }
+
+    /// Makes this the last element of a packet (`TP_ELEMENT_EOP`): on a
+    /// socket of datagrams, what came since the previous end is one
+    /// datagram.
+    #[inline]
+    pub fn end_of_packet(mut self) -> Self {
+        self.end = true;
+        self
+    }
+
+    /// The element as the system takes it.
+    #[cfg_attr(not(feature = "alloc"), allow(dead_code))]
+    fn element(&self) -> Result<sys_net::PacketElement> {
+        let end = if self.end { sys_net::TP_ELEMENT_EOP } else { 0 };
+        Ok(match self.data {
+            KeptData::Memory(buf) => sys_net::PacketElement {
+                flags: sys_net::TP_ELEMENT_MEMORY | end,
+                len: u32::try_from(buf.len()).map_err(|_| ErrorKind::InvalidInput)?,
+                place: sys_net::PacketPlace {
+                    buffer: buf.as_ptr(),
+                },
+                file: core::ptr::null_mut(),
+            },
+            KeptData::File(part) => sys_net::PacketElement {
+                flags: sys_net::TP_ELEMENT_FILE | end,
+                len: part.len.map_or(0, core::num::NonZeroU32::get),
+                place: sys_net::PacketPlace {
+                    offset: i64::try_from(part.offset).map_err(|_| ErrorKind::InvalidInput)?,
+                },
+                file: part.file.as_raw(),
+            },
+        })
+    }
+}
+
+/// A socket that a send of a file or of packets disconnected for reuse
+/// (`TF_REUSE_SOCKET`): see `Operation::send_file_and_reuse`.
+///
+/// The connection is over, and the socket is as one that was never
+/// connected but keeps what the system set up for it: what it is for is
+/// to be given again to `Operation::accept` (as an
+/// [`OwnedSocket`](crate::net::OwnedSocket), [`into_socket`](Self::into_socket)),
+/// or to connect again with `Operation::connect`, which saves making a
+/// socket. Microsoft's documentation has nothing else done with it.
+pub struct ReusableSocket(crate::net::OwnedSocket);
+
+impl ReusableSocket {
+    /// The socket, to give to `Operation::accept`.
+    #[inline]
+    pub fn into_socket(self) -> crate::net::OwnedSocket {
+        self.0
+    }
+}
+
+impl From<ReusableSocket> for crate::net::OwnedSocket {
+    #[inline]
+    fn from(socket: ReusableSocket) -> Self {
+        socket.0
+    }
+}
+
+impl AsSocket for ReusableSocket {
+    #[inline]
+    fn as_socket(&self) -> crate::net::BorrowedSocket<'_> {
+        self.0.as_socket()
+    }
+}
+
+impl fmt::Debug for ReusableSocket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ReusableSocket").field(&self.0).finish()
+    }
+}
+
 #[cfg(feature = "alloc")]
 pub use operation::{Operation, Packet};
 
@@ -1815,8 +1996,8 @@ mod operation {
     use core::time::Duration;
 
     use super::{
-        Changes, ControlBuilder, ControlMessages, ExtendedChanges, MessageFlags, PacketInfo, Watch,
-        outcome, sys,
+        Changes, ControlBuilder, ControlMessages, ExtendedChanges, FilePart, KeptPacket,
+        MessageFlags, PacketInfo, TransmitFlags, Watch, outcome, sys,
     };
     use crate::io::{IoSlice, IoSliceMut};
     use crate::net::{Address, AsSocket, OwnedSocket, RawAddr, RecvFlags, SendFlags, UnixAddr};
@@ -1839,6 +2020,8 @@ mod operation {
         Transfer,
         Accept,
         Connect,
+        /// A send whose socket is to be handed back for reuse.
+        Reuse,
         /// The records of the changes in a directory are to be read.
         Watch,
         /// A datagram was received with its control data.
@@ -3076,18 +3259,14 @@ mod operation {
             offset: u64,
             len: Option<NonZeroU32>,
         ) -> Result<()> {
-            let socket = socket.as_socket().as_raw();
-            let file = file.as_handle().as_raw();
-            let inner = self.prepare(socket as *mut c_void, Memory::None)?;
-            inner.overlapped.offset = offset as u32;
-            inner.overlapped.offset_high = (offset >> 32) as u32;
-            let len = len.map_or(0, NonZeroU32::get);
-            // SAFETY: the structure is owned by the allocation, which
-            // lives until the operation is complete.
-            let started = unsafe {
-                sys_net::transmit_file(socket, file, len, None, self.overlapped().cast())
-            };
-            self.started(Kind::Transfer, started)
+            let part = FilePart::new(file.as_handle(), offset, len);
+            self.send_file_flags(
+                socket,
+                Some(part),
+                Vec::new(),
+                Vec::new(),
+                TransmitFlags::empty(),
+            )
         }
 
         /// [`send_file`](Self::send_file) with `head` sent before the
@@ -3114,31 +3293,203 @@ mod operation {
             head: Vec<u8>,
             tail: Vec<u8>,
         ) -> Result<()> {
+            let part = file.map(|file| FilePart::new(file, offset, len));
+            self.send_file_flags(socket, part, head, tail, TransmitFlags::empty())
+        }
+
+        /// [`send_file_with`](Self::send_file_with), the part of the file
+        /// given whole, and with `flags`: shutting the connection down
+        /// once everything is sent
+        /// ([`DISCONNECT`](TransmitFlags::DISCONNECT)), completing before
+        /// the peer has acknowledged the data, or saying which threads of
+        /// the system do the work. A head and a tail that are empty are
+        /// not sent.
+        ///
+        /// Fails with [`InvalidInput`](ErrorKind::InvalidInput) for
+        /// [`WRITE_BEHIND`](TransmitFlags::WRITE_BEHIND) with `DISCONNECT`,
+        /// which Microsoft's documentation does not have together.
+        ///
+        /// `TransmitFile`.
+        pub fn send_file_flags(
+            &mut self,
+            socket: impl AsSocket,
+            file: Option<FilePart<'_>>,
+            head: Vec<u8>,
+            tail: Vec<u8>,
+            flags: TransmitFlags,
+        ) -> Result<()> {
+            let flags = super::transmit_flags(flags, false, false)?;
             let socket = socket.as_socket().as_raw();
-            let file = file.map_or(ptr::null_mut(), |file| file.as_raw());
+            self.transmit_file(socket, None, file, head, tail, flags)
+        }
+
+        /// [`send_file_flags`](Self::send_file_flags), and then the
+        /// socket is disconnected for reuse (`TF_REUSE_SOCKET`, with
+        /// `TF_DISCONNECT`): the operation owns `socket`, a connected
+        /// stream, until [`take_reusable`](Self::take_reusable) hands it
+        /// back as a [`ReusableSocket`](super::ReusableSocket), for
+        /// another accept or connect. What a server that serves a file
+        /// and makes the next connection on the same socket does, in two
+        /// operations.
+        ///
+        /// On an error nothing was started and `socket` is closed; so is
+        /// [`WRITE_BEHIND`](TransmitFlags::WRITE_BEHIND), which
+        /// Microsoft's documentation does not have with a reuse, an
+        /// error ([`InvalidInput`](ErrorKind::InvalidInput)).
+        ///
+        /// `TransmitFile`.
+        pub fn send_file_and_reuse(
+            &mut self,
+            socket: impl Into<OwnedSocket>,
+            file: Option<FilePart<'_>>,
+            head: Vec<u8>,
+            tail: Vec<u8>,
+            flags: TransmitFlags,
+        ) -> Result<()> {
+            let socket = socket.into();
+            let flags = super::transmit_flags(flags, false, true)?;
+            let raw = socket.as_raw();
+            self.transmit_file(raw, Some(socket), file, head, tail, flags)
+        }
+
+        /// Disconnects `socket`, a connected stream, for reuse: a
+        /// [`send_file_and_reuse`](Self::send_file_and_reuse) that sends
+        /// nothing, which is how Microsoft's documentation has a socket
+        /// readied for another `AcceptEx` or `ConnectEx`.
+        ///
+        /// `TransmitFile`, with no file and no buffers.
+        pub fn disconnect_for_reuse(&mut self, socket: impl Into<OwnedSocket>) -> Result<()> {
+            self.send_file_and_reuse(socket, None, Vec::new(), Vec::new(), TransmitFlags::empty())
+        }
+
+        fn transmit_file(
+            &mut self,
+            socket: sys_net::RawSocket,
+            reused: Option<OwnedSocket>,
+            file: Option<FilePart<'_>>,
+            head: Vec<u8>,
+            tail: Vec<u8>,
+            flags: u32,
+        ) -> Result<()> {
             let head_len = u32::try_from(head.len()).map_err(|_| ErrorKind::InvalidInput)?;
             let tail_len = u32::try_from(tail.len()).map_err(|_| ErrorKind::InvalidInput)?;
-            let mut bufs = Vec::new();
-            bufs.try_reserve_exact(2)
-                .map_err(|_| ErrorKind::OutOfMemory)?;
-            bufs.push(head);
-            bufs.push(tail);
-            let inner = self.prepare(socket as *mut c_void, Memory::Many(bufs))?;
+            let buffers = head_len != 0 || tail_len != 0;
+            let memory = if buffers {
+                let mut bufs = Vec::new();
+                bufs.try_reserve_exact(2)
+                    .map_err(|_| ErrorKind::OutOfMemory)?;
+                bufs.push(head);
+                bufs.push(tail);
+                Memory::Many(bufs)
+            } else {
+                Memory::None
+            };
+            let reuse = reused.is_some();
+            let inner = self.prepare(socket as *mut c_void, memory)?;
+            inner.socket = reused;
+            let (handle, offset, len) = match file {
+                Some(part) => (
+                    part.file.as_raw(),
+                    part.offset,
+                    part.len.map_or(0, NonZeroU32::get),
+                ),
+                None => (ptr::null_mut(), 0, 0),
+            };
+            inner.overlapped.offset = offset as u32;
+            inner.overlapped.offset_high = (offset >> 32) as u32;
+            let buffers = buffers.then(|| {
+                inner.file_buffers = sys_net::TransmitBuffers {
+                    head: inner.bufs[0].as_ptr(),
+                    head_len,
+                    tail: inner.bufs[1].as_ptr(),
+                    tail_len,
+                };
+                &raw const inner.file_buffers
+            });
+            // SAFETY: the structure, the description of the buffers and
+            // the buffers are owned by the allocation, which lives until
+            // the operation is complete, as does a socket to reuse.
+            let started = unsafe {
+                sys_net::transmit_file(
+                    socket,
+                    handle,
+                    len,
+                    buffers,
+                    self.overlapped().cast(),
+                    flags,
+                )
+            };
+            self.transmitted(reuse, started)
+        }
+
+        /// Records the start of a send of a file or of packets, which
+        /// owns the socket if it is to reuse it.
+        fn transmitted(&mut self, reuse: bool, started: Result<bool>) -> Result<()> {
+            if started.is_err() {
+                // SAFETY: nothing was started: only the system-free
+                // members are touched.
+                unsafe { (*self.0.as_ptr()).socket = None };
+            }
+            let kind = if reuse { Kind::Reuse } else { Kind::Transfer };
+            self.started(kind, started)
+        }
+
+        /// [`send_file_flags`](Self::send_file_flags) from memory the
+        /// caller keeps: `head` and `tail` are what the system sends
+        /// before and after the file. The outcome is the count of every
+        /// byte sent; there is nothing to take back.
+        ///
+        /// `TransmitFile`.
+        ///
+        /// # Safety
+        ///
+        /// The memory `head` and `tail` describe must stay readable, and
+        /// nothing may write it, from this call until the operation is
+        /// complete, as for [`write_kept`](Self::write_kept): the borrows
+        /// end when this returns, and the system's do not.
+        pub unsafe fn send_file_kept(
+            &mut self,
+            socket: impl AsSocket,
+            file: Option<FilePart<'_>>,
+            head: IoSlice<'_>,
+            tail: IoSlice<'_>,
+            flags: TransmitFlags,
+        ) -> Result<()> {
+            let flags = super::transmit_flags(flags, false, false)?;
+            let socket = socket.as_socket().as_raw();
+            let head_len = u32::try_from(head.len()).map_err(|_| ErrorKind::InvalidInput)?;
+            let tail_len = u32::try_from(tail.len()).map_err(|_| ErrorKind::InvalidInput)?;
+            let inner = self.prepare(socket as *mut c_void, Memory::None)?;
+            let (handle, offset, len) = match file {
+                Some(part) => (
+                    part.file.as_raw(),
+                    part.offset,
+                    part.len.map_or(0, NonZeroU32::get),
+                ),
+                None => (ptr::null_mut(), 0, 0),
+            };
             inner.overlapped.offset = offset as u32;
             inner.overlapped.offset_high = (offset >> 32) as u32;
             inner.file_buffers = sys_net::TransmitBuffers {
-                head: inner.bufs[0].as_ptr(),
+                head: head.as_ptr(),
                 head_len,
-                tail: inner.bufs[1].as_ptr(),
+                tail: tail.as_ptr(),
                 tail_len,
             };
-            let buffers = &raw const inner.file_buffers;
-            let len = len.map_or(0, NonZeroU32::get);
-            // SAFETY: the structure, the description of the buffers and
-            // the buffers are owned by the allocation, which lives until
-            // the operation is complete.
+            let buffers = (head_len != 0 || tail_len != 0).then_some(&raw const inner.file_buffers);
+            // SAFETY: the structure and the description of the buffers
+            // are owned by the allocation, which lives until the
+            // operation is complete; the memory is the caller's to keep
+            // until then.
             let started = unsafe {
-                sys_net::transmit_file(socket, file, len, Some(buffers), self.overlapped().cast())
+                sys_net::transmit_file(
+                    socket,
+                    handle,
+                    len,
+                    buffers,
+                    self.overlapped().cast(),
+                    flags,
+                )
             };
             self.started(Kind::Transfer, started)
         }
@@ -3168,7 +3519,52 @@ mod operation {
             socket: impl AsSocket,
             packets: Vec<Packet<'_>>,
         ) -> Result<()> {
+            self.send_packets_flags(socket, packets, TransmitFlags::empty())
+        }
+
+        /// [`send_packets`](Self::send_packets) with `flags`, as
+        /// [`send_file_flags`](Self::send_file_flags) has them, but for
+        /// [`WRITE_BEHIND`](TransmitFlags::WRITE_BEHIND), which
+        /// `TransmitPackets` has not
+        /// ([`InvalidInput`](ErrorKind::InvalidInput)).
+        ///
+        /// `TransmitPackets`.
+        pub fn send_packets_flags(
+            &mut self,
+            socket: impl AsSocket,
+            packets: Vec<Packet<'_>>,
+            flags: TransmitFlags,
+        ) -> Result<()> {
+            let flags = super::transmit_flags(flags, true, false)?;
             let socket = socket.as_socket().as_raw();
+            self.transmit_packets(socket, None, packets, flags)
+        }
+
+        /// [`send_packets_flags`](Self::send_packets_flags), and then the
+        /// socket is disconnected for reuse, as
+        /// [`send_file_and_reuse`](Self::send_file_and_reuse) does:
+        /// [`take_reusable`](Self::take_reusable) hands it back.
+        ///
+        /// `TransmitPackets`, with `TF_REUSE_SOCKET`.
+        pub fn send_packets_and_reuse(
+            &mut self,
+            socket: impl Into<OwnedSocket>,
+            packets: Vec<Packet<'_>>,
+            flags: TransmitFlags,
+        ) -> Result<()> {
+            let socket = socket.into();
+            let flags = super::transmit_flags(flags, true, true)?;
+            let raw = socket.as_raw();
+            self.transmit_packets(raw, Some(socket), packets, flags)
+        }
+
+        fn transmit_packets(
+            &mut self,
+            socket: sys_net::RawSocket,
+            reused: Option<OwnedSocket>,
+            packets: Vec<Packet<'_>>,
+            flags: u32,
+        ) -> Result<()> {
             let count = u32::try_from(packets.len()).map_err(|_| ErrorKind::InvalidInput)?;
             let mut elements = Vec::new();
             elements
@@ -3176,49 +3572,96 @@ mod operation {
                 .map_err(|_| ErrorKind::OutOfMemory)?;
             let mut bufs = Vec::new();
             for packet in packets {
-                let end = if packet.end {
-                    sys_net::TP_ELEMENT_EOP
+                let kept = match &packet.data {
+                    // The memory of a `Vec` stays where it is when the
+                    // `Vec` is moved.
+                    PacketData::Memory(buf) => KeptPacket::memory(buf),
+                    PacketData::File(part) => KeptPacket::file(*part),
+                };
+                let kept = if packet.end {
+                    kept.end_of_packet()
                 } else {
-                    0
+                    kept
                 };
-                let element = match packet.data {
-                    PacketData::Memory(buf) => {
-                        let len = u32::try_from(buf.len()).map_err(|_| ErrorKind::InvalidInput)?;
-                        // The memory of a `Vec` stays where it is when the
-                        // `Vec` is moved.
-                        let element = sys_net::PacketElement {
-                            flags: sys_net::TP_ELEMENT_MEMORY | end,
-                            len,
-                            place: sys_net::PacketPlace {
-                                buffer: buf.as_ptr(),
-                            },
-                            file: ptr::null_mut(),
-                        };
-                        bufs.try_reserve(1).map_err(|_| ErrorKind::OutOfMemory)?;
-                        bufs.push(buf);
-                        element
-                    }
-                    PacketData::File { file, offset, len } => sys_net::PacketElement {
-                        flags: sys_net::TP_ELEMENT_FILE | end,
-                        len,
-                        place: sys_net::PacketPlace {
-                            offset: i64::try_from(offset).map_err(|_| ErrorKind::InvalidInput)?,
-                        },
-                        file: file.as_raw(),
-                    },
-                };
-                elements.push(element);
+                elements.push(kept.element()?);
+                if let PacketData::Memory(buf) = packet.data {
+                    bufs.try_reserve(1).map_err(|_| ErrorKind::OutOfMemory)?;
+                    bufs.push(buf);
+                }
             }
+            let reuse = reused.is_some();
             let inner = self.prepare(socket as *mut c_void, Memory::Many(bufs))?;
+            inner.socket = reused;
             inner.packets = elements;
             let packets = inner.packets.as_ptr();
             // SAFETY: the structure, the elements and the buffers are
             // owned by the allocation, which lives until the operation is
-            // complete.
+            // complete, as does a socket to reuse.
             let started = unsafe {
-                sys_net::transmit_packets(socket, packets, count, self.overlapped().cast())
+                sys_net::transmit_packets(socket, packets, count, self.overlapped().cast(), flags)
+            };
+            self.transmitted(reuse, started)
+        }
+
+        /// [`send_packets_flags`](Self::send_packets_flags) from memory
+        /// the caller keeps: the elements of memory of `packets` are sent
+        /// from where they are. `packets` itself is copied, and may go as
+        /// soon as this returns; there are no buffers to take back.
+        ///
+        /// `TransmitPackets`.
+        ///
+        /// # Safety
+        ///
+        /// The memory of every element of `packets` must stay readable,
+        /// and nothing may write it, from this call until the operation is
+        /// complete, as for [`write_kept`](Self::write_kept).
+        pub unsafe fn send_packets_kept(
+            &mut self,
+            socket: impl AsSocket,
+            packets: &[KeptPacket<'_>],
+            flags: TransmitFlags,
+        ) -> Result<()> {
+            let flags = super::transmit_flags(flags, true, false)?;
+            let socket = socket.as_socket().as_raw();
+            let count = u32::try_from(packets.len()).map_err(|_| ErrorKind::InvalidInput)?;
+            let mut elements = Vec::new();
+            elements
+                .try_reserve_exact(packets.len())
+                .map_err(|_| ErrorKind::OutOfMemory)?;
+            for packet in packets {
+                elements.push(packet.element()?);
+            }
+            let inner = self.prepare(socket as *mut c_void, Memory::None)?;
+            inner.packets = elements;
+            let packets = inner.packets.as_ptr();
+            // SAFETY: the structure and the elements are owned by the
+            // allocation, which lives until the operation is complete;
+            // the memory they name is the caller's to keep until then.
+            let started = unsafe {
+                sys_net::transmit_packets(socket, packets, count, self.overlapped().cast(), flags)
             };
             self.started(Kind::Transfer, started)
+        }
+
+        /// The socket of a send that disconnects it for reuse
+        /// ([`send_file_and_reuse`](Self::send_file_and_reuse),
+        /// [`send_packets_and_reuse`](Self::send_packets_and_reuse),
+        /// [`disconnect_for_reuse`](Self::disconnect_for_reuse)) that has
+        /// completed: `None` while it is in flight, for another kind of
+        /// operation, and once taken. If the operation failed, or was
+        /// cancelled, this is its error and the socket is closed: it is
+        /// in no state Microsoft's documentation tells.
+        pub fn take_reusable(&mut self) -> Option<Result<super::ReusableSocket>> {
+            if self.kind() != Kind::Reuse {
+                return None;
+            }
+            let outcome = self.result()?;
+            let inner = self.idle().ok()?;
+            let socket = inner.socket.take()?;
+            match outcome {
+                Ok(_) => Some(Ok(super::ReusableSocket(socket))),
+                Err(error) => Some(Err(error)),
+            }
         }
 
         /// Starts accepting a connection on `listener`. The connection is
@@ -3231,7 +3674,12 @@ mod operation {
         /// On an error nothing was started and `socket` is closed.
         ///
         /// `AcceptEx`.
-        pub fn accept(&mut self, listener: impl AsSocket, socket: OwnedSocket) -> Result<()> {
+        pub fn accept(
+            &mut self,
+            listener: impl AsSocket,
+            socket: impl Into<OwnedSocket>,
+        ) -> Result<()> {
+            let socket = socket.into();
             let listener = listener.as_socket().as_raw();
             let inner = self.prepare(listener as *mut c_void, Memory::None)?;
             let accepting = socket.as_raw();
@@ -3749,11 +4197,7 @@ mod operation {
     #[derive(Debug)]
     enum PacketData<'a> {
         Memory(Vec<u8>),
-        File {
-            file: crate::BorrowedHandle<'a>,
-            offset: u64,
-            len: u32,
-        },
+        File(FilePart<'a>),
     }
 
     impl<'a> Packet<'a> {
@@ -3773,11 +4217,7 @@ mod operation {
         /// [`Operation::send_file`].
         pub fn file(file: crate::BorrowedHandle<'a>, offset: u64, len: Option<NonZeroU32>) -> Self {
             Self {
-                data: PacketData::File {
-                    file,
-                    offset,
-                    len: len.map_or(0, NonZeroU32::get),
-                },
+                data: PacketData::File(FilePart::new(file, offset, len)),
                 end: false,
             }
         }
