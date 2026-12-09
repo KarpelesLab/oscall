@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.6](https://github.com/KarpelesLab/oscall/compare/v0.1.5...v0.1.6) - 2026-12-09
+
+### Other
+
+- on WebAssembly without WASI, the host's random_fill with the wasm-random-fill feature
+
 ## [0.1.5](https://github.com/KarpelesLab/oscall/compare/v0.1.4...v0.1.5) - 2026-12-06
 
 ### Other
