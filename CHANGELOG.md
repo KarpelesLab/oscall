@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.7](https://github.com/KarpelesLab/oscall/compare/v0.1.6...v0.1.7) - 2026-12-09
+
+### Other
+
+- mem, io, error: atomic views of a mapping, ioctls that make a descriptor, errno names
+- fs, io, net, time: open flags of the system, holes, mknod, times now and on a link, file counts, raw socket options, timers that signal a thread
+
 ## [0.1.6](https://github.com/KarpelesLab/oscall/compare/v0.1.5...v0.1.6) - 2026-12-09
 
 ### Other
