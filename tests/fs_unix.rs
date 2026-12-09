@@ -237,3 +237,174 @@ fn flags_debug() {
         "AccessFlags(NO_FOLLOW)"
     );
 }
+
+/// `O_NONBLOCK`, and as a flag of the system's own.
+#[test]
+fn open_nonblocking_and_custom_flags() {
+    use unix::OpenOptionsExt;
+    let (path, dir) = dir("fs-unix-open-flags");
+    unix::mkfifo_at(&dir, "fifo", 0o600).unwrap();
+
+    // Without a writer, a FIFO opened for reading would wait.
+    let read = OpenOptions::new().read(true);
+    let reader = fs::open_at(&dir, "fifo", &read.nonblocking(true)).unwrap();
+    let mut buf = [0u8; 4];
+    // Nothing written and a writer gone, or never there: the end.
+    assert_eq!(oscall::io::read(&reader, &mut buf).unwrap(), 0);
+    let writer = fs::open_at(&dir, "fifo", &OpenOptions::new().write(true)).unwrap();
+    // A writer now, with nothing written: not the end, and no waiting.
+    let error = oscall::io::read(&reader, &mut buf).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::WouldBlock);
+    drop((reader, writer));
+
+    // For writing alone without a reader: ENXIO.
+    let write = OpenOptions::new().write(true).nonblocking(true);
+    let error = fs::open_at(&dir, "fifo", &write).unwrap_err();
+    assert_eq!(error.raw_os_error(), 6, "{error:?}");
+
+    // The flags of the system, the access mode left out.
+    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+    let (o_creat, o_directory, o_nofollow) =
+        if cfg!(any(target_arch = "arm", target_arch = "aarch64")) {
+            (0o100, 0o40000, 0o100000)
+        } else {
+            (0o100, 0o200000, 0o400000)
+        };
+    #[cfg(target_os = "macos")]
+    let (o_creat, o_directory, o_nofollow) = (0x200, 0x10_0000, 0x100);
+    // O_CREAT with read access alone, which the options refuse.
+    let create = read.custom_flags(o_creat | 0o2).mode(0o640);
+    fs::open_at(&dir, "made", &create).unwrap();
+    let meta = fs::metadata(s(&path.join("made"))).unwrap();
+    assert!(meta.is_file());
+    // Read access only: the 0o2 (O_RDWR) was left out.
+    let handle = fs::open_at(&dir, "made", &read.custom_flags(0o2)).unwrap();
+    assert!(oscall::io::write(&handle, b"x").is_err());
+
+    // A link, opened as a directory without following it: the system's
+    // own answer, where the options answer ELOOP on both.
+    fs::symlink_at(".", &dir, "link").unwrap();
+    let error = fs::open_at(&dir, "link", &read.directory(true).no_follow(true)).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::FilesystemLoop);
+    let error =
+        fs::open_at(&dir, "link", &read.custom_flags(o_directory | o_nofollow)).unwrap_err();
+    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+    assert_eq!(error.kind(), ErrorKind::NotADirectory, "{error:?}");
+    #[cfg(target_os = "macos")]
+    assert_eq!(error.kind(), ErrorKind::FilesystemLoop, "{error:?}");
+}
+
+#[test]
+fn mknod_any_type() {
+    const S_IFIFO: u32 = 0o010000;
+    const S_IFCHR: u32 = 0o020000;
+    const S_IFREG: u32 = 0o100000;
+    const S_IFSOCK: u32 = 0o140000;
+    let (path, dir) = dir("fs-unix-mknod");
+    unix::mknod_at(&dir, "fifo", S_IFIFO | 0o600, 0).unwrap();
+    unix::mknod_at(&dir, "file", S_IFREG | 0o600, 0).unwrap();
+    unix::mknod(s(&path.join("socket")), S_IFSOCK | 0o600, 0).unwrap();
+    let kind = |name: &str| fs::symlink_metadata_at(&dir, name).unwrap().file_type();
+    assert_eq!(kind("fifo"), FileType::Fifo);
+    assert_eq!(kind("file"), FileType::File);
+    assert_eq!(kind("socket"), FileType::Socket);
+    assert_eq!(
+        unix::mknod_at(&dir, "file", S_IFREG, 0).unwrap_err().kind(),
+        ErrorKind::AlreadyExists
+    );
+
+    // The device numbers, both ways.
+    let device = unix::make_device(1, 3);
+    assert_eq!(
+        (unix::device_major(device), unix::device_minor(device)),
+        (1, 3)
+    );
+    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+    {
+        let big = unix::make_device(0x1234, 0x56789);
+        assert_eq!(unix::device_major(big), 0x1234);
+        assert_eq!(unix::device_minor(big), 0x56789);
+        // Beyond what the kernel encodes.
+        let error = unix::mknod_at(&dir, "big", S_IFCHR | 0o600, big).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+
+    // `/dev/null` again, which takes the privilege of making devices.
+    let null = fs::metadata("/dev/null").unwrap().rdev();
+    match unix::mknod_at(&dir, "null", S_IFCHR | 0o666, null) {
+        Ok(()) => {
+            let meta = fs::symlink_metadata_at(&dir, "null").unwrap();
+            assert_eq!(meta.file_type(), FileType::CharDevice);
+            assert_eq!(meta.rdev(), null);
+        }
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+            skip("making a device needs privileges")
+        }
+        Err(error) => panic!("{error:?}"),
+    }
+}
+
+#[test]
+fn symlink_times_and_now() {
+    use oscall::fs::FileTimes;
+    use oscall::time::Timestamp;
+    use unix::FileTimesExt;
+    let (_path, dir) = dir("fs-unix-symlink-times");
+    std::fs::write(_path.join("file"), b"").unwrap();
+    fs::symlink_at("file", &dir, "link").unwrap();
+    let old = Timestamp {
+        secs: 1_000_000,
+        nanos: 0,
+    };
+    let times = FileTimes::new().accessed(old).modified(old);
+    fs::set_times_at(&dir, "file", times).unwrap();
+
+    // The link alone.
+    let later = Timestamp {
+        secs: 2_000_000,
+        nanos: 0,
+    };
+    unix::set_symlink_times_at(&dir, "link", FileTimes::new().modified(later)).unwrap();
+    assert_eq!(
+        fs::symlink_metadata_at(&dir, "link").unwrap().modified(),
+        later
+    );
+    assert_eq!(fs::metadata_at(&dir, "file").unwrap().modified(), old);
+
+    // Now: the time of the system, the other time left alone.
+    let before = oscall::time::now().unwrap();
+    fs::set_times_at(&dir, "file", FileTimes::new().modified_now()).unwrap();
+    let meta = fs::metadata_at(&dir, "file").unwrap();
+    assert!(
+        meta.modified().secs >= before.secs - 1,
+        "{:?}",
+        meta.modified()
+    );
+    assert_eq!(meta.accessed(), old);
+    // A time given after replaces it, and the reverse.
+    fs::set_times_at(
+        &dir,
+        "file",
+        FileTimes::new().accessed_now().accessed(old).modified(old),
+    )
+    .unwrap();
+    let meta = fs::metadata_at(&dir, "file").unwrap();
+    assert_eq!((meta.accessed(), meta.modified()), (old, old));
+    unix::set_symlink_times_at(&dir, "link", FileTimes::new().modified(old).modified_now())
+        .unwrap();
+    let link = fs::symlink_metadata_at(&dir, "link").unwrap();
+    assert!(link.modified().secs >= before.secs - 1);
+}
+
+#[test]
+fn space_counts_files() {
+    use unix::SpaceExt;
+    let (path, dir) = dir("fs-unix-space-files");
+    for space in [
+        fs::space(s(&path)).unwrap(),
+        fs::handle_space(&dir).unwrap(),
+    ] {
+        // Zero where the filesystem does not count them.
+        assert!(space.files_free() <= space.files() || space.files() == 0);
+    }
+}

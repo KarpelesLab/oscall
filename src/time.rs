@@ -324,3 +324,118 @@ pub fn sleep(duration: Duration) -> Result<()> {
 pub fn sleep_until(deadline: Duration) -> Result<()> {
     sys::time::sleep_until(deadline)
 }
+
+/// What only Linux has: timers that send a signal.
+#[cfg(any(target_os = "linux", target_os = "fullrust"))]
+pub mod linux {
+    use core::time::Duration;
+
+    use super::Clock;
+    use crate::{Result, sys};
+
+    /// A timer of the kernel that sends a signal when it expires, to the
+    /// process or to one of its threads: a POSIX timer (`timer_create`).
+    ///
+    /// Aimed at a thread, it is how that thread is interrupted in a call
+    /// that waits, at a time set in advance: with a handler installed
+    /// without [`HandlerFlags::RESTART`](crate::process::linux::HandlerFlags::RESTART)
+    /// by [`set_signal_handler`](crate::process::linux::set_signal_handler),
+    /// the call fails with `EINTR` when the signal comes, as `KVM_RUN`
+    /// does to give the time of a virtual processor back. Aimed at the
+    /// process, any thread that does not block the signal gets it, and
+    /// [`Signals`](crate::process::Signals) can be what listens.
+    ///
+    /// The timer is the process's, and the kernel deletes it when the
+    /// process runs another program or ends; it is deleted when dropped.
+    /// While it is armed, a signal is pending at most once: expiries that
+    /// come before the signal is delivered are counted by
+    /// [`overruns`](Self::overruns), not sent.
+    ///
+    /// The timer is created disarmed: [`arm`](Self::arm) sets it.
+    #[derive(Debug)]
+    pub struct SignalTimer {
+        id: i32,
+    }
+
+    impl SignalTimer {
+        /// A timer on `clock` that sends `signal` to the process.
+        ///
+        /// [`Clock::ProcessCpu`] and [`Clock::ThreadCpu`] count the
+        /// processor time of the process, or of the calling thread, and
+        /// expire when it has been used.
+        ///
+        /// # Errors
+        ///
+        /// What the kernel reports: `EINVAL` for a number that is no
+        /// signal, `EAGAIN` when the process has as many timers as it may
+        /// have (`RLIMIT_SIGPENDING`).
+        pub fn new(clock: Clock, signal: i32) -> Result<Self> {
+            let id = sys::time::timer_create(clock, signal, None)?;
+            Ok(Self { id })
+        }
+
+        /// A timer on `clock` that sends `signal` to the thread `thread`
+        /// of the calling process alone (`SIGEV_THREAD_ID`), whose
+        /// identifier is what [`thread::id`](crate::thread::id) returns on
+        /// that thread.
+        ///
+        /// The thread is named when the timer is made, and the signal is
+        /// for it alone: if it has ended, the signal is sent to nobody.
+        ///
+        /// # Errors
+        ///
+        /// As [`new`](Self::new), and `EINVAL` for a thread that is not
+        /// one of this process.
+        pub fn for_thread(clock: Clock, signal: i32, thread: u32) -> Result<Self> {
+            let id = sys::time::timer_create(clock, signal, Some(thread))?;
+            Ok(Self { id })
+        }
+
+        /// Arms the timer to expire once `after` has passed, and then
+        /// every `interval`, if there is one; what it was armed for before
+        /// is forgotten. An `after` of zero, which would disarm it for the
+        /// kernel, is taken for one nanosecond: the timer expires at once.
+        pub fn arm(&self, after: Duration, interval: Option<Duration>) -> Result<()> {
+            let after = after.max(Duration::from_nanos(1));
+            sys::time::timer_settime(self.id, false, after, interval.unwrap_or_default())
+        }
+
+        /// Arms the timer to expire when its clock reaches `deadline`, and
+        /// then every `interval`, if there is one. A deadline that has
+        /// passed expires at once. A deadline of zero is taken for one
+        /// nanosecond.
+        ///
+        /// The deadline is a reading of the timer's clock, what
+        /// [`Clock::now`] says of it.
+        pub fn arm_at(&self, deadline: Duration, interval: Option<Duration>) -> Result<()> {
+            let deadline = deadline.max(Duration::from_nanos(1));
+            sys::time::timer_settime(self.id, true, deadline, interval.unwrap_or_default())
+        }
+
+        /// Disarms the timer: it sends nothing until it is armed again.
+        /// A signal it sent before stays pending.
+        pub fn disarm(&self) -> Result<()> {
+            sys::time::timer_settime(self.id, false, Duration::ZERO, Duration::ZERO)
+        }
+
+        /// The time until the timer next expires, `None` when it is
+        /// disarmed (a one-shot timer is, once it has expired).
+        pub fn remaining(&self) -> Result<Option<Duration>> {
+            let (value, _) = sys::time::timer_gettime(self.id)?;
+            Ok((!value.is_zero()).then_some(value))
+        }
+
+        /// How many expiries more than one there were up to the delivery
+        /// of the last signal (`timer_getoverrun`): those that came while
+        /// that signal was pending, and were not sent.
+        pub fn overruns(&self) -> Result<u32> {
+            sys::time::timer_getoverrun(self.id)
+        }
+    }
+
+    impl Drop for SignalTimer {
+        fn drop(&mut self) {
+            let _ = sys::time::timer_delete(self.id);
+        }
+    }
+}

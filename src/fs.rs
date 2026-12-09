@@ -109,6 +109,13 @@ pub struct OpenOptions {
     /// Set by `linux::OpenOptionsExt`.
     #[cfg(any(target_os = "linux", target_os = "fullrust"))]
     pub(crate) exclusive: bool,
+    /// Set by `unix::OpenOptionsExt`: the system's own flags, added to
+    /// those the other options make, the access mode left out.
+    #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+    pub(crate) custom_flags: i32,
+    /// Set by `unix::OpenOptionsExt`.
+    #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+    pub(crate) nonblocking: bool,
 }
 
 impl OpenOptions {
@@ -136,6 +143,10 @@ impl OpenOptions {
             tmpfile_no_link: false,
             #[cfg(any(target_os = "linux", target_os = "fullrust"))]
             exclusive: false,
+            #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+            custom_flags: 0,
+            #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+            nonblocking: false,
         }
     }
 
@@ -899,6 +910,13 @@ pub fn set_handle_permissions(handle: impl AsHandle, permissions: Permissions) -
 pub struct FileTimes {
     pub(crate) accessed: Option<Timestamp>,
     pub(crate) modified: Option<Timestamp>,
+    /// Set by `unix::FileTimesExt`: the time of the system when the call
+    /// is made, in place of `accessed`.
+    #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+    pub(crate) accessed_now: bool,
+    /// As `accessed_now`, for `modified`.
+    #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+    pub(crate) modified_now: bool,
 }
 
 impl FileTimes {
@@ -908,6 +926,10 @@ impl FileTimes {
         Self {
             accessed: None,
             modified: None,
+            #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+            accessed_now: false,
+            #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+            modified_now: false,
         }
     }
 
@@ -915,6 +937,10 @@ impl FileTimes {
     #[inline]
     pub const fn accessed(mut self, time: Timestamp) -> Self {
         self.accessed = Some(time);
+        #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+        {
+            self.accessed_now = false;
+        }
         self
     }
 
@@ -922,6 +948,10 @@ impl FileTimes {
     #[inline]
     pub const fn modified(mut self, time: Timestamp) -> Self {
         self.modified = Some(time);
+        #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+        {
+            self.modified_now = false;
+        }
         self
     }
 
@@ -1235,6 +1265,12 @@ pub struct Space {
     pub(crate) total: u64,
     pub(crate) free: u64,
     pub(crate) available: u64,
+    /// For `unix::SpaceExt`: `f_files`.
+    #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+    pub(crate) files: u64,
+    /// For `unix::SpaceExt`: `f_ffree`.
+    #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+    pub(crate) files_free: u64,
 }
 
 impl Space {
@@ -1674,9 +1710,13 @@ pub mod windows {
 pub mod linux;
 
 /// What Linux and macOS have in common and the other systems lack: the
-/// owner of a file, FIFOs, permission checks against the real user
-/// ([`access`]), and extended attributes ([`get_xattr`] says what the two
-/// systems do not have in common about those).
+/// owner of a file, FIFOs and other special files ([`mknod`]), permission
+/// checks against the real user ([`access`]), extended attributes
+/// ([`get_xattr`] says what the two systems do not have in common about
+/// those), the system's own open flags ([`OpenOptionsExt`]), timestamps
+/// set to the time of the call ([`FileTimesExt`]) or on a symbolic link
+/// itself ([`set_symlink_times`]), and the count of files a filesystem
+/// holds ([`SpaceExt`]).
 ///
 /// The functions whose name ends in `_at` take an open directory and a
 /// path relative to it, as those of [`fs`](self) do: see
@@ -1684,8 +1724,14 @@ pub mod linux;
 ///
 /// [`access`]: unix::access
 /// [`get_xattr`]: unix::get_xattr
+/// [`mknod`]: unix::mknod
+/// [`OpenOptionsExt`]: unix::OpenOptionsExt
+/// [`FileTimesExt`]: unix::FileTimesExt
+/// [`set_symlink_times`]: unix::set_symlink_times
+/// [`SpaceExt`]: unix::SpaceExt
 #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
 pub mod unix {
+    use super::{FileTimes, OpenOptions, Space};
     use crate::{AsHandle, AsPath, Result, sys};
 
     /// Unix-specific metadata.
@@ -1900,6 +1946,249 @@ pub mod unix {
             super::relative(path.as_path_bytes())?,
             mode & 0o7777,
         )
+    }
+
+    /// Creates a file of any type, a device among them: `mode` holds the
+    /// type (`S_IFREG`, `S_IFCHR`, `S_IFBLK`, `S_IFIFO` or `S_IFSOCK`, of
+    /// `<sys/stat.h>`, the same values on Linux and macOS) and the Unix
+    /// permission bits, to which the process's `umask` is applied.
+    ///
+    /// `device` is the device a character or block device stands for, in
+    /// the encoding [`MetadataExt::rdev`] reports and [`make_device`]
+    /// makes, so that what one file reports can create another; it is
+    /// ignored for the other types. A type of 0 is a regular file on
+    /// Linux. A device needs privileges (`CAP_MKNOD` on Linux, the
+    /// superuser on macOS); a socket made this way is only a name, that
+    /// nothing listens on.
+    ///
+    /// `mknodat` on Linux, `mknod` on macOS.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) for a
+    /// device the system cannot encode (Linux keeps 12 bits of major and
+    /// 20 of minor, macOS 8 and 24); otherwise what the system reports,
+    /// [`ErrorKind::PermissionDenied`](crate::ErrorKind::PermissionDenied)
+    /// for a device without the privilege, `EINVAL` for a type it does not
+    /// create (a directory, a symbolic link).
+    #[inline]
+    pub fn mknod<P: AsPath + ?Sized>(path: &P, mode: u32, device: u64) -> Result<()> {
+        sys::fs::mknod(path.as_path_bytes(), mode, device)
+    }
+
+    /// As [`mknod`], with `path` relative to the open directory `dir`: see
+    /// [working under a directory](super#working-under-a-directory).
+    ///
+    /// `mknodat` on Linux and macOS. macOS has it since version 13: it is
+    /// looked up in the running system the first time it is needed, and
+    /// before that version this fails with
+    /// [`Unsupported`](crate::ErrorKind::Unsupported).
+    ///
+    /// # Errors
+    ///
+    /// As [`mknod`], and
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) for a
+    /// path that may not be given there, an absolute one first of all.
+    #[inline]
+    pub fn mknod_at<P: AsPath + ?Sized>(
+        dir: impl AsHandle,
+        path: &P,
+        mode: u32,
+        device: u64,
+    ) -> Result<()> {
+        sys::fs::mknod_at(
+            dir.as_handle(),
+            super::relative(path.as_path_bytes())?,
+            mode,
+            device,
+        )
+    }
+
+    /// The device number of `major` and `minor`, in the encoding of
+    /// [`MetadataExt::rdev`] and [`mknod`]: glibc's `makedev` on Linux,
+    /// which keeps the 32 bits of each, and on macOS the 8 low bits of
+    /// `major` and the 24 low bits of `minor`.
+    #[inline]
+    pub const fn make_device(major: u32, minor: u32) -> u64 {
+        sys::fs::make_device(major, minor)
+    }
+
+    /// The major number of `device`, the inverse of [`make_device`]: the
+    /// driver.
+    #[inline]
+    pub const fn device_major(device: u64) -> u32 {
+        sys::fs::device_major(device)
+    }
+
+    /// The minor number of `device`, the inverse of [`make_device`]: the
+    /// unit of the driver.
+    #[inline]
+    pub const fn device_minor(device: u64) -> u32 {
+        sys::fs::device_minor(device)
+    }
+
+    /// As [`set_times`](super::set_times), without following a symbolic
+    /// link in the last component: the times of the link itself change.
+    /// (Linux and macOS keep times on a link; Linux lets only its owner
+    /// change them.)
+    ///
+    /// `utimensat` with `AT_SYMLINK_NOFOLLOW` on Linux and macOS.
+    #[inline]
+    pub fn set_symlink_times<P: AsPath + ?Sized>(path: &P, times: FileTimes) -> Result<()> {
+        times.check()?;
+        sys::fs::set_symlink_times(path.as_path_bytes(), &times)
+    }
+
+    /// As [`set_symlink_times`], with `path` relative to the open
+    /// directory `dir`: see
+    /// [working under a directory](super#working-under-a-directory).
+    #[inline]
+    pub fn set_symlink_times_at<P: AsPath + ?Sized>(
+        dir: impl AsHandle,
+        path: &P,
+        times: FileTimes,
+    ) -> Result<()> {
+        times.check()?;
+        sys::fs::set_symlink_times_at(
+            dir.as_handle(),
+            super::relative(path.as_path_bytes())?,
+            &times,
+        )
+    }
+
+    mod sealed {
+        pub trait Sealed {}
+        impl Sealed for crate::fs::OpenOptions {}
+        impl Sealed for crate::fs::FileTimes {}
+        impl Sealed for crate::fs::Space {}
+    }
+
+    /// The options of [`open`](super::open) that Linux and macOS have.
+    ///
+    /// It is implemented for [`OpenOptions`] and for nothing else: methods
+    /// may be added to it.
+    pub trait OpenOptionsExt: sealed::Sealed + Sized {
+        /// Flags of the system's own `open`, given to it with those the
+        /// other options make: whatever oscall has no option for (macOS's
+        /// `O_SYMLINK`, Linux's `O_NOATIME`, `O_DIRECT` or `O_SYNC`...), or
+        /// flags that come whole from elsewhere, such as those of a guest
+        /// whose calls a program carries out.
+        ///
+        /// The values are those of the running system, taken from its
+        /// headers: they differ between Linux and macOS, and between
+        /// architectures of Linux (`O_DIRECTORY`, `O_NOFOLLOW`, `O_DIRECT`
+        /// and `O_LARGEFILE` on arm and aarch64). The access mode
+        /// (`O_ACCMODE`, the two low bits) is left out: it is what
+        /// [`read`](OpenOptions::read), [`write`](OpenOptions::write) and
+        /// [`append`](OpenOptions::append) say. `O_CLOEXEC` is always
+        /// added. Each call replaces the flags of the one before.
+        ///
+        /// oscall neither checks these flags against the other options nor
+        /// reads the answer differently because of them: it is the
+        /// system's own. `O_CREAT` creates the file with
+        /// [`mode`](OpenOptions::mode), with read access alone too. And
+        /// where [`directory`](OpenOptions::directory) with
+        /// [`no_follow`](OpenOptions::no_follow) fails on a symbolic link
+        /// with [`ErrorKind::FilesystemLoop`](crate::ErrorKind::FilesystemLoop)
+        /// on both systems, `O_DIRECTORY | O_NOFOLLOW` given here fails
+        /// with what the system answers: `ENOTDIR` on Linux, `ELOOP` on
+        /// macOS. [`open_beneath`](super::open_beneath) gives them to
+        /// `openat2` on Linux, which refuses a flag it does not know with
+        /// `EINVAL`, where `openat` ignores it.
+        fn custom_flags(self, flags: i32) -> Self;
+
+        /// Opens without waiting, and leaves the handle non-blocking
+        /// (`O_NONBLOCK`): a FIFO opened for reading is opened at once
+        /// whether a writer has it or not, one opened for writing alone
+        /// fails with `ENXIO` when no reader has it, and a device does
+        /// not wait for its carrier or its unit.
+        ///
+        /// What is done on the handle afterwards does not wait either, as
+        /// after [`io::set_nonblocking`](crate::io::set_nonblocking):
+        /// reading a FIFO, a terminal or a device with nothing to read
+        /// fails with [`ErrorKind::WouldBlock`](crate::ErrorKind::WouldBlock).
+        /// A regular file or a directory is read as always.
+        fn nonblocking(self, nonblocking: bool) -> Self;
+    }
+
+    impl OpenOptionsExt for OpenOptions {
+        #[inline]
+        fn custom_flags(mut self, flags: i32) -> Self {
+            self.custom_flags = flags & !sys::fs::O_ACCMODE;
+            self
+        }
+
+        #[inline]
+        fn nonblocking(mut self, nonblocking: bool) -> Self {
+            self.nonblocking = nonblocking;
+            self
+        }
+    }
+
+    /// The timestamps of [`FileTimes`] that Linux and macOS have.
+    ///
+    /// It is implemented for [`FileTimes`] and for nothing else: methods
+    /// may be added to it.
+    pub trait FileTimesExt: sealed::Sealed + Sized {
+        /// Sets the time of last access to the time of the system when the
+        /// call is made (`UTIME_NOW`), read by the kernel. Unlike a time
+        /// given, which only the owner of the file (or a privileged
+        /// process) may set, this one may be set by anyone who may write
+        /// the file. [`accessed`](FileTimes::accessed) replaces it, and it
+        /// replaces that.
+        fn accessed_now(self) -> Self;
+
+        /// As [`accessed_now`](Self::accessed_now), for the time of last
+        /// modification.
+        fn modified_now(self) -> Self;
+    }
+
+    impl FileTimesExt for FileTimes {
+        #[inline]
+        fn accessed_now(mut self) -> Self {
+            self.accessed = None;
+            self.accessed_now = true;
+            self
+        }
+
+        #[inline]
+        fn modified_now(mut self) -> Self {
+            self.modified = None;
+            self.modified_now = true;
+            self
+        }
+    }
+
+    /// What Linux and macOS tell of a filesystem beyond its room: its
+    /// files, which are counted on most Unix filesystems, and may run out
+    /// before the room does.
+    ///
+    /// It is implemented for [`Space`] and for nothing else: methods may
+    /// be added to it.
+    pub trait SpaceExt: sealed::Sealed {
+        /// How many files the filesystem can hold (`f_files`): the inodes
+        /// it has, used or not. Zero for a filesystem that does not count
+        /// them (btrfs, and other filesystems that make inodes as they go,
+        /// report 0 or a figure of their own).
+        fn files(&self) -> u64;
+
+        /// How many more files the filesystem can hold (`f_ffree`): the
+        /// inodes nothing uses. `statvfs` reports it twice, as `f_ffree`
+        /// and as what this process may use, `f_favail`, which Linux and
+        /// macOS take to be the same.
+        fn files_free(&self) -> u64;
+    }
+
+    impl SpaceExt for Space {
+        #[inline]
+        fn files(&self) -> u64 {
+            self.files
+        }
+
+        #[inline]
+        fn files_free(&self) -> u64 {
+            self.files_free
+        }
     }
 
     crate::macros::flags! {

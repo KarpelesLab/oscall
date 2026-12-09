@@ -1,7 +1,7 @@
 //! `io` on Linux and fullrust.
 
 use crate::io::{IoSlice, IoSliceMut, SeekFrom};
-use crate::sys::syscall;
+use crate::sys::{errno, syscall};
 use crate::{BorrowedHandle, OwnedHandle, Result};
 
 /// `O_CLOEXEC`, the same on every architecture.
@@ -23,6 +23,8 @@ const TIOCGWINSZ: usize = 0x5413;
 const SEEK_SET: usize = 0;
 const SEEK_CUR: usize = 1;
 const SEEK_END: usize = 2;
+const SEEK_DATA: usize = 3;
+const SEEK_HOLE: usize = 4;
 
 /// `struct iovec`.
 #[derive(Clone, Copy)]
@@ -123,6 +125,25 @@ pub(crate) fn seek(handle: BorrowedHandle<'_>, pos: SeekFrom) -> Result<u64> {
         SeekFrom::Current(offset) => (offset, SEEK_CUR),
         SeekFrom::End(offset) => (offset, SEEK_END),
     };
+    lseek(handle, offset, whence)
+}
+
+/// `lseek` to the data, or the hole, at or after `offset`; `None` for
+/// `ENXIO`, which says there is none.
+pub(crate) fn seek_data(
+    handle: BorrowedHandle<'_>,
+    offset: u64,
+    hole: bool,
+) -> Result<Option<u64>> {
+    let whence = if hole { SEEK_HOLE } else { SEEK_DATA };
+    match lseek(handle, offset as i64, whence) {
+        Ok(pos) => Ok(Some(pos)),
+        Err(error) if error.raw_os_error() == errno::ENXIO => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn lseek(handle: BorrowedHandle<'_>, offset: i64, whence: usize) -> Result<u64> {
     #[cfg(target_pointer_width = "64")]
     // SAFETY: no memory is involved.
     return unsafe { syscall!(LSEEK, handle.as_raw(), offset, whence) }.map(|pos| pos as u64);

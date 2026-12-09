@@ -2281,6 +2281,95 @@ pub mod unix {
         let (a, b) = sys::net::pair(ty)?;
         Ok((OwnedSocket(a), OwnedSocket(b)))
     }
+
+    /// Sets the option `name` of `level` to the bytes of `value`, as the
+    /// system's `setsockopt` takes them: for the options oscall has no
+    /// function for.
+    ///
+    /// The levels, the names and what each value is (most often a C
+    /// `int`, in the byte order of the machine) differ between systems,
+    /// and on Linux between architectures for a few: take them from the
+    /// system's headers. `SOL_SOCKET` is 1 on Linux and `0xffff` on macOS.
+    ///
+    /// ```
+    /// # #[cfg(any(target_os = "linux", target_os = "fullrust"))] {
+    /// use core::ffi::c_int;
+    /// use oscall::net::{self, Family, Protocol, Type, unix};
+    ///
+    /// // `SOL_SOCKET` and `SO_KEEPALIVE` on Linux (`<asm-generic/socket.h>`).
+    /// const SOL_SOCKET: c_int = 1;
+    /// const SO_KEEPALIVE: c_int = 9;
+    ///
+    /// let socket = net::socket(Family::Ipv4, Type::Stream, Protocol::Default)?;
+    /// // SAFETY: the option takes an `int`.
+    /// unsafe { unix::setsockopt(&socket, SOL_SOCKET, SO_KEEPALIVE, &1i32.to_ne_bytes()) }?;
+    /// let mut on = [0; 4];
+    /// // SAFETY: the option yields an `int`.
+    /// let len = unsafe { unix::getsockopt(&socket, SOL_SOCKET, SO_KEEPALIVE, &mut on) }?;
+    /// assert_eq!((len, i32::from_ne_bytes(on)), (4, 1));
+    /// # }
+    /// # Ok::<(), oscall::Error>(())
+    /// ```
+    ///
+    /// `setsockopt`, the system call on Linux, the function of `libSystem`
+    /// on macOS.
+    ///
+    /// # Safety
+    ///
+    /// `value` must be what the option takes. Some options hold pointers
+    /// to other memory (Linux's `SO_ATTACH_FILTER` and its
+    /// `struct sock_fprog`, for one), which must then be valid for what the
+    /// system does with them; and some change the socket behind what
+    /// oscall knows of it (its non-blocking mode, its `SO_LINGER`): that
+    /// is the caller's to keep sound.
+    ///
+    /// # Errors
+    ///
+    /// What the system reports: `ENOPROTOOPT` for an option it does not
+    /// know at that level, `EINVAL` for a value it refuses or of the wrong
+    /// size; [`ErrorKind::InvalidInput`] for a value of 4 GiB or more.
+    pub unsafe fn setsockopt<S: AsSocket + ?Sized>(
+        socket: &S,
+        level: i32,
+        name: i32,
+        value: &[u8],
+    ) -> Result<()> {
+        let len = u32::try_from(value.len()).map_err(|_| ErrorKind::InvalidInput)?;
+        // SAFETY: the caller's contract; `len` bytes are readable at
+        // `value`.
+        unsafe { sys::net::setsockopt_raw(raw(socket), level, name, value.as_ptr(), len) }
+    }
+
+    /// Reads the option `name` of `level` into `value`, and returns how
+    /// many bytes the system wrote there: the size of what the option
+    /// holds, or less when `value` is shorter, the value then cut. See
+    /// [`setsockopt`] for what levels, names and values are.
+    ///
+    /// `getsockopt`, the system call on Linux, the function of `libSystem`
+    /// on macOS.
+    ///
+    /// # Safety
+    ///
+    /// The option must be one that only writes `value`: a few read it
+    /// first, as a request, and some of those find pointers in it (the
+    /// tables of Linux's netfilter), which must then be valid for what the
+    /// system does with them.
+    ///
+    /// # Errors
+    ///
+    /// As [`setsockopt`]. Some options fail with `EINVAL` when `value` is
+    /// shorter than what they hold, instead of cutting it.
+    pub unsafe fn getsockopt<S: AsSocket + ?Sized>(
+        socket: &S,
+        level: i32,
+        name: i32,
+        value: &mut [u8],
+    ) -> Result<usize> {
+        let len = u32::try_from(value.len()).map_err(|_| ErrorKind::InvalidInput)?;
+        // SAFETY: the caller's contract; `len` bytes are writable at
+        // `value`.
+        unsafe { sys::net::getsockopt_raw(raw(socket), level, name, value.as_mut_ptr(), len) }
+    }
 }
 
 /// What only Linux has.

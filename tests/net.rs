@@ -594,6 +594,39 @@ mod sockets {
         assert_eq!(net::recv(&b, &mut buf, PLAIN).unwrap(), 9);
     }
 
+    /// Options by their numbers, the bytes as the system has them.
+    #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+    #[test]
+    fn raw_socket_options() {
+        use oscall::net::unix;
+
+        #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+        let (sol_socket, so_keepalive, so_type) = (1, 9, 3);
+        #[cfg(target_os = "macos")]
+        let (sol_socket, so_keepalive, so_type) = (0xffff, 0x8, 0x1008);
+        let socket = net::socket(Family::Ipv4, Type::Stream, Protocol::Default).unwrap();
+        let get = |name, value: &mut [u8]| {
+            // SAFETY: the options yield an `int`, written alone.
+            unsafe { unix::getsockopt(&socket, sol_socket, name, value) }
+        };
+        let mut value = [0xffu8; 8];
+        assert_eq!(get(so_keepalive, &mut value).unwrap(), 4);
+        assert_eq!(i32::from_ne_bytes(value[..4].try_into().unwrap()), 0);
+        // SAFETY: the option takes an `int`.
+        unsafe { unix::setsockopt(&socket, sol_socket, so_keepalive, &1i32.to_ne_bytes()) }
+            .unwrap();
+        assert_eq!(get(so_keepalive, &mut value).unwrap(), 4);
+        assert_ne!(i32::from_ne_bytes(value[..4].try_into().unwrap()), 0);
+        assert!(net::keepalive(&socket).unwrap());
+        // SOCK_STREAM is 1 on both.
+        assert_eq!(get(so_type, &mut value).unwrap(), 4);
+        assert_eq!(i32::from_ne_bytes(value[..4].try_into().unwrap()), 1);
+        // An option of no level.
+        // SAFETY: refused.
+        let error = unsafe { unix::setsockopt(&socket, 0x7fff, 1, &[0; 4]) }.unwrap_err();
+        assert!(error.raw_os_error() != 0);
+    }
+
     #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
     #[test]
     fn unix_pair() {

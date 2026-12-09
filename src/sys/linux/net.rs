@@ -581,6 +581,41 @@ unsafe fn setsockopt<T>(socket: RawSocket, level: i32, name: i32, value: &T) -> 
     Ok(())
 }
 
+/// `setsockopt` with the bytes of the caller.
+///
+/// # Safety
+///
+/// `len` bytes are readable at `value`, which is what the option takes.
+pub(crate) unsafe fn setsockopt_raw(
+    socket: RawSocket,
+    level: i32,
+    name: i32,
+    value: *const u8,
+    len: u32,
+) -> Result<()> {
+    // SAFETY: the caller's contract.
+    unsafe { syscall!(SETSOCKOPT, socket, level, name, value, len) }?;
+    Ok(())
+}
+
+/// `getsockopt` into the bytes of the caller: how many were written.
+///
+/// # Safety
+///
+/// `len` bytes are writable at `value`, and the option only writes them.
+pub(crate) unsafe fn getsockopt_raw(
+    socket: RawSocket,
+    level: i32,
+    name: i32,
+    value: *mut u8,
+    len: u32,
+) -> Result<usize> {
+    let mut len = len;
+    // SAFETY: the caller's contract; `len` is writable.
+    unsafe { syscall!(GETSOCKOPT, socket, level, name, value, &raw mut len) }?;
+    Ok(len as usize)
+}
+
 /// Reads an option whose value is a `T`, over the initial `value`.
 ///
 /// # Safety

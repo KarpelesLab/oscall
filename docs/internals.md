@@ -1104,9 +1104,9 @@ a `Result`.
 - The oldest macOS supported is 11. Do not use functions newer than that
   without a fallback: look them up with `dlsym(RTLD_DEFAULT, ..)` when
   first needed, as `sys/apple/sync.rs` does, never by declaring them.
-  `mkfifoat` (macOS 13, for `fs::unix::mkfifo_at`) is one: without it the
-  call fails with `ENOSYS`, as no other way keeps the lookup under the
-  directory.
+  `mkfifoat` and `mknodat` (macOS 13, for `fs::unix::mkfifo_at` and
+  `mknod_at`) are two: without them the call fails with `ENOSYS`, as no
+  other way keeps the lookup under the directory.
 - Structure layouts are the same on x86_64 and aarch64, but verify each one
   against Apple's headers (the `libc` crate's `src/unix/bsd/apple` is a good
   transcription).

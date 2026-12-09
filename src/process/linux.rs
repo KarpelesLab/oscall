@@ -622,6 +622,90 @@ pub fn is_dumpable() -> Result<bool> {
     sys::process::contain::is_dumpable()
 }
 
+crate::macros::flags! {
+    /// How the handler of [`set_signal_handler`] is run: `SA_*`.
+    pub struct HandlerFlags: u32 {
+        /// A system call the signal interrupts is restarted when the
+        /// handler returns, where the kernel can restart it
+        /// (`SA_RESTART`). Without it the call fails with `EINTR`
+        /// ([`ErrorKind::Interrupted`](crate::ErrorKind::Interrupted)),
+        /// which is how a signal gets a thread out of a call that would
+        /// wait: a read, a `KVM_RUN`. Some calls fail so whatever this
+        /// says (`epoll_wait`, `nanosleep`, those with a timeout set on a
+        /// socket).
+        const RESTART = 1;
+        /// The handler runs on the alternate stack of the thread, if it
+        /// has one (`SA_ONSTACK`): what a handler of `SIGSEGV` needs to
+        /// run when the stack overflowed.
+        const ON_STACK = 1 << 1;
+        /// The signal is not blocked while its handler runs, so that the
+        /// handler may be entered again (`SA_NODEFER`).
+        const NO_DEFER = 1 << 2;
+        /// The signal gets its default action back once the handler has
+        /// been entered (`SA_RESETHAND`): it is handled once.
+        const RESET = 1 << 3;
+    }
+}
+
+/// Installs `handler` for `signal`, for the whole process: the kernel
+/// calls it on the thread the signal is delivered to, with the number of
+/// the signal, in the middle of whatever that thread was doing.
+///
+/// This is the plain handler of `sigaction`, with nothing of oscall's in
+/// between: [`Signals`](super::Signals) is the way to learn of a signal
+/// without running code in a handler, and this one is for what needs the
+/// handler itself, a signal that only interrupts a thread (see
+/// [`HandlerFlags::RESTART`]) or that a timer of the thread sends
+/// ([`time::linux::SignalTimer`](crate::time::linux::SignalTimer)). The
+/// signal is blocked while its handler runs, unless
+/// [`HandlerFlags::NO_DEFER`] says otherwise, and no other is. oscall
+/// gives the kernel the trampoline that the handler returns through
+/// (`sa_restorer`, on x86, x86_64 and arm), as a C library would.
+///
+/// [`unix::default_signal`](super::unix::default_signal) and
+/// [`unix::ignore_signal`](super::unix::ignore_signal) take the handler
+/// away. What the signal had before is not kept.
+///
+/// `rt_sigaction`, with `SA_SIGINFO` (the two arguments more that it
+/// passes are ignored by a handler of one, in the C convention).
+///
+/// # Safety
+///
+/// `handler` runs at any point of any thread: it may only do what is
+/// safe there, which in Rust is to touch atomics and to make system calls
+/// (oscall's raw ones, that do not set `errno`): no allocation, no lock,
+/// no thread-local storage, no panic, no `std` beyond `core`. It replaces
+/// what the signal had for the whole process, whatever other code (the C
+/// library, a runtime) counted on.
+///
+/// # Errors
+///
+/// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) for a
+/// number that is no signal, for `SIGKILL` and `SIGSTOP`, and for signals
+/// 32 to 34, which are not the program's but its C library's;
+/// [`ErrorKind::ResourceBusy`](crate::ErrorKind::ResourceBusy) while a
+/// [`Signals`](super::Signals) listens to the signal.
+pub unsafe fn set_signal_handler(
+    signal: i32,
+    handler: extern "C" fn(i32),
+    flags: HandlerFlags,
+) -> Result<()> {
+    use sys::process::signal as raw;
+    let mut sa_flags = 0;
+    for (flag, sa) in [
+        (HandlerFlags::RESTART, raw::HANDLER_RESTART),
+        (HandlerFlags::ON_STACK, raw::HANDLER_ON_STACK),
+        (HandlerFlags::NO_DEFER, raw::HANDLER_NO_DEFER),
+        (HandlerFlags::RESET, raw::HANDLER_RESET),
+    ] {
+        if flags.contains(flag) {
+            sa_flags |= sa;
+        }
+    }
+    // SAFETY: the caller's contract.
+    unsafe { raw::set_handler(signal, handler as *const () as usize, sa_flags) }
+}
+
 /// What [`CommandExt`] sets.
 #[cfg(feature = "alloc")]
 #[derive(Clone, Copy, Default)]

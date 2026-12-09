@@ -3,7 +3,7 @@
 use core::ffi::{c_int, c_ulong, c_void};
 
 use crate::io::{IoSlice, IoSliceMut, SeekFrom};
-use crate::sys::{cvt, cvt_long};
+use crate::sys::{cvt, cvt_long, errno};
 use crate::{AsHandle, BorrowedHandle, ErrorKind, OwnedHandle, Result};
 
 /// `IOV_MAX`: more buffers than this make `readv` fail.
@@ -133,6 +133,25 @@ pub(crate) fn seek(handle: BorrowedHandle<'_>, pos: SeekFrom) -> Result<u64> {
     };
     // SAFETY: no memory is involved.
     cvt_long(unsafe { lseek(handle.as_raw(), offset, whence) }).map(|pos| pos as u64)
+}
+
+/// `lseek` to the data, or the hole, at or after `offset`; `None` for
+/// `ENXIO`, which says there is none. `<unistd.h>` numbers them the other
+/// way round from Linux.
+pub(crate) fn seek_data(
+    handle: BorrowedHandle<'_>,
+    offset: u64,
+    hole: bool,
+) -> Result<Option<u64>> {
+    const SEEK_HOLE: c_int = 3;
+    const SEEK_DATA: c_int = 4;
+    let whence = if hole { SEEK_HOLE } else { SEEK_DATA };
+    // SAFETY: no memory is involved.
+    match cvt_long(unsafe { lseek(handle.as_raw(), offset as i64, whence) }) {
+        Ok(pos) => Ok(Some(pos as u64)),
+        Err(error) if error.raw_os_error() == errno::ENXIO => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 pub(crate) fn pipe() -> Result<(OwnedHandle, OwnedHandle)> {

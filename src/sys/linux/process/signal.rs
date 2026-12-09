@@ -307,6 +307,43 @@ pub(crate) fn set_disposition(signal: i32, ignore: bool) -> Result<()> {
     result
 }
 
+// The flags `set_handler` takes, in include/uapi/asm-generic/signal-defs.h
+// and the same in arch/{x86,arm,arm64}/include/uapi/asm/signal.h.
+pub(crate) const HANDLER_RESTART: usize = SA_RESTART;
+pub(crate) const HANDLER_ON_STACK: usize = SA_ONSTACK;
+pub(crate) const HANDLER_NO_DEFER: usize = 0x4000_0000;
+pub(crate) const HANDLER_RESET: usize = 0x8000_0000;
+
+/// Installs `handler` for `signal`, with the `HANDLER_*` flags `flags` and
+/// an empty mask.
+///
+/// # Safety
+///
+/// `handler` is an `extern "C" fn(i32)` that may run at any point of any
+/// thread, as the caller of `process::linux::set_signal_handler` vouches.
+pub(crate) unsafe fn set_handler(signal: i32, handler: usize, flags: usize) -> Result<()> {
+    let slot = claim(signal)?;
+    // SA_SIGINFO, for the `rt` frame that the restorer returns from on x86
+    // and arm; the two arguments more are ignored by a handler of one, in
+    // the C convention of the six architectures.
+    #[allow(unused_mut)]
+    let mut action = Action::new(handler, SA_SIGINFO | flags);
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "arm"))]
+    {
+        action.flags |= SA_RESTORER;
+        action.restorer = restorer as *const () as usize;
+    }
+    let result = sigaction(signal, Some(&action), None);
+    if result.is_ok() {
+        // What the signal does when nobody listens, as for
+        // `set_disposition`.
+        // SAFETY: the slot is ours; nothing else accesses `previous`.
+        unsafe { *slot.previous.get() = action };
+    }
+    slot.state.store(FREE, SeqCst);
+    result
+}
+
 /// `struct pollfd`.
 #[repr(C)]
 struct PollFd {

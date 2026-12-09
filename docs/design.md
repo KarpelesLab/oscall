@@ -229,6 +229,7 @@ everything; what is mapped, as a list and at an address, and which pages
 are in memory), `mem::macos` (`MAP_JIT`, regions), `mem::windows` (regions,
 large pages),
 `mem::unix` (access patterns, mapping over whatever an address holds),
+`io::unix` (`ioctl`, and the data and holes of sparse files),
 `io::linux` (io_uring: the ring and its two
 queues, also with a kernel thread that submits, with entries of twice the
 size, with completions of mixed sizes, without the array of indexes,
@@ -275,8 +276,11 @@ with one call, waiting for one of several, being told by a signal that a
 poller waits for, cancelling, and the limits of the system; and a control
 block in memory the caller pins, which allocates nothing, alone or several
 started with one call),
-`fs::unix` (owners, FIFOs, permission checks for the real user, extended
-attributes; the owner, FIFOs and checks under a directory too; the
+`fs::unix` (owners, FIFOs and every other special file, devices among
+them, permission checks for the real user, extended attributes; the
+system's own open flags and `O_NONBLOCK`, times set to the time of the
+call or on a symbolic link itself, and the files a filesystem counts;
+the owner, FIFOs, special files and checks under a directory too; the
 current directory set to a directory handle, `fchdir`, which Windows, whose
 current directory is a path, cannot do without looking the handle's path
 up again), `fs::windows` (file
@@ -299,12 +303,14 @@ the rule of the answer or without; file handles, asked for and opened;
 extended attributes of a path under a directory handle, a link's own
 among them, `getxattrat` and its kin, Linux 6.13),
 `net::unix`
-(socket pairs, handle passing, peer credentials), `net::linux`,
+(socket pairs, handle passing, peer credentials, any option by its
+numbers), `net::linux`,
 `net::windows` (Windows' own `SO_REUSEADDR`, and the control data a
 datagram is received with: packet information, also with the scope,
 type of service, ECN, the time to live or hop limit, ICMP errors),
 `event::unix` (polling any handle), `event::windows` (waiting
-for any waitable handle), `thread::linux` (affinity, the nice value of a
+for any waitable handle), `time::linux` (POSIX timers that signal the
+process or one of its threads), `thread::linux` (affinity, the nice value of a
 thread, and `spawn_raw`: a thread made with `clone` on a stack with a
 guard page, joined or detached, for code that needs no runtime; where the
 stack is, for those threads and the first one),
@@ -315,7 +321,8 @@ on macOS, a priority and affinity on Windows), `process::unix` (signals, groups 
 limits of the process and of a child, the user, groups and file creation
 mask of a child, `fork`), `process::linux` (namespaces, the maps of a
 user namespace and the clock offsets of a time namespace, process
-descriptors, the identifiers of namespaces, starting a child in new
+descriptors, the identifiers of namespaces, a plain signal handler,
+starting a child in new
 namespaces or
 in a cgroup, `prctl` attributes, a signal for the child whose parent goes
 away; capabilities: the sets of a thread, the bounding and ambient sets,

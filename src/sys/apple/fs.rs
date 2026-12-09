@@ -24,6 +24,9 @@ const O_TRUNC: c_int = 0x400;
 const O_EXCL: c_int = 0x800;
 const O_DIRECTORY: c_int = 0x10_0000;
 const O_CLOEXEC: c_int = 0x100_0000;
+const O_NONBLOCK: c_int = 0x4;
+/// The access mode: `O_RDONLY`, `O_WRONLY` or `O_RDWR`.
+pub(crate) const O_ACCMODE: i32 = 0x3;
 
 const F_FULLFSYNC: c_int = 51;
 const F_PREALLOCATE: c_int = 42;
@@ -93,6 +96,7 @@ const S_IFBLK: u32 = 0o060000;
 const S_IFREG: u32 = 0o100000;
 const S_IFLNK: u32 = 0o120000;
 const S_IFSOCK: u32 = 0o140000;
+const UTIME_NOW: i64 = -1;
 const UTIME_OMIT: i64 = -2;
 
 // <sys/file.h>
@@ -205,6 +209,8 @@ unsafe extern "C" {
     fn c_fchown(fd: c_int, uid: u32, gid: u32) -> c_int;
     #[link_name = "mkfifo"]
     fn c_mkfifo(path: *const c_char, mode: u16) -> c_int;
+    #[link_name = "mknod"]
+    fn c_mknod(path: *const c_char, mode: u16, dev: i32) -> c_int;
     fn openat(dirfd: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
     #[cfg_attr(target_arch = "x86_64", link_name = "fstatat$INODE64")]
     fn fstatat(dirfd: c_int, path: *const c_char, stat: *mut Stat, flags: c_int) -> c_int;
@@ -239,7 +245,10 @@ pub(crate) fn is_separator(c: u8) -> bool {
 
 /// The flags of `open` and `openat` for `options`.
 fn open_flags(options: &OpenOptions) -> c_int {
-    let mut flags = O_CLOEXEC;
+    let mut flags = O_CLOEXEC | options.custom_flags;
+    if options.nonblocking {
+        flags |= O_NONBLOCK;
+    }
     flags |= match (options.read, options.write || options.append) {
         (_, false) => 0, // O_RDONLY
         (false, true) => O_WRONLY,
@@ -455,6 +464,8 @@ fn space_with(call: impl FnOnce(*mut Statfs) -> c_int) -> Result<Space> {
         total: stat.blocks.saturating_mul(unit),
         free: stat.bfree.saturating_mul(unit),
         available: stat.bavail.saturating_mul(unit),
+        files: stat.files,
+        files_free: stat.ffree,
     })
 }
 
@@ -577,20 +588,27 @@ type MkfifoatFn = unsafe extern "C" fn(dirfd: c_int, path: *const c_char, mode: 
 static MKFIFOAT: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 const NOT_THERE: *mut c_void = core::ptr::dangling_mut();
 
-pub(crate) fn mkfifo_at(dir: BorrowedHandle<'_>, path: &[u8], mode: u32) -> Result<()> {
-    let mut symbol = MKFIFOAT.load(Ordering::Relaxed);
+/// The address of the function `name` of `libSystem`, kept in `cache`;
+/// `ENOSYS` where the running system lacks it.
+fn lookup(cache: &AtomicPtr<c_void>, name: &CStr) -> Result<*mut c_void> {
+    let mut symbol = cache.load(Ordering::Relaxed);
     if symbol.is_null() {
         // Threads that get here together find the same answer.
         // SAFETY: the name is a NUL-terminated string.
-        symbol = unsafe { dlsym(RTLD_DEFAULT, c"mkfifoat".as_ptr()) };
+        symbol = unsafe { dlsym(RTLD_DEFAULT, name.as_ptr()) };
         if symbol.is_null() {
             symbol = NOT_THERE;
         }
-        MKFIFOAT.store(symbol, Ordering::Relaxed);
+        cache.store(symbol, Ordering::Relaxed);
     }
     if symbol == NOT_THERE {
         return Err(Error::from_raw_os_error(errno::ENOSYS));
     }
+    Ok(symbol)
+}
+
+pub(crate) fn mkfifo_at(dir: BorrowedHandle<'_>, path: &[u8], mode: u32) -> Result<()> {
+    let symbol = lookup(&MKFIFOAT, c"mkfifoat")?;
     // SAFETY: the address is that of `mkfifoat` in `libSystem`, which has
     // the type its header declares.
     let mkfifoat = unsafe { core::mem::transmute::<*mut c_void, MkfifoatFn>(symbol) };
@@ -599,6 +617,61 @@ pub(crate) fn mkfifo_at(dir: BorrowedHandle<'_>, path: &[u8], mode: u32) -> Resu
         cvt(unsafe { mkfifoat(dir.as_raw(), path.as_ptr(), mode as u16) })?;
         Ok(())
     })
+}
+
+/// `mknodat`, which `libSystem` has since macOS 13.
+type MknodatFn =
+    unsafe extern "C" fn(dirfd: c_int, path: *const c_char, mode: u16, dev: i32) -> c_int;
+
+/// The address of `mknodat`, as `MKFIFOAT` is that of `mkfifoat`.
+static MKNODAT: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+
+/// `device` as a `dev_t`, which is 32 bits: given as `st_rdev` reads, a
+/// signed value widened, or as its 32 bits.
+fn dev_t(device: u64) -> Result<i32> {
+    let dev = device as u32 as i32;
+    if device == dev as u32 as u64 || device == dev as i64 as u64 {
+        Ok(dev)
+    } else {
+        Err(ErrorKind::InvalidInput.into())
+    }
+}
+
+pub(crate) fn mknod(path: &[u8], mode: u32, device: u64) -> Result<()> {
+    let dev = dev_t(device)?;
+    with_cstr(path, |path| {
+        // SAFETY: `path` is a NUL-terminated string.
+        cvt(unsafe { c_mknod(path.as_ptr(), mode as u16, dev) })?;
+        Ok(())
+    })
+}
+
+pub(crate) fn mknod_at(dir: BorrowedHandle<'_>, path: &[u8], mode: u32, device: u64) -> Result<()> {
+    let dev = dev_t(device)?;
+    let symbol = lookup(&MKNODAT, c"mknodat")?;
+    // SAFETY: the address is that of `mknodat` in `libSystem`, which has
+    // the type its header declares.
+    let mknodat = unsafe { core::mem::transmute::<*mut c_void, MknodatFn>(symbol) };
+    with_cstr(path, |path| {
+        // SAFETY: `path` is a NUL-terminated string.
+        cvt(unsafe { mknodat(dir.as_raw(), path.as_ptr(), mode as u16, dev) })?;
+        Ok(())
+    })
+}
+
+/// `makedev` of `<sys/types.h>`, widened as `st_rdev` is reported.
+pub(crate) const fn make_device(major: u32, minor: u32) -> u64 {
+    (((major & 0xff) << 24) | (minor & 0xff_ffff)) as i32 as u64
+}
+
+/// `major` of `<sys/types.h>`.
+pub(crate) const fn device_major(device: u64) -> u32 {
+    ((device >> 24) & 0xff) as u32
+}
+
+/// `minor` of `<sys/types.h>`.
+pub(crate) const fn device_minor(device: u64) -> u32 {
+    (device & 0xff_ffff) as u32
 }
 
 pub(crate) fn access(path: &[u8], mode: u32, flags: u32) -> Result<()> {
@@ -675,7 +748,11 @@ pub(crate) fn set_handle_permissions(handle: BorrowedHandle<'_>, mode: u32) -> R
 }
 
 fn timespecs(times: &FileTimes) -> [Timespec; 2] {
-    let spec = |time: Option<Timestamp>| match time {
+    let spec = |time: Option<Timestamp>, now: bool| match time {
+        _ if now => Timespec {
+            sec: 0,
+            nsec: UTIME_NOW,
+        },
         Some(time) => Timespec {
             sec: time.secs,
             nsec: time.nanos as i64,
@@ -685,7 +762,10 @@ fn timespecs(times: &FileTimes) -> [Timespec; 2] {
             nsec: UTIME_OMIT,
         },
     };
-    [spec(times.accessed), spec(times.modified)]
+    [
+        spec(times.accessed, times.accessed_now),
+        spec(times.modified, times.modified_now),
+    ]
 }
 
 pub(crate) fn set_times(path: &[u8], times: &FileTimes) -> Result<()> {
@@ -704,6 +784,28 @@ pub(crate) fn set_times_at(dir: BorrowedHandle<'_>, path: &[u8], times: &FileTim
         // SAFETY: `path` is a NUL-terminated string and `times` the two
         // structures the call reads.
         cvt(unsafe { utimensat(dir.as_raw(), path.as_ptr(), times.as_ptr(), 0) })?;
+        Ok(())
+    })
+}
+
+pub(crate) fn set_symlink_times(path: &[u8], times: &FileTimes) -> Result<()> {
+    set_symlink_times_in(AT_FDCWD, path, times)
+}
+
+pub(crate) fn set_symlink_times_at(
+    dir: BorrowedHandle<'_>,
+    path: &[u8],
+    times: &FileTimes,
+) -> Result<()> {
+    set_symlink_times_in(dir.as_raw(), path, times)
+}
+
+fn set_symlink_times_in(dirfd: c_int, path: &[u8], times: &FileTimes) -> Result<()> {
+    let times = timespecs(times);
+    with_cstr(path, |path| {
+        // SAFETY: `path` is a NUL-terminated string and `times` the two
+        // structures the call reads.
+        cvt(unsafe { utimensat(dirfd, path.as_ptr(), times.as_ptr(), AT_SYMLINK_NOFOLLOW) })?;
         Ok(())
     })
 }

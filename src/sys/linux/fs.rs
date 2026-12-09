@@ -25,6 +25,9 @@ const O_TRUNC: usize = 0o1000;
 const O_APPEND: usize = 0o2000;
 const O_CLOEXEC: usize = 0o2000000;
 const O_PATH: usize = 0o10000000;
+const O_NONBLOCK: usize = 0o4000;
+/// The access mode: `O_RDONLY`, `O_WRONLY` or `O_RDWR`.
+pub(crate) const O_ACCMODE: i32 = 0o3;
 
 // Those that arm and aarch64 define differently
 // (arch/arm/include/uapi/asm/fcntl.h, arch/arm64/include/uapi/asm/fcntl.h).
@@ -72,6 +75,7 @@ const S_IFREG: u32 = 0o100000;
 const S_IFLNK: u32 = 0o120000;
 const S_IFSOCK: u32 = 0o140000;
 
+const UTIME_NOW: i64 = (1 << 30) - 1;
 const UTIME_OMIT: i64 = (1 << 30) - 2;
 
 const LOCK_SH: usize = 1;
@@ -141,6 +145,16 @@ pub(crate) fn open_at(
 
 /// The flags of `openat` for `options`: always close-on-exec.
 pub(crate) fn open_flags(options: &OpenOptions) -> usize {
+    let mut flags = options_flags(options) | options.custom_flags as u32 as usize;
+    if options.nonblocking {
+        flags |= O_NONBLOCK;
+    }
+    flags
+}
+
+/// The flags the portable options and those of `linux::OpenOptionsExt`
+/// make.
+fn options_flags(options: &OpenOptions) -> usize {
     let mut flags = O_BASE;
     if options.path_only {
         // The kernel ignores every other flag but these, the access mode
@@ -330,13 +344,7 @@ pub(crate) fn statx_metadata(stx: &Statx) -> Metadata {
     };
     // The device numbers as libc's `makedev` packs them into `st_dev` and
     // `st_rdev`, so that they compare equal to what other programs report.
-    let makedev = |major: u32, minor: u32| {
-        let (major, minor) = (major as u64, minor as u64);
-        (major & 0xffff_f000) << 32
-            | (major & 0xfff) << 8
-            | (minor & 0xffff_ff00) << 12
-            | (minor & 0xff)
-    };
+    let makedev = make_device;
     let device = makedev(stx.dev_major, stx.dev_minor);
     let mode = stx.mode as u32;
     Metadata {
@@ -465,6 +473,8 @@ fn to_space(stat: &Statfs) -> Space {
         total: blocks.saturating_mul(unit),
         free: bfree.saturating_mul(unit),
         available: bavail.saturating_mul(unit),
+        files: stat.files,
+        files_free: stat.ffree,
     }
 }
 
@@ -616,11 +626,49 @@ pub(crate) fn mkfifo_at(dir: BorrowedHandle<'_>, path: &[u8], mode: u32) -> Resu
 }
 
 fn mkfifo_in(dirfd: i32, path: &[u8], mode: u32) -> Result<()> {
+    mknod_in(dirfd, path, S_IFIFO | mode, 0)
+}
+
+pub(crate) fn mknod(path: &[u8], mode: u32, device: u64) -> Result<()> {
+    mknod_in(AT_FDCWD, path, mode, kernel_device(device)?)
+}
+
+pub(crate) fn mknod_at(dir: BorrowedHandle<'_>, path: &[u8], mode: u32, device: u64) -> Result<()> {
+    mknod_in(dir.as_raw(), path, mode, kernel_device(device)?)
+}
+
+/// `device`, in glibc's encoding, as `mknodat` takes it: the kernel's own
+/// (`new_encode_dev`, 12 bits of major and 20 of minor), which is the low
+/// half of glibc's when the numbers fit, as glibc's `mknodat` checks.
+fn kernel_device(device: u64) -> Result<u32> {
+    u32::try_from(device).map_err(|_| ErrorKind::InvalidInput.into())
+}
+
+fn mknod_in(dirfd: i32, path: &[u8], mode: u32, device: u32) -> Result<()> {
     with_cstr(path, |path| {
         // SAFETY: `path` is a NUL-terminated string.
-        unsafe { syscall!(MKNODAT, dirfd, path.as_ptr(), S_IFIFO | mode, 0) }?;
+        unsafe { syscall!(MKNODAT, dirfd, path.as_ptr(), mode, device) }?;
         Ok(())
     })
+}
+
+/// glibc's `makedev`, which is how `st_rdev` is reported.
+pub(crate) const fn make_device(major: u32, minor: u32) -> u64 {
+    let (major, minor) = (major as u64, minor as u64);
+    (major & 0xffff_f000) << 32
+        | (major & 0xfff) << 8
+        | (minor & 0xffff_ff00) << 12
+        | (minor & 0xff)
+}
+
+/// glibc's `major`.
+pub(crate) const fn device_major(device: u64) -> u32 {
+    (((device >> 32) & 0xffff_f000) | ((device >> 8) & 0xfff)) as u32
+}
+
+/// glibc's `minor`.
+pub(crate) const fn device_minor(device: u64) -> u32 {
+    (((device >> 12) & 0xffff_ff00) | (device & 0xff)) as u32
 }
 
 // <fcntl.h>, <unistd.h>: the same on every architecture.
@@ -753,7 +801,11 @@ struct Timespec {
 }
 
 fn utimens(dirfd: i32, path: *const u8, times: &FileTimes, flags: usize) -> Result<()> {
-    let spec = |time: Option<Timestamp>| match time {
+    let spec = |time: Option<Timestamp>, now: bool| match time {
+        _ if now => Timespec {
+            sec: 0,
+            nsec: UTIME_NOW,
+        },
         Some(time) => Timespec {
             sec: time.secs,
             nsec: time.nanos as i64,
@@ -763,7 +815,10 @@ fn utimens(dirfd: i32, path: *const u8, times: &FileTimes, flags: usize) -> Resu
             nsec: UTIME_OMIT,
         },
     };
-    let times = [spec(times.accessed), spec(times.modified)];
+    let times = [
+        spec(times.accessed, times.accessed_now),
+        spec(times.modified, times.modified_now),
+    ];
     // 32-bit targets have a call of their own for 64-bit times.
     #[cfg(target_pointer_width = "32")]
     // SAFETY: `path` is null or a NUL-terminated string; `times` is the two
@@ -784,6 +839,27 @@ pub(crate) fn set_times(path: &[u8], times: &FileTimes) -> Result<()> {
 pub(crate) fn set_times_at(dir: BorrowedHandle<'_>, path: &[u8], times: &FileTimes) -> Result<()> {
     with_cstr(path, |path| {
         utimens(dir.as_raw(), path.as_ptr().cast(), times, 0)
+    })
+}
+
+pub(crate) fn set_symlink_times(path: &[u8], times: &FileTimes) -> Result<()> {
+    with_cstr(path, |path| {
+        utimens(AT_FDCWD, path.as_ptr().cast(), times, AT_SYMLINK_NOFOLLOW)
+    })
+}
+
+pub(crate) fn set_symlink_times_at(
+    dir: BorrowedHandle<'_>,
+    path: &[u8],
+    times: &FileTimes,
+) -> Result<()> {
+    with_cstr(path, |path| {
+        utimens(
+            dir.as_raw(),
+            path.as_ptr().cast(),
+            times,
+            AT_SYMLINK_NOFOLLOW,
+        )
     })
 }
 

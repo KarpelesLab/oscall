@@ -137,6 +137,101 @@ pub(crate) fn sleep_until(deadline: Duration) -> Result<()> {
     nanosleep(TIMER_ABSTIME, deadline)
 }
 
+/// `struct sigevent` (include/uapi/asm-generic/siginfo.h): 64 bytes, the
+/// value, the signal, how to notify, and a union of which only the thread
+/// is used.
+#[repr(C)]
+struct Sigevent {
+    value: usize,
+    signo: i32,
+    notify: i32,
+    tid: i32,
+    pad: [i32; (64 - size_of::<usize>() - 12) / 4],
+}
+
+const _: () = assert!(size_of::<Sigevent>() == 64);
+
+const SIGEV_SIGNAL: i32 = 0;
+const SIGEV_THREAD_ID: i32 = 4;
+
+/// `struct __kernel_itimerspec`.
+#[repr(C)]
+#[derive(Default)]
+struct Itimerspec {
+    interval: Timespec,
+    value: Timespec,
+}
+
+/// `timer_create`: a timer on `clock` that sends `signal` to the process,
+/// or to its thread `thread`.
+pub(crate) fn timer_create(clock: Clock, signal: i32, thread: Option<u32>) -> Result<i32> {
+    let mut event = Sigevent {
+        value: 0,
+        signo: signal,
+        notify: if thread.is_some() {
+            SIGEV_THREAD_ID
+        } else {
+            SIGEV_SIGNAL
+        },
+        tid: thread.unwrap_or(0) as i32,
+        pad: [0; _],
+    };
+    let mut id = 0i32;
+    // SAFETY: `event` is a `struct sigevent` to read and `id` a
+    // `timer_t` to write.
+    unsafe { syscall!(TIMER_CREATE, clock_id(clock), &raw mut event, &raw mut id) }?;
+    Ok(id)
+}
+
+/// `timer_settime`: armed to expire at `value` (after it, or when the clock
+/// reaches it with `absolute`), and every `interval` after that; disarmed
+/// when `value` is zero.
+pub(crate) fn timer_settime(
+    id: i32,
+    absolute: bool,
+    value: Duration,
+    interval: Duration,
+) -> Result<()> {
+    let spec = Itimerspec {
+        interval: Timespec::from_duration(interval),
+        value: Timespec::from_duration(value),
+    };
+    let flags = if absolute { TIMER_ABSTIME } else { 0 };
+    // SAFETY: `spec` is the structure to read; no old value is asked for.
+    #[cfg(target_pointer_width = "32")]
+    unsafe { syscall!(TIMER_SETTIME64, id, flags, &raw const spec, 0) }?;
+    // SAFETY: as above; `itimerspec` has that layout on 64-bit
+    // architectures.
+    #[cfg(target_pointer_width = "64")]
+    unsafe { syscall!(TIMER_SETTIME, id, flags, &raw const spec, 0) }?;
+    Ok(())
+}
+
+/// `timer_gettime`: the time to the next expiry, zero when disarmed, and
+/// the interval.
+pub(crate) fn timer_gettime(id: i32) -> Result<(Duration, Duration)> {
+    let mut spec = Itimerspec::default();
+    // SAFETY: `spec` is the structure to write.
+    #[cfg(target_pointer_width = "32")]
+    unsafe { syscall!(TIMER_GETTIME64, id, &raw mut spec) }?;
+    // SAFETY: as above.
+    #[cfg(target_pointer_width = "64")]
+    unsafe { syscall!(TIMER_GETTIME, id, &raw mut spec) }?;
+    Ok((spec.value.to_duration()?, spec.interval.to_duration()?))
+}
+
+/// `timer_getoverrun`.
+pub(crate) fn timer_getoverrun(id: i32) -> Result<u32> {
+    // SAFETY: no memory is involved.
+    unsafe { syscall!(TIMER_GETOVERRUN, id) }.map(|count| count as u32)
+}
+
+/// `timer_delete`.
+pub(crate) fn timer_delete(id: i32) -> Result<()> {
+    // SAFETY: no memory is involved.
+    unsafe { syscall!(TIMER_DELETE, id) }.map(drop)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

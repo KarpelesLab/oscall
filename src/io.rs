@@ -455,12 +455,65 @@ impl fmt::Debug for IoSliceMut<'_> {
 
 // Their documentation is in the files: a module each.
 /// What Linux and macOS have in common and the other systems lack: the
-/// commands of device drivers, `ioctl`.
+/// commands of device drivers, `ioctl`, and the holes of sparse files.
 #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
 pub mod unix {
     use core::ffi::{c_int, c_ulong, c_void};
 
-    use crate::{AsHandle, Result, sys};
+    use crate::{AsHandle, ErrorKind, Result, sys};
+
+    /// Moves the position of `handle` to the first byte of data at or
+    /// after `offset`, and returns it; `None` when there is none, from
+    /// `offset` to the end of the file (`ENXIO`, which an `offset` at or
+    /// past the end also gets). The position is then left as it was.
+    ///
+    /// Data is what the file holds, written or allocated; a hole is a range
+    /// that takes no room and reads as zeros. With [`seek_hole`], this is
+    /// how a sparse file is walked, or copied without filling its holes:
+    /// the data at `seek_data(offset)`, up to `seek_hole` of that.
+    ///
+    /// The system may report a hole as data (never the reverse): a
+    /// filesystem that does not track holes reports the whole file as
+    /// data, and one that does may still count a range written with zeros,
+    /// or allocated, as data, or align what it reports to its blocks.
+    ///
+    /// `lseek` with `SEEK_DATA` on Linux and macOS, which number it
+    /// differently (3 and 4).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidInput`] for an `offset` beyond `i64::MAX`;
+    /// otherwise what the system reports: `EINVAL` where the filesystem
+    /// does not know the request (older macOS filesystems), and
+    /// [`ErrorKind::NotSeekable`] for a pipe, a socket or a terminal.
+    #[inline]
+    pub fn seek_data(handle: impl AsHandle, offset: u64) -> Result<Option<u64>> {
+        if offset > i64::MAX as u64 {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        sys::io::seek_data(handle.as_handle(), offset, false)
+    }
+
+    /// Moves the position of `handle` to the first byte of a hole at or
+    /// after `offset`, and returns it; `None` when `offset` is at or past
+    /// the end of the file (`ENXIO`). The position is then left as it was.
+    ///
+    /// The end of the file counts as a hole: a file with none, or with
+    /// none after `offset`, returns its size. See [`seek_data`] for what
+    /// a hole is and what the system may report.
+    ///
+    /// `lseek` with `SEEK_HOLE` on Linux and macOS.
+    ///
+    /// # Errors
+    ///
+    /// As [`seek_data`].
+    #[inline]
+    pub fn seek_hole(handle: impl AsHandle, offset: u64) -> Result<Option<u64>> {
+        if offset > i64::MAX as u64 {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        sys::io::seek_data(handle.as_handle(), offset, true)
+    }
 
     /// Sends `request` to the driver of what `handle` is open on, with
     /// `arg`, and returns what the driver returns (zero, for most
