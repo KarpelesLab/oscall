@@ -32,6 +32,27 @@ impl Error {
         self.0
     }
 
+    /// The symbolic name of the code, as the system's headers, its manual
+    /// pages and the kernel's documentation spell it: `"EINVAL"`,
+    /// `"ENOENT"`. `None` for a code the system has no name for, and on
+    /// Windows, whose codes are not `errno` values.
+    ///
+    /// Linux, macOS and WASI each have their table: the same name may be
+    /// another number on another system (`ENOTSUP` is 95 on Linux, 45 on
+    /// macOS), and a number a name on one and none on another. Where two
+    /// names share a number, the first in the headers is given (`EAGAIN`
+    /// rather than `EWOULDBLOCK`, `EDEADLK` rather than `EDEADLOCK`, and on
+    /// Linux `EOPNOTSUPP` rather than `ENOTSUP`).
+    ///
+    /// The alternate form of [`Display`](fmt::Display), `{:#}`, gives it
+    /// with the description: `invalid input (EINVAL, os error 22)`.
+    pub fn errno_name(self) -> Option<&'static str> {
+        sys::ERRNO_NAMES
+            .iter()
+            .find(|(code, _)| *code == self.0)
+            .map(|(_, name)| *name)
+    }
+
     /// The portable classification of this error.
     pub fn kind(self) -> ErrorKind {
         sys::ERRORS
@@ -72,7 +93,15 @@ impl fmt::Debug for Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} (os error {})", self.kind().description(), self.0)
+        match self.errno_name() {
+            Some(name) if f.alternate() => write!(
+                f,
+                "{} ({name}, os error {})",
+                self.kind().description(),
+                self.0
+            ),
+            _ => write!(f, "{} (os error {})", self.kind().description(), self.0),
+        }
     }
 }
 

@@ -117,6 +117,9 @@
 use core::fmt;
 use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
+#[cfg(target_has_atomic = "64")]
+use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{AtomicU8, AtomicU32};
 
 use crate::macros::flags;
 use crate::{AsHandle, ErrorKind, OwnedHandle, Result, sys};
@@ -846,6 +849,10 @@ pub unsafe fn flush_instruction_cache(ptr: *const u8, len: usize) -> Result<()> 
 pub struct Mapping {
     ptr: NonNull<u8>,
     len: usize,
+    /// Whether the atomic views are offered: made readable and writable by
+    /// this type, and not of a regular file, which can be truncated under
+    /// it.
+    atomic: bool,
 }
 
 // SAFETY: a mapping is plain memory owned by the value, like a `Box<[u8]>`;
@@ -857,8 +864,12 @@ unsafe impl Sync for Mapping {}
 
 impl Mapping {
     fn new(ptr: *mut u8, len: usize) -> Result<Self> {
+        Self::with_atomic(ptr, len, false)
+    }
+
+    fn with_atomic(ptr: *mut u8, len: usize, atomic: bool) -> Result<Self> {
         match NonNull::new(ptr) {
-            Some(ptr) => Ok(Self { ptr, len }),
+            Some(ptr) => Ok(Self { ptr, len, atomic }),
             // No system returns a null mapping; never panic on its word.
             None => Err(ErrorKind::Other.into()),
         }
@@ -866,7 +877,8 @@ impl Mapping {
 
     /// Maps new zero-filled memory: see [`map_anonymous`].
     pub fn anonymous(len: usize, protection: Protection) -> Result<Self> {
-        Self::new(map_anonymous(len, protection)?, len)
+        let atomic = protection.contains(Protection::READ_WRITE);
+        Self::with_atomic(map_anonymous(len, protection)?, len, atomic)
     }
 
     /// Maps part of a file: see [`map_file`].
@@ -877,7 +889,12 @@ impl Mapping {
         protection: Protection,
         sharing: Sharing,
     ) -> Result<Self> {
-        Self::new(map_file(file, offset, len, protection, sharing)?, len)
+        let atomic = atomic_file(file, protection);
+        Self::with_atomic(
+            map_file(file, offset, len, protection, sharing)?,
+            len,
+            atomic,
+        )
     }
 
     /// Reserves address space: see [`reserve`].
@@ -888,7 +905,8 @@ impl Mapping {
     /// Maps new zero-filled memory as `options` say: see
     /// [`MapOptions::map_anonymous`].
     pub fn anonymous_with(len: usize, options: &MapOptions) -> Result<Self> {
-        Self::new(options.map_anonymous(len)?, len)
+        let atomic = options.protection.contains(Protection::READ_WRITE);
+        Self::with_atomic(options.map_anonymous(len)?, len, atomic)
     }
 
     /// Maps part of a file as `options` say: see [`MapOptions::map_file`].
@@ -899,7 +917,8 @@ impl Mapping {
         sharing: Sharing,
         options: &MapOptions,
     ) -> Result<Self> {
-        Self::new(options.map_file(file, offset, len, sharing)?, len)
+        let atomic = atomic_file(file, options.protection);
+        Self::with_atomic(options.map_file(file, offset, len, sharing)?, len, atomic)
     }
 
     /// Reserves address space as `options` say: see
@@ -925,7 +944,11 @@ impl Mapping {
     pub const unsafe fn from_raw(ptr: *mut u8, len: usize) -> Self {
         // SAFETY: the caller guarantees `ptr` is not null.
         let ptr = unsafe { NonNull::new_unchecked(ptr) };
-        Self { ptr, len }
+        Self {
+            ptr,
+            len,
+            atomic: false,
+        }
     }
 
     /// Releases ownership: the caller is now responsible for [`unmap`]ping
@@ -985,6 +1008,72 @@ impl Mapping {
         // among the users of this value.
         unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
     }
+
+    /// The contents of the mapping as atomic bytes, for memory that
+    /// something else writes as well: the kernel or a device (the
+    /// `kvm_run` page of KVM, guest memory, the rings of io_uring, DMA
+    /// buffers), another process, or other threads. Unlike
+    /// [`as_slice`](Self::as_slice), this view promises nothing about
+    /// other writers, and so needs no `unsafe`.
+    ///
+    /// `None` unless the mapping was made by [`anonymous`](Self::anonymous),
+    /// [`anonymous_with`](Self::anonymous_with), [`file`](Self::file) or
+    /// [`file_with`](Self::file_with), readable and writable
+    /// ([`Protection::READ_WRITE`]), and not of a regular file: a regular
+    /// file can be truncated under its mapping by anyone who may write it,
+    /// and the pages past its new end then fault when touched. Memory of
+    /// [`create_shared`] is such a file on Linux and macOS, which another
+    /// holder of the handle may truncate. A device or the handle of a
+    /// kernel interface (a virtual processor of KVM, a ring of io_uring) is
+    /// fine. (The others are still read and written through
+    /// [`as_ptr`](Self::as_ptr), by whoever answers for their size.)
+    ///
+    /// Taking an access away from these pages ([`protect`], [`decommit`])
+    /// while a view is alive is what the safety rules of those functions
+    /// forbid.
+    #[inline]
+    pub fn as_atomic_u8(&self) -> Option<&[AtomicU8]> {
+        // SAFETY: `AtomicU8` has the layout of `u8`; the memory is readable
+        // and writable for as long as `self` is borrowed (see `atomic`),
+        // and atomics may be written by others.
+        self.atomic
+            .then(|| unsafe { core::slice::from_raw_parts(self.ptr.as_ptr().cast(), self.len) })
+    }
+
+    /// As [`as_atomic_u8`](Self::as_atomic_u8), as 32-bit words: as many
+    /// as the length holds whole, the bytes after the last left out. The
+    /// mapping starts on a page, so every word is aligned.
+    #[inline]
+    pub fn as_atomic_u32(&self) -> Option<&[AtomicU32]> {
+        // SAFETY: as in `as_atomic_u8`; the address is that of a page,
+        // aligned for any word, and the words lie within the mapping.
+        self.atomic.then(|| unsafe {
+            core::slice::from_raw_parts(self.ptr.as_ptr().cast(), self.len / size_of::<u32>())
+        })
+    }
+
+    /// As [`as_atomic_u32`](Self::as_atomic_u32), as 64-bit words, on the
+    /// targets that have 64-bit atomics (all that oscall supports but
+    /// some 32-bit ones without them).
+    #[cfg(target_has_atomic = "64")]
+    #[inline]
+    pub fn as_atomic_u64(&self) -> Option<&[AtomicU64]> {
+        // SAFETY: as in `as_atomic_u32`.
+        self.atomic.then(|| unsafe {
+            core::slice::from_raw_parts(self.ptr.as_ptr().cast(), self.len / size_of::<u64>())
+        })
+    }
+}
+
+/// Whether a mapping of `file` with `protection` may be viewed as atomics:
+/// readable and writable, and not a regular file.
+fn atomic_file<H: AsHandle + ?Sized>(file: &H, protection: Protection) -> bool {
+    if !protection.contains(Protection::READ_WRITE) {
+        return false;
+    }
+    // Asked before the mapping is made, not to leave it behind on failure.
+    // A handle that cannot be asked (a section on Windows) is not offered.
+    crate::fs::handle_metadata(file.as_handle()).is_ok_and(|meta| !meta.is_file())
 }
 
 impl Drop for Mapping {

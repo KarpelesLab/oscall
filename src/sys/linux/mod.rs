@@ -152,6 +152,8 @@ pub(crate) unsafe fn close(fd: RawHandle) {
 
 /// The generic I/O error.
 pub(crate) const OTHER_ERROR: i32 = errno::EIO;
+/// The symbolic names of the error numbers, for `Error::errno_name`.
+pub(crate) use errno::NAMES as ERRNO_NAMES;
 
 /// The classification of error codes. The first entry of a kind is the code
 /// `Error::from(kind)` produces.

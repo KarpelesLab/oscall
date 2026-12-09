@@ -210,8 +210,8 @@ that run on every tested target.
 
 | Module | Contents |
 |---|---|
-| `oscall` | `Error`, `ErrorKind`, `Result`; `OwnedHandle`, `BorrowedHandle`, `AsHandle`; `AsPath` |
-| `oscall::mem` | page size; anonymous and file mappings, anywhere, at a free address, near an address if the system will, or inside a placeholder (`MapOptions`); shared memory with a handle; protect, reserve/commit/decommit, advise, flush, lock; executable memory and the instruction cache; an owning `Mapping` |
+| `oscall` | `Error` (with its `errno` name), `ErrorKind`, `Result`; `OwnedHandle`, `BorrowedHandle`, `AsHandle`; `AsPath` |
+| `oscall::mem` | page size; anonymous and file mappings, anywhere, at a free address, near an address if the system will, or inside a placeholder (`MapOptions`); shared memory with a handle; protect, reserve/commit/decommit, advise, flush, lock; executable memory and the instruction cache; an owning `Mapping`, with atomic views of memory others write too |
 | `oscall::io` | read/write, positional and vectored I/O, seek, pipes (blocking or not), duplicate, standard handles, inheritance |
 | `oscall::fs` | open, metadata, permissions, times, locks, links, rename, copy, space, preallocation, directory listing, the same operations relative to a directory handle (`..` included), and an open confined beneath a directory (`open_beneath`: `openat2` with `RESOLVE_BENEATH` on Linux, a walk of the path elsewhere) |
 | `oscall::time` | wall clock, monotonic, boot-time and CPU clocks (through the vDSO on Linux), sleep |
@@ -229,7 +229,8 @@ everything; what is mapped, as a list and at an address, and which pages
 are in memory), `mem::macos` (`MAP_JIT`, regions), `mem::windows` (regions,
 large pages),
 `mem::unix` (access patterns, mapping over whatever an address holds),
-`io::unix` (`ioctl`, and the data and holes of sparse files),
+`io::unix` (`ioctl`, also for the requests that make a descriptor, and
+the data and holes of sparse files),
 `io::linux` (io_uring: the ring and its two
 queues, also with a kernel thread that submits, with entries of twice the
 size, with completions of mixed sizes, without the array of indexes,

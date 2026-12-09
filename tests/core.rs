@@ -38,3 +38,32 @@ fn handle() {
     drop(unsafe { OwnedHandle::from_raw(raw) });
     std::fs::remove_file(dir.join("file")).unwrap();
 }
+
+#[test]
+fn errno_names() {
+    let not_found = Error::from(ErrorKind::NotFound);
+    let invalid = Error::from(ErrorKind::InvalidInput);
+    if cfg!(windows) || cfg!(all(target_family = "wasm", not(target_os = "wasi"))) {
+        if cfg!(windows) {
+            assert_eq!(not_found.errno_name(), None);
+        }
+        return;
+    }
+    assert_eq!(not_found.errno_name(), Some("ENOENT"));
+    assert_eq!(invalid.errno_name(), Some("EINVAL"));
+    let code = invalid.raw_os_error();
+    assert_eq!(
+        format!("{invalid:#}"),
+        format!("invalid input (EINVAL, os error {code})")
+    );
+    assert_eq!(
+        format!("{invalid}"),
+        format!("invalid input (os error {code})")
+    );
+    // No name: the alternate form is the plain one.
+    let unknown = Error::from_raw_os_error(0x7fff);
+    assert_eq!(unknown.errno_name(), None);
+    assert_eq!(format!("{unknown:#}"), format!("{unknown}"));
+    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+    assert_eq!(Error::from_raw_os_error(11).errno_name(), Some("EAGAIN"));
+}

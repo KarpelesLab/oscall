@@ -108,6 +108,8 @@ pub(crate) unsafe fn close(handle: RawHandle) {
 
 /// `ERROR_GEN_FAILURE`.
 pub(crate) const OTHER_ERROR: i32 = 31;
+/// Windows codes have no symbolic names of the `errno` kind.
+pub(crate) const ERRNO_NAMES: &[(i32, &str)] = &[];
 
 /// The classification of error codes (`ERROR_*` up to 9999, `WSAE*` from
 /// 10000). The first entry of a kind is the code `Error::from(kind)`

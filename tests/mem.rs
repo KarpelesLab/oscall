@@ -1985,3 +1985,72 @@ fn linux_huge_pages() {
         assert_eq!(map.as_ptr().add(len - page).read(), 5);
     }
 }
+
+#[test]
+fn atomic_views() {
+    use std::sync::atomic::Ordering::SeqCst;
+    if !SUPPORTED {
+        return;
+    }
+    let page = mem::page_size();
+    let mapping = Mapping::anonymous(page + 3, Protection::READ_WRITE).unwrap();
+    let bytes = mapping.as_atomic_u8().unwrap();
+    assert_eq!(bytes.len(), page + 3);
+    bytes[1].store(0xab, SeqCst);
+    let words = mapping.as_atomic_u32().unwrap();
+    // The three bytes after the last whole word are left out.
+    assert_eq!(words.len(), page / 4);
+    assert_eq!(words[0].load(SeqCst), u32::from_ne_bytes([0, 0xab, 0, 0]));
+    words[1].fetch_add(7, SeqCst);
+    // SAFETY: readable, and nothing writes it meanwhile.
+    assert_eq!(unsafe { *mapping.as_ptr().add(4) }, 7);
+    #[cfg(target_has_atomic = "64")]
+    assert_eq!(mapping.as_atomic_u64().unwrap().len(), page / 8);
+
+    // Not readable and writable, or not made so by the type: no view.
+    let read = Mapping::anonymous(page, Protection::READ).unwrap();
+    assert!(read.as_atomic_u8().is_none());
+    let reserved = Mapping::reserve(page).unwrap();
+    assert!(reserved.as_atomic_u32().is_none());
+    let options = MapOptions::new().protection(Protection::READ_WRITE);
+    assert!(
+        Mapping::anonymous_with(page, &options)
+            .unwrap()
+            .as_atomic_u8()
+            .is_some()
+    );
+
+    // A regular file, which can be truncated under the mapping: no view.
+    let dir = common::tmp_dir("mem-atomic-views");
+    let path = dir.join("file");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)
+        .unwrap();
+    file.set_len(page as u64).unwrap();
+    let handle = common::handle_of(&file);
+    let mapped = Mapping::file(&handle, 0, page, Protection::READ_WRITE, Sharing::Shared).unwrap();
+    assert!(mapped.as_atomic_u8().is_none());
+    // A device is fine.
+    #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+    {
+        let zero = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/zero")
+            .unwrap();
+        let handle = common::handle_of(&zero);
+        match Mapping::file(&handle, 0, page, Protection::READ_WRITE, Sharing::Private) {
+            Ok(mapped) => {
+                let bytes = mapped.as_atomic_u8().unwrap();
+                bytes[0].store(1, SeqCst);
+                assert_eq!(bytes[0].load(SeqCst), 1);
+            }
+            // macOS does not map /dev/zero.
+            Err(error) => common::note(&format!("/dev/zero not mapped: {error}")),
+        }
+    }
+}

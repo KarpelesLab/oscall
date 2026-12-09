@@ -4604,3 +4604,26 @@ fn sending_from_a_group() {
     assert_eq!((bufs.available(), bufs.queued()), (8, 0));
     assert_eq!(ring.in_flight(), 0);
 }
+
+/// An ioctl that makes a descriptor: the user namespace that owns the
+/// network namespace of the process (`NS_GET_USERNS`, Linux 4.9).
+#[test]
+fn ioctl_new_handle() {
+    use oscall::io::unix;
+    const NS_GET_USERNS: core::ffi::c_ulong = 0xb701;
+    let ns = fs::open("/proc/self/ns/net", &OpenOptions::new().read(true)).unwrap();
+    // SAFETY: the request takes no argument and makes a descriptor.
+    match unsafe { unix::ioctl_new_handle(&ns, NS_GET_USERNS, core::ptr::null_mut()) } {
+        Ok(owner) => {
+            assert!(!oscall::io::is_inheritable(&owner).unwrap());
+            let meta = fs::handle_metadata(&owner).unwrap();
+            let expected = fs::metadata("/proc/self/ns/user").unwrap();
+            assert_eq!(meta.inode(), expected.inode());
+        }
+        Err(error) => common::note(&format!("skipped: NS_GET_USERNS refused: {error}")),
+    }
+    // A request that makes nothing fails as `ioctl` does.
+    // SAFETY: not a request of a namespace: refused.
+    let error = unsafe { unix::ioctl_new_handle(&ns, 0x7fff, core::ptr::null_mut()) }.unwrap_err();
+    assert_eq!(error.errno_name(), Some("ENOTTY"));
+}

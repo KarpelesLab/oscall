@@ -570,6 +570,42 @@ pub mod unix {
         // SAFETY: the caller's contract.
         unsafe { sys::io::ioctl(handle.as_handle(), request, arg) }
     }
+
+    /// As [`ioctl`], for a request whose success value is a new
+    /// descriptor, which is returned as an owned handle: `KVM_CREATE_VM`
+    /// and `KVM_CREATE_VCPU`, the requests of DRM and of `userfaultfd`
+    /// that make one, and others.
+    ///
+    /// The handle is made private to the process (close-on-exec), as
+    /// every handle oscall makes is, if the driver did not: these requests
+    /// take no `O_CLOEXEC` of their own, and some make their descriptor
+    /// inheritable. If that fails, the handle is closed and the error
+    /// returned.
+    ///
+    /// # Safety
+    ///
+    /// As [`ioctl`], and `request` must be one whose success value is a
+    /// descriptor that the call made and that nothing else owns: it is
+    /// closed when the handle is dropped.
+    ///
+    /// # Errors
+    ///
+    /// As [`ioctl`].
+    pub unsafe fn ioctl_new_handle(
+        handle: impl AsHandle,
+        request: c_ulong,
+        arg: *mut c_void,
+    ) -> Result<crate::OwnedHandle> {
+        // SAFETY: the caller's contract.
+        let fd = unsafe { sys::io::ioctl(handle.as_handle(), request, arg) }?;
+        // SAFETY: the caller vouches that the value is a new descriptor of
+        // nobody else's.
+        let new = unsafe { crate::OwnedHandle::from_raw(fd) };
+        if super::is_inheritable(&new)? {
+            super::set_inheritable(&new, false)?;
+        }
+        Ok(new)
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "fullrust"))]
