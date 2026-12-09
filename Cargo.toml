@@ -1,6 +1,6 @@
 [package]
 name = "oscall"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 rust-version = "1.95"
 description = "Low-level cross-platform interface to operating system services: files, memory mapping, networking and more, with no libc on Linux"
