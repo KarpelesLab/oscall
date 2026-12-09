@@ -32,6 +32,10 @@ default = ["std"]
 std = ["alloc"]
 # Calls that need to allocate (long paths, directory listings, ...).
 alloc = []
+# On WebAssembly without WASI (wasm32-unknown-unknown): `rand` imports
+# `random_fill` from the module `oscall`, which the host must provide, instead
+# of failing with `Unsupported`. No effect on any other target.
+wasm-random-fill = []
 
 # No dependencies, on any platform: see docs/design.md.
 [dependencies]

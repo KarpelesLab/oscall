@@ -112,7 +112,13 @@ nothing uses (`fd_advise`, `fd_renumber`, `fd_tell`, `fd_fdstat_set_rights`,
 `proc_raise`) with the reason.
 
 On `wasm32-unknown-unknown` there is no system interface: the crate compiles,
-and everything that needs a system fails with `Unsupported`.
+and everything that needs a system fails with `Unsupported`. The one
+exception is opt-in: with the `wasm-random-fill` feature, `rand` imports
+`oscall.random_fill` (the shape of WASI's `random_get`, at most 64 KiB a call)
+and the host provides it, with `crypto.getRandomValues` in a browser. It is a
+feature and not the default because an import the host does not provide stops
+the module from instantiating at all. A raw import keeps rule 1:
+`wasm-bindgen` would wire it up by itself, but it is a dependency.
 
 ## Non-goals
 
@@ -194,7 +200,8 @@ without blocking). See [Testing](#testing).
 "—" means the OS does not exist on that architecture.
 
 WebAssembly: `wasm32-wasip1` is tested (wasmtime); `wasm32-wasip2` and
-`wasm32-unknown-unknown` are type-checked.
+`wasm32-unknown-unknown` are type-checked, and `rand` with
+`wasm-random-fill` is tested on `wasm32-unknown-unknown` under Node.
 
 ## What exists
 

@@ -3,6 +3,9 @@
 //! with `Unsupported`, except the few that need no system at all.
 //!
 //! Error codes are WASI's, so that the two WebAssembly targets agree.
+//!
+//! With the `wasm-random-fill` feature, `rand` asks the host instead: see
+//! `rand_random_fill.rs`.
 
 #[path = "../wasi/errno.rs"]
 pub(crate) mod errno;
@@ -14,6 +17,10 @@ pub(crate) mod io;
 pub(crate) mod mem;
 pub(crate) mod net;
 pub(crate) mod process;
+#[cfg(not(feature = "wasm-random-fill"))]
+pub(crate) mod rand;
+#[cfg(feature = "wasm-random-fill")]
+#[path = "rand_random_fill.rs"]
 pub(crate) mod rand;
 pub(crate) mod resolve;
 pub(crate) mod sync;

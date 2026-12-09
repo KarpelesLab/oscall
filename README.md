@@ -19,7 +19,9 @@ oscall talks to the operating system directly and has **no dependencies**:
 | WebAssembly | WASI preview 1 | wasm32 |
 
 It is `no_std`; the default `std` feature only adds conversions to and from
-`std` types.
+`std` types. On WebAssembly without WASI, the `wasm-random-fill` feature lets
+`rand` use a `random_fill` function the host provides (`crypto.getRandomValues`
+in a browser): see the `rand` module.
 
 ## What it covers
 

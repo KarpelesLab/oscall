@@ -75,7 +75,7 @@ fn bytes_are_uniform() {
 
 #[test]
 fn concurrent() {
-    if cfg!(target_os = "wasi") {
+    if cfg!(target_family = "wasm") {
         return; // no threads
     }
     let threads: Vec<_> = (0..4)

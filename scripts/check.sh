@@ -143,6 +143,9 @@ tests() {
         CARGO_TARGET_WASM32_WASIP1_RUNNER="node $PWD/scripts/wasi-run.mjs" \
             cargo test -q "$features" --target wasm32-wasip1 "$@"
     done
+    echo "== test rand wasm32-unknown-unknown (wasm-random-fill)"
+    CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER="node $PWD/scripts/wasm-run.mjs" \
+        cargo test -q --features wasm-random-fill --target wasm32-unknown-unknown --test rand "$@"
     echo "== test native --release"
     cargo test -q --release --all-features "$@"
     local host

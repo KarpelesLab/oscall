@@ -285,8 +285,9 @@ jobs:
     if: ${{ !startsWith(github.head_ref, 'release-plz-') }}
     # WASI preview 1 runs under wasmtime, with the crate directory preopened
     # and a variable in its environment, which is otherwise empty there.
-    # The other WebAssembly targets are type-checked and linted only:
-    # wasm32-unknown-unknown has no system interface to test.
+    # wasm32-wasip2 is type-checked and linted only. wasm32-unknown-unknown
+    # has no system interface: it is linted, and its one call to the host,
+    # `rand` with the `wasm-random-fill` feature, is tested under Node.
     name: WebAssembly
     runs-on: ubuntu-latest
     env:
@@ -320,6 +321,11 @@ jobs:
 
       - name: Clippy (wasm32-unknown-unknown, no_std)
         run: cargo clippy --lib --no-default-features --target wasm32-unknown-unknown -- -D warnings
+
+      - name: Test rand on wasm32-unknown-unknown (wasm-random-fill)
+        env:
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: node scripts/wasm-run.mjs
+        run: cargo test --features wasm-random-fill --target wasm32-unknown-unknown --test rand
 
   check:
     # Not on wip/** branches: scripts/check.sh covers this locally.
