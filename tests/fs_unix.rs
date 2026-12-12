@@ -288,10 +288,7 @@ fn open_nonblocking_and_custom_flags() {
     assert_eq!(error.kind(), ErrorKind::FilesystemLoop);
     let error =
         fs::open_at(&dir, "link", &read.custom_flags(o_directory | o_nofollow)).unwrap_err();
-    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
     assert_eq!(error.kind(), ErrorKind::NotADirectory, "{error:?}");
-    #[cfg(target_os = "macos")]
-    assert_eq!(error.kind(), ErrorKind::FilesystemLoop, "{error:?}");
 }
 
 #[test]
@@ -302,16 +299,39 @@ fn mknod_any_type() {
     const S_IFSOCK: u32 = 0o140000;
     let (path, dir) = dir("fs-unix-mknod");
     unix::mknod_at(&dir, "fifo", S_IFIFO | 0o600, 0).unwrap();
-    unix::mknod_at(&dir, "file", S_IFREG | 0o600, 0).unwrap();
-    unix::mknod(s(&path.join("socket")), S_IFSOCK | 0o600, 0).unwrap();
     let kind = |name: &str| fs::symlink_metadata_at(&dir, name).unwrap().file_type();
     assert_eq!(kind("fifo"), FileType::Fifo);
-    assert_eq!(kind("file"), FileType::File);
-    assert_eq!(kind("socket"), FileType::Socket);
     assert_eq!(
-        unix::mknod_at(&dir, "file", S_IFREG, 0).unwrap_err().kind(),
+        unix::mknod_at(&dir, "fifo", S_IFIFO | 0o600, 0)
+            .unwrap_err()
+            .kind(),
         ErrorKind::AlreadyExists
     );
+    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+    {
+        unix::mknod_at(&dir, "file", S_IFREG | 0o600, 0).unwrap();
+        unix::mknod(s(&path.join("socket")), S_IFSOCK | 0o600, 0).unwrap();
+        assert_eq!(kind("file"), FileType::File);
+        assert_eq!(kind("socket"), FileType::Socket);
+        assert_eq!(
+            unix::mknod_at(&dir, "file", S_IFREG, 0).unwrap_err().kind(),
+            ErrorKind::AlreadyExists
+        );
+    }
+    // macOS makes devices and FIFOs alone: the superuser is asked for
+    // first, then the type refused.
+    #[cfg(target_os = "macos")]
+    {
+        let refused = |error: oscall::Error| {
+            assert!(
+                error.kind() == ErrorKind::PermissionDenied
+                    || error.kind() == ErrorKind::InvalidInput,
+                "{error:?}"
+            );
+        };
+        refused(unix::mknod_at(&dir, "file", S_IFREG | 0o600, 0).unwrap_err());
+        refused(unix::mknod(s(&path.join("socket")), S_IFSOCK | 0o600, 0).unwrap_err());
+    }
 
     // The device numbers, both ways.
     let device = unix::make_device(1, 3);

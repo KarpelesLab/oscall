@@ -2005,6 +2005,12 @@ pub mod unix {
     /// superuser on macOS); a socket made this way is only a name, that
     /// nothing listens on.
     ///
+    /// macOS makes only devices and FIFOs this way: a regular file or a
+    /// socket fails with
+    /// [`ErrorKind::PermissionDenied`](crate::ErrorKind::PermissionDenied)
+    /// (`EPERM`) without the privilege of the superuser, which is asked
+    /// for first, and with `EINVAL` with it.
+    ///
     /// `mknodat` on Linux, `mknod` on macOS.
     ///
     /// # Errors
@@ -2135,8 +2141,8 @@ pub mod unix {
         /// [`no_follow`](OpenOptions::no_follow) fails on a symbolic link
         /// with [`ErrorKind::FilesystemLoop`](crate::ErrorKind::FilesystemLoop)
         /// on both systems, `O_DIRECTORY | O_NOFOLLOW` given here fails
-        /// with what the system answers: `ENOTDIR` on Linux, `ELOOP` on
-        /// macOS. [`open_beneath`](super::open_beneath) gives them to
+        /// with what the system answers, `ENOTDIR` on Linux and macOS.
+        /// [`open_beneath`](super::open_beneath) gives them to
         /// `openat2` on Linux, which refuses a flag it does not know with
         /// `EINVAL`, where `openat` ignores it.
         fn custom_flags(self, flags: i32) -> Self;
