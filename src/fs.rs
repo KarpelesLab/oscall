@@ -857,6 +857,50 @@ pub fn allocate(handle: impl AsHandle, len: u64) -> Result<()> {
     sys::fs::allocate(handle, len)
 }
 
+/// Punches a hole in an open file: the `len` bytes from `offset` read as
+/// zeroes afterwards, and the filesystem frees the storage they took.
+///
+/// The size of the file never changes: what lies beyond its end is left
+/// alone, and a range entirely past it does nothing. The handle must be
+/// open for writing; its position does not move. A filesystem frees whole
+/// blocks only: where the range starts or ends inside a block, the bytes
+/// of that block are written with zeroes instead, by the system or (on
+/// macOS) by oscall. [`seek_hole`](crate::io::unix::seek_hole) finds the
+/// holes afterwards, within what it may report.
+///
+/// - Linux: `fallocate` with `FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE`.
+///   A filesystem that cannot punch holes fails with
+///   [`ErrorKind::Unsupported`] (ext3 without extents, older NFS, some FUSE
+///   ones).
+/// - macOS: `fcntl(F_PUNCHHOLE)` for the whole blocks of the range, of the
+///   size `fstatfs` gives, and `pwrite` of zeroes for the partial blocks at
+///   its edges. A range within a single block is only written with zeroes;
+///   otherwise a filesystem that cannot punch holes (HFS+) fails with
+///   [`ErrorKind::Unsupported`].
+/// - Windows: the file is made sparse (`FSCTL_SET_SPARSE`), which it stays,
+///   then `FSCTL_SET_ZERO_DATA`. A filesystem without sparse files (FAT)
+///   fails with [`ErrorKind::Unsupported`].
+/// - WASI has no such call: fails with [`ErrorKind::Unsupported`].
+///
+/// # Errors
+///
+/// [`ErrorKind::InvalidInput`] when `offset + len` is beyond `i64::MAX`;
+/// otherwise what the system reports.
+#[inline]
+pub fn punch_hole(handle: impl AsHandle, offset: u64, len: u64) -> Result<()> {
+    match offset.checked_add(len) {
+        Some(end) if end <= i64::MAX as u64 => {}
+        _ => return Err(ErrorKind::InvalidInput.into()),
+    }
+    let handle = handle.as_handle();
+    if len == 0 {
+        // Nothing to punch, which some systems refuse to be asked: only the
+        // handle is checked.
+        return sys::fs::handle_metadata(handle).map(drop);
+    }
+    sys::fs::punch_hole(handle, offset, len)
+}
+
 /// Sets the permissions of what `path` names, following symbolic links.
 ///
 /// `fchmodat` on Linux, `chmod` on macOS. On Windows only the read-only

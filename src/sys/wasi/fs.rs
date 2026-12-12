@@ -425,6 +425,10 @@ pub(crate) fn allocate(handle: BorrowedHandle<'_>, len: u64) -> Result<()> {
     cvt(unsafe { fd_allocate(handle.as_raw(), 0, len as i64) })
 }
 
+pub(crate) fn punch_hole(_: BorrowedHandle<'_>, _: u64, _: u64) -> Result<()> {
+    unsupported()
+}
+
 pub(crate) fn space(_: &[u8]) -> Result<Space> {
     unsupported()
 }

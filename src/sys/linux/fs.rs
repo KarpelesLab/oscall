@@ -415,6 +415,31 @@ pub(crate) fn allocate(handle: BorrowedHandle<'_>, len: u64) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn punch_hole(handle: BorrowedHandle<'_>, offset: u64, len: u64) -> Result<()> {
+    /// `FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE`: the kernel takes the
+    /// second only with the first.
+    const MODE: usize = 0x01 | 0x02;
+    let fd = handle.as_raw();
+    #[cfg(target_pointer_width = "64")]
+    // SAFETY: no memory is involved.
+    unsafe { syscall!(FALLOCATE, fd, MODE, offset, len) }?;
+    // Two registers each, low half first, as in `allocate`.
+    #[cfg(target_pointer_width = "32")]
+    // SAFETY: no memory is involved.
+    unsafe {
+        syscall!(
+            FALLOCATE,
+            fd,
+            MODE,
+            offset as u32,
+            (offset >> 32) as u32,
+            len as u32,
+            (len >> 32) as u32
+        )
+    }?;
+    Ok(())
+}
+
 /// `struct statfs` on 64-bit targets (include/uapi/asm-generic/statfs.h).
 #[cfg(target_pointer_width = "64")]
 #[derive(Default)]

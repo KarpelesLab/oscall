@@ -69,6 +69,10 @@ pub(crate) fn allocate(_: BorrowedHandle<'_>, _: u64) -> Result<()> {
     unsupported()
 }
 
+pub(crate) fn punch_hole(_: BorrowedHandle<'_>, _: u64, _: u64) -> Result<()> {
+    unsupported()
+}
+
 pub(crate) fn space(_: &[u8]) -> Result<Space> {
     unsupported()
 }

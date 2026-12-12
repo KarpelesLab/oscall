@@ -34,6 +34,7 @@ const F_PREALLOCATE: c_int = 42;
 const F_ALLOCATEALL: c_uint = 0x4;
 /// The offset is from the physical end of the file.
 const F_PEOFPOSMODE: c_int = 3;
+const F_PUNCHHOLE: c_int = 99;
 
 // <copyfile.h>
 const COPYFILE_DATA: u32 = 1 << 3;
@@ -49,6 +50,15 @@ struct Fstore {
     offset: i64,
     length: i64,
     bytesalloc: i64,
+}
+
+/// `fpunchhole_t`.
+#[repr(C)]
+struct Fpunchhole {
+    flags: c_uint,
+    reserved: c_uint,
+    offset: i64,
+    length: i64,
 }
 
 /// `struct statfs`, in the 64-bit inode layout.
@@ -449,6 +459,57 @@ pub(crate) fn allocate(handle: BorrowedHandle<'_>, len: u64) -> Result<()> {
     // The space is beyond the end of the file until the file is as long.
     if len > size {
         set_len(handle, len)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn punch_hole(handle: BorrowedHandle<'_>, offset: u64, len: u64) -> Result<()> {
+    // Nothing beyond the end: the zeroes written at the edges would make
+    // the file longer.
+    let size = raw_stat(handle)?.size.max(0) as u64;
+    let end = (offset + len).min(size);
+    if offset >= end {
+        return Ok(());
+    }
+    // `F_PUNCHHOLE` takes whole blocks of the filesystem only.
+    let mut stat = core::mem::MaybeUninit::<Statfs>::zeroed();
+    // SAFETY: `stat` points to a `struct statfs` to fill.
+    cvt(unsafe { fstatfs(handle.as_raw(), stat.as_mut_ptr()) })?;
+    // SAFETY: the structure was zeroed, which is a valid value for every
+    // field, before the call filled it.
+    let block = u64::from(unsafe { stat.assume_init() }.bsize).max(1);
+    let first = offset.next_multiple_of(block);
+    let last = end / block * block;
+    if first < last {
+        let mut hole = Fpunchhole {
+            flags: 0,
+            reserved: 0,
+            offset: first as i64,
+            length: (last - first) as i64,
+        };
+        // SAFETY: the command takes a pointer to an `fpunchhole_t`, passed
+        // as the variadic argument.
+        cvt(unsafe { fcntl(handle.as_raw(), F_PUNCHHOLE, &raw mut hole) })?;
+        write_zeroes(handle, offset, first)?;
+        write_zeroes(handle, last, end)
+    } else {
+        // Within a block, or across the boundary of two: nothing whole.
+        write_zeroes(handle, offset, end)
+    }
+}
+
+/// Writes zeroes from `from` up to `to`.
+fn write_zeroes(handle: BorrowedHandle<'_>, mut from: u64, to: u64) -> Result<()> {
+    static ZEROES: [u8; 4096] = [0; 4096];
+    while from < to {
+        let len = (to - from).min(ZEROES.len() as u64) as usize;
+        match crate::sys::io::write_at(handle, &ZEROES[..len], from) {
+            // A regular file takes some of a write, or fails.
+            Ok(0) => return Err(ErrorKind::StorageFull.into()),
+            Ok(done) => from += done as u64,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
     }
     Ok(())
 }

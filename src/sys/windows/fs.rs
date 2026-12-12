@@ -322,6 +322,8 @@ const SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE: u32 = 2;
 
 const FSCTL_SET_REPARSE_POINT: u32 = 0x9_00a4;
 const FSCTL_GET_REPARSE_POINT: u32 = 0x9_00a8;
+const FSCTL_SET_SPARSE: u32 = 0x9_00c4;
+const FSCTL_SET_ZERO_DATA: u32 = 0x9_80c8;
 const MAXIMUM_REPARSE_DATA_BUFFER_SIZE: usize = 16384;
 const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xa000_0003;
 const IO_REPARSE_TAG_SYMLINK: u32 = 0xa000_000c;
@@ -776,6 +778,71 @@ pub(crate) fn allocate(handle: BorrowedHandle<'_>, len: u64) -> Result<()> {
         set_len(handle, len as u64)?;
     }
     Ok(())
+}
+
+pub(crate) fn punch_hole(handle: BorrowedHandle<'_>, offset: u64, len: u64) -> Result<()> {
+    // Without the attribute, the range is written with zeroes and keeps
+    // its storage. It needs no input: absent, it means to set it.
+    control(handle, FSCTL_SET_SPARSE, ptr::null(), 0)?;
+    // `FILE_ZERO_DATA_INFORMATION`: the first byte, and the one after the
+    // last. NTFS does not make the file longer for a range past its end.
+    let zero = [offset as i64, (offset + len) as i64];
+    control(
+        handle,
+        FSCTL_SET_ZERO_DATA,
+        zero.as_ptr().cast(),
+        size_of_val(&zero) as u32,
+    )
+}
+
+/// Sends `code`, with an input and no output, to the filesystem of
+/// `handle`, and waits for it to be done.
+fn control(handle: BorrowedHandle<'_>, code: u32, input: *const c_void, size: u32) -> Result<()> {
+    // The handle may be open for overlapped operation: the request is
+    // given an event to signal, as in `lock`, with the low bit set that
+    // keeps its completion from the port the handle may be associated with.
+    // SAFETY: an unnamed event with default security, reset by hand.
+    let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+    if event.is_null() {
+        return Err(last_error());
+    }
+    // SAFETY: the event was just created.
+    let event = unsafe { OwnedHandle::from_raw(event) };
+    let mut overlapped = Overlapped::at(0);
+    overlapped.internal = STATUS_PENDING as usize;
+    overlapped.event = event.as_raw().map_addr(|addr| addr | 1);
+    let mut returned = 0;
+    // SAFETY: `input` is readable for `size` bytes; `overlapped` is written
+    // until the request is complete, which is waited for below before
+    // anything else is done.
+    let done = unsafe {
+        DeviceIoControl(
+            handle.as_raw(),
+            code,
+            input,
+            size,
+            ptr::null_mut(),
+            0,
+            &raw mut returned,
+            &raw mut overlapped,
+        )
+    };
+    if done != 0 {
+        return Ok(());
+    }
+    let error = last_error();
+    if error.raw_os_error() != ERROR_IO_PENDING {
+        return Err(error);
+    }
+    // SAFETY: `overlapped` starts with the status block of the request,
+    // pending before the call, and lives; the event is for this request
+    // alone.
+    let status = unsafe { wait_completion(event.as_raw(), true, &raw const overlapped.internal) };
+    if status >= 0 {
+        Ok(())
+    } else {
+        Err(nt_error(status))
+    }
 }
 
 /// The size of a sector of the volume `handle` is on: what the offsets and

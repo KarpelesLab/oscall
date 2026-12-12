@@ -2871,6 +2871,80 @@ fn allocate() {
     assert_eq!(fs::metadata(s(&path)).unwrap().len(), LEN + 12_345);
 }
 
+#[test]
+fn punch_hole() {
+    let (dir, _guard) = tmp("fs-punch-hole");
+    let path = dir.join("file");
+    let file = fs::open(s(&path), &READ_WRITE.create_new(true)).unwrap();
+    // Large enough for whole blocks of any filesystem in the middle.
+    const LEN: u64 = 1 << 20;
+    write_all(&file, &vec![0xa5; LEN as usize]);
+
+    // Arguments are checked on every system, and first.
+    assert_eq!(
+        fs::punch_hole(&file, u64::MAX, 1).unwrap_err(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        fs::punch_hole(&file, i64::MAX as u64, 1).unwrap_err(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        fs::punch_hole(invalid_handle(), 0, 10).unwrap_err(),
+        ErrorKind::BadHandle
+    );
+    assert_eq!(
+        fs::punch_hole(invalid_handle(), 0, 0).unwrap_err(),
+        ErrorKind::BadHandle
+    );
+    fs::punch_hole(&file, 10, 0).unwrap();
+
+    // Not aligned to anything: partial blocks at both edges.
+    const START: u64 = 1000;
+    const END: u64 = LEN - 3000;
+    match fs::punch_hole(&file, START, END - START) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::Unsupported => {
+            eprintln!("the system or filesystem does not punch holes: not tested");
+            return;
+        }
+        Err(error) => panic!("punch_hole: {error:?}"),
+    }
+    let check = |end: u64| {
+        // The size has not changed, and the range reads as zeroes.
+        assert_eq!(fs::handle_metadata(&file).unwrap().len(), LEN);
+        let content = std::fs::read(&path).unwrap();
+        assert_eq!(content.len() as u64, LEN);
+        let (start, end) = (START as usize, end as usize);
+        assert!(content[..start].iter().all(|&byte| byte == 0xa5));
+        assert!(content[start..end].iter().all(|&byte| byte == 0));
+        assert!(content[end..].iter().all(|&byte| byte == 0xa5));
+    };
+    check(END);
+    // The position has not moved.
+    assert_eq!(io::seek(&file, SeekFrom::Current(0)).unwrap(), LEN);
+    // The storage is freed: the file takes fewer blocks than its size.
+    #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+    {
+        use fs::unix::MetadataExt;
+        let blocks = fs::handle_metadata(&file).unwrap().blocks();
+        assert!(blocks * 512 < LEN, "{blocks}");
+    }
+
+    // A range past the end leaves the file as it is, and one across the
+    // end stops there.
+    fs::punch_hole(&file, LEN + 100, 4096).unwrap();
+    check(END);
+    fs::punch_hole(&file, END - 10, 1 << 30).unwrap();
+    check(LEN);
+    // A few bytes inside a block, and again a range that is a hole already.
+    fs::punch_hole(&file, 10, 5).unwrap();
+    let content = std::fs::read(&path).unwrap();
+    assert_eq!(&content[8..17], &[0xa5, 0xa5, 0, 0, 0, 0, 0, 0xa5, 0xa5]);
+    fs::punch_hole(&file, START, 4096).unwrap();
+    assert_eq!(fs::handle_metadata(&file).unwrap().len(), LEN);
+}
+
 /// What Linux and macOS add to the metadata, and the owner of a file.
 #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
 #[test]
