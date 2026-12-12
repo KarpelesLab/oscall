@@ -9,11 +9,10 @@ on:
   pull_request:
 
 # A newer push to the same branch (or PR) supersedes this run: cancel the
-# older one instead of queueing every intermediate commit.
+# older one instead of queueing every intermediate commit, on master too.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  # Not on master: with frequent pushes no full run would ever finish.
-  cancel-in-progress: ${{ github.ref_name != 'master' }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
