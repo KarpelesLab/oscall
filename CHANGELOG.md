@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.8](https://github.com/KarpelesLab/oscall/compare/v0.1.7...v0.1.8) - 2026-12-12
+
+### Other
+
+- a newer push cancels the runs of older ones on master too
+- what macOS answers to mknod and to O_DIRECTORY|O_NOFOLLOW on a link
+- holes punched in a file, on every system
+
 ## [0.1.7](https://github.com/KarpelesLab/oscall/compare/v0.1.6...v0.1.7) - 2026-12-09
 
 ### Other
