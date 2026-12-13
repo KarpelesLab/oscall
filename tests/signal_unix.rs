@@ -100,17 +100,21 @@ fn timed_wait_and_upper_half_of_mask() {
 fn handlers_and_suspend() {
     static DELIVERED: AtomicI32 = AtomicI32::new(0);
     extern "C" fn record(signal: i32) {
-        DELIVERED.store(signal, Ordering::SeqCst);
+        // Check both the implicit block and the explicit sa_mask, including
+        // when Signals has temporarily replaced and restored this action.
+        let masked = mask().is_ok_and(|set| set.contains(signal) && set.contains(SIGALRM));
+        DELIVERED.store(if masked { signal } else { -1 }, Ordering::SeqCst);
     }
 
     let set = SignalSet::new(&[SIGUSR2]).unwrap();
-    let original = unblock(&set).unwrap();
+    let original = unblock(&SignalSet::new(&[SIGUSR2, SIGALRM]).unwrap()).unwrap();
     ignore_signal(SIGUSR2).unwrap();
     assert_eq!(disposition(SIGUSR2).unwrap(), Disposition::Ignored);
     default_signal(SIGUSR2).unwrap();
     assert_eq!(disposition(SIGUSR2).unwrap(), Disposition::Default);
     let mask_during_handler = SignalSet::new(&[SIGALRM]).unwrap();
-    // SAFETY: record only stores to an atomic. This test owns SIGUSR2.
+    // SAFETY: record only queries the thread mask and stores to an atomic.
+    // This test owns SIGUSR2.
     unsafe {
         set_signal_handler_masked(SIGUSR2, record, HandlerFlags::RESTART, &mask_during_handler)
             .unwrap();
@@ -134,6 +138,7 @@ fn handlers_and_suspend() {
     suspend(&before).unwrap();
     assert_eq!(DELIVERED.load(Ordering::SeqCst), SIGUSR2);
     assert!(mask().unwrap().contains(SIGUSR2));
+    assert!(!mask().unwrap().contains(SIGALRM));
     default_signal(SIGUSR2).unwrap();
     set_mask(&original).unwrap();
 }

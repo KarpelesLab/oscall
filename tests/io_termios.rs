@@ -300,6 +300,26 @@ fn controlling_terminal() {
         }
         assert_eq!(tcgetpgrp(terminal).unwrap(), id);
         tcsetpgrp(terminal, id).unwrap();
+
+        // A real resize should reach this terminal's foreground group.
+        // Keep the listener in the isolated session so a resize of the
+        // test runner's own terminal cannot satisfy the assertion.
+        {
+            use process::unix::{SIGWINCH, SignalExt};
+            let resize = process::Signal::from_raw(SIGWINCH);
+            let signals = process::Signals::new(&[resize]).unwrap();
+            let mut size = tcgetwinsize(terminal).unwrap();
+            size.ws_col = if size.ws_col == 80 { 81 } else { 80 };
+            tcsetwinsize(terminal, &size).unwrap();
+            assert_eq!(
+                signals
+                    .wait(Some(std::time::Duration::from_secs(3)))
+                    .unwrap(),
+                Some(resize)
+            );
+            assert_eq!(tcgetwinsize(terminal).unwrap(), size);
+        }
+
         // Detach a member of this session. A leader would hang up the
         // session on Linux and be refused on macOS.
         let exe = std::env::current_exe().unwrap();
