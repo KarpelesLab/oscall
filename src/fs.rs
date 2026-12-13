@@ -865,8 +865,11 @@ pub fn allocate(handle: impl AsHandle, len: u64) -> Result<()> {
 /// open for writing; its position does not move. A filesystem frees whole
 /// blocks only: where the range starts or ends inside a block, the bytes
 /// of that block are written with zeroes instead, by the system or (on
-/// macOS) by oscall. [`seek_hole`](crate::io::unix::seek_hole) finds the
-/// holes afterwards, within what it may report.
+/// macOS) by oscall.
+#[cfg_attr(
+    any(target_os = "linux", target_os = "fullrust", target_os = "macos"),
+    doc = "[`seek_hole`](crate::io::unix::seek_hole) can find the holes afterwards."
+)]
 ///
 /// - Linux: `fallocate` with `FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE`.
 ///   A filesystem that cannot punch holes fails with
@@ -935,7 +938,7 @@ pub fn set_permissions_at<P: AsPath + ?Sized>(
 /// Sets the permissions of an open file.
 ///
 /// `fchmod` on Linux and macOS. On Linux the handle may be one of a path
-/// alone ([`linux::OpenOptionsExt::path_only`]), which `fchmod` refuses:
+/// alone (`linux::OpenOptionsExt::path_only`), which `fchmod` refuses:
 /// `fchmodat2` with `AT_EMPTY_PATH` is then made (Linux 6.6), and before
 /// that `fchmodat` on `/proc/self/fd/<handle>`; a symbolic link has no
 /// permissions to change ([`ErrorKind::Unsupported`]). On Windows only the
@@ -1044,7 +1047,7 @@ pub fn set_times_at<P: AsPath + ?Sized>(
 /// `utimensat` without a path on Linux, `futimens` on macOS,
 /// `SetFileTime` on Windows, `fd_filestat_set_times` on WASI. On Linux the
 /// handle may be one of a path alone
-/// ([`linux::OpenOptionsExt::path_only`]), which that call refuses:
+/// (`linux::OpenOptionsExt::path_only`), which that call refuses:
 /// `utimensat` with `AT_EMPTY_PATH` is then made (Linux 5.8), and before
 /// that `utimensat` on `/proc/self/fd/<handle>`. The handle of a symbolic
 /// link changes the times of the link.
@@ -1269,6 +1272,11 @@ pub fn rename_at<P: AsPath + ?Sized, Q: AsPath + ?Sized>(
 /// [`ErrorKind::IsADirectory`] if `from` is a directory, and
 /// [`ErrorKind::InvalidInput`] if `from` and `to` are the same file, which
 /// is left as it is.
+///
+/// On WASI, a host that supplies no inode numbers still allows copying to
+/// a new file. Identical paths give [`ErrorKind::InvalidInput`]. If `to`
+/// exists under a different name and the host cannot tell the files apart,
+/// the copy fails with [`ErrorKind::Unsupported`] before overwriting it.
 #[inline]
 pub fn copy<P: AsPath + ?Sized, Q: AsPath + ?Sized>(from: &P, to: &Q) -> Result<u64> {
     sys::fs::copy(from.as_path_bytes(), to.as_path_bytes())
@@ -1890,9 +1898,9 @@ pub mod unix {
     ///
     /// The handle is one of a directory, as
     /// [`OpenOptions::directory`](super::OpenOptions::directory) or a
-    /// [`Dir`](super::Dir) opens it; on Linux, one of a path alone
-    /// ([`OpenOptionsExt::path_only`](super::linux::OpenOptionsExt::path_only))
-    /// will do. What matters is the permission to search the directory,
+    /// [`Dir`](super::Dir) opens it. On Linux a handle of the path alone
+    /// (`linux::OpenOptionsExt::path_only`) also works.
+    /// What matters is the permission to search the directory,
     /// checked by this call, not the access the handle was opened with.
     ///
     /// Windows has no such call: its current directory is a path, which
