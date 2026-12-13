@@ -63,6 +63,15 @@ jobs:
       - name: Clippy (no_std, warnings denied)
         run: cargo clippy --all-targets --no-default-features -- -D warnings
 
+      - name: Documentation (all features and no_std)
+        if: matrix.os == 'ubuntu-latest' || matrix.os == 'macos-latest' || matrix.os == 'windows-latest'
+        shell: bash
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo doc --no-deps --all-features
+          cargo doc --no-deps --no-default-features
+
       # io_uring works on the Linux runners: its tests must not all skip
       # there unnoticed (tests/io_linux.rs).
       - name: Test (all features)
@@ -320,6 +329,15 @@ jobs:
 
       - name: Clippy (wasm32-unknown-unknown, no_std)
         run: cargo clippy --lib --no-default-features --target wasm32-unknown-unknown -- -D warnings
+
+      - name: Documentation (WASI and bare WebAssembly)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          for target in wasm32-wasip1 wasm32-unknown-unknown; do
+            cargo doc --no-deps --all-features --target "$target"
+            cargo doc --no-deps --no-default-features --target "$target"
+          done
 
       - name: Test rand on wasm32-unknown-unknown (wasm-random-fill)
         env:

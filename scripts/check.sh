@@ -87,8 +87,15 @@ lint() {
         echo "== clippy wasm32-unknown-unknown $features"
         cargo clippy -q --lib "$features" --target wasm32-unknown-unknown -- -D warnings
     done
-    echo "== doc"
-    RUSTDOCFLAGS="-D warnings" cargo doc -q --no-deps --all-features
+    # Links to platform modules and to APIs behind alloc must also work
+    # in documentation built without them.
+    for target in x86_64-unknown-linux-gnu aarch64-apple-darwin \
+            x86_64-pc-windows-msvc wasm32-wasip1 wasm32-unknown-unknown; do
+        for features in --no-default-features --all-features; do
+            echo "== doc $target $features"
+            RUSTDOCFLAGS="-D warnings" cargo doc -q --no-deps "$features" --target "$target"
+        done
+    done
     echo "== clippy tests/freestanding"
     RUSTFLAGS="$FREESTANDING_FLAGS" cargo clippy -q \
         --manifest-path tests/freestanding/Cargo.toml \
