@@ -233,6 +233,9 @@ large pages),
 `mem::unix` (access patterns, mapping over whatever an address holds),
 `io::unix` (`ioctl`, also for the requests that make a descriptor, and
 the data and holes of sparse files),
+`io::unix::termios` (terminal settings, line editing, raw mode, input
+and output speeds in baud, flow control, draining and flushing queues,
+serial breaks, foreground process groups, session IDs and window size),
 `io::linux` (io_uring: the ring and its two
 queues, also with a kernel thread that submits, with entries of twice the
 size, with completions of mixed sizes, without the array of indexes,

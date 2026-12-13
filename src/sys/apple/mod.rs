@@ -24,6 +24,7 @@ pub(crate) mod process;
 pub(crate) mod rand;
 pub(crate) mod resolve;
 pub(crate) mod sync;
+pub(crate) mod termios;
 pub(crate) mod thread;
 pub(crate) mod time;
 

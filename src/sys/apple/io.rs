@@ -18,8 +18,6 @@ const O_NONBLOCK: c_int = 0x4;
 const F_SETFD: c_int = 2;
 const F_DUPFD_CLOEXEC: c_int = 67;
 const FD_CLOEXEC: c_int = 1;
-/// `_IOR('t', 104, struct winsize)`.
-const TIOCGWINSZ: c_ulong = 0x4008_7468;
 
 unsafe extern "C" {
     #[link_name = "read"]
@@ -198,15 +196,10 @@ pub(crate) fn is_terminal(handle: BorrowedHandle<'_>) -> bool {
 }
 
 pub(crate) fn terminal_size(handle: BorrowedHandle<'_>) -> Result<crate::io::TerminalSize> {
-    // `struct winsize`: four `unsigned short`, the rows and the columns
-    // first. Only terminals answer.
-    let mut size = [0u16; 4];
-    // SAFETY: the request writes a `struct winsize`; the pointer is the
-    // variadic argument.
-    cvt(unsafe { c_ioctl(handle.as_raw(), TIOCGWINSZ, size.as_mut_ptr()) })?;
+    let size = super::termios::tcgetwinsize(handle)?;
     Ok(crate::io::TerminalSize {
-        rows: size[0],
-        columns: size[1],
+        rows: size.ws_row,
+        columns: size.ws_col,
     })
 }
 

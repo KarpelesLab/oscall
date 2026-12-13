@@ -18,8 +18,6 @@ const F_SETFD: usize = 2;
 const F_DUPFD_CLOEXEC: usize = 1030;
 const FD_CLOEXEC: usize = 1;
 
-const TIOCGWINSZ: usize = 0x5413;
-
 const SEEK_SET: usize = 0;
 const SEEK_CUR: usize = 1;
 const SEEK_END: usize = 2;
@@ -201,14 +199,10 @@ pub(crate) fn is_terminal(handle: BorrowedHandle<'_>) -> bool {
 }
 
 pub(crate) fn terminal_size(handle: BorrowedHandle<'_>) -> Result<crate::io::TerminalSize> {
-    // `struct winsize`: four `unsigned short`, the rows and the columns
-    // first. Only terminals answer.
-    let mut size = [0u16; 4];
-    // SAFETY: the request writes a `struct winsize`.
-    unsafe { syscall!(IOCTL, handle.as_raw(), TIOCGWINSZ, size.as_mut_ptr()) }?;
+    let size = super::termios::tcgetwinsize(handle)?;
     Ok(crate::io::TerminalSize {
-        rows: size[0],
-        columns: size[1],
+        rows: size.ws_row,
+        columns: size.ws_col,
     })
 }
 

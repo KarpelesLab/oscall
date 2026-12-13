@@ -40,6 +40,7 @@ in a browser): see the `rand` module.
 |---|---|
 | `mem` | page size, anonymous and file mappings, protection, reservations |
 | `io` | read/write on any handle, positional and vectored, pipes, standard handles; per system, I/O that completes later: io_uring, with its multishot operations, provided buffers and zero-copy sends (`io::linux`), overlapped I/O and completion ports (`io::windows`), POSIX asynchronous I/O for files (`io::macos`) |
+| [`io::unix::termios`](src/io/unix/termios.rs) | Linux, fullrust and macOS terminal attributes, raw and canonical modes, baud rates, flow control, queues, job control and window size |
 | `fs` | files, metadata, directories, links, locks, copy, directory-relative operations |
 | `time`, `rand` | clocks, sleep, the system random generator |
 | `sync`, `thread` | wait/wake on an address; the current thread; creating threads, per system |

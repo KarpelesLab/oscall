@@ -24,6 +24,16 @@
 //! [`ErrorKind::Unsupported`]. What WASI
 //! itself lacks is said in each function.
 //!
+//! # Terminals
+//!
+//! [`is_terminal`] identifies a terminal and [`terminal_size`] reads the
+//! number of rows and columns. Linux, fullrust and macOS also provide
+//! `unix::termios` for changing terminal settings and window dimensions.
+#![cfg_attr(
+    any(target_os = "linux", target_os = "fullrust", target_os = "macos"),
+    doc = "See the [raw mode example](unix::termios)."
+)]
+//!
 //! # I/O that completes later
 //!
 //! Everything above is synchronous: a call returns when its operation is
@@ -455,9 +465,12 @@ impl fmt::Debug for IoSliceMut<'_> {
 
 // Their documentation is in the files: a module each.
 /// What Linux and macOS have in common and the other systems lack: the
-/// commands of device drivers, `ioctl`, and the holes of sparse files.
+/// terminal control via [`termios`](unix::termios), device driver commands
+/// via `ioctl`, and the holes of sparse files.
 #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
 pub mod unix {
+    pub mod termios;
+
     use core::ffi::{c_int, c_ulong, c_void};
 
     use crate::{AsHandle, ErrorKind, Result, sys};
