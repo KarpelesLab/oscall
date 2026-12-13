@@ -1025,6 +1025,8 @@ impl CStrings {
 /// the identity of a child, `fork`.
 #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
 pub mod unix {
+    pub mod accounts;
+
     use super::Signal;
     #[cfg(feature = "alloc")]
     use super::{Child, Command, ExitStatus, Status};
