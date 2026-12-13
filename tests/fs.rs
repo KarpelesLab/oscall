@@ -2889,9 +2889,15 @@ fn punch_hole() {
         fs::punch_hole(&file, i64::MAX as u64, 1).unwrap_err(),
         ErrorKind::InvalidInput
     );
+    // WASI has no such operation, so a nonempty range never reaches the
+    // host. The portable layer checks the handle for an empty range.
     assert_eq!(
         fs::punch_hole(invalid_handle(), 0, 10).unwrap_err(),
-        ErrorKind::BadHandle
+        if cfg!(target_os = "wasi") {
+            ErrorKind::Unsupported
+        } else {
+            ErrorKind::BadHandle
+        }
     );
     assert_eq!(
         fs::punch_hole(invalid_handle(), 0, 0).unwrap_err(),
