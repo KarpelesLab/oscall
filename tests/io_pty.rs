@@ -98,6 +98,15 @@ mod child {
     use super::*;
     use oscall::process::{self, unix};
 
+    // Keep the slave open until the parent has read both writes. On
+    // macOS the last close can discard output still queued for the master.
+    fn check_output(master: oscall::OwnedHandle, mut child: process::Child) {
+        common::expect_pty_bytes(&master, b"OK");
+        assert_eq!(io::write(&master, b"+").unwrap(), 1);
+        let status = child.wait().unwrap();
+        assert!(status.success(), "{status}");
+    }
+
     // Called after fork, with only the calling thread alive.
     fn check_stdio() -> oscall::Result<bool> {
         let input = io::stdin().ok_or(ErrorKind::BadHandle)?;
@@ -108,11 +117,21 @@ mod child {
                 return Ok(false);
             }
         }
+        // Read one byte back through stdin without echoing it. Bound
+        // the wait in case the parent fails to send the acknowledgment.
+        let mut term = tcgetattr(input)?;
+        cfmakeraw(&mut term);
+        term.c_cc[VMIN] = 0;
+        term.c_cc[VTIME] = 50;
+        tcsetattr(input, TCSANOW, &term)?;
+        let mut ack = [0];
         Ok(unix::current_session()? == process::id()
             && unix::current_process_group()? == process::id()
             && tcgetpgrp(input)? == process::id()
             && io::write(output, b"O")? == 1
-            && io::write(error, b"K")? == 1)
+            && io::write(error, b"K")? == 1
+            && io::read(input, &mut ack)? == 1
+            && ack == *b"+")
     }
 
     #[test]
@@ -124,10 +143,9 @@ mod child {
         // SAFETY: in the child nothing needs the previous standard
         // descriptors. It makes only system calls and exits.
         match unsafe { forkpty(None, Some(&SIZE)) }.unwrap() {
-            PtyFork::Parent { master, mut child } => {
+            PtyFork::Parent { master, child } => {
                 assert_eq!(unix::current_session().unwrap(), session);
-                common::expect_pty_bytes(&master, b"OK");
-                assert!(child.wait().unwrap().success());
+                check_output(master, child);
             }
             PtyFork::Child => process::exit(if check_stdio() == Ok(true) { 0 } else { 1 }),
         }
@@ -141,10 +159,9 @@ mod child {
         tcsetwinsize(&slave, &SIZE).unwrap();
         // SAFETY: the child makes only system calls and exits.
         match unsafe { unix::fork() }.unwrap() {
-            unix::Fork::Parent(mut child) => {
+            unix::Fork::Parent(child) => {
                 drop(slave);
-                common::expect_pty_bytes(&master, b"OK");
-                assert!(child.wait().unwrap().success());
+                check_output(master, child);
             }
             unix::Fork::Child => {
                 drop(master);

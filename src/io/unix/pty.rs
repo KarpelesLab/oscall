@@ -223,6 +223,10 @@ pub enum PtyFork {
 /// this call returns. On setup failure only the parent returns, after
 /// collecting the child.
 ///
+/// On macOS closing the last slave descriptor can discard unread output.
+/// If the parent needs the child's final message, let the child wait for
+/// an acknowledgment before exiting.
+///
 /// # Safety
 ///
 /// All requirements of [`fork`](crate::process::unix::fork) apply. The
@@ -234,20 +238,26 @@ pub enum PtyFork {
 ///
 /// ```no_run
 /// # fn main() -> oscall::Result<()> {
-/// use oscall::io::{self, unix::pty::{forkpty, PtyFork}};
+/// use oscall::io::{self, unix::{pty::{forkpty, PtyFork}, termios::*}};
 ///
+/// let mut term = Termios::default();
+/// cfmakesane(&mut term);
+/// cfmakeraw(&mut term); // One-byte reads, no echo.
 /// // SAFETY: the child can replace its standard descriptors and only
-/// // writes to the terminal before immediately exiting.
-/// match unsafe { forkpty(None, None) }? {
+/// // uses unbuffered system calls before exiting.
+/// match unsafe { forkpty(Some(&term), None) }? {
 ///     PtyFork::Parent { master, mut child } => {
-///         let mut buf = [0; 64];
-///         let n = io::read(&master, &mut buf)?;
-///         let status = child.wait()?;
-///         assert!(status.success());
-///         assert_eq!(&buf[..n], b"!");
+///         let mut message = [0];
+///         assert_eq!(io::read(&master, &mut message)?, 1);
+///         assert_eq!(message, *b"!");
+///         assert_eq!(io::write(&master, b"+")?, 1);
+///         assert!(child.wait()?.success());
 ///     }
 ///     PtyFork::Child => {
-///         let ok = io::stdout().is_some_and(|fd| io::write(fd, b"!") == Ok(1));
+///         let mut ack = [0];
+///         let ok = io::stdout().is_some_and(|fd| io::write(fd, b"!") == Ok(1))
+///             && io::stdin().is_some_and(|fd| io::read(fd, &mut ack) == Ok(1))
+///             && ack == *b"+";
 ///         oscall::process::exit(if ok { 0 } else { 1 });
 ///     }
 /// }
