@@ -51,12 +51,26 @@ if [ -z "$qemu" ]; then
     exit 1
 fi
 
+# Some CI runners time out connecting to the upstream server. Alpine
+# mirrors the same release archive. Verify either source before unpacking.
+download_musl() {
+    local base
+    for base in https://musl.libc.org/releases https://distfiles.alpinelinux.org/distfiles/v3.24; do
+        if curl -sSfL --connect-timeout 10 --max-time 60 --retry 1 \
+                -o "$SYSROOT/musl.tar.gz" "$base/musl-$MUSL_VERSION.tar.gz" &&
+            echo "$MUSL_SHA256  $SYSROOT/musl.tar.gz" | sha256sum -c --quiet; then
+            return 0
+        fi
+        echo "Could not download and verify musl $MUSL_VERSION from $base" >&2
+    done
+    return 1
+}
+
 if [ ! -f "$SYSROOT/lib/libc.a" ]; then
     echo "== build musl $MUSL_VERSION for riscv32 ($CC_IMAGE)"
     rm -rf "$SYSROOT"
     mkdir -p "$SYSROOT/lib"
-    curl -sSfL -o "$SYSROOT/musl.tar.gz" "https://musl.libc.org/releases/musl-$MUSL_VERSION.tar.gz"
-    echo "$MUSL_SHA256  $SYSROOT/musl.tar.gz" | sha256sum -c --quiet
+    download_musl
     tar -xzf "$SYSROOT/musl.tar.gz" -C "$SYSROOT"
     # The image has the compiler as plain `gcc`, and no `make`. What `std`
     # needs beside libc is the start files (every variant: which ones are
