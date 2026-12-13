@@ -343,6 +343,23 @@ mod poller {
         /// there, so that a small buffer does not starve the last
         /// registrations.
         next: usize,
+        /// A full buffer left no room to check the timers last time.
+        timers_first: bool,
+    }
+
+    impl State {
+        fn expire(&mut self, events: &mut [RawEvent]) -> Result<usize> {
+            let now = super::monotonic()?;
+            Ok(self
+                .timers
+                .expire(now, events.len(), |index, token, expirations| {
+                    events[index] = RawEvent {
+                        token,
+                        expirations,
+                        ..RawEvent::EMPTY
+                    };
+                }))
+        }
     }
 
     pub(crate) struct Poller(Lock<State>);
@@ -354,6 +371,7 @@ mod poller {
                 woken: false,
                 timers: Timers::new(),
                 next: 0,
+                timers_first: false,
             })))
         }
 
@@ -474,21 +492,59 @@ mod poller {
             }
         }
 
-        /// One `poll_oneoff`, until `deadline` or the earliest timer.
+        /// When descriptors or wake-ups fill the buffer, give the timers
+        /// first turn next time. Alternate so a busy periodic timer cannot
+        /// in turn keep a descriptor waiting forever.
         fn wait_once(
             &self,
             state: &mut State,
             events: &mut [RawEvent],
             deadline: Option<u64>,
         ) -> Result<usize> {
-            let mut count = 0;
+            let first = if state.timers_first {
+                state.expire(events)?
+            } else {
+                0
+            };
+            state.timers_first = false;
+            if first == events.len() {
+                return Ok(first);
+            }
+            let mut count = self.poll_io(state, events, deadline, first)?;
+            // Expire at most once per wait, even for periodic timers.
+            if first == 0 && state.timers.next().is_some() {
+                if count == events.len() {
+                    state.timers_first = true;
+                } else {
+                    match state.expire(&mut events[count..]) {
+                        Ok(expired) => count += expired,
+                        // What was collected is not lost to an error.
+                        Err(_) if count > 0 => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            Ok(count)
+        }
+
+        /// Append wake-ups and ready descriptors to the events so far.
+        fn poll_io(
+            &self,
+            state: &mut State,
+            events: &mut [RawEvent],
+            deadline: Option<u64>,
+            mut count: usize,
+        ) -> Result<usize> {
             if state.woken {
                 state.woken = false;
-                events[0] = RawEvent {
+                events[count] = RawEvent {
                     wake: true,
                     ..RawEvent::EMPTY
                 };
-                count = 1;
+                count += 1;
+                if count == events.len() {
+                    return Ok(count);
+                }
             }
             let total = state.registrations.len();
             let start = if state.next < total { state.next } else { 0 };
@@ -510,7 +566,7 @@ mod poller {
                 (deadline, timer) => deadline.or(timer),
             };
             let timeout = if count > 0 {
-                // Only collect what is ready besides the wake-up.
+                // A wake-up or timer is already in the buffer.
                 Some(Duration::ZERO)
             } else {
                 match until {
@@ -524,12 +580,9 @@ mod poller {
                 // Nothing can happen, and nobody can wake.
                 return Err(ErrorKind::Deadlock.into());
             }
-            if count == events.len() {
-                return Ok(count);
-            }
             match super::poll(&mut fds, timeout) {
                 Ok(_) => {}
-                // The wake-up is not lost to an error.
+                // The events already collected are not lost to an error.
                 Err(_) if count > 0 => return Ok(count),
                 Err(err) => return Err(err),
             }
@@ -560,26 +613,6 @@ mod poller {
                     registration.armed = false;
                 }
             }
-            // The timers that are due, in what room is left: the others
-            // are still due at the next wait.
-            if state.timers.next().is_some() && count < events.len() {
-                let now = match super::monotonic() {
-                    Ok(now) => now,
-                    // What was collected is not lost to an error.
-                    Err(_) if count > 0 => return Ok(count),
-                    Err(err) => return Err(err),
-                };
-                let room = &mut events[count..];
-                count += state
-                    .timers
-                    .expire(now, room.len(), |index, token, expirations| {
-                        room[index] = RawEvent {
-                            token,
-                            expirations,
-                            ..RawEvent::EMPTY
-                        };
-                    });
-            }
             Ok(count)
         }
 
@@ -587,5 +620,32 @@ mod poller {
             self.0.lock().woken = true;
             Ok(())
         }
+    }
+
+    #[test]
+    fn timers_get_a_turn_with_a_single_slot() {
+        use crate::event::Timer;
+
+        let poller = Poller::new().unwrap();
+        let mut events = [RawEvent::EMPTY];
+        for token in [10, 20] {
+            poller
+                .timer(token, Op::Insert(Timer::after(Duration::ZERO)))
+                .unwrap();
+        }
+        // A wake-up fills the buffer just as a ready descriptor would,
+        // including on hosts that cannot poll regular files.
+        for token in [10, 20] {
+            poller.wake().unwrap();
+            assert_eq!(poller.wait(&mut events, None).unwrap(), 1);
+            assert!(events[0].is_wake());
+            poller.wake().unwrap();
+            assert_eq!(poller.wait(&mut events, None).unwrap(), 1);
+            assert!(events[0].is_timer());
+            assert_eq!(events[0].token(), token);
+        }
+        // The last wake-up is still pending.
+        assert_eq!(poller.wait(&mut events, None).unwrap(), 1);
+        assert!(events[0].is_wake());
     }
 }
