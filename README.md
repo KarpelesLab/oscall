@@ -18,8 +18,19 @@ oscall talks to the operating system directly and has **no dependencies**:
 | Windows | `kernel32`, `ntdll`, `ws2_32` | x86_64, x86, aarch64 |
 | WebAssembly | WASI preview 1 | wasm32 |
 
-It is `no_std`; the default `std` feature only adds conversions to and from
-`std` types. On WebAssembly without WASI, the `wasm-random-fill` feature lets
+The crate supports three feature configurations.
+
+| Cargo features | What you get |
+|---|---|
+| `default-features = false` | `no_std` with `core` alone, including directory listing with `fs::Dir` |
+| `default-features = false, features = ["alloc"]` | Also enables APIs that allocate, including `process::Command`, `event::Poller` and the DNS cache |
+| `std` (default) | Enables `alloc`, conversions to and from standard types and borrowing a `std::fs::File` as a handle |
+
+On Linux, a child inherits the current environment with `std`. With
+`alloc` alone it inherits the startup environment from `/proc/self/environ`.
+Use `Command::env` to supply the environment explicitly.
+
+On WebAssembly without WASI, the `wasm-random-fill` feature lets
 `rand` use a `random_fill` function the host provides (`crypto.getRandomValues`
 in a browser): see the `rand` module.
 

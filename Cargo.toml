@@ -27,10 +27,10 @@ targets = [
 
 [features]
 default = ["std"]
-# Conversions to and from `std` types (`std::io::Error`, `OwnedFd`, ...).
-# Without it the crate is `no_std`.
+# Standard library interoperability and the current environment for
+# child processes on Linux. Without this feature the crate is `no_std`.
 std = ["alloc"]
-# Calls that need to allocate (long paths, directory listings, ...).
+# APIs that need to allocate (Poller, Command, the DNS cache).
 alloc = []
 # On WebAssembly without WASI (wasm32-unknown-unknown): `rand` imports
 # `random_fill` from the module `oscall`, which the host must provide, instead

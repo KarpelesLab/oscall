@@ -33,10 +33,12 @@ file exposes the same `pub(crate)` items, so `src/<module>.rs` contains no
 ## Rules
 
 - **No dependencies**, and no `build.rs`.
-- **`no_std`.** `core` only by default. Use `alloc` only behind
+- **`no_std`.** Keep the crate usable with `core` alone when default
+  features are disabled. Use `alloc` only behind
   `#[cfg(feature = "alloc")]`, and offer an allocation-free form of the same
-  operation (caller-provided buffer) whenever one makes sense. `std` is for
-  conversions with `std` types only.
+  operation (caller-provided buffer) whenever one makes sense. The default
+  `std` feature enables `alloc`, standard library interoperability and
+  access to the current environment when spawning children on Linux.
 - **Safe wherever possible.** A function is `unsafe` only when memory safety
   depends on the caller (mapping memory, raw pointers). Every `unsafe` block
   has a `// SAFETY:` comment; every `unsafe fn` a `# Safety` section.

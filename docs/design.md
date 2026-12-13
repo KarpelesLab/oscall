@@ -18,10 +18,12 @@ same result everywhere.
    system call number, structure layout and import is declared in this crate.
    That is what lets one source tree build for fullrust, where `libc` cannot
    link, and it keeps the crate usable at the very bottom of a dependency graph.
-2. **`no_std` first.** The core needs neither `std` nor an allocator. `alloc`
-   adds the calls that must allocate (long paths, directory listings); `std`
-   (default) adds conversions only: `std::io::Error`, `OwnedFd`/`OwnedHandle`,
-   `Path`.
+2. **`no_std` first.** With default features disabled, the crate uses
+   `core` alone. For example, `fs::Dir` carries its own directory buffer.
+   The `alloc` feature adds APIs such as `event::Poller` and `process::Command`.
+   The default `std` feature enables `alloc`, standard type conversions and
+   file handle interoperability. On Linux it also lets child processes
+   inherit the current environment instead of the one at startup.
 3. **Two layers.**
    - `sys`: the raw platform layer, one backend per system. The module is
      private, and what a direct call to the system needs is public as
