@@ -197,9 +197,10 @@ fn strip_prefixes(mut name: &[u8]) -> &[u8] {
     }
 }
 
-/// The part of `path` relative to a preopen, if its name matches.
+/// The part of `path` relative to a preopen, if its name matches. Both
+/// arguments have had their leading slashes and dot components removed.
 fn under_preopen<'a>(path: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
-    let mut relative = strip_prefixes(path).strip_prefix(prefix)?;
+    let mut relative = path.strip_prefix(prefix)?;
     // Match whole components. The empty prefix holds every path.
     if !prefix.is_empty() && !prefix.ends_with(b"/") && !matches!(relative, [] | [b'/', ..]) {
         return None;
@@ -214,12 +215,14 @@ fn under_preopen<'a>(path: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
 #[test]
 fn nested_preopens() {
     for path in ["data/file", "/data/file", "./data/file", ".//./data/file"] {
-        let path = path.as_bytes();
+        let path = strip_prefixes(path.as_bytes());
         assert_eq!(under_preopen(path, b""), Some(b"data/file".as_slice()));
         assert_eq!(under_preopen(path, b"data"), Some(b"file".as_slice()));
+        assert_eq!(under_preopen(path, b"data/"), Some(b"file".as_slice()));
         assert_eq!(under_preopen(path, b"dat"), None);
     }
-    assert_eq!(under_preopen(b"./data", b"data"), Some(b".".as_slice()));
+    let path = strip_prefixes(b"./data");
+    assert_eq!(under_preopen(path, b"data"), Some(b".".as_slice()));
 }
 
 /// Finds the preopened directory `path` is in, and calls `f` with its
@@ -235,6 +238,7 @@ fn resolve<R>(path: &[u8], f: impl FnOnce(i32, &[u8]) -> Result<R>) -> Result<R>
     if path.is_empty() {
         return Err(ErrorKind::NotFound.into());
     }
+    let path = strip_prefixes(path);
     let mut best = None;
     let mut name = [0u8; 512];
     // Preopens come right after the standard descriptors, in a row.
