@@ -1,5 +1,9 @@
 //! What Windows alone has: overlapped I/O, and the completion port that
 //! collects it.
+#![cfg_attr(
+    feature = "alloc",
+    doc = "See [`Operation`] for owned buffers and [`rio`] for registered I/O."
+)]
 //!
 //! On a handle opened for *overlapped* operation, a read or a write is
 //! started and returns at once; it runs in the system, and its outcome is
@@ -17,7 +21,7 @@
 //!   [associated](CompletionPort::associate) with once, for good. Each
 //!   operation that completes on the handle queues a [`Completion`] there,
 //!   and any number of threads [wait](CompletionPort::wait) for them.
-//! - **An [`Operation`]** (with the `alloc` feature): the memory the system
+//! - **An `Operation`** (with the `alloc` feature): the memory the system
 //!   writes to while an operation runs — the `OVERLAPPED` structure and
 //!   the buffer — owned by one object, which starts operations, tells
 //!   their outcome and hands the buffer back. What it starts: reads and
@@ -26,7 +30,7 @@
 //!   an address, and datagrams with their control data
 //!   ([`PacketInfo`], [`ControlBuilder`]); accepting and making
 //!   connections; sending a file on a socket, with what comes before and
-//!   after it, and sequences of buffers and parts of files ([`Packet`]),
+//!   after it, and sequences of buffers and parts of files (`Packet`),
 //!   with their [flags](TransmitFlags) and a socket handed back for reuse
 //!   ([`ReusableSocket`]); waiting for the client of a named pipe; and
 //!   waiting for changes in a directory, in plain, or in
@@ -34,7 +38,7 @@
 //!
 //! Besides those, a [`PinnedOperation`] is an operation on memory the
 //! caller places and pins, with room of its own for what the system
-//! needs besides the buffers, which needs no allocator; [`rio`] is
+//! needs besides the buffers, which needs no allocator; `rio` is
 //! registered I/O, sockets whose receives and sends go through queues
 //! into memory registered once; and named pipes are given an access list
 //! ([`SecurityDescriptor`], from its text or from typed entries) and let
@@ -70,12 +74,12 @@
 //!
 //! The system writes the status of an operation, and what it reads, when
 //! the operation completes, wherever the program has gone by then. An
-//! [`Operation`] makes that sound without `unsafe`:
+//! `Operation` makes that sound without `unsafe`:
 //!
 //! - it owns the `OVERLAPPED` and the buffer, on the heap: moving the
 //!   `Operation`, or forgetting it, moves or frees neither;
 //! - while its operation is in flight it lends nothing out
-//!   ([`take_buffer`](Operation::take_buffer) returns `None`) and starts
+//!   (`take_buffer` returns `None`) and starts
 //!   nothing else ([`ResourceBusy`](ErrorKind::ResourceBusy));
 //! - **dropped in flight, it cancels the operation (`CancelIoEx`) and
 //!   waits for the system to say it is over** before the memory is freed.
@@ -105,11 +109,11 @@
 //! A [`Completion`] is two numbers and a status, copied out of the port:
 //! taking one touches no memory of an operation, so it does not matter to
 //! soundness what a port is handed, by whom. The price is that a
-//! completion names its operation by [number](Operation::id) (the address
+//! completion names its operation by number (the address
 //! of its `OVERLAPPED`), and that **a completion can outlive its
 //! operation**: one dropped in flight still has its packet queued, and the
 //! number can since belong to a new `Operation`. What tells is the
-//! operation itself: [`Operation::result`] is `None` until *its* operation
+//! operation itself: `Operation::result` is `None` until *its* operation
 //! is complete, whatever a completion said.
 //!
 //! # What a port tells, and what it does not
@@ -118,7 +122,7 @@
 //!   that was complete by the time the call that started it returned,
 //!   unless the handle was told otherwise: see
 //!   [below](self#operations-that-are-over-at-once). None is queued when
-//!   the start itself fails: [`Operation::read`] and the others then
+//!   the start itself fails: `Operation::read` and the others then
 //!   return the error.
 //! - A handle has one port, for as long as it lives; associating it again
 //!   fails with [`InvalidInput`](ErrorKind::InvalidInput), as does a
@@ -130,11 +134,11 @@
 //!   thread ends, the system cancels what it still has in flight, which
 //!   completes with [`Canceled`](ErrorKind::Canceled). (The system spares
 //!   the operations of a handle that has a port, but only those that have
-//!   no event, which an [`Operation`]'s always has: see above.) Start
+//!   no event, which an `Operation`'s always has: see above.) Start
 //!   operations from threads that live as long as the operations may.
 //! - A port is not something a
-//!   [`Poller`](crate::event::Poller) can wait for:
-//!   [`event::windows::register`](crate::event::windows::register) refuses
+//!   `Poller` can wait for:
+//!   `event::windows::register` refuses
 //!   its handle. A program waits on one or on the other, or wakes one from
 //!   a thread that waits on the other.
 //!
@@ -147,7 +151,7 @@
 //! from the port for nothing. [`set_completion_modes`] with
 //! [`SKIP_PORT_ON_SUCCESS`](CompletionModes::SKIP_PORT_ON_SUCCESS) tells
 //! the system not to, for one handle, for good; and then
-//! [`Operation::completed_at_start`] is what tells the two kinds of
+//! `Operation::completed_at_start` is what tells the two kinds of
 //! operation apart:
 //!
 //! - `true`: the call that started the operation returned with it
@@ -264,7 +268,7 @@
 //! opened by [`open`] has no
 //! position: [`io::read()`](crate::io::read()) and
 //! [`io::write()`](crate::io::write()) fail on it with
-//! [`InvalidInput`](ErrorKind::InvalidInput), and an [`Operation`] must
+//! [`InvalidInput`](ErrorKind::InvalidInput), and an `Operation` must
 //! say where it reads or writes. A pipe has none to say.
 
 use core::fmt;
@@ -281,7 +285,7 @@ use crate::time::Timestamp;
 use crate::{AsHandle, AsPath, BorrowedHandle, ErrorKind, OwnedHandle, Result};
 
 /// Opens a file as [`fs::open`](crate::fs::open) does, for overlapped
-/// operation (`FILE_FLAG_OVERLAPPED`): what an [`Operation`] and a
+/// operation (`FILE_FLAG_OVERLAPPED`): what an `Operation` and a
 /// [`CompletionPort`] need.
 ///
 /// The handle has no position, and every read or write says its offset:
@@ -290,7 +294,7 @@ use crate::{AsHandle, AsPath, BorrowedHandle, ErrorKind, OwnedHandle, Result};
 /// The file goes through the system's cache, as every file oscall opens
 /// does, and on such a file **the system does a read or a write inside
 /// the call that starts it**: a write of 256 MB took its 0.7 to 1 s in
-/// [`Operation::write`] and was complete when it returned, and no
+/// `Operation::write` and was complete when it returned, and no
 /// operation on a file was seen pending (measured on x86_64 and aarch64).
 /// The completion is queued all the same. What is gained on a file is one
 /// way of waiting for files, pipes and sockets, not time.
@@ -358,7 +362,7 @@ impl Completion {
         self.0.key
     }
 
-    /// The number of the operation ([`Operation::id`]: the address of its
+    /// The number of the operation (`Operation::id`: the address of its
     /// `OVERLAPPED`), or the one given to [`post`](CompletionPort::post).
     ///
     /// The operation may be gone, and its number reused: see the
@@ -444,7 +448,7 @@ impl CompletionPort {
     /// [`net`](crate::net) is open for overlapped operation.
     ///
     /// This does not get in the way of an
-    /// [`event::Poller`](crate::event::Poller) the socket is registered
+    /// `event::Poller` the socket is registered
     /// with, which works through handles of its own.
     pub fn associate_socket(&self, socket: impl AsSocket, key: usize) -> Result<()> {
         let socket = socket.as_socket().as_raw();

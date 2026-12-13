@@ -63,10 +63,9 @@ enum Kind {
 /// # }
 /// ```
 ///
-/// What an [`Operation`](super::Operation) keeps on the heap, the
-/// `OVERLAPPED`, the event it is signalled by and the address of a
-/// datagram, is in this value itself, and the system writes there while
-/// an operation is in flight. That is why an operation is started on a
+/// The `OVERLAPPED`, its event and the address of a datagram live in
+/// this value. The system writes there while an operation is in flight.
+/// That is why an operation is started on a
 /// `Pin<&mut PinnedOperation>` ([`pin!`](core::pin::pin), or
 /// `Box::pin` with an allocator): the value is
 /// then never moved, and its memory never reused before it is dropped,
@@ -106,6 +105,10 @@ enum Kind {
 /// `Operation` otherwise holds: the completion of the operation names it
 /// by [`id`](Self::id), it belongs to the thread that started it, and
 /// the handle should stay open until it is over.
+#[cfg_attr(
+    feature = "alloc",
+    doc = "\nSee also the heap-backed [`Operation`](super::Operation)."
+)]
 pub struct PinnedOperation<R = ()> {
     /// First: its address is the operation's, to the system.
     overlapped: Overlapped,
@@ -202,8 +205,7 @@ impl<R> PinnedOperation<R> {
     }
 
     /// Whether the operation was complete when the call that started it
-    /// returned: see
-    /// [`Operation::completed_at_start`](super::Operation::completed_at_start).
+    /// returned.
     #[inline]
     pub fn completed_at_start(&self) -> bool {
         self.kind.is_some() && self.at_start
@@ -225,8 +227,7 @@ impl<R> PinnedOperation<R> {
     }
 
     /// Waits until the operation is complete and returns its outcome, or
-    /// `None` if `timeout` passes first, or if no operation was started:
-    /// see [`Operation::wait`](super::Operation::wait).
+    /// `None` if `timeout` passes first, or if no operation was started.
     pub fn wait(&self, timeout: Option<Duration>) -> Option<Result<usize>> {
         self.kind?;
         // SAFETY: the structure lives while `self` is borrowed; its status
@@ -242,8 +243,7 @@ impl<R> PinnedOperation<R> {
         self.result()
     }
 
-    /// Asks the system to cancel the operation in flight: see
-    /// [`Operation::cancel`](super::Operation::cancel). `CancelIoEx`.
+    /// Asks the system to cancel the operation in flight (`CancelIoEx`).
     pub fn cancel(&self) -> Result<bool> {
         if !self.is_pending() {
             return Ok(false);
@@ -340,8 +340,7 @@ impl<R> PinnedOperation<R> {
 
     /// Starts reading from `handle` into the `len` bytes at `ptr`, at
     /// `offset` in a file or with `None` for a handle that has no
-    /// positions: see [`Operation::read`](super::Operation::read), whose
-    /// errors are these. Fails with
+    /// positions. Fails with
     /// [`ResourceBusy`](ErrorKind::ResourceBusy) while an operation is in
     /// flight.
     ///
@@ -349,9 +348,9 @@ impl<R> PinnedOperation<R> {
     ///
     /// # Safety
     ///
-    /// As [`Operation::read_kept`](super::Operation::read_kept): the
-    /// memory is writable, and nothing else reads or writes it, until the
-    /// operation is complete. Dropping this waits for that.
+    /// The `len` bytes at `ptr` must stay writable and exclusively available
+    /// to the system until the operation completes. Dropping this waits
+    /// for completion.
     pub unsafe fn read(
         self: Pin<&mut Self>,
         handle: impl AsHandle,
@@ -369,14 +368,15 @@ impl<R> PinnedOperation<R> {
         this.started_status(Kind::Transfer, status)
     }
 
-    /// Starts writing the `len` bytes at `ptr` to `handle`: see
-    /// [`Operation::write`](super::Operation::write).
+    /// Starts writing the `len` bytes at `ptr` to `handle`. The offset
+    /// has the same meaning as for [`read`](Self::read).
     ///
     /// `NtWriteFile`.
     ///
     /// # Safety
     ///
-    /// As [`Operation::write_kept`](super::Operation::write_kept).
+    /// The `len` bytes at `ptr` must stay readable and unchanged until
+    /// the operation completes.
     pub unsafe fn write(
         self: Pin<&mut Self>,
         handle: impl AsHandle,
@@ -433,14 +433,15 @@ impl<R> PinnedOperation<R> {
 
     /// Starts receiving from `socket` into the buffers `bufs` describe,
     /// each filled before the next is used, as
-    /// [`net::recv_vectored`](crate::net::recv_vectored) does: see
-    /// [`Operation::recv_vectored_kept`](super::Operation::recv_vectored_kept).
+    /// [`net::recv_vectored`](crate::net::recv_vectored) does.
     ///
     /// `WSARecv`.
     ///
     /// # Safety
     ///
-    /// As [`Operation::recv_vectored_kept`](super::Operation::recv_vectored_kept).
+    /// Each buffer must stay writable, and nothing else may read or
+    /// write it until the operation completes. The array of descriptors
+    /// itself is only needed during this call.
     pub unsafe fn recv(
         self: Pin<&mut Self>,
         socket: impl AsSocket,
@@ -505,14 +506,15 @@ impl<R> PinnedOperation<R> {
     }
 
     /// Starts sending what the buffers of `bufs` describe, one after the
-    /// other, on `socket`: see
-    /// [`Operation::send_vectored_kept`](super::Operation::send_vectored_kept).
+    /// other, on `socket`.
     ///
     /// `WSASend`.
     ///
     /// # Safety
     ///
-    /// As [`Operation::send_vectored_kept`](super::Operation::send_vectored_kept).
+    /// Each buffer must stay readable and unchanged until the operation
+    /// completes. The array of descriptors itself is only needed during
+    /// this call.
     pub unsafe fn send(
         self: Pin<&mut Self>,
         socket: impl AsSocket,
@@ -539,10 +541,9 @@ impl<R> PinnedOperation<R> {
         self.transmit(socket, bufs, Some(addr), flags)
     }
 
-    /// Starts connecting `socket` to `addr`, which must be bound: see
-    /// [`Operation::connect`](super::Operation::connect). The outcome is
-    /// 0, or the error; [`finish_connect`](Self::finish_connect) makes
-    /// the socket one like any other.
+    /// Starts connecting a bound `socket` to `addr`. On success the
+    /// outcome is 0. Call [`finish_connect`](Self::finish_connect)
+    /// after completion to update the socket's connection context.
     ///
     /// `ConnectEx`.
     pub fn connect(self: Pin<&mut Self>, socket: impl AsSocket, addr: &Address) -> Result<()> {
@@ -558,10 +559,8 @@ impl<R> PinnedOperation<R> {
     }
 
     /// Starts waiting for a client to connect to `server`, an instance
-    /// of a named pipe: see
-    /// [`Operation::connect_pipe`](super::Operation::connect_pipe), whose
-    /// outcomes these are. `Ok(false)`: a client is connected already,
-    /// and nothing was started.
+    /// of a named pipe. Returns `Ok(false)` if a client is connected
+    /// already and nothing was started.
     ///
     /// `ConnectNamedPipe`.
     pub fn connect_pipe(self: Pin<&mut Self>, server: impl AsHandle) -> Result<bool> {
@@ -598,8 +597,8 @@ impl<R> PinnedOperation<R> {
         this.finish_error = finished.err();
     }
 
-    /// Completes a [connect](Self::connect) that has completed: see
-    /// [`Operation::finish_connect`](super::Operation::finish_connect).
+    /// Updates the socket after a [connect](Self::connect) and returns
+    /// the outcome once. Returns `None` until the operation completes.
     pub fn finish_connect(mut self: Pin<&mut Self>) -> Option<Result<()>> {
         if self.kind != Some(Kind::Connect) {
             return None;
@@ -616,9 +615,7 @@ impl<R> PinnedOperation<R> {
             .map_or(Some(Ok(())), |error| Some(Err(error)))
     }
 
-    /// Starts sending a file on `socket`, a connected stream, with
-    /// `flags`: see [`Operation::send_file`](super::Operation::send_file)
-    /// and [`Operation::send_file_flags`](super::Operation::send_file_flags).
+    /// Starts sending a file on `socket`, a connected stream, with `flags`.
     /// With no `file` nothing is sent, which with
     /// [`DISCONNECT`](TransmitFlags::DISCONNECT) is a disconnect.
     ///
@@ -638,8 +635,7 @@ impl<R> PinnedOperation<R> {
 
     /// [`send_file`](Self::send_file), and then the socket is
     /// disconnected for reuse: the operation owns `socket` until
-    /// [`take_reusable`](Self::take_reusable) hands it back. See
-    /// [`Operation::send_file_and_reuse`](super::Operation::send_file_and_reuse).
+    /// [`take_reusable`](Self::take_reusable) hands it back.
     ///
     /// `TransmitFile`, with `TF_REUSE_SOCKET`.
     pub fn send_file_and_reuse(
@@ -703,8 +699,8 @@ impl<R> PinnedOperation<R> {
         self.started(kind, started)
     }
 
-    /// The socket of a send that disconnected it for reuse, once it is
-    /// over: see [`Operation::take_reusable`](super::Operation::take_reusable).
+    /// Takes the socket once [`send_file_and_reuse`](Self::send_file_and_reuse)
+    /// completes.
     pub fn take_reusable(self: Pin<&mut Self>) -> Option<Result<ReusableSocket>> {
         if self.kind != Some(Kind::Reuse) {
             return None;
@@ -771,9 +767,8 @@ impl fmt::Debug for AcceptRoom {
 }
 
 impl PinnedOperation<AcceptRoom> {
-    /// Starts accepting a connection on `listener`, on `socket`: see
-    /// [`Operation::accept`](super::Operation::accept). The operation
-    /// owns the socket until [`take_accepted`](Self::take_accepted)
+    /// Starts accepting a connection on `listener` into `socket`.
+    /// The operation owns the socket until [`take_accepted`](Self::take_accepted)
     /// hands it back, connected.
     ///
     /// `AcceptEx`.
@@ -802,8 +797,7 @@ impl PinnedOperation<AcceptRoom> {
     }
 
     /// The socket of an [accept](Self::accept) that has completed, and
-    /// the address of its peer: see
-    /// [`Operation::take_accepted`](super::Operation::take_accepted).
+    /// the address of its peer.
     pub fn take_accepted(mut self: Pin<&mut Self>) -> Option<Result<(OwnedSocket, Address)>> {
         if self.kind != Some(Kind::Accept) {
             return None;
@@ -871,14 +865,14 @@ impl<const N: usize> fmt::Debug for TransmitRoom<N> {
 }
 
 impl<const N: usize> PinnedOperation<TransmitRoom<N>> {
-    /// Starts sending `head`, a file and `tail` on `socket`, with `flags`:
-    /// see [`Operation::send_file_kept`](super::Operation::send_file_kept).
+    /// Starts sending `head`, a file and `tail` on `socket`, with `flags`.
     ///
     /// `TransmitFile`, with `TRANSMIT_FILE_BUFFERS`.
     ///
     /// # Safety
     ///
-    /// As [`Operation::send_file_kept`](super::Operation::send_file_kept).
+    /// The bytes described by `head` and `tail` must stay readable and
+    /// unchanged until the operation completes.
     pub unsafe fn send_file_with(
         self: Pin<&mut Self>,
         socket: impl AsSocket,
@@ -904,8 +898,7 @@ impl<const N: usize> PinnedOperation<TransmitRoom<N>> {
         unsafe { this.transmit_file(socket, file, buffers, flags) }
     }
 
-    /// Starts sending `packets` (at most `N`) on `socket`, with `flags`:
-    /// see [`Operation::send_packets_kept`](super::Operation::send_packets_kept).
+    /// Starts sending `packets` (at most `N`) on `socket`, with `flags`.
     /// Fails with [`InvalidInput`](ErrorKind::InvalidInput) for more than
     /// `N` of them.
     ///
@@ -913,7 +906,9 @@ impl<const N: usize> PinnedOperation<TransmitRoom<N>> {
     ///
     /// # Safety
     ///
-    /// As [`Operation::send_packets_kept`](super::Operation::send_packets_kept).
+    /// The memory described by every packet must stay readable and
+    /// unchanged until the operation completes. The array of packet
+    /// descriptors is copied on this call.
     pub unsafe fn send_packets(
         self: Pin<&mut Self>,
         socket: impl AsSocket,
@@ -1060,9 +1055,8 @@ impl<const BUFS: usize, const CONTROL: usize> PinnedOperation<MessageRoom<BUFS, 
 
     /// Starts receiving a datagram from `socket` into the buffers `bufs`
     /// describe (at most `BUFS`), with its control data in the room (all
-    /// `CONTROL` bytes of it): see
-    /// [`Operation::recv_msg`](super::Operation::recv_msg). Once it is
-    /// complete, [`control_messages`](Self::control_messages),
+    /// `CONTROL` bytes of it). Once it is complete,
+    /// [`control_messages`](Self::control_messages),
     /// [`message_flags`](Self::message_flags) and
     /// [`source`](PinnedOperation::source) tell what came.
     ///
@@ -1073,8 +1067,8 @@ impl<const BUFS: usize, const CONTROL: usize> PinnedOperation<MessageRoom<BUFS, 
     ///
     /// # Safety
     ///
-    /// As [`Operation::recv_vectored_kept`](super::Operation::recv_vectored_kept):
-    /// the memory of the buffers; `bufs` itself is copied.
+    /// The buffers have the same requirements as for
+    /// [`recv`](PinnedOperation::recv). The descriptors in `bufs` are copied.
     pub unsafe fn recv_msg(
         self: Pin<&mut Self>,
         socket: impl AsSocket,
@@ -1114,16 +1108,16 @@ impl<const BUFS: usize, const CONTROL: usize> PinnedOperation<MessageRoom<BUFS, 
     /// Starts sending what the buffers of `bufs` describe (at most
     /// `BUFS`) as one datagram, to `addr` or to the peer of a connected
     /// socket, with the control messages `control` holds (at most
-    /// `CONTROL` bytes, copied into the room): see
-    /// [`Operation::send_msg_with`](super::Operation::send_msg_with) and
+    /// `CONTROL` bytes, copied into the room). See
     /// [`ControlBuilder`](super::ControlBuilder).
     ///
     /// `WSASendMsg`.
     ///
     /// # Safety
     ///
-    /// As [`Operation::send_vectored_kept`](super::Operation::send_vectored_kept):
-    /// the memory of the buffers; `bufs` and `control` are copied.
+    /// The buffers have the same requirements as for
+    /// [`send`](PinnedOperation::send). The descriptors in `bufs` and
+    /// the control data are copied.
     pub unsafe fn send_msg(
         self: Pin<&mut Self>,
         socket: impl AsSocket,
@@ -1190,8 +1184,7 @@ impl<const BUFS: usize, const CONTROL: usize> PinnedOperation<MessageRoom<BUFS, 
     }
 
     /// The address the datagram of a [`recv_msg`](Self::recv_msg) was
-    /// sent to, and the interface it came in by: see
-    /// [`Operation::packet_info`](super::Operation::packet_info).
+    /// sent to, and the interface it came in by.
     pub fn packet_info(&self) -> Option<PacketInfo> {
         self.control_messages()?
             .find_map(|message| message.packet_info())
@@ -1267,8 +1260,9 @@ impl<const N: usize> PinnedOperation<WatchRoom<N>> {
         }
     }
 
-    /// Starts watching the directory of `directory` for changes, in the
-    /// room's records: see [`Operation::watch`](super::Operation::watch).
+    /// Starts watching `directory` for changes matching `filter`.
+    /// Set `subtree` to include subdirectories. Read the records with
+    /// [`changes`](Self::changes) after completion.
     ///
     /// `ReadDirectoryChangesW` (`NtNotifyChangeDirectoryFile`).
     pub fn watch(
@@ -1280,8 +1274,8 @@ impl<const N: usize> PinnedOperation<WatchRoom<N>> {
         self.start_watch(directory, filter, subtree, Records::Plain)
     }
 
-    /// [`watch`](Self::watch), with extended records: see
-    /// [`Operation::watch_extended`](super::Operation::watch_extended).
+    /// [`watch`](Self::watch) with extended records, read with
+    /// [`extended_changes`](Self::extended_changes).
     ///
     /// `NtNotifyChangeDirectoryFileEx`.
     pub fn watch_extended(
@@ -1294,8 +1288,8 @@ impl<const N: usize> PinnedOperation<WatchRoom<N>> {
     }
 
     /// [`watch`](Self::watch), with full records where the system has
-    /// them, extended ones where it does not: see
-    /// [`Operation::watch_full`](super::Operation::watch_full).
+    /// them, extended ones where it does not. Use
+    /// [`has_full_records`](Self::has_full_records) to tell which.
     ///
     /// `NtNotifyChangeDirectoryFileEx`.
     pub fn watch_full(
@@ -1323,8 +1317,7 @@ impl<const N: usize> PinnedOperation<WatchRoom<N>> {
         Some((records, kind))
     }
 
-    /// The changes a [`watch`](Self::watch) was told of: see
-    /// [`Operation::changes`](super::Operation::changes).
+    /// The changes reported by a completed [`watch`](Self::watch).
     pub fn changes(&self) -> Option<Changes<'_>> {
         match self.records()? {
             (records, Records::Plain) => Some(Changes::of(records)),
@@ -1341,8 +1334,7 @@ impl<const N: usize> PinnedOperation<WatchRoom<N>> {
         }
     }
 
-    /// Whether the watch started last is one of full records: see
-    /// [`Operation::has_full_records`](super::Operation::has_full_records).
+    /// Whether the last watch uses full records.
     pub fn has_full_records(&self) -> bool {
         self.kind == Some(Kind::Watch(Records::Full))
     }
@@ -1437,10 +1429,9 @@ impl<const N: usize> PinnedOperation<ScatterRoom<N>> {
     }
 
     /// Starts reading from the file of `handle`, at `offset`, into the
-    /// pages at `pages` (at most `N`), one after the other: see
-    /// [`Operation::read_scatter`](super::Operation::read_scatter), whose
-    /// demands these are: a file opened without the system's cache
-    /// ([`open_unbuffered`](super::open_unbuffered)), whole pages. The
+    /// pages at `pages` (at most `N`), one after the other. This requires
+    /// whole pages and a file opened without the system's cache
+    /// ([`open_unbuffered`](super::open_unbuffered)). The
     /// addresses are copied into the room, where the system reads them
     /// while the operation runs.
     ///
@@ -1453,8 +1444,7 @@ impl<const N: usize> PinnedOperation<ScatterRoom<N>> {
     ///
     /// # Safety
     ///
-    /// As [`Operation::read_scatter`](super::Operation::read_scatter):
-    /// every address of `pages` is the start of a page that is writable,
+    /// Every address of `pages` is the start of a page that is writable,
     /// and that nothing else reads or writes, until the operation is
     /// complete. Dropping this waits for that; `pages` itself is copied.
     pub unsafe fn read_scatter(
@@ -1470,15 +1460,13 @@ impl<const N: usize> PinnedOperation<ScatterRoom<N>> {
 
     /// Starts writing the pages at `pages` (at most `N`), one after the
     /// other, to the file of `handle` at `offset`: the counterpart of
-    /// [`read_scatter`](Self::read_scatter), with the same demands. See
-    /// [`Operation::write_gather`](super::Operation::write_gather).
+    /// [`read_scatter`](Self::read_scatter), with the same demands.
     ///
     /// `WriteFileGather` (`NtWriteFileGather`).
     ///
     /// # Safety
     ///
-    /// As [`Operation::write_gather`](super::Operation::write_gather):
-    /// every address of `pages` is the start of a page that is readable,
+    /// Every address of `pages` is the start of a page that is readable,
     /// and that nothing writes, until the operation is complete. Dropping
     /// this waits for that; `pages` itself is copied.
     pub unsafe fn write_gather(
