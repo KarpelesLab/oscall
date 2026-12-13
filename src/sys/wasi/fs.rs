@@ -434,26 +434,63 @@ pub(crate) fn handle_space(_: BorrowedHandle<'_>) -> Result<Space> {
 
 pub(crate) fn copy(from: &[u8], to: &[u8]) -> Result<u64> {
     const READ: OpenOptions = OpenOptions::new().read(true);
-    const WRITE: OpenOptions = OpenOptions::new().write(true).create(true);
 
     let source = open(from, &READ)?;
     let source_meta = handle_metadata(source.as_handle())?;
     if source_meta.is_dir() {
         return Err(Error::from_raw_os_error(errno::EISDIR));
     }
-    // The file is only emptied once it is known not to be the source. (A
-    // host that numbers no file cannot tell.)
-    let dest = open(to, &WRITE)?;
+    if strip_prefixes(from) == strip_prefixes(to) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let dest = copy_destination(to, &source_meta)?;
+    crate::fs::copy_loop(source.as_handle(), dest.as_handle())
+}
+
+/// Only empty a file once it is known to be distinct from the source.
+fn copy_destination(to: &[u8], source: &Metadata) -> Result<OwnedHandle> {
+    const WRITE: OpenOptions = OpenOptions::new().write(true);
+
+    // Some hosts give every file inode zero. Exclusive creation can still
+    // establish that the destination is a new file, even for such a host.
+    if source.inode == 0 {
+        return match open(to, &WRITE.create_new(true)) {
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => unsupported(),
+            result => result,
+        };
+    }
+    let dest = open(to, &WRITE.create(true))?;
     let dest_meta = handle_metadata(dest.as_handle())?;
-    if source_meta.inode != 0
-        && (source_meta.device, source_meta.inode) == (dest_meta.device, dest_meta.inode)
-    {
+    if dest_meta.inode == 0 {
+        return unsupported();
+    }
+    if (source.device, source.inode) == (dest_meta.device, dest_meta.inode) {
         return Err(ErrorKind::InvalidInput.into());
     }
     if dest_meta.is_file() {
         set_len(dest.as_handle(), 0)?;
     }
-    crate::fs::copy_loop(source.as_handle(), dest.as_handle())
+    Ok(dest)
+}
+
+#[test]
+fn copy_without_inode_numbers() {
+    extern crate std;
+
+    const DEST: &str = "target/oscall-tests/wasi-copy-no-inode";
+    std::fs::create_dir_all("target/oscall-tests").unwrap();
+    let _ = std::fs::remove_file(DEST);
+    let source = to_metadata(&Filestat::default());
+    let dest = copy_destination(DEST.as_bytes(), &source).unwrap();
+    assert_eq!(crate::io::write(&dest, b"file").unwrap(), 4);
+    drop(dest);
+    // This name could refer to the source itself.
+    assert_eq!(
+        copy_destination(DEST.as_bytes(), &source).unwrap_err(),
+        ErrorKind::Unsupported
+    );
+    assert_eq!(std::fs::read(DEST).unwrap(), b"file");
+    std::fs::remove_file(DEST).unwrap();
 }
 
 pub(crate) fn sync(handle: BorrowedHandle<'_>, data_only: bool) -> Result<()> {
