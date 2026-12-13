@@ -231,8 +231,10 @@ everything; what is mapped, as a list and at an address, and which pages
 are in memory), `mem::macos` (`MAP_JIT`, regions), `mem::windows` (regions,
 large pages),
 `mem::unix` (access patterns, mapping over whatever an address holds),
-`io::unix` (`ioctl`, also for the requests that make a descriptor, and
-the data and holes of sparse files),
+`io::unix` (descriptor duplication and replacement, `ioctl`, also for the
+requests that make a descriptor, and the data and holes of sparse files),
+`io::unix::pty` (opening a master and slave, packet mode, controlling
+terminals, `login_tty` and `forkpty`),
 `io::unix::termios` (terminal settings, line editing, raw mode, input
 and output speeds in baud, flow control, draining and flushing queues,
 serial breaks, foreground process groups, session IDs and window size),
@@ -325,9 +327,12 @@ from a function and a number without allocating, with a name and a stack
 size, joined or detached; where the stack is; a quality of service class
 on macOS, a priority and affinity on Windows), `process::unix` (signals, groups and sessions,
 limits of the process and of a child, the user, groups and file creation
-mask of a child, `fork`), `process::linux` (namespaces, the maps of a
+mask of a child, `fork`), `process::unix::accounts` (user and group records,
+membership and local file cursors), `process::unix::signals` (thread masks,
+pending signals, synchronous waits, timed waits on Linux and fullrust,
+delivery and handlers), `process::linux` (namespaces, the maps of a
 user namespace and the clock offsets of a time namespace, process
-descriptors, the identifiers of namespaces, a plain signal handler,
+descriptors, the identifiers of namespaces,
 starting a child in new
 namespaces or
 in a cgroup, `prctl` attributes, a signal for the child whose parent goes

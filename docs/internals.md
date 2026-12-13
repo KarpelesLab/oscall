@@ -1812,13 +1812,25 @@ locally are skipped on those branches; the privileged container, which also
 runs on arm64, and the virtual machines are not) (`gh run list --branch
 wip/<topic>`, `gh run view <id> --log-failed`).
 
-## Handles are private to the process
+## Handles are private by default
 
-Every handle and socket oscall creates is close-on-exec (`O_CLOEXEC`,
+By default a new handle or socket is close-on-exec (`O_CLOEXEC`,
 `SOCK_CLOEXEC`) or non-inheritable (Windows), atomically at creation where
-the system allows it. Passing one to a child process is an explicit request.
-Likewise, writing to a closed pipe or socket returns `BrokenPipe`; oscall
-never lets `SIGPIPE` be raised for a socket (`MSG_NOSIGNAL`, `SO_NOSIGPIPE`).
+the system allows it. `io::duplicate` and `io::unix::duplicate_min` use
+`F_DUPFD_CLOEXEC`. The Unix `dup` and `dup2` APIs explicitly request
+inheritable copies. Duplicating a descriptor onto itself with `dup2`
+preserves its flags. Linux and fullrust use `dup3` for atomic replacement
+with a choice of close-on-exec. On macOS `duplicate_into` sets the flag
+with a separate `fcntl` after `dup2`.
+
+`login_tty` makes the slave the controlling terminal of a new session and
+leaves descriptors 0, 1 and 2 inheritable. If the slave already occupies
+one of those slots it must have close-on-exec cleared explicitly.
+`forkpty` uses a pipe to report setup errors to the parent, keeping the
+child's write end above the standard descriptors during redirection.
+
+Writing to a closed pipe or socket can return `BrokenPipe`. For sockets
+oscall suppresses `SIGPIPE` with `MSG_NOSIGNAL` or `SO_NOSIGPIPE`.
 
 ## Landing a change
 

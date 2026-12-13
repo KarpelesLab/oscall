@@ -6,7 +6,7 @@
 //! writes through a handle. Sockets have their own functions in
 //! [`net`](crate::net).
 //!
-//! Each function is one system call. A read or a write may transfer fewer
+//! Each read or write is one I/O operation and may transfer fewer
 //! bytes than asked; a call interrupted by a signal fails with
 //! [`ErrorKind::Interrupted`] and may be
 //! retried.
@@ -31,7 +31,7 @@
 //! `unix::termios` for changing terminal settings and window dimensions.
 #![cfg_attr(
     any(target_os = "linux", target_os = "fullrust", target_os = "macos"),
-    doc = "See the [raw mode example](unix::termios)."
+    doc = "See the [raw mode example](unix::termios) and [opening a pseudo-terminal pair](unix::pty)."
 )]
 //!
 //! # I/O that completes later
@@ -465,9 +465,8 @@ impl fmt::Debug for IoSliceMut<'_> {
 // ---------------------------------------------------------------------------
 
 // Their documentation is in the files: a module each.
-/// What Linux and macOS have in common and the other systems lack: the
-/// terminal control via [`termios`](unix::termios), device driver commands
-/// via `ioctl`, and the holes of sparse files.
+/// Unix descriptor duplication, [terminal settings](unix::termios),
+/// [pseudo-terminals](unix::pty), device commands and sparse files.
 #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
 pub mod unix {
     pub mod pty;
