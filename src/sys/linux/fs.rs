@@ -419,6 +419,17 @@ pub(crate) fn punch_hole(handle: BorrowedHandle<'_>, offset: u64, len: u64) -> R
     /// `FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE`: the kernel takes the
     /// second only with the first.
     const MODE: usize = 0x01 | 0x02;
+    // KEEP_SIZE preserves the length, but a punch past EOF can still
+    // release storage reserved there by an earlier fallocate.
+    let meta = handle_metadata(handle)?;
+    let len = if meta.is_file() {
+        len.min(meta.len().saturating_sub(offset))
+    } else {
+        len
+    };
+    if len == 0 {
+        return Ok(());
+    }
     let fd = handle.as_raw();
     #[cfg(target_pointer_width = "64")]
     // SAFETY: no memory is involved.

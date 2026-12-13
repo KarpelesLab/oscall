@@ -428,3 +428,55 @@ fn space_counts_files() {
         assert!(space.files_free() <= space.files() || space.files() == 0);
     }
 }
+
+/// Even an existing storage reservation past EOF must be left alone.
+#[cfg(any(target_os = "linux", target_os = "fullrust"))]
+#[test]
+fn punch_hole_keeps_reservation() {
+    use oscall::raw::linux::syscall;
+
+    let dir = common::tmp_dir("fs-punch-hole-reservation");
+    let options = OpenOptions::new().write(true).create_new(true);
+    let file = fs::open(s(&dir.join("file")), &options).unwrap();
+    const LEN: u64 = 64 * 1024;
+    const FAR: u64 = 1 << 20;
+    const KEEP_SIZE: usize = 1;
+    fs::set_len(&file, LEN).unwrap();
+    // Reserve a MiB beyond EOF without extending the file.
+    #[cfg(target_pointer_width = "64")]
+    // SAFETY: fallocate takes four integers.
+    let reserved = unsafe { syscall!(FALLOCATE, file.as_raw(), KEEP_SIZE, FAR, FAR) };
+    #[cfg(target_pointer_width = "32")]
+    // SAFETY: the offset and length each take two registers, low half first.
+    let reserved = unsafe { syscall!(FALLOCATE, file.as_raw(), KEEP_SIZE, FAR, 0, FAR, 0) };
+    if let Err(error) = reserved {
+        assert!(matches!(
+            error.kind(),
+            ErrorKind::Unsupported | ErrorKind::InvalidInput
+        ));
+        common::note(&format!(
+            "no fallocate with KEEP_SIZE on this filesystem: {error}"
+        ));
+        return;
+    }
+    fs::sync_all(&file).unwrap();
+    let before = fs::handle_metadata(&file).unwrap();
+    assert_eq!(before.len(), LEN);
+    if before.blocks() == 0 {
+        common::note("the filesystem reports no reserved blocks");
+        return;
+    }
+
+    // A range entirely past EOF, then one that starts in the file.
+    for start in [FAR, 0] {
+        match fs::punch_hole(&file, start, 2 * FAR - start) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::Unsupported => return,
+            Err(error) => panic!("punch_hole: {error:?}"),
+        }
+        fs::sync_all(&file).unwrap();
+        let after = fs::handle_metadata(&file).unwrap();
+        assert_eq!(after.len(), LEN);
+        assert_eq!(after.blocks(), before.blocks());
+    }
+}

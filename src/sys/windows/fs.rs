@@ -750,7 +750,7 @@ pub(crate) fn set_len(handle: BorrowedHandle<'_>, len: u64) -> Result<()> {
     })
 }
 
-pub(crate) fn allocate(handle: BorrowedHandle<'_>, len: u64) -> Result<()> {
+fn standard_info(handle: BorrowedHandle<'_>) -> Result<FileStandardInfo> {
     let mut info = FileStandardInfo::default();
     // SAFETY: `info` is the structure of this class, of the size given.
     cvt(unsafe {
@@ -761,6 +761,11 @@ pub(crate) fn allocate(handle: BorrowedHandle<'_>, len: u64) -> Result<()> {
             size_of::<FileStandardInfo>() as u32,
         )
     })?;
+    Ok(info)
+}
+
+pub(crate) fn allocate(handle: BorrowedHandle<'_>, len: u64) -> Result<()> {
+    let info = standard_info(handle)?;
     let len = len as i64;
     // An allocation smaller than the file would cut the file.
     if len > info.allocation_size {
@@ -781,12 +786,18 @@ pub(crate) fn allocate(handle: BorrowedHandle<'_>, len: u64) -> Result<()> {
 }
 
 pub(crate) fn punch_hole(handle: BorrowedHandle<'_>, offset: u64, len: u64) -> Result<()> {
+    // A range past the end must not even change the sparse attribute.
+    let size = standard_info(handle)?.end_of_file.max(0) as u64;
+    let end = (offset + len).min(size);
+    if offset >= end {
+        return Ok(());
+    }
     // Without the attribute, the range is written with zeroes and keeps
     // its storage. It needs no input: absent, it means to set it.
     control(handle, FSCTL_SET_SPARSE, ptr::null(), 0)?;
     // `FILE_ZERO_DATA_INFORMATION`: the first byte, and the one after the
-    // last. NTFS does not make the file longer for a range past its end.
-    let zero = [offset as i64, (offset + len) as i64];
+    // last.
+    let zero = [offset as i64, end as i64];
     control(
         handle,
         FSCTL_SET_ZERO_DATA,

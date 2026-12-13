@@ -2905,6 +2905,18 @@ fn punch_hole() {
     );
     fs::punch_hole(&file, 10, 0).unwrap();
 
+    // A punch past EOF must leave even the sparse attribute unchanged.
+    #[cfg(windows)]
+    {
+        use fs::windows::MetadataExt;
+        const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x200;
+        let sparse =
+            || fs::handle_metadata(&file).unwrap().file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE;
+        let before = sparse();
+        fs::punch_hole(&file, LEN, 4096).unwrap();
+        assert_eq!(sparse(), before);
+    }
+
     // Not aligned to anything: partial blocks at both edges.
     const START: u64 = 1000;
     const END: u64 = LEN - 3000;
