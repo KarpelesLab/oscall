@@ -236,6 +236,16 @@ pub(crate) fn session(pid: u32) -> Result<u32> {
     unsafe { syscall!(GETSID, pid) }.map(|sid| sid as u32)
 }
 
+pub(crate) fn set_process_group(pid: u32, group: u32) -> Result<()> {
+    // SAFETY: the call takes two integer IDs.
+    unsafe { syscall!(SETPGID, pid, group) }.map(drop)
+}
+
+pub(crate) fn create_session() -> Result<u32> {
+    // SAFETY: the call takes no arguments.
+    unsafe { syscall!(SETSID) }.map(|id| id as u32)
+}
+
 #[cfg(feature = "alloc")]
 pub(crate) use spawn::{Child, fork, spawn, wait_pidfd};
 

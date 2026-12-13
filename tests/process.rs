@@ -26,6 +26,30 @@ fn ids() {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+#[test]
+fn current_session_and_group() {
+    use oscall::ErrorKind;
+    use process::unix;
+
+    let id = process::id();
+    assert_eq!(unix::current_session().unwrap(), unix::session(id).unwrap());
+    assert_eq!(
+        unix::current_process_group().unwrap(),
+        unix::process_group(id).unwrap()
+    );
+    for invalid in [1 << 31, u32::MAX] {
+        assert_eq!(
+            unix::set_process_group(invalid, 0).unwrap_err(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            unix::set_process_group(0, invalid).unwrap_err(),
+            ErrorKind::InvalidInput
+        );
+    }
+}
+
 /// The arguments of this process, which are the test harness's: the same
 /// as `std` has.
 #[test]
@@ -530,6 +554,31 @@ fn helper_child_process() {
     #[cfg(all(feature = "alloc", not(windows)))]
     if mode == "fork" {
         children::fork_helper();
+    }
+    #[cfg(not(windows))]
+    if mode == "session" || mode == "group" {
+        use oscall::ErrorKind;
+        use process::unix;
+
+        let id = process::id();
+        let session = unix::current_session().unwrap();
+        let inherited = unix::current_process_group().unwrap();
+        assert_ne!(inherited, id);
+        if mode == "session" {
+            assert_eq!(unix::create_session().unwrap(), id);
+            assert_eq!(unix::current_session().unwrap(), id);
+            assert!(unix::set_process_group(0, inherited).is_err());
+        } else {
+            unix::set_process_group(id, inherited).unwrap();
+            unix::set_process_group(0, 0).unwrap();
+            assert_eq!(unix::current_session().unwrap(), session);
+        }
+        assert_eq!(unix::current_process_group().unwrap(), id);
+        assert_eq!(
+            unix::create_session().unwrap_err(),
+            ErrorKind::PermissionDenied
+        );
+        process::exit(0);
     }
     panic!("unknown helper mode {mode}");
 }
@@ -1536,6 +1585,17 @@ mod children {
         }
         let error = unix::send_signal_to_group(1, 0).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn change_session_and_group() {
+        // Each change is process-wide, so make it in its own helper.
+        for mode in ["session", "group"] {
+            if let Some(status) = helper(mode, &[]) {
+                assert!(status.success(), "{mode}: {status:?}");
+            }
+        }
     }
 
     #[test]

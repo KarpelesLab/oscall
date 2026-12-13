@@ -1253,6 +1253,45 @@ pub mod unix {
         sys::process::session(super::checked_pid(pid)?)
     }
 
+    /// The process group of the caller (`getpgid(0)`).
+    pub fn current_process_group() -> Result<u32> {
+        sys::process::process_group(0)
+    }
+
+    /// The session of the caller (`getsid(0)`).
+    pub fn current_session() -> Result<u32> {
+        sys::process::session(0)
+    }
+
+    /// Moves the caller or one of its children to a process group
+    /// (`setpgid`). A zero `pid` selects the caller. A zero `group` selects
+    /// the process's own ID, creating a new group if necessary.
+    ///
+    /// The process and group must belong to the same session. A session
+    /// leader cannot change groups. A parent can move a child only before
+    /// it executes a program. To set a child's group at spawn time use
+    /// `CommandExt::process_group` with the `alloc` feature.
+    ///
+    /// Either identifier exceeding `i32::MAX` gives [`ErrorKind::InvalidInput`].
+    pub fn set_process_group(pid: u32, group: u32) -> Result<()> {
+        if pid > i32::MAX as u32 || group > i32::MAX as u32 {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        sys::process::set_process_group(pid, group)
+    }
+
+    /// Creates a session and process group led by the calling process
+    /// (`setsid`). The new session has no controlling terminal. The returned
+    /// session ID and the new group ID both equal the caller's process ID.
+    ///
+    /// This affects the whole process. It fails with
+    /// [`ErrorKind::PermissionDenied`] if the caller already leads a process
+    /// group. To start a child in a new session use `CommandExt::new_session`
+    /// with the `alloc` feature.
+    pub fn create_session() -> Result<u32> {
+        sys::process::create_session()
+    }
+
     /// What [`CommandExt`] sets besides the group and the session.
     #[cfg(feature = "alloc")]
     #[derive(Clone, Copy)]

@@ -24,6 +24,8 @@ unsafe extern "C" {
     fn getppid() -> c_int;
     fn getpgid(pid: c_int) -> c_int;
     fn getsid(pid: c_int) -> c_int;
+    fn setpgid(pid: c_int, group: c_int) -> c_int;
+    fn setsid() -> c_int;
     #[link_name = "kill"]
     fn c_kill(pid: c_int, signal: c_int) -> c_int;
     fn faccessat(dir: c_int, path: *const c_char, mode: c_int, flags: c_int) -> c_int;
@@ -213,6 +215,16 @@ pub(crate) fn session(pid: u32) -> Result<u32> {
     cvt(unsafe { getsid(pid as c_int) }).map(|sid| sid as u32)
 }
 
+pub(crate) fn set_process_group(pid: u32, group: u32) -> Result<()> {
+    // SAFETY: the call takes two integer IDs.
+    cvt(unsafe { setpgid(pid as c_int, group as c_int) }).map(drop)
+}
+
+pub(crate) fn create_session() -> Result<u32> {
+    // SAFETY: the call takes no arguments.
+    cvt(unsafe { setsid() }).map(|id| id as u32)
+}
+
 #[cfg(feature = "alloc")]
 pub(crate) use spawn::{Child, fork, spawn};
 
@@ -224,7 +236,8 @@ mod spawn {
     use core::sync::atomic::{AtomicBool, Ordering};
 
     use super::{
-        _exit, RUsage, SIGKILL, SIGSTOP, c_kill, raw_limit, resource_number, setrlimit, usage_from,
+        _exit, RUsage, SIGKILL, SIGSTOP, c_kill, raw_limit, resource_number, setpgid, setrlimit,
+        setsid, usage_from,
     };
     use crate::process::{CStrings, Command, ExitStatus, ResourceUsage, Stdio};
     use crate::sys::io::fcntl;
@@ -287,8 +300,6 @@ mod spawn {
         fn dup2(fd: c_int, new: c_int) -> c_int;
         fn close(fd: c_int) -> c_int;
         fn chdir(path: *const c_char) -> c_int;
-        fn setsid() -> c_int;
-        fn setpgid(pid: c_int, group: c_int) -> c_int;
     }
 
     const SIG_SETMASK: c_int = 3;
