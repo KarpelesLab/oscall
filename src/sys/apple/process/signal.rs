@@ -9,6 +9,7 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32};
 use core::time::Duration;
 
 use crate::process::Wake;
+use crate::process::unix::signals::Disposition;
 use crate::sys::{cvt, errno, last_error};
 use crate::{AsHandle, BorrowedHandle, ErrorKind, OwnedHandle, Result};
 
@@ -20,18 +21,19 @@ const SIGILL: i32 = 4;
 const SIGTRAP: i32 = 5;
 const SIGFPE: i32 = 8;
 const SIGKILL: i32 = 9;
-const SIGBUS: i32 = 10;
+pub(crate) const SIGBUS: i32 = 10;
 const SIGSEGV: i32 = 11;
-const SIGSYS: i32 = 12;
-const SIGURG: i32 = 16;
+pub(crate) const SIGSYS: i32 = 12;
+pub(crate) const SIGURG: i32 = 16;
 const SIGSTOP: i32 = 17;
+pub(crate) const SIGTSTP: i32 = 18;
 const SIGCONT: i32 = 19;
 const SIGCHLD: i32 = 20;
-const SIGIO: i32 = 23;
+pub(crate) const SIGIO: i32 = 23;
 const SIGWINCH: i32 = 28;
 const SIGINFO: i32 = 29;
 /// The highest signal number (`NSIG - 1`).
-const SIGNALS: usize = 31;
+pub(crate) const SIGNALS: usize = 31;
 
 const SIG_DFL: usize = 0;
 const SIG_IGN: usize = 1;
@@ -78,6 +80,57 @@ unsafe extern "C" {
     fn poll(fds: *mut PollFd, count: u32, timeout: c_int) -> c_int;
     fn sched_yield() -> c_int;
     fn raise(signal: c_int) -> c_int;
+    fn pthread_sigmask(how: c_int, set: *const Mask, old: *mut Mask) -> c_int;
+    fn pthread_self() -> *mut c_void;
+    fn pthread_kill(thread: *mut c_void, signal: c_int) -> c_int;
+    fn sigpending(set: *mut Mask) -> c_int;
+    fn sigsuspend(set: *const Mask) -> c_int;
+    fn sigwait(set: *const Mask, signal: *mut c_int) -> c_int;
+}
+
+pub(crate) type Mask = u32;
+pub(crate) const BLOCK: c_int = 1;
+pub(crate) const UNBLOCK: c_int = 2;
+pub(crate) const SETMASK: c_int = 3;
+
+// The pthread routines and sigwait return the error number directly.
+fn check(ret: c_int) -> Result<()> {
+    match ret {
+        0 => Ok(()),
+        code => Err(crate::Error::from_raw_os_error(code)),
+    }
+}
+
+pub(crate) fn mask(how: c_int, set: Option<Mask>) -> Result<Mask> {
+    let set = set.as_ref().map_or(core::ptr::null(), core::ptr::from_ref);
+    let mut old = 0;
+    // SAFETY: set is null or a sigset_t and old is writable.
+    check(unsafe { pthread_sigmask(how, set, &raw mut old) })?;
+    Ok(old)
+}
+
+pub(crate) fn pending() -> Result<Mask> {
+    let mut set = 0;
+    // SAFETY: space for one sigset_t.
+    cvt(unsafe { sigpending(&raw mut set) })?;
+    Ok(set)
+}
+
+pub(crate) fn suspend(set: Mask) -> Result<()> {
+    // SAFETY: set is a sigset_t for the duration of the call.
+    cvt(unsafe { sigsuspend(&raw const set) }).map(drop)
+}
+
+pub(crate) fn wait(set: Mask) -> Result<i32> {
+    let mut signal = 0;
+    // SAFETY: set is a sigset_t of blocked signals and signal is writable.
+    check(unsafe { sigwait(&raw const set, &raw mut signal) })?;
+    Ok(signal)
+}
+
+pub(crate) fn raise_thread(signal: i32) -> Result<()> {
+    // SAFETY: the current thread remains valid during the call.
+    check(unsafe { pthread_kill(pthread_self(), signal) })
 }
 
 fn sigaction(signal: i32, new: Option<&Action>, old: Option<&mut Action>) -> Result<()> {
@@ -234,9 +287,33 @@ fn handlers_done() -> bool {
     false
 }
 
+/// A signal the program can use.
+pub(crate) const fn valid(signal: i32) -> bool {
+    signal >= 1 && signal <= SIGNALS as i32
+}
+
+/// The numbers accepted by both `Signals` and `SignalSet`.
+pub(crate) const fn asynchronous(signal: i32) -> bool {
+    valid(signal)
+        && !matches!(
+            signal,
+            SIGKILL | SIGSTOP | SIGILL | SIGTRAP | SIGBUS | SIGFPE | SIGSEGV | SIGSYS
+        )
+}
+
+pub(crate) fn disposition(signal: i32) -> Result<Disposition> {
+    let mut current = Action::new(SIG_DFL, 0);
+    sigaction(signal, None, Some(&mut current))?;
+    Ok(match current.handler {
+        SIG_DFL => Disposition::Default,
+        SIG_IGN => Disposition::Ignored,
+        _ => Disposition::Handler,
+    })
+}
+
 /// Takes the slot of `signal` for the caller, who must release it.
 fn claim(signal: i32) -> Result<&'static Slot> {
-    if signal < 1 {
+    if !valid(signal) {
         return Err(ErrorKind::InvalidInput.into());
     }
     let slot = SLOTS.get(signal as usize).ok_or(ErrorKind::InvalidInput)?;
@@ -292,6 +369,39 @@ pub(crate) fn set_disposition(signal: i32, ignore: bool) -> Result<()> {
     result
 }
 
+// <sys/signal.h>
+pub(crate) const HANDLER_RESTART: usize = SA_RESTART as usize;
+pub(crate) const HANDLER_ON_STACK: usize = SA_ONSTACK as usize;
+pub(crate) const HANDLER_NO_DEFER: usize = 0x0010;
+pub(crate) const HANDLER_RESET: usize = 0x0004;
+
+/// # Safety
+///
+/// `handler` is an `extern "C" fn(i32)` that may run at any point of any thread.
+pub(crate) unsafe fn set_handler(
+    signal: i32,
+    handler: usize,
+    flags: usize,
+    mask: Mask,
+) -> Result<()> {
+    if matches!(signal, SIGKILL | SIGSTOP) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let slot = claim(signal)?;
+    let action = Action {
+        handler,
+        flags: flags as c_int,
+        mask,
+    };
+    let result = sigaction(signal, Some(&action), None);
+    if result.is_ok() {
+        // SAFETY: the slot is ours and nothing else accesses previous.
+        unsafe { *slot.previous.get() = action };
+    }
+    slot.state.store(FREE, SeqCst);
+    result
+}
+
 pub(crate) struct Signals {
     /// The pipe the handler writes to: readable when a signal of the set
     /// may be pending. Both ends are left open for ever in the unlikely
@@ -321,10 +431,7 @@ impl Signals {
             // What cannot be caught; and the faults of the thread itself,
             // which make no sense as notifications: returning from the
             // handler would run the faulting instruction again.
-            if matches!(
-                signal,
-                SIGKILL | SIGSTOP | SIGILL | SIGTRAP | SIGBUS | SIGFPE | SIGSEGV | SIGSYS
-            ) {
+            if !asynchronous(signal) {
                 return Err(ErrorKind::InvalidInput.into());
             }
             if this.contains(signal) {

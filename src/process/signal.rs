@@ -92,6 +92,10 @@ pub(crate) enum Wake {
 /// ordinary thread, with [`try_next`](Self::try_next) or
 /// [`wait`](Self::wait).
 ///
+/// On Linux and macOS, `process::unix::signals` also provides per-thread
+/// masks and synchronous waits for blocked signals. A subscription needs
+/// the signal unblocked on a thread that can receive it.
+///
 /// ```no_run
 /// use oscall::process::{Signal, Signals};
 ///

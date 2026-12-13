@@ -64,6 +64,9 @@
 //! process groups and sessions are in `unix`, console process groups in
 //! `windows`.
 //!
+//! Use `unix::signals` for thread masks, synchronous waits and explicit
+//! handlers. Use `unix::accounts` for user and group database lookups.
+//!
 //! # Not covered
 //!
 //! Scheduling priorities: a Unix `nice` value and a Windows priority class
@@ -75,8 +78,6 @@
 //! Asking another process to stop has no portable form either: a signal
 //! reaches any process (`unix::send_signal`), a console control event only
 //! the processes of a console, by group (`windows::send_ctrl_event`).
-//!
-//! oscall installs no signal handler unless a [`Signals`] exists.
 //!
 //! # WebAssembly
 //!
@@ -1021,11 +1022,12 @@ impl CStrings {
     }
 }
 
-/// What Linux and macOS add: signals, process groups and sessions, limits,
-/// the identity of a child, `fork`.
+/// Unix [signal handling](unix::signals), [user and group records](unix::accounts),
+/// process groups, sessions, limits, child identity and `fork`.
 #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
 pub mod unix {
     pub mod accounts;
+    pub mod signals;
 
     use super::Signal;
     #[cfg(feature = "alloc")]

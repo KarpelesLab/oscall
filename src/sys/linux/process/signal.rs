@@ -14,6 +14,7 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32};
 use core::time::Duration;
 
 use crate::process::Wake;
+use crate::process::unix::signals::Disposition;
 use crate::sys::time::Timespec;
 use crate::sys::{errno, syscall};
 use crate::{AsHandle, BorrowedHandle, ErrorKind, OwnedHandle, Result};
@@ -25,14 +26,17 @@ pub(crate) const INTERRUPT: i32 = 2;
 pub(crate) const TERMINATE: i32 = 15;
 const SIGILL: i32 = 4;
 const SIGTRAP: i32 = 5;
-const SIGBUS: i32 = 7;
+pub(crate) const SIGBUS: i32 = 7;
 const SIGFPE: i32 = 8;
 const SIGKILL: i32 = 9;
 const SIGSEGV: i32 = 11;
 const SIGSTOP: i32 = 19;
-const SIGSYS: i32 = 31;
+pub(crate) const SIGSYS: i32 = 31;
+pub(crate) const SIGTSTP: i32 = 20;
+pub(crate) const SIGURG: i32 = 23;
+pub(crate) const SIGIO: i32 = 29;
 /// The highest signal number (`_NSIG`).
-const SIGNALS: usize = 64;
+pub(crate) const SIGNALS: usize = 64;
 
 /// The first three real-time signals are not the program's: glibc keeps 32
 /// and 33 (thread cancellation, `setuid` across threads), musl 32 to 34.
@@ -52,6 +56,69 @@ const SA_RESTART: usize = 0x1000_0000;
 
 /// The size of the kernel's `sigset_t`: 64 signals, on every architecture.
 const SIGSET_SIZE: usize = 8;
+
+pub(crate) type Mask = u64;
+pub(crate) const BLOCK: usize = 0;
+pub(crate) const UNBLOCK: usize = super::SIG_UNBLOCK;
+pub(crate) const SETMASK: usize = 2;
+
+pub(crate) fn mask(how: usize, set: Option<Mask>) -> Result<Mask> {
+    let set = set.as_ref().map_or(core::ptr::null(), core::ptr::from_ref);
+    let mut old: Mask = 0;
+    // SAFETY: on the supported little-endian architectures a u64 is
+    // the kernel's one or two native words. A null set only queries.
+    unsafe { syscall!(RT_SIGPROCMASK, how, set, &raw mut old, SIGSET_SIZE)? };
+    Ok(old)
+}
+
+pub(crate) fn pending() -> Result<Mask> {
+    let mut set: Mask = 0;
+    // SAFETY: space for the kernel's entire sigset_t.
+    unsafe { syscall!(RT_SIGPENDING, &raw mut set, SIGSET_SIZE)? };
+    Ok(set)
+}
+
+pub(crate) fn suspend(set: Mask) -> Result<()> {
+    // SAFETY: set holds a kernel sigset_t.
+    unsafe { syscall!(RT_SIGSUSPEND, &raw const set, SIGSET_SIZE) }.map(drop)
+}
+
+pub(crate) fn wait(set: Mask) -> Result<i32> {
+    timed_wait(set, None)
+}
+
+pub(crate) fn timed_wait(set: Mask, timeout: Option<Duration>) -> Result<i32> {
+    let ts = timeout.map(Timespec::from_duration);
+    let timeout = ts.as_ref().map_or(core::ptr::null(), core::ptr::from_ref);
+    // SAFETY: set holds a kernel sigset_t, the siginfo output is optional
+    // and the timeout is null or points to a 64-bit kernel timespec.
+    let signal = unsafe {
+        #[cfg(target_pointer_width = "64")]
+        {
+            syscall!(RT_SIGTIMEDWAIT, &raw const set, 0, timeout, SIGSET_SIZE)?
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            syscall!(
+                RT_SIGTIMEDWAIT_TIME64,
+                &raw const set,
+                0,
+                timeout,
+                SIGSET_SIZE
+            )?
+        }
+    };
+    Ok(signal as i32)
+}
+
+pub(crate) fn raise_thread(signal: i32) -> Result<()> {
+    // SAFETY: all arguments are numbers, targeting only the current thread.
+    unsafe {
+        let pid = syscall!(GETPID)?;
+        let tid = syscall!(GETTID)?;
+        syscall!(TGKILL, pid, tid, signal).map(drop)
+    }
+}
 
 /// The kernel's `struct sigaction` (`include/linux/signal_types.h`), which
 /// is not libc's: the handler, the flags as an `unsigned long`, the
@@ -276,9 +343,33 @@ fn handlers_done() -> bool {
     false
 }
 
+/// A signal the program can use.
+pub(crate) const fn valid(signal: i32) -> bool {
+    signal >= 1 && signal <= SIGNALS as i32 && (signal < LIBC_FIRST || signal > LIBC_LAST)
+}
+
+/// The numbers accepted by both `Signals` and `SignalSet`.
+pub(crate) const fn asynchronous(signal: i32) -> bool {
+    valid(signal)
+        && !matches!(
+            signal,
+            SIGKILL | SIGSTOP | SIGILL | SIGTRAP | SIGBUS | SIGFPE | SIGSEGV | SIGSYS
+        )
+}
+
+pub(crate) fn disposition(signal: i32) -> Result<Disposition> {
+    let mut current = Action::new(SIG_DFL, 0);
+    sigaction(signal, None, Some(&mut current))?;
+    Ok(match current.handler {
+        SIG_DFL => Disposition::Default,
+        SIG_IGN => Disposition::Ignored,
+        _ => Disposition::Handler,
+    })
+}
+
 /// Takes the slot of `signal` for the caller, who must release it.
 fn claim(signal: i32) -> Result<&'static Slot> {
-    if signal < 1 || (LIBC_FIRST..=LIBC_LAST).contains(&signal) {
+    if !valid(signal) {
         return Err(ErrorKind::InvalidInput.into());
     }
     let slot = SLOTS.get(signal as usize).ok_or(ErrorKind::InvalidInput)?;
@@ -315,19 +406,24 @@ pub(crate) const HANDLER_NO_DEFER: usize = 0x4000_0000;
 pub(crate) const HANDLER_RESET: usize = 0x8000_0000;
 
 /// Installs `handler` for `signal`, with the `HANDLER_*` flags `flags` and
-/// an empty mask.
+/// an additional mask.
 ///
 /// # Safety
 ///
 /// `handler` is an `extern "C" fn(i32)` that may run at any point of any
-/// thread, as the caller of `process::linux::set_signal_handler` vouches.
-pub(crate) unsafe fn set_handler(signal: i32, handler: usize, flags: usize) -> Result<()> {
+/// thread, as the caller of `process::unix::signals::set_signal_handler` vouches.
+pub(crate) unsafe fn set_handler(
+    signal: i32,
+    handler: usize,
+    flags: usize,
+    mask: Mask,
+) -> Result<()> {
     let slot = claim(signal)?;
     // SA_SIGINFO, for the `rt` frame that the restorer returns from on x86
     // and arm; the two arguments more are ignored by a handler of one, in
     // the C convention of the six architectures.
-    #[allow(unused_mut)]
     let mut action = Action::new(handler, SA_SIGINFO | flags);
+    action.mask = core::array::from_fn(|i| (mask >> (i * usize::BITS as usize)) as usize);
     #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "arm"))]
     {
         action.flags |= SA_RESTORER;
@@ -380,10 +476,7 @@ impl Signals {
             // What cannot be caught; and the faults of the thread itself,
             // which make no sense as notifications: returning from the
             // handler would run the faulting instruction again.
-            if matches!(
-                signal,
-                SIGKILL | SIGSTOP | SIGILL | SIGTRAP | SIGBUS | SIGFPE | SIGSEGV | SIGSYS
-            ) {
+            if !asynchronous(signal) {
                 return Err(ErrorKind::InvalidInput.into());
             }
             if this.contains(signal) {
