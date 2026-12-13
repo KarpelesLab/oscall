@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.9](https://github.com/KarpelesLab/oscall/compare/v0.1.8...v0.1.9) - 2026-12-13
+
+### Other
+
+- handle interrupted macOS signal waits and fixed dispositions
+- compare account identity across macOS name and UID lookups
+- verify maximum ring availability independently on memory-limited hosts
+- describe Unix accounts, signals, descriptor inheritance and PTY setup
+- retry transient ENOMEM for the maximum io_uring queue
+- verify SIGWINCH delivery from termios and masked handler restoration
+- add thread signal masks, waits, delivery and Unix handlers
+- add Unix user and group lookups, membership and local database readers
+- provide Unix PTY pairs, packet mode, controlling terminals and forkpty
+- add Unix dup, dup2, dup3 and private descriptor replacement
+- manage the calling process session and process group on Unix
+- test noncanonical read modes and macOS terminal job control
+- exercise terminal settings, flow control and job control on pseudo-terminals
+- support Unix termios, baud rates, job control and window sizes
+- cache each search candidate and preserve resolver address ordering
+- give due timers a turn after I/O fills the event buffer
+- recheck length after reserving space on macOS and Windows
+- check documentation with and without default features on each backend
+- resolve links across platforms and feature configurations
+- make pinned Windows I/O contracts usable without alloc
+- normalize the lookup path once before scanning preopens
+- refuse to overwrite a copy source when file numbers are missing
+- keep reservations and sparse attributes intact past EOF
+- avoid DNS links to unavailable feature and platform APIs
+- retry TCP without EDNS and retire sockets on terminal errors
+- match leading ./ consistently when selecting a preopen
+- explain feature defaults and Linux child environment inheritance
+- document WASI copy constraints and limit links to available APIs
+- implement AsHandle for std files
+- keep semicolons in quoted Windows search directories
+- allow 40 symlinks and 4095-byte results in Linux canonicalize
+- accept the full duration between representable timestamps
+- expect Unsupported for nonempty hole punching on WASI
+
 ## [0.1.8](https://github.com/KarpelesLab/oscall/compare/v0.1.7...v0.1.8) - 2026-12-12
 
 ### Other
