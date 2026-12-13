@@ -69,10 +69,10 @@ impl Timestamp {
     /// The time `duration` after `self`, or `None` if it cannot be
     /// represented.
     pub const fn checked_add(self, duration: Duration) -> Option<Self> {
-        if !self.is_valid() || duration.as_secs() > i64::MAX as u64 {
+        if !self.is_valid() {
             return None;
         }
-        let Some(mut secs) = self.secs.checked_add(duration.as_secs() as i64) else {
+        let Some(mut secs) = self.secs.checked_add_unsigned(duration.as_secs()) else {
             return None;
         };
         let mut nanos = self.nanos + duration.subsec_nanos();
@@ -89,10 +89,10 @@ impl Timestamp {
     /// The time `duration` before `self`, or `None` if it cannot be
     /// represented.
     pub const fn checked_sub(self, duration: Duration) -> Option<Self> {
-        if !self.is_valid() || duration.as_secs() > i64::MAX as u64 {
+        if !self.is_valid() {
             return None;
         }
-        let Some(mut secs) = self.secs.checked_sub(duration.as_secs() as i64) else {
+        let Some(mut secs) = self.secs.checked_sub_unsigned(duration.as_secs()) else {
             return None;
         };
         let mut nanos = self.nanos;

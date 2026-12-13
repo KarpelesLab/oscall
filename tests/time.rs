@@ -88,6 +88,20 @@ fn timestamp_arithmetic() {
         Some(Duration::new(u64::MAX, 999_999_999))
     );
     assert_eq!(min.duration_since(max), None);
+
+    // A duration can span more than i64::MAX seconds between valid times.
+    for (earlier, later) in [(min, epoch), (min, max), (before, max)] {
+        let span = later.duration_since(earlier).unwrap();
+        assert_eq!(earlier.checked_add(span), Some(later));
+        assert_eq!(later.checked_sub(span), Some(earlier));
+    }
+    let just_after_min = Timestamp { nanos: 1, ..min };
+    let just_before_max = Timestamp {
+        nanos: 999_999_998,
+        ..max
+    };
+    assert_eq!(just_after_min.checked_add(Duration::MAX), None);
+    assert_eq!(just_before_max.checked_sub(Duration::MAX), None);
 }
 
 /// The fields are public: `nanos` may be anything. Such a value is not a
