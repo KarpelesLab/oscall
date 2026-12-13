@@ -92,9 +92,9 @@ For a new session with the slave as its controlling terminal, see the
 
 Account lookups borrow a caller-provided buffer. Linux and fullrust
 read `/etc/passwd` and `/etc/group` directly, so accounts available only
-through NSS plugins are outside their scope. macOS lookups use the
-system directory service. The `Users` and `Groups` cursors enumerate
-local files on all three systems.
+through NSS plugins are outside their scope. macOS uses native lookups
+that can consult local files or directory services. The `Users` and
+`Groups` cursors enumerate local files on all three systems.
 
 The API may still change between 0.x releases. The design is in
 [docs/design.md](docs/design.md), the internals in

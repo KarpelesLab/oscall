@@ -7,8 +7,10 @@
 //! byte strings in the system's encoding.
 //!
 //! Linux and fullrust read `/etc/passwd` and `/etc/group` directly.
-//! They do not load libc's NSS modules. macOS uses the system directory
-//! service through the reentrant `getpw*_r` and `getgr*_r` calls.
+//! They do not load libc's NSS modules. macOS uses the system's reentrant
+//! `getpw*_r` and `getgr*_r` calls. For system users, macOS may consult
+//! local files first for a UID lookup and directory services for a name
+//! lookup. Fields such as the login shell can differ for the same UID.
 //! Without `alloc`, macOS accepts names of up to 511 bytes.
 //! [`Users`] and [`Groups`] always enumerate local files, including
 //! on macOS. The records expose no password fields.

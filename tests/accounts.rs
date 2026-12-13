@@ -141,7 +141,16 @@ fn system_lookup_round_trip() {
     let mut b = [0; 16384];
     let user = accounts::user_by_id(0, &mut a).unwrap();
     assert_eq!(user.uid, 0);
-    assert_eq!(accounts::user_by_name(user.name, &mut b).unwrap(), user);
+    let named = accounts::user_by_name(user.name, &mut b).unwrap();
+    // Darwin can look up a system UID in the local file and the name in
+    // directory services. The same root account can have different shells.
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        (named.name, named.uid, named.gid),
+        (user.name, user.uid, user.gid)
+    );
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(named, user);
     assert_eq!(
         accounts::user_by_name(user.name, &mut [])
             .unwrap_err()
