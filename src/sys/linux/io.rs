@@ -15,6 +15,7 @@ const F_SETFL: usize = 4;
 /// The same on every architecture oscall has (asm-generic/fcntl.h).
 const O_NONBLOCK: usize = 0o4000;
 const F_SETFD: usize = 2;
+const F_DUPFD: usize = 0;
 const F_DUPFD_CLOEXEC: usize = 1030;
 const FD_CLOEXEC: usize = 1;
 
@@ -170,10 +171,33 @@ pub(crate) fn pipe() -> Result<(OwnedHandle, OwnedHandle)> {
 }
 
 pub(crate) fn duplicate(handle: BorrowedHandle<'_>) -> Result<OwnedHandle> {
+    duplicate_min(handle, 0, true)
+}
+
+pub(crate) fn duplicate_min(
+    handle: BorrowedHandle<'_>,
+    minimum: i32,
+    close_on_exec: bool,
+) -> Result<OwnedHandle> {
+    let command = if close_on_exec {
+        F_DUPFD_CLOEXEC
+    } else {
+        F_DUPFD
+    };
     // SAFETY: the command takes an integer.
-    let fd = unsafe { fcntl(handle.as_raw(), F_DUPFD_CLOEXEC, 0) }?;
+    let fd = unsafe { fcntl(handle.as_raw(), command, minimum as usize) }?;
     // SAFETY: the descriptor was just created.
     Ok(unsafe { OwnedHandle::from_raw(fd as i32) })
+}
+
+pub(crate) unsafe fn duplicate_to(
+    handle: BorrowedHandle<'_>,
+    target: i32,
+    close_on_exec: bool,
+) -> Result<()> {
+    let flags = if close_on_exec { O_CLOEXEC } else { 0 };
+    // SAFETY: the caller permits replacing target.
+    unsafe { syscall!(DUP3, handle.as_raw(), target, flags) }.map(drop)
 }
 
 fn std_handle(fd: i32) -> Option<BorrowedHandle<'static>> {

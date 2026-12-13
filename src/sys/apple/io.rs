@@ -11,6 +11,7 @@ const IOV_MAX: usize = 1024;
 /// The kernel refuses to read or write more than `INT_MAX` bytes at once.
 const MAX_LEN: usize = c_int::MAX as usize - 1;
 
+const F_DUPFD: c_int = 0;
 const F_GETFD: c_int = 1;
 const F_GETFL: c_int = 3;
 const F_SETFL: c_int = 4;
@@ -31,6 +32,7 @@ unsafe extern "C" {
     fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64;
     #[link_name = "pipe"]
     fn c_pipe(fds: *mut c_int) -> c_int;
+    fn dup2(fd: c_int, new: c_int) -> c_int;
     pub(crate) fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     fn isatty(fd: c_int) -> c_int;
     // Variadic, and declared so: aarch64 passes variadic arguments on the
@@ -165,11 +167,37 @@ pub(crate) fn pipe() -> Result<(OwnedHandle, OwnedHandle)> {
 }
 
 pub(crate) fn duplicate(handle: BorrowedHandle<'_>) -> Result<OwnedHandle> {
-    let min: c_int = 0;
+    duplicate_min(handle, 0, true)
+}
+
+pub(crate) fn duplicate_min(
+    handle: BorrowedHandle<'_>,
+    min: i32,
+    close_on_exec: bool,
+) -> Result<OwnedHandle> {
+    let command = if close_on_exec {
+        F_DUPFD_CLOEXEC
+    } else {
+        F_DUPFD
+    };
     // SAFETY: the command takes an `int`, passed as the variadic argument.
-    let fd = cvt(unsafe { fcntl(handle.as_raw(), F_DUPFD_CLOEXEC, min) })?;
+    let fd = cvt(unsafe { fcntl(handle.as_raw(), command, min) })?;
     // SAFETY: the descriptor was just created.
     Ok(unsafe { OwnedHandle::from_raw(fd) })
+}
+
+pub(crate) unsafe fn duplicate_to(
+    handle: BorrowedHandle<'_>,
+    target: i32,
+    close_on_exec: bool,
+) -> Result<()> {
+    // SAFETY: the caller permits replacing target.
+    cvt(unsafe { dup2(handle.as_raw(), target) })?;
+    if close_on_exec {
+        // SAFETY: dup2 just installed this descriptor.
+        set_inheritable(unsafe { BorrowedHandle::borrow_raw(target) }, false)?;
+    }
+    Ok(())
 }
 
 fn std_handle(fd: i32) -> Option<BorrowedHandle<'static>> {

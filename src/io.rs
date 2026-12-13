@@ -291,7 +291,8 @@ pub fn terminal_size(handle: impl AsHandle) -> Result<TerminalSize> {
 
 /// Sets whether child processes inherit `handle`.
 ///
-/// Every handle oscall creates starts out private. An inheritable handle
+/// New handles default to private unless a call explicitly requests
+/// inheritance, as the Unix `dup` and `dup2` calls do. An inheritable handle
 /// stays open across `exec` on Linux and macOS (this clears `FD_CLOEXEC`),
 /// and is given to the child processes created with handle inheritance on
 /// Windows (`HANDLE_FLAG_INHERIT`).
@@ -473,7 +474,76 @@ pub mod unix {
 
     use core::ffi::{c_int, c_ulong, c_void};
 
-    use crate::{AsHandle, ErrorKind, Result, sys};
+    use crate::{AsHandle, ErrorKind, OwnedHandle, Result, sys};
+
+    /// Returns the lowest available descriptor as an **inheritable**
+    /// duplicate of `source` (POSIX `dup`). Use [`super::duplicate`] for a
+    /// private duplicate.
+    pub fn dup(source: impl AsHandle) -> Result<OwnedHandle> {
+        sys::io::duplicate_min(source.as_handle(), 0, false)
+    }
+
+    /// Duplicates `source` onto the lowest free descriptor at least `minimum`.
+    /// Like [`super::duplicate`], the result is private to this process
+    /// (`F_DUPFD_CLOEXEC`). A negative minimum is invalid.
+    pub fn duplicate_min(source: impl AsHandle, minimum: i32) -> Result<OwnedHandle> {
+        if minimum < 0 {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        sys::io::duplicate_min(source.as_handle(), minimum, true)
+    }
+
+    /// Replaces the descriptor owned by `target` with a private duplicate
+    /// of `source`. Its number stays the same. The two handles now share
+    /// the file position and status flags.
+    ///
+    /// On Linux the replacement sets close-on-exec atomically. On macOS
+    /// a concurrent exec can inherit the descriptor between `dup2` and
+    /// `fcntl`. If `fcntl` fails, the replacement has already happened.
+    pub fn duplicate_into(source: impl AsHandle, target: &mut OwnedHandle) -> Result<()> {
+        let source = source.as_handle();
+        if source.as_raw() == target.as_raw() {
+            return super::set_inheritable(source, false);
+        }
+        // SAFETY: the exclusive borrow permits replacing this descriptor.
+        unsafe { sys::io::duplicate_to(source, target.as_raw(), true) }
+    }
+
+    /// Duplicates `source` onto exactly `target`, atomically closing any
+    /// descriptor there. The result is inheritable across exec. When the
+    /// numbers match, checks the descriptor and leaves its flags alone.
+    ///
+    /// Prefer [`duplicate_into`] for a target you already own.
+    ///
+    /// # Safety
+    ///
+    /// For a different descriptor, the caller must have exclusive control
+    /// of the target number, including any previous descriptor and its
+    /// borrows, and take responsibility for closing the result once.
+    pub unsafe fn dup2<H: AsHandle + ?Sized>(source: &H, target: i32) -> Result<()> {
+        let source = source.as_handle();
+        if source.as_raw() == target {
+            return sys::io::is_inheritable(source).map(drop);
+        }
+        // SAFETY: the caller permits replacing this descriptor.
+        unsafe { sys::io::duplicate_to(source, target, false) }
+    }
+
+    /// Like [`dup2`], with an atomic choice of close-on-exec. Equal
+    /// descriptor numbers fail with [`ErrorKind::InvalidInput`].
+    ///
+    /// # Safety
+    ///
+    /// The caller must meet the target ownership requirements of [`dup2`].
+    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+    pub unsafe fn dup3<H: AsHandle + ?Sized>(
+        source: &H,
+        target: i32,
+        close_on_exec: bool,
+    ) -> Result<()> {
+        // SAFETY: the caller permits replacing this descriptor.
+        unsafe { sys::io::duplicate_to(source.as_handle(), target, close_on_exec) }
+    }
 
     /// Moves the position of `handle` to the first byte of data at or
     /// after `offset`, and returns it; `None` when there is none, from
