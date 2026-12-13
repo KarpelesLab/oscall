@@ -184,9 +184,8 @@ fn unsupported<T>() -> Result<T> {
     Err(ErrorKind::Unsupported.into())
 }
 
-/// The name of a preopened directory as paths are compared to it: without
-/// the leading `/`, `./` or lone `.`, so that `.` and `/` are both the
-/// empty prefix.
+/// Paths and preopen names are compared without a leading `/`, `./` or
+/// lone `.`, so that `.` and `/` are both the empty prefix.
 fn strip_prefixes(mut name: &[u8]) -> &[u8] {
     loop {
         name = match name {
@@ -198,22 +197,29 @@ fn strip_prefixes(mut name: &[u8]) -> &[u8] {
     }
 }
 
-/// Whether `path`, which has no leading slash, is in the preopened
-/// directory named `prefix`.
-fn prefix_matches(prefix: &[u8], path: &[u8]) -> bool {
-    // The empty prefix is the directory relative paths are relative to.
-    if prefix.is_empty() {
-        return true;
+/// The part of `path` relative to a preopen, if its name matches.
+fn under_preopen<'a>(path: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
+    let mut relative = strip_prefixes(path).strip_prefix(prefix)?;
+    // Match whole components. The empty prefix holds every path.
+    if !prefix.is_empty() && !prefix.ends_with(b"/") && !matches!(relative, [] | [b'/', ..]) {
+        return None;
     }
-    if !path.starts_with(prefix) {
-        return false;
+    while let [b'/', rest @ ..] = relative {
+        relative = rest;
     }
-    // Only whole components match: `/data` holds `/data/x`, not `/database`.
-    let mut end = prefix.len();
-    while end > 0 && prefix[end - 1] == b'/' {
-        end -= 1;
+    // The directory itself has to be named somehow.
+    Some(if relative.is_empty() { b"." } else { relative })
+}
+
+#[test]
+fn nested_preopens() {
+    for path in ["data/file", "/data/file", "./data/file", ".//./data/file"] {
+        let path = path.as_bytes();
+        assert_eq!(under_preopen(path, b""), Some(b"data/file".as_slice()));
+        assert_eq!(under_preopen(path, b"data"), Some(b"file".as_slice()));
+        assert_eq!(under_preopen(path, b"dat"), None);
     }
-    matches!(path.get(end), None | Some(b'/'))
+    assert_eq!(under_preopen(b"./data", b"data"), Some(b".".as_slice()));
 }
 
 /// Finds the preopened directory `path` is in, and calls `f` with its
@@ -229,11 +235,6 @@ fn resolve<R>(path: &[u8], f: impl FnOnce(i32, &[u8]) -> Result<R>) -> Result<R>
     if path.is_empty() {
         return Err(ErrorKind::NotFound.into());
     }
-    let mut path = path;
-    while let [b'/', rest @ ..] = path {
-        path = rest;
-    }
-
     let mut best = None;
     let mut name = [0u8; 512];
     // Preopens come right after the standard descriptors, in a row.
@@ -259,20 +260,14 @@ fn resolve<R>(path: &[u8], f: impl FnOnce(i32, &[u8]) -> Result<R>) -> Result<R>
         let prefix = name[..len].split(|&c| c == 0).next().unwrap_or(&[]);
         let prefix = strip_prefixes(prefix);
         // The longest prefix wins, and the latest of equals.
-        if best.is_none_or(|(_, len)| prefix.len() >= len) && prefix_matches(prefix, path) {
-            best = Some((fd, prefix.len()));
+        if best.is_none_or(|(_, len, _)| prefix.len() >= len)
+            && let Some(relative) = under_preopen(path, prefix)
+        {
+            best = Some((fd, prefix.len(), relative));
         }
     }
 
-    let (fd, len) = best.ok_or(ErrorKind::NotFound)?;
-    let mut relative = &path[len..];
-    while let [b'/', rest @ ..] = relative {
-        relative = rest;
-    }
-    // The directory itself has to be named somehow.
-    if relative.is_empty() {
-        relative = b".";
-    }
+    let (fd, _, relative) = best.ok_or(ErrorKind::NotFound)?;
     f(fd, relative)
 }
 
