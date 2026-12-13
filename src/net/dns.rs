@@ -816,7 +816,6 @@ fn wait_for(query: &mut Query) -> Result<Response> {
 fn run(exchanges: &mut [Option<Exchange>]) -> Result<()> {
     let mut retired = Retired::default();
     loop {
-        retired.begin();
         let mut deadline = None;
         for exchange in exchanges.iter_mut().flatten() {
             if !exchange.advance(&mut retired)? {
@@ -924,10 +923,10 @@ impl Query {
     /// Once it has given one or the other it fails with
     /// [`InvalidInput`](ErrorKind::InvalidInput).
     pub fn advance(&mut self) -> Result<Option<Response>> {
+        self.retired.begin(self.exchange.owned_socket().is_some());
         if self.over {
             return Err(ErrorKind::InvalidInput.into());
         }
-        self.retired.begin();
         let result = self.step();
         if !matches!(result, Ok(None)) {
             self.over = true;

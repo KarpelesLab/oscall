@@ -99,22 +99,21 @@ impl Buf {
 #[derive(Default)]
 pub(crate) struct Retired {
     socket: Option<OwnedSocket>,
-    taken: bool,
+    waiting: bool,
 }
 
 impl Retired {
     /// A call begins: what was retired before is closed.
-    pub(crate) fn begin(&mut self) {
+    pub(crate) fn begin(&mut self, waiting: bool) {
         self.socket = None;
-        self.taken = false;
+        self.waiting = waiting;
     }
 
-    /// The first socket put aside in a call is the one that was waited
-    /// on; the others nobody saw.
+    /// Only a socket the caller could have registered needs to stay open.
     fn put(&mut self, socket: OwnedSocket) {
-        if !self.taken {
+        if self.waiting {
             self.socket = Some(socket);
-            self.taken = true;
+            self.waiting = false;
         }
     }
 
@@ -396,6 +395,14 @@ impl Exchange {
     ///
     /// A socket that is not waited on any more is given to `retired`.
     pub(crate) fn advance(&mut self, retired: &mut Retired) -> Result<bool> {
+        self.step(retired).inspect_err(|_| {
+            // Errors that end the whole exchange (such as a TCP message
+            // too large for the buffer) can leave a socket in use.
+            self.set_state(State::Idle, retired);
+        })
+    }
+
+    fn step(&mut self, retired: &mut Retired) -> Result<bool> {
         loop {
             let now = now()?;
             match &mut self.state {
@@ -557,6 +564,10 @@ impl Exchange {
         if *phase == Phase::Body(self.buf.len) {
             match self.judge(true) {
                 Verdict::Answer(header) => self.set_state(State::Done(header), retired),
+                Verdict::WithoutEdns => {
+                    self.flags.edns = false;
+                    self.start_tcp(self.server(), retired)?;
+                }
                 _ => return Err(ErrorKind::Other.into()),
             }
         }

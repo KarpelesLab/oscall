@@ -1418,7 +1418,7 @@ mod client {
             ]
         );
         // With, the datagram holds it all.
-        let config = config.with_edns(true);
+        let config = config.with_edns(true).with_attempts(1);
         assert_eq!(
             lookup(&config, "edns.test", IpVersion::V4).unwrap().len(),
             40
@@ -1428,16 +1428,19 @@ mod client {
         assert!(asked[0].edns && !asked[0].ad);
         // A server that answers that it does not understand is asked
         // without.
-        assert_eq!(
-            lookup(&config, "old.test", IpVersion::V4).unwrap(),
-            [ip("192.0.2.5")]
-        );
-        let asked: Vec<bool> = server
-            .asked_in_full()
-            .iter()
-            .map(|asked| asked.edns)
-            .collect();
-        assert_eq!(asked, [true, false]);
+        for tcp in [false, true] {
+            let config = config.clone().with_use_tcp(tcp);
+            assert_eq!(
+                lookup(&config, "old.test", IpVersion::V4).unwrap(),
+                [ip("192.0.2.5")]
+            );
+            let asked: Vec<bool> = server
+                .asked_in_full()
+                .iter()
+                .map(|asked| asked.edns)
+                .collect();
+            assert_eq!(asked, [true, false]);
+        }
     }
 
     /// The `AD` bit: asked for, and believed, with `trust_ad` only.
@@ -1565,18 +1568,34 @@ mod client {
         assert_eq!(query.advance().unwrap_err().kind(), ErrorKind::InvalidInput);
         assert!(query.socket().is_none());
 
-        let mut query = Query::new(&server.config(), "missing.test", RecordType::A).unwrap();
-        let error = loop {
-            match query.advance() {
-                Ok(Some(response)) => panic!("{response:?}"),
-                Ok(None) => {
-                    let socket = query.socket().unwrap();
-                    event::poll(&mut [PollEntry::new(&socket, query.interest())], None).unwrap();
+        for (name, expected) in [
+            ("missing.test", ErrorKind::NotFound),
+            #[cfg(not(feature = "alloc"))]
+            ("huge.test", ErrorKind::MessageTooLong),
+        ] {
+            let config = server.config().with_use_tcp(true);
+            let mut query = Query::new(&config, name, RecordType::A).unwrap();
+            loop {
+                let previous = query.socket().map(|socket| socket.as_raw());
+                match query.advance() {
+                    Ok(Some(response)) => panic!("{response:?}"),
+                    Ok(None) => {
+                        let socket = query.socket().unwrap();
+                        event::poll(&mut [PollEntry::new(&socket, query.interest())], None)
+                            .unwrap();
+                    }
+                    Err(error) => {
+                        assert_eq!(error.kind(), expected);
+                        assert!(query.socket().is_none() && query.deadline().is_none());
+                        assert_eq!(
+                            query.previous_socket().map(|socket| socket.as_raw()),
+                            previous
+                        );
+                        break;
+                    }
                 }
-                Err(error) => break error,
             }
-        };
-        assert_eq!(error.kind(), ErrorKind::NotFound);
+        }
         assert!(Query::new(&config, "not a name", RecordType::A).is_err());
     }
 
