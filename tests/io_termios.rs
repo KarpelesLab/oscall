@@ -3,35 +3,10 @@
 
 mod common;
 
-use std::time::{Duration, Instant};
+use common::expect_pty_bytes as expect_bytes;
 
+use oscall::ErrorKind;
 use oscall::io::{self, unix::termios::*};
-use oscall::{ErrorKind, OwnedHandle};
-
-/// Read a short message without hanging if a setting kept the terminal
-/// from passing it through. A PTY can deliver the bytes in several reads.
-fn expect_bytes(handle: &OwnedHandle, expected: &[u8]) {
-    io::set_nonblocking(handle, true).unwrap();
-    let start = Instant::now();
-    let mut buf = vec![0; expected.len()];
-    let mut used = 0;
-    while used < buf.len() {
-        match io::read(handle, &mut buf[used..]) {
-            Ok(0) => panic!("end of input after {:?}", &buf[..used]),
-            Ok(n) => used += n,
-            Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                assert!(
-                    start.elapsed() < Duration::from_secs(3),
-                    "read {:?}",
-                    &buf[..used]
-                );
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            Err(error) => panic!("{error}"),
-        }
-    }
-    assert_eq!(buf, expected);
-}
 
 #[test]
 fn sane_and_raw() {
@@ -300,14 +275,16 @@ fn controlling_terminal() {
     use oscall::AsHandle;
     use oscall::process::{self, Command, Stdio, unix::CommandExt};
 
+    if std::env::var_os("OSCALL_TEST_DETACH_TERMINAL").is_some() {
+        let terminal = io::stdin().unwrap();
+        assert!(tcgetpgrp(terminal).is_ok());
+        io::unix::pty::detach_controlling_terminal().unwrap();
+        assert!(tcgetpgrp(terminal).is_err());
+        return;
+    }
     if std::env::var_os("OSCALL_TEST_CONTROLLING_TERMINAL").is_some() {
         let terminal = io::stdin().unwrap();
-        #[cfg(not(target_os = "macos"))]
-        const TIOCSCTTY: core::ffi::c_ulong = 0x540e;
-        #[cfg(target_os = "macos")]
-        const TIOCSCTTY: core::ffi::c_ulong = 0x2000_7461;
-        // SAFETY: the request takes zero on Linux and no data on macOS.
-        unsafe { io::unix::ioctl(terminal, TIOCSCTTY, core::ptr::null_mut()) }.unwrap();
+        io::unix::pty::set_controlling_terminal(terminal).unwrap();
         let id = process::id();
         let sid = tcgetsid(terminal).unwrap();
         #[cfg(not(target_os = "macos"))]
@@ -323,6 +300,16 @@ fn controlling_terminal() {
         }
         assert_eq!(tcgetpgrp(terminal).unwrap(), id);
         tcsetpgrp(terminal, id).unwrap();
+        // Detach a member of this session. A leader would hang up the
+        // session on Linux and be refused on macOS.
+        let exe = std::env::current_exe().unwrap();
+        let mut child = Command::new(exe.as_os_str().as_encoded_bytes())
+            .args(&["--exact", "controlling_terminal", "--nocapture"])
+            .env(&["OSCALL_TEST_DETACH_TERMINAL=1"])
+            .stdin(Stdio::Handle(terminal))
+            .spawn()
+            .unwrap();
+        assert!(child.wait().unwrap().success());
         assert_eq!(tcgetpgrp(terminal).unwrap(), id);
         return;
     }

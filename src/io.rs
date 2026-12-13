@@ -470,6 +470,7 @@ impl fmt::Debug for IoSliceMut<'_> {
 /// via `ioctl`, and the holes of sparse files.
 #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
 pub mod unix {
+    pub mod pty;
     pub mod termios;
 
     use core::ffi::{c_int, c_ulong, c_void};

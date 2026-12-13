@@ -21,6 +21,7 @@ pub(crate) mod io;
 pub(crate) mod mem;
 pub(crate) mod net;
 pub(crate) mod process;
+pub(crate) mod pty;
 pub(crate) mod rand;
 pub(crate) mod resolve;
 pub(crate) mod sync;

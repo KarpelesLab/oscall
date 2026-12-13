@@ -30,28 +30,9 @@ pub fn handle_of(file: &std::fs::File) -> oscall::BorrowedHandle<'_> {
 /// acquiring a controlling terminal for the test process.
 #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
 pub fn pty() -> Option<(oscall::OwnedHandle, oscall::OwnedHandle)> {
-    use oscall::fs::{self, OpenOptions, unix::OpenOptionsExt};
-    use oscall::io::unix::ioctl;
+    use oscall::io::unix::pty;
 
-    #[cfg(not(target_os = "macos"))]
-    mod request {
-        pub const O_NOCTTY: i32 = 0x100;
-        pub const TIOCGPTN: core::ffi::c_ulong = 0x8004_5430;
-        pub const TIOCSPTLCK: core::ffi::c_ulong = 0x4004_5431;
-    }
-    #[cfg(target_os = "macos")]
-    mod request {
-        pub const O_NOCTTY: i32 = 0x20000;
-        pub const TIOCPTYGRANT: core::ffi::c_ulong = 0x2000_7454;
-        pub const TIOCPTYUNLK: core::ffi::c_ulong = 0x2000_7452;
-        pub const TIOCPTYGNAME: core::ffi::c_ulong = 0x4080_7453;
-    }
-
-    let options = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(request::O_NOCTTY);
-    let master = match fs::open("/dev/ptmx", &options) {
+    let master = match pty::posix_openpt() {
         Ok(master) => master,
         Err(error) => {
             note(&format!("skipped: /dev/ptmx: {error}"));
@@ -59,31 +40,39 @@ pub fn pty() -> Option<(oscall::OwnedHandle, oscall::OwnedHandle)> {
         }
     };
     assert!(oscall::io::is_terminal(&master));
-
-    #[cfg(not(target_os = "macos"))]
-    let name = {
-        let mut unlock: core::ffi::c_int = 0;
-        // SAFETY: the request reads an `int`.
-        unsafe { ioctl(&master, request::TIOCSPTLCK, (&raw mut unlock).cast()) }.unwrap();
-        let mut number: core::ffi::c_uint = 0;
-        // SAFETY: the request writes an `unsigned int`.
-        unsafe { ioctl(&master, request::TIOCGPTN, (&raw mut number).cast()) }.unwrap();
-        format!("/dev/pts/{number}")
-    };
-    #[cfg(target_os = "macos")]
-    let name = {
-        let none = core::ptr::null_mut();
-        // SAFETY: the two requests take nothing.
-        unsafe { ioctl(&master, request::TIOCPTYGRANT, none) }.unwrap();
-        unsafe { ioctl(&master, request::TIOCPTYUNLK, none) }.unwrap();
-        let mut name = [0u8; 128];
-        // SAFETY: the request writes 128 bytes.
-        unsafe { ioctl(&master, request::TIOCPTYGNAME, name.as_mut_ptr().cast()) }.unwrap();
-        let len = name.iter().position(|&b| b == 0).unwrap();
-        String::from_utf8(name[..len].to_vec()).unwrap()
-    };
-    let slave = fs::open(name.as_str(), &options).unwrap();
+    pty::grantpt(&master).unwrap();
+    pty::unlockpt(&master).unwrap();
+    let slave = pty::open_peer(&master).unwrap();
     Some((master, slave))
+}
+
+/// Read a short message without hanging if a setting kept the terminal
+/// from passing it through. A PTY can deliver the bytes in several reads.
+#[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
+pub fn expect_pty_bytes(handle: &oscall::OwnedHandle, expected: &[u8]) {
+    use oscall::{ErrorKind, io};
+    use std::time::{Duration, Instant};
+
+    io::set_nonblocking(handle, true).unwrap();
+    let start = Instant::now();
+    let mut buf = vec![0; expected.len()];
+    let mut used = 0;
+    while used < buf.len() {
+        match io::read(handle, &mut buf[used..]) {
+            Ok(0) => panic!("end of input after {:?}", &buf[..used]),
+            Ok(n) => used += n,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                assert!(
+                    start.elapsed() < Duration::from_secs(3),
+                    "read {:?}",
+                    &buf[..used]
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+    assert_eq!(buf, expected);
 }
 
 /// Whether the test runs under qemu-user, which shows by the kernel being
