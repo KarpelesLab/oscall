@@ -823,15 +823,22 @@ pub fn sync_data(handle: impl AsHandle) -> Result<()> {
     sys::fs::sync(handle.as_handle(), true)
 }
 
-/// Reserves storage for an open file: after the call the file is at least
-/// `len` bytes long, and the filesystem has set aside the space those bytes
-/// take, so that writing them later does not fail for lack of space.
+/// Reserves storage for an open file and extends it to at least `len`
+/// bytes. The reservation lets the caller write those bytes later without
+/// running out of space, subject to the filesystem limits below.
 ///
-/// The file is never made shorter and its content is kept; bytes added to
-/// it read as zeroes. The handle must be open for writing; its position
-/// does not move. Unlike [`set_len`], which only records a size and leaves
-/// a hole where the filesystem can, this fails with
-/// [`ErrorKind::StorageFull`] when the space is not there.
+/// The file keeps its contents and any bytes added read as zeroes. A file
+/// already at least `len` bytes long keeps its length. The handle must be
+/// open for writing and its position does not move.
+///
+/// On macOS and Windows, keep other threads and processes from changing
+/// the length of the file during this call. Checking the length, reserving
+/// space and extending the file are separate operations. A concurrent
+/// append can otherwise be cut off.
+///
+/// [`set_len`] can leave a hole where the filesystem supports one.
+/// Reserving storage fails with [`ErrorKind::StorageFull`] when there
+/// is too little space.
 ///
 /// - Linux: `fallocate`. A filesystem that cannot reserve space fails with
 ///   [`ErrorKind::Unsupported`] (ZFS, NFS before 4.2, some FUSE ones).
@@ -857,15 +864,44 @@ pub fn allocate(handle: impl AsHandle, len: u64) -> Result<()> {
     sys::fs::allocate(handle, len)
 }
 
+/// macOS and Windows reserve space and extend the file in separate
+/// calls. Recheck the length after the reservation to preserve any growth
+/// in the meantime. The final check and resize still need coordination.
+#[cfg(any(target_os = "macos", windows, test))]
+pub(crate) fn allocate_in_steps(
+    len: u64,
+    sizes: impl Fn() -> Result<(u64, u64)>,
+    reserve: impl FnOnce(u64) -> Result<()>,
+    extend: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let (size, allocated) = sizes()?;
+    // Even setting the allocation can truncate a longer file on Windows.
+    if size >= len {
+        return Ok(());
+    }
+    if allocated < len {
+        reserve(len - allocated)?;
+        let (size, _) = sizes()?;
+        if size >= len {
+            return Ok(());
+        }
+    }
+    extend()
+}
+
 /// Punches a hole in an open file: the `len` bytes from `offset` read as
 /// zeroes afterwards, and the filesystem frees the storage they took.
 ///
-/// The size of the file never changes: what lies beyond its end is left
-/// alone, and a range entirely past it does nothing. The handle must be
-/// open for writing; its position does not move. A filesystem frees whole
-/// blocks only: where the range starts or ends inside a block, the bytes
-/// of that block are written with zeroes instead, by the system or (on
-/// macOS) by oscall.
+/// The file keeps its size. A range entirely past its end does nothing,
+/// and a range across the end leaves any storage reserved beyond it alone.
+/// This call reads the size before punching the hole. Avoid concurrent
+/// changes to the length, especially on macOS where zeroes written at the
+/// edges of a hole could extend a file another writer has shortened.
+/// The handle must be open for writing and its position does not move.
+///
+/// A filesystem frees whole blocks only. Where the range starts or ends
+/// inside a block, the system or, on macOS, oscall writes zeroes over
+/// the part of that block in the range.
 #[cfg_attr(
     any(target_os = "linux", target_os = "fullrust", target_os = "macos"),
     doc = "[`seek_hole`](crate::io::unix::seek_hole) can find the holes afterwards."
@@ -2528,5 +2564,29 @@ pub mod unix {
     /// `flistxattr` on both systems.
     pub fn flist_xattr(handle: impl AsHandle, buf: &mut [u8]) -> Result<usize> {
         sys::fs::xattr::flist(handle.as_handle(), buf)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::allocate_in_steps;
+    use core::cell::Cell;
+
+    #[test]
+    fn allocate_keeps_growth_during_reservation() {
+        let size = Cell::new(4);
+        allocate_in_steps(
+            8,
+            || Ok((size.get(), 4)),
+            |missing| {
+                assert_eq!(missing, 4);
+                // Another writer appends before the reservation completes.
+                size.set(12);
+                Ok(())
+            },
+            || panic!("a resize to 8 would lose the last 4 bytes"),
+        )
+        .unwrap();
+        assert_eq!(size.get(), 12);
     }
 }

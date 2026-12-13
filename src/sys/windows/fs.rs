@@ -765,24 +765,27 @@ fn standard_info(handle: BorrowedHandle<'_>) -> Result<FileStandardInfo> {
 }
 
 pub(crate) fn allocate(handle: BorrowedHandle<'_>, len: u64) -> Result<()> {
-    let info = standard_info(handle)?;
-    let len = len as i64;
-    // An allocation smaller than the file would cut the file.
-    if len > info.allocation_size {
+    let sizes = || {
+        let info = standard_info(handle)?;
+        Ok((
+            info.end_of_file.max(0) as u64,
+            info.allocation_size.max(0) as u64,
+        ))
+    };
+    let reserve = |_| {
+        // Windows takes the total allocation, including what is there.
+        let total = len as i64;
         // SAFETY: the information of this class is one `LARGE_INTEGER`.
         cvt(unsafe {
             SetFileInformationByHandle(
                 handle.as_raw(),
                 FILE_ALLOCATION_INFO,
-                (&raw const len).cast(),
+                (&raw const total).cast(),
                 size_of::<i64>() as u32,
             )
-        })?;
-    }
-    if len > info.end_of_file {
-        set_len(handle, len as u64)?;
-    }
-    Ok(())
+        })
+    };
+    crate::fs::allocate_in_steps(len, sizes, reserve, || set_len(handle, len))
 }
 
 pub(crate) fn punch_hole(handle: BorrowedHandle<'_>, offset: u64, len: u64) -> Result<()> {

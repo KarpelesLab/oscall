@@ -440,27 +440,26 @@ fn raw_stat(handle: BorrowedHandle<'_>) -> Result<Stat> {
 }
 
 pub(crate) fn allocate(handle: BorrowedHandle<'_>, len: u64) -> Result<()> {
-    let st = raw_stat(handle)?;
-    let size = st.size.max(0) as u64;
-    // What the file has already, in the 512-byte blocks of `stat`.
-    let allocated = (st.blocks.max(0) as u64).saturating_mul(512);
-    if len > allocated {
+    let sizes = || {
+        let st = raw_stat(handle)?;
+        // The 512-byte blocks of `stat`.
+        let allocated = (st.blocks.max(0) as u64).saturating_mul(512);
+        Ok((st.size.max(0) as u64, allocated))
+    };
+    let reserve = |missing: u64| {
         let mut store = Fstore {
             flags: F_ALLOCATEALL,
             posmode: F_PEOFPOSMODE,
             offset: 0,
-            length: (len - allocated) as i64,
+            length: missing as i64,
             bytesalloc: 0,
         };
         // SAFETY: the command takes a pointer to an `fstore_t`, passed as
         // the variadic argument.
         cvt(unsafe { fcntl(handle.as_raw(), F_PREALLOCATE, &raw mut store) })?;
-    }
-    // The space is beyond the end of the file until the file is as long.
-    if len > size {
-        set_len(handle, len)?;
-    }
-    Ok(())
+        Ok(())
+    };
+    crate::fs::allocate_in_steps(len, sizes, reserve, || set_len(handle, len))
 }
 
 pub(crate) fn punch_hole(handle: BorrowedHandle<'_>, offset: u64, len: u64) -> Result<()> {

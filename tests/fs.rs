@@ -2939,6 +2939,12 @@ fn punch_hole() {
         assert!(content[end..].iter().all(|&byte| byte == 0xa5));
     };
     check(END);
+    // A sparse file can have holes inside the requested length.
+    #[cfg(windows)]
+    {
+        fs::allocate(&file, LEN / 2).unwrap();
+        check(END);
+    }
     // The position has not moved.
     assert_eq!(io::seek(&file, SeekFrom::Current(0)).unwrap(), LEN);
     // The storage is freed: the file takes fewer blocks than its size.
