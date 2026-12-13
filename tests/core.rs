@@ -23,6 +23,12 @@ fn handle() {
     let file = std::fs::File::create(dir.join("file")).unwrap();
     let borrowed = common::handle_of(&file);
     assert_eq!(borrowed.as_handle().as_raw(), borrowed.as_raw());
+    #[cfg(feature = "std")]
+    {
+        assert_eq!(file.as_handle().as_raw(), borrowed.as_raw());
+        oscall::fs::set_len(&file, 7).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), 7);
+    }
 
     // An owned handle closes what it owns, and only that.
     #[cfg(windows)]

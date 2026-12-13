@@ -83,6 +83,9 @@ impl<'a> BorrowedHandle<'a> {
 }
 
 /// Types that hold a handle.
+///
+/// With the `std` feature, pass a `&std::fs::File` to borrow its handle
+/// for the duration of a call on Unix, fullrust, Windows and WASI.
 pub trait AsHandle {
     /// Borrows the handle.
     fn as_handle(&self) -> BorrowedHandle<'_>;
@@ -129,6 +132,12 @@ mod std_impls {
 
     use super::*;
 
+    impl AsHandle for std::fs::File {
+        fn as_handle(&self) -> BorrowedHandle<'_> {
+            self.as_fd().into()
+        }
+    }
+
     impl From<OwnedFd> for OwnedHandle {
         fn from(fd: OwnedFd) -> Self {
             Self(fd.into_raw_fd())
@@ -174,6 +183,12 @@ mod std_impls {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle};
 
     use super::*;
+
+    impl AsHandle for std::fs::File {
+        fn as_handle(&self) -> BorrowedHandle<'_> {
+            stdio::AsHandle::as_handle(self).into()
+        }
+    }
 
     impl From<stdio::OwnedHandle> for OwnedHandle {
         fn from(handle: stdio::OwnedHandle) -> Self {
