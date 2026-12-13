@@ -268,8 +268,10 @@ fn find_program() {
     std::fs::write(dir.join("tool.exe"), "x").unwrap();
     std::fs::write(dir.join("script.cmd"), "x").unwrap();
     std::fs::create_dir(dir.join("folder.exe")).unwrap();
+    std::fs::create_dir(dir.join("Tools;QA")).unwrap();
+    std::fs::write(dir.join("Tools;QA").join("quoted.exe"), "x").unwrap();
     let dir = dir.to_str().unwrap();
-    let path = format!("{dir}\\missing;;\"{dir}\";{root}\\System32\\;{root}");
+    let path = format!("{dir}\\missing;;\"{dir}\\Tools;QA\";\"{dir}\";{root}\\System32\\;{root}");
     let find = |name: &str| {
         let mut buf = [0u8; 512];
         let found = process::find_program(name, path.as_str(), &mut buf)
@@ -289,6 +291,10 @@ fn find_program() {
         format!("{root}\\System32\\cmd.exe")
     );
     assert_eq!(find("tool").unwrap(), format!("{dir}\\tool.exe"));
+    assert_eq!(
+        find("quoted").unwrap(),
+        format!("{dir}\\Tools;QA\\quoted.exe")
+    );
     assert_eq!(find("script.cmd").unwrap(), format!("{dir}\\script.cmd"));
     for name in [
         "data",

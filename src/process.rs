@@ -168,12 +168,11 @@ pub fn abort() -> ! {
 /// way a shell does with `PATH`: writes the path of the first match into
 /// `buf` and returns its length. The result is what `Command::new` takes.
 ///
-/// `search_path` is a list of directories in the system's notation:
-/// separated by `:` on Linux and macOS, by `;` on Windows (where a
-/// directory may be written between double quotes). It is given by the
-/// caller, typically from the `PATH` environment variable, which oscall
-/// does not read; nothing else is searched, on any platform: not the
-/// current directory, not the system directories Windows adds of its own.
+/// Directories in `search_path` are separated by `:` on Linux and macOS
+/// and by `;` on Windows. On Windows a semicolon inside a double-quoted
+/// directory is part of its name. The caller supplies the list, typically
+/// from the `PATH` environment variable. Only the directories in that list
+/// are searched, even on Windows.
 /// An empty entry is skipped (a shell takes it to mean the current
 /// directory). A relative directory gives a relative result.
 ///
@@ -238,7 +237,15 @@ pub fn find_program<N: AsPath + ?Sized, S: AsPath + ?Sized>(
     } else {
         sys::process::PROGRAM_SUFFIX
     };
-    for dir in search_path.split(|&c| c == sys::process::SEARCH_SEPARATOR) {
+    // Windows allows a quoted directory to contain the path separator.
+    // On Unix a double quote is an ordinary filename byte.
+    let mut quoted = false;
+    for dir in search_path.split(|&c| {
+        if cfg!(windows) && c == b'"' {
+            quoted = !quoted;
+        }
+        !quoted && c == sys::process::SEARCH_SEPARATOR
+    }) {
         let dir = sys::process::search_dir(dir);
         let Some(&last) = dir.last() else {
             continue;
