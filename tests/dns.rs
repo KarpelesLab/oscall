@@ -532,6 +532,7 @@ mod client {
             ("networks.test.", AAAA) => reply(OK, &[v6(1)]),
             ("short.sub.test.", A) => reply(OK, &[v4(9)]),
             ("short.sub.test.", AAAA) => reply(OK, &[]),
+            ("short.other.test.", AAAA) => reply(OK, &[v6(13)]),
             ("dotted.name.sub.test.", A) => reply(OK, &[v4(10)]),
             ("dotted.name.sub.test.", AAAA) => reply(OK, &[]),
             ("second.other.test.", A) => reply(OK, &[v4(11)]),
@@ -952,6 +953,21 @@ mod client {
             .unwrap();
         assert_eq!(count, 3);
         assert_eq!(addrs.map(|addr| addr.ip()), [all[3], all[2], all[1]]);
+
+        #[cfg(feature = "alloc")]
+        {
+            let mut cache = net::dns::Cache::new(config, 2);
+            server.asked();
+            for _ in 0..2 {
+                let mut cached = [NO_ADDR; 3];
+                assert_eq!(
+                    cache.resolve("networks.test", 1, IpVersion::V4, &mut cached),
+                    Ok(count)
+                );
+                assert_eq!(cached, addrs);
+            }
+            assert_eq!(server.asked().len(), 1);
+        }
     }
 
     #[test]
@@ -1671,6 +1687,52 @@ mod client {
             ready.dedup();
         }
         assert_eq!(answers, [1, 40, 2, 1]);
+    }
+
+    /// A cached answer for a later search domain does not settle the
+    /// earlier names, nor can a second domain supply a missing family.
+    #[test]
+    #[cfg(feature = "alloc")]
+    fn cache_search_list() {
+        let server = server();
+        let config = server
+            .config()
+            .with_search(&["sub.test", "other.test"])
+            .unwrap();
+        let mut cache = net::dns::Cache::new(config, 8);
+        let mut addrs = [NO_ADDR; 4];
+        for _ in 0..2 {
+            let count = cache
+                .resolve("short", 80, IpVersion::Any, &mut addrs)
+                .unwrap();
+            assert_eq!(count, 1);
+            assert_eq!(addrs[0].ip(), ip("192.0.2.9"));
+            assert_eq!(names(&server.asked()), ["short.sub.test."]);
+        }
+        // An explicit request for IPv6 can continue to the next domain.
+        assert_eq!(cache.resolve("short", 80, IpVersion::V6, &mut addrs), Ok(1));
+        assert_eq!(addrs[0].ip(), ip("2001:db8::d"));
+        assert_eq!(
+            names(&server.asked()),
+            ["short.sub.test.", "short.other.test."]
+        );
+
+        // The miss at the first domain has no SOA, so it must be checked
+        // again. Only the successful second answer is still in the cache.
+        let answer = cache.query("second", RecordType::A).unwrap();
+        assert_eq!(answer.name().to_string(), "second.other.test");
+        assert_eq!(
+            names(&server.asked()),
+            ["second.sub.test.", "second.other.test."]
+        );
+        assert_eq!(
+            cache.resolve("second", 80, IpVersion::V4, &mut addrs),
+            Ok(1)
+        );
+        assert_eq!(addrs[0].ip(), ip("192.0.2.11"));
+        assert_eq!(names(&server.asked()), ["second.sub.test."]);
+        cache.query("SECOND.other.test.", RecordType::A).unwrap();
+        assert!(server.asked().is_empty());
     }
 
     /// A cache the test keeps: what is asked twice is asked once, but for

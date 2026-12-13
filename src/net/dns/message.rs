@@ -603,6 +603,7 @@ pub(crate) fn walk(
 /// or has no record of a type, may be kept: the least of the time to live
 /// of the zone's `SOA`, in the authority section, and of its minimum (RFC
 /// 2308, section 5). `None` without a `SOA`: then it is not kept.
+#[cfg(feature = "alloc")]
 pub(crate) fn negative_ttl(msg: &[u8], header: &Header) -> Option<u32> {
     section(msg, header, Section::Authority)
         .map_while(|record| record)

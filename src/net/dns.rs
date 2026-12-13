@@ -569,17 +569,34 @@ impl Config {
             return Ok(count);
         }
         let mut candidates = Candidates::new(self, host)?;
-        let version = match version {
-            IpVersion::V6 if self.no_aaaa() => return Err(ErrorKind::NotFound.into()),
-            _ if self.no_aaaa() => IpVersion::V4,
-            version => version,
-        };
+        let types = self.address_types(version)?;
         while let Some(name) = candidates.next(self) {
-            if let Some(count) = self.addresses(name, port, version, addrs)? {
+            if let Some(count) = self.addresses(name, port, types, addrs)? {
                 return Ok(count);
             }
         }
         Err(ErrorKind::NotFound.into())
+    }
+
+    /// The questions for one candidate, in the order of the answers.
+    fn address_types(&self, version: IpVersion) -> Result<&'static [u16]> {
+        match version {
+            IpVersion::V6 if self.no_aaaa() => Err(ErrorKind::NotFound.into()),
+            IpVersion::V4 => Ok(&[TYPE_A]),
+            _ if self.no_aaaa() => Ok(&[TYPE_A]),
+            IpVersion::V6 => Ok(&[TYPE_AAAA]),
+            IpVersion::Any => Ok(&[TYPE_AAAA, TYPE_A]),
+        }
+    }
+
+    /// Asks the one or two questions for a name, skipping cached answers.
+    fn ask(&self, exchanges: &mut [Option<Exchange>; 2]) -> Result<()> {
+        if self.single_request() {
+            run(&mut exchanges[..1])?;
+            run(&mut exchanges[1..])
+        } else {
+            run(exchanges)
+        }
     }
 
     /// Asks for the addresses of `name`, as [`resolve`](Self::resolve)
@@ -589,27 +606,14 @@ impl Config {
         &self,
         name: Name,
         port: u16,
-        version: IpVersion,
+        types: &[u16],
         addrs: &mut [SocketAddr],
     ) -> Result<Option<usize>> {
-        let (first, second) = match version {
-            IpVersion::V6 => (TYPE_AAAA, None),
-            IpVersion::V4 => (TYPE_A, None),
-            IpVersion::Any => (TYPE_AAAA, Some(TYPE_A)),
-        };
-        let mut exchanges = [
-            Some(Exchange::new(self, name.clone(), first)?),
-            match second {
-                Some(qtype) => Some(Exchange::new(self, name, qtype)?),
-                None => None,
-            },
-        ];
-        if self.single_request() {
-            run(&mut exchanges[..1])?;
-            run(&mut exchanges[1..])?;
-        } else {
-            run(&mut exchanges)?;
+        let mut exchanges = [None, None];
+        for (slot, &qtype) in exchanges.iter_mut().zip(types) {
+            *slot = Some(Exchange::new(self, name.clone(), qtype)?);
         }
+        self.ask(&mut exchanges)?;
         let (mut count, mut found) = (0, false);
         for exchange in exchanges.iter().flatten() {
             let Some(header) = exchange.answer() else {
@@ -627,9 +631,13 @@ impl Config {
             });
             found |= matches!(answer, Some(Answer::Found(_)));
         }
-        // The addresses of IPv4 come last, together: an insertion keeps
-        // the order of those in the same network.
-        let written = &mut addrs[..count];
+        self.apply_sortlist(&mut addrs[..count]);
+        Ok(found.then_some(count))
+    }
+
+    // The addresses of IPv4 come last, together. Insertion keeps the
+    // order of those in the same network.
+    fn apply_sortlist(&self, written: &mut [SocketAddr]) {
         for i in 1..written.len() {
             let mut j = i;
             while j > 0 && self.sortlist_rank(&written[j]) < self.sortlist_rank(&written[j - 1]) {
@@ -637,7 +645,6 @@ impl Config {
                 j -= 1;
             }
         }
-        Ok(found.then_some(count))
     }
 
     /// Asks the servers for the name of `addr` (its `PTR` record, under
@@ -843,6 +850,30 @@ fn run(exchanges: &mut [Option<Exchange>]) -> Result<()> {
     }
 }
 
+impl Exchange {
+    /// Takes the response from a finished exchange if the name has
+    /// records of the type asked. Otherwise leaves the message in place
+    /// so the cache can read how long to remember the negative answer.
+    fn take_response(&mut self) -> Result<Option<Response>> {
+        let header = *self.answer().ok_or(ErrorKind::Other)?;
+        if header.rcode != message::RCODE_OK {
+            return Ok(None);
+        }
+        let found = message::walk(self.buf.as_slice(), &header, &self.name, self.qtype, |_| {
+            Some(())
+        });
+        Ok(matches!(found, Some((Answer::Found(_), _))).then(|| {
+            Response::new(
+                core::mem::replace(&mut self.buf, Buf::new()),
+                header,
+                self.name.clone(),
+                self.qtype,
+                self.trust_ad(),
+            )
+        }))
+    }
+}
+
 /// A question asked of the servers of a [`Config`], without waiting: the
 /// same as [`Config::query`], which is this and a wait.
 ///
@@ -889,9 +920,6 @@ pub struct Query {
     exchange: Exchange,
     retired: Retired,
     over: bool,
-    /// For how long the answer that the name has no record of the type
-    /// may be kept, so far: `None` once a name said nothing of it.
-    negative_ttl: Option<u32>,
 }
 
 impl Query {
@@ -911,7 +939,6 @@ impl Query {
             exchange: Exchange::new(config, first, rtype.code())?,
             retired: Retired::default(),
             over: false,
-            negative_ttl: Some(u32::MAX),
         })
     }
 
@@ -939,32 +966,9 @@ impl Query {
             if !self.exchange.advance(&mut self.retired)? {
                 return Ok(None);
             }
-            let exchange = &mut self.exchange;
-            let header = *exchange.answer().ok_or(ErrorKind::Other)?;
-            if header.rcode == message::RCODE_OK {
-                let found = message::walk(
-                    exchange.buf.as_slice(),
-                    &header,
-                    &exchange.name,
-                    exchange.qtype,
-                    |_| Some(()),
-                );
-                if let Some((Answer::Found(_), _)) = found {
-                    let buf = core::mem::replace(&mut exchange.buf, Buf::new());
-                    return Ok(Some(Response::new(
-                        buf,
-                        header,
-                        exchange.name.clone(),
-                        exchange.qtype,
-                        exchange.trust_ad(),
-                    )));
-                }
+            if let Some(response) = self.exchange.take_response()? {
+                return Ok(Some(response));
             }
-            // No such name, or no record of the type: the next name. How
-            // long that may be remembered is what the zone says, of each
-            // name tried (RFC 2308).
-            let ttl = message::negative_ttl(exchange.buf.as_slice(), &header);
-            self.negative_ttl = self.negative_ttl.zip(ttl).map(|(a, b)| a.min(b));
             let Some(name) = self.candidates.next(&self.config) else {
                 return Err(ErrorKind::NotFound.into());
             };
@@ -990,13 +994,6 @@ impl Query {
     /// `None` when there is no socket.
     pub fn deadline(&self) -> Option<Duration> {
         self.exchange.socket().map(|_| self.exchange.deadline())
-    }
-
-    /// After [`NotFound`](ErrorKind::NotFound), the seconds for which
-    /// that may be kept, as the zones said.
-    #[cfg(feature = "alloc")]
-    pub(crate) fn negative_ttl(&self) -> Option<u32> {
-        self.negative_ttl
     }
 
     /// The socket the query waited on before the last call to

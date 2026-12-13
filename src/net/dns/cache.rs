@@ -5,9 +5,9 @@ use alloc::vec::Vec;
 use core::net::{IpAddr, SocketAddr};
 use core::time::Duration;
 
-use super::exchange::{Buf, now};
-use super::message::{Header, Name};
-use super::{Config, Query, RecordData, RecordType, Response, literal};
+use super::exchange::{Buf, Exchange, now};
+use super::message::{self, Header, Name};
+use super::{Candidates, Config, RecordData, RecordType, Response, literal};
 use crate::net::IpVersion;
 use crate::{ErrorKind, Result};
 
@@ -18,13 +18,11 @@ const MAX_TTL: u32 = 86_400;
 struct Kept {
     msg: Vec<u8>,
     header: Header,
-    name: Name,
-    authentic: bool,
 }
 
 struct Entry {
-    /// The name as it was given, in small letters, and the type.
-    key: Vec<u8>,
+    /// The name as asked of the server, including any search domain.
+    name: Name,
     rtype: u16,
     /// On the monotonic clock.
     expires: Duration,
@@ -43,9 +41,10 @@ struct Entry {
 /// that does not answer, or fails) are not kept. When the cache is full,
 /// what has expired goes first, then what would expire soonest.
 ///
-/// The key is the name as given, without regard to the case of letters,
-/// and the type: the search list of the configuration is applied to it
-/// as [`Config::query`] does.
+/// Each name tried in the search list is kept separately, by its full
+/// name (without regard to the case of letters) and the type. An earlier
+/// name is tried again as soon as its negative answer expires, even if
+/// the answer for a later name is still in the cache.
 ///
 /// It needs the `alloc` feature: each answer kept takes memory from the
 /// heap, its message and some 300 bytes.
@@ -107,66 +106,75 @@ impl Cache {
     /// As [`Config::query`], from the cache when it has the answer and it
     /// has not expired.
     pub fn query(&mut self, name: &str, rtype: RecordType) -> Result<Response> {
-        let key = name.as_bytes().to_ascii_lowercase();
-        let now = now()?;
-        let found = self
-            .entries
-            .iter()
-            .position(|entry| entry.rtype == rtype.code() && entry.key == key);
-        if let Some(index) = found {
-            let entry = &self.entries[index];
-            if entry.expires > now {
-                let Some(kept) = &entry.kept else {
-                    return Err(ErrorKind::NotFound.into());
-                };
-                let buf = Buf::from_message(&kept.msg)?;
-                return Ok(Response::new(
-                    buf,
-                    kept.header,
-                    kept.name.clone(),
-                    rtype.code(),
-                    kept.authentic,
-                ));
+        let mut candidates = Candidates::new(&self.config, name)?;
+        while let Some(name) = candidates.next(&self.config) {
+            let [answer, _] = self.lookup(&name, &[rtype.code()])?;
+            if let Some(response) = answer {
+                return Ok(response);
             }
-            self.entries.swap_remove(index);
+        }
+        Err(ErrorKind::NotFound.into())
+    }
+
+    /// Looks up one or two types for a single name. Only the questions
+    /// still unanswered go to the servers.
+    fn lookup(&mut self, name: &Name, types: &[u16]) -> Result<[Option<Response>; 2]> {
+        let now = now()?;
+        let mut answers = [None, None];
+        let mut exchanges = [None, None];
+        for (index, &rtype) in types.iter().enumerate() {
+            let found = self
+                .entries
+                .iter()
+                .position(|entry| entry.rtype == rtype && entry.name.matches(name));
+            if let Some(at) = found {
+                let entry = &self.entries[at];
+                if entry.expires > now {
+                    if let Some(kept) = &entry.kept {
+                        answers[index] = Some(Response::new(
+                            Buf::from_message(&kept.msg)?,
+                            kept.header,
+                            entry.name.clone(),
+                            rtype,
+                            self.config.trust_ad(),
+                        ));
+                    }
+                    continue;
+                }
+                self.entries.swap_remove(at);
+            }
+            exchanges[index] = Some(Exchange::new(&self.config, name.clone(), rtype)?);
         }
 
-        let mut query = Query::new(&self.config, name, rtype)?;
-        let result = super::wait_for(&mut query);
-        let (ttl, kept) = match &result {
-            Ok(response) => {
-                let ttl = response
-                    .answer_section()
-                    .map(|record| record.ttl())
-                    .min()
-                    .unwrap_or(0);
-                let (header, name, authentic) = response.parts();
+        self.config.ask(&mut exchanges)?;
+        for (slot, exchange) in answers.iter_mut().zip(exchanges.iter_mut()) {
+            let Some(exchange) = exchange else { continue };
+            *slot = exchange.take_response()?;
+            let header = *exchange.answer().ok_or(ErrorKind::Other)?;
+            let ttl = match slot {
+                Some(response) => response.answer_section().map(|record| record.ttl()).min(),
+                None => message::negative_ttl(exchange.buf.as_slice(), &header),
+            };
+            let Some(ttl) = ttl.filter(|&ttl| ttl > 0) else {
+                continue;
+            };
+            let kept = if let Some(response) = slot {
                 let mut msg = Vec::new();
                 msg.try_reserve_exact(response.as_bytes().len())
                     .map_err(|_| ErrorKind::OutOfMemory)?;
                 msg.extend_from_slice(response.as_bytes());
-                let kept = Kept {
-                    msg,
-                    header: *header,
-                    name: name.clone(),
-                    authentic,
-                };
-                (ttl, Some(kept))
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                (query.negative_ttl().unwrap_or(0), None)
-            }
-            Err(_) => (0, None),
-        };
-        if ttl > 0 {
+                Some(Kept { msg, header })
+            } else {
+                None
+            };
             self.keep(Entry {
-                key,
-                rtype: rtype.code(),
+                name: name.clone(),
+                rtype: exchange.qtype,
                 expires: now.saturating_add(Duration::from_secs(u64::from(ttl.min(MAX_TTL)))),
                 kept,
             });
         }
-        result
+        Ok(answers)
     }
 
     /// Makes room, and keeps `entry`.
@@ -188,10 +196,9 @@ impl Cache {
         }
     }
 
-    /// As [`Config::resolve`], from the cache when it has the answers. The
-    /// addresses of each kind are looked up, and kept, apart: each name of
-    /// the search list is tried for each kind, and the first that has
-    /// addresses of the kind gives them.
+    /// As [`Config::resolve`], from the cache when it has the answers.
+    /// For [`IpVersion::Any`], both kinds of addresses come from the first
+    /// name in the search that has either kind.
     pub fn resolve(
         &mut self,
         host: &str,
@@ -202,39 +209,31 @@ impl Cache {
         if let Some(count) = literal(host, port, version, addrs)? {
             return Ok(count);
         }
-        let no_aaaa = self.config.no_aaaa();
-        let types: &[RecordType] = match version {
-            IpVersion::V6 if no_aaaa => return Err(ErrorKind::NotFound.into()),
-            IpVersion::V4 => &[RecordType::A],
-            _ if no_aaaa => &[RecordType::A],
-            IpVersion::V6 => &[RecordType::AAAA],
-            IpVersion::Any => &[RecordType::AAAA, RecordType::A],
-        };
-        let (mut count, mut found) = (0, false);
-        for &rtype in types {
-            let response = match self.query(host, rtype) {
-                Ok(response) => response,
-                Err(error) if error.kind() == ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            };
-            for record in response.answers() {
-                let addr = match record.data() {
-                    RecordData::A(addr) => IpAddr::V4(*addr),
-                    RecordData::Aaaa(addr) => IpAddr::V6(*addr),
-                    _ => continue,
-                };
-                found = true;
-                if let Some(slot) = addrs.get_mut(count) {
-                    *slot = SocketAddr::new(addr, port);
-                    count += 1;
+        let mut candidates = Candidates::new(&self.config, host)?;
+        let types = self.config.address_types(version)?;
+        while let Some(name) = candidates.next(&self.config) {
+            let answers = self.lookup(&name, types)?;
+            if answers.iter().all(Option::is_none) {
+                continue;
+            }
+            let mut count = 0;
+            for response in answers.iter().flatten() {
+                for record in response.answers() {
+                    let addr = match record.data() {
+                        RecordData::A(addr) => IpAddr::V4(*addr),
+                        RecordData::Aaaa(addr) => IpAddr::V6(*addr),
+                        _ => continue,
+                    };
+                    if let Some(slot) = addrs.get_mut(count) {
+                        *slot = SocketAddr::new(addr, port);
+                        count += 1;
+                    }
                 }
             }
+            self.config.apply_sortlist(&mut addrs[..count]);
+            return Ok(count);
         }
-        if found {
-            Ok(count)
-        } else {
-            Err(ErrorKind::NotFound.into())
-        }
+        Err(ErrorKind::NotFound.into())
     }
 }
 
