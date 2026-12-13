@@ -1339,7 +1339,7 @@ pub(crate) fn canonicalize(path: &[u8], buf: &mut [u8]) -> Result<usize> {
             return Err(ErrorKind::NotFound.into());
         }
         links += 1;
-        if links == SYMLOOP_MAX {
+        if links > SYMLOOP_MAX {
             return Err(Error::from_raw_os_error(errno::ELOOP));
         }
         // A target that ends with a slash already has the one that
@@ -1383,7 +1383,7 @@ pub(crate) fn canonicalize(path: &[u8], buf: &mut [u8]) -> Result<usize> {
             stack[l] = b'/';
             l += 1;
         }
-        if l + (q - p) + 1 >= PATH_MAX {
+        if l + (q - p) >= PATH_MAX {
             return Err(too_long());
         }
         output.copy_within(p..q, l);

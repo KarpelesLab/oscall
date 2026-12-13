@@ -1,6 +1,5 @@
-//! Tests of the handles of a path alone (`O_PATH`) and of files without a
-//! name (`O_TMPFILE`): `oscall::fs::linux::OpenOptionsExt`, and what works
-//! on such a handle.
+//! Linux path resolution, handles of a path alone (`O_PATH`) and files
+//! without a name (`O_TMPFILE`).
 #![cfg(any(target_os = "linux", target_os = "fullrust"))]
 
 mod common;
@@ -13,6 +12,50 @@ use std::path::Path;
 
 fn s(path: &Path) -> &str {
     path.to_str().unwrap()
+}
+
+#[test]
+fn canonicalize_symlink_limit() {
+    let dir = std::fs::canonicalize(common::tmp_dir("fs_linux_link_limit")).unwrap();
+    std::fs::write(dir.join("0"), b"").unwrap();
+    for i in 1..=41 {
+        std::os::unix::fs::symlink((i - 1).to_string(), dir.join(i.to_string())).unwrap();
+    }
+
+    let mut buf = [0; 4096];
+    let len = fs::canonicalize(s(&dir.join("40")), &mut buf).unwrap();
+    assert_eq!(&buf[..len], s(&dir.join("0")).as_bytes());
+    assert_eq!(
+        fs::canonicalize(s(&dir.join("41")), &mut buf).unwrap_err(),
+        ErrorKind::FilesystemLoop
+    );
+}
+
+#[test]
+fn canonicalize_relative_path_limit() {
+    let dir = common::tmp_dir("fs_linux_path_limit");
+    let absolute = std::fs::canonicalize(&dir).unwrap();
+    let mut path = dir.clone();
+    // The absolute path and its NUL fill PATH_MAX exactly.
+    let mut left = 4095 - absolute.as_os_str().len();
+    while left > 256 {
+        path.push("d".repeat(127));
+        left -= 128;
+    }
+    path.push("d".repeat(left - 1));
+    std::fs::create_dir_all(&path).unwrap();
+    let mut buf = [0; 4095];
+    assert_eq!(fs::canonicalize(s(&path), &mut buf).unwrap(), buf.len());
+    let expected = absolute.join(path.strip_prefix(&dir).unwrap());
+    assert_eq!(&buf, s(&expected).as_bytes());
+
+    // The relative path still fits, but the absolute one no longer does.
+    let file = path.join("f");
+    std::fs::write(&file, b"").unwrap();
+    assert_eq!(
+        fs::canonicalize(s(&file), &mut buf).unwrap_err(),
+        ErrorKind::InvalidFilename
+    );
 }
 
 /// The options of a handle of a path alone.
