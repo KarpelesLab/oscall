@@ -160,6 +160,7 @@ fn setup() {
     assert!(features.contains(Features::NODROP), "{features:?}");
     assert!(features.contains(Features::RW_CUR_POS), "{features:?}");
     assert!(format!("{ring:?}").contains("sq_entries: 8"));
+    drop(ring);
 
     let err = Ring::new(0).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -167,8 +168,19 @@ fn setup() {
     // Too many, unless the kernel is asked to make do.
     let err = Ring::new(1 << 20).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
-    let clamped = Ring::with_setup(1 << 20, &Setup::new().clamp(true)).unwrap();
-    assert_eq!(clamped.sq_entries(), 32768);
+    // This requires the largest queues the kernel supports. On a busy
+    // host the allocation can transiently fail even when small rings
+    // succeed. Retry only ENOMEM and still require the full clamped size.
+    let setup = Setup::new().clamp(true);
+    let mut clamped = Ring::with_setup(1 << 20, &setup);
+    for delay in [10, 25, 50, 100, 200, 400] {
+        if !matches!(&clamped, Err(e) if e.raw_os_error() == ENOMEM) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(delay));
+        clamped = Ring::with_setup(1 << 20, &setup);
+    }
+    assert_eq!(clamped.unwrap().sq_entries(), 32768);
 
     let sized = Ring::with_setup(4, &Setup::new().cq_entries(100)).unwrap();
     assert_eq!(sized.sq_entries(), 4);
