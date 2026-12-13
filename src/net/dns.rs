@@ -80,7 +80,7 @@
 //! on, for what and until when, and [`Query::advance`] does what can be
 //! done without waiting. The program waits how it likes:
 //! [`event::poll`](crate::event::poll), or a
-//! [`Poller`](crate::event::Poller) among its other sockets.
+//! `Poller` (with the `alloc` feature) among its other sockets.
 //!
 //! # What it does not do
 //!
@@ -93,7 +93,7 @@
 //!   trusted.
 //! - **Encrypt**: no DNS over TLS or HTTPS, which need TLS, for the same
 //!   reason.
-//! - **Cache**: every call asks. A [`Cache`] (with the `alloc` feature)
+//! - **Cache**: every call asks. A `Cache` (with the `alloc` feature)
 //!   is one a program keeps and passes.
 //! - **Internationalised names** (IDNA): a name is letters, digits, `-`
 //!   and `_` between dots. [`to_ascii`] converts a name in another script
@@ -103,8 +103,8 @@
 //! - Of `resolv.conf`: the options other than those [`Config`] has
 //!   (`inet6`, `no-reload`, `debug`...), and name servers given
 //!   with the name of an interface (`fe80::1%eth0`; a number, `fe80::1%2`,
-//!   is taken). The variables `LOCALDOMAIN` and `RES_OPTIONS` are read by
-//!   [`net::linux::dns_config`](super::linux::dns_config), not here.
+//!   is taken). On Linux, `net::linux::dns_config` reads the variables
+//!   `LOCALDOMAIN` and `RES_OPTIONS`.
 //!
 //! # Errors
 //!
@@ -856,7 +856,7 @@ fn run(exchanges: &mut [Option<Exchange>]) -> Result<()> {
 /// from UDP to TCP. After a call that changed it, the socket that was
 /// waited on before is [`previous_socket`](Self::previous_socket), still
 /// open until the next call: one registered with a
-/// [`Poller`](crate::event::Poller) is deregistered then.
+/// `Poller` can be deregistered then.
 ///
 /// ```no_run
 /// use oscall::event::{self, PollEntry};
