@@ -192,8 +192,9 @@ pub fn set_mask(set: &SignalSet) -> Result<SignalSet> {
     raw::mask(raw::SETMASK, Some(set.replacement()?)).map(SignalSet::from_mask)
 }
 
-/// The signals pending for this thread, including signals pending for
-/// the process. This snapshot does not consume any signal.
+/// The signals pending for this thread. Linux and fullrust include
+/// signals pending for the process. On macOS this snapshot covers only
+/// the calling thread. It does not consume any signal.
 pub fn pending() -> Result<SignalSet> {
     raw::pending().map(SignalSet::from_mask)
 }
@@ -214,6 +215,10 @@ pub fn suspend(set: &SignalSet) -> Result<()> {
 /// Waits for and consumes one signal in `set` on this thread (`sigwait`).
 /// Returns its number without running its handler or changing the mask.
 /// An ignored signal may be discarded before it becomes pending.
+///
+/// On macOS the system also checks other threads for pending signals in
+/// `set`. A wait can thus consume a signal absent from this thread's
+/// [`pending`] snapshot. Coordinate threads waiting on the same signals.
 ///
 /// # Errors
 ///

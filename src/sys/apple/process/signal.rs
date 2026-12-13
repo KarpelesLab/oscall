@@ -125,6 +125,11 @@ pub(crate) fn wait(set: Mask) -> Result<i32> {
     let mut signal = 0;
     // SAFETY: set is a sigset_t of blocked signals and signal is writable.
     check(unsafe { sigwait(&raw const set, &raw mut signal) })?;
+    // Darwin's libpthread translates EINTR to success even when the
+    // kernel left the output untouched. Zero is never a delivered signal.
+    if signal == 0 {
+        return Err(ErrorKind::Interrupted.into());
+    }
     Ok(signal)
 }
 
@@ -302,6 +307,10 @@ pub(crate) const fn asynchronous(signal: i32) -> bool {
 }
 
 pub(crate) fn disposition(signal: i32) -> Result<Disposition> {
+    // XNU rejects even a read-only sigaction for these fixed actions.
+    if matches!(signal, SIGKILL | SIGSTOP) {
+        return Ok(Disposition::Default);
+    }
     let mut current = Action::new(SIG_DFL, 0);
     sigaction(signal, None, Some(&mut current))?;
     Ok(match current.handler {

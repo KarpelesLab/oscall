@@ -25,6 +25,9 @@ fn signal_numbers_and_sets() {
     for signal in [SIGUSR1, SIGUSR2, SIGIO, SIGTSTP, SIGALRM, SIGTERM] {
         assert!(all.contains(signal));
     }
+    for signal in [SIGKILL, SIGSTOP] {
+        assert_eq!(disposition(signal).unwrap(), Disposition::Default);
+    }
     for signal in [
         SIGKILL, SIGSTOP, SIGSEGV, SIGBUS, SIGFPE, SIGTRAP, SIGSYS, SIGILL,
     ] {
