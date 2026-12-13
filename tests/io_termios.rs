@@ -109,6 +109,35 @@ fn line_editing_and_raw_bytes() {
     assert_eq!(tcgetattr(&slave).unwrap(), saved);
 }
 
+#[test]
+fn noncanonical_reads() {
+    let Some((master, slave)) = common::pty() else {
+        return;
+    };
+    let mut term = tcgetattr(&slave).unwrap();
+    cfmakeraw(&mut term);
+    term.c_cc[VQUIT] = VDISABLE;
+    // Check the zero-length result on an empty queue, then a complete
+    // read and a short one that ends on the inter-byte timeout. Avoid
+    // assertions on wall-clock time, which vary with scheduling.
+    for (minimum, timeout, input) in [(0, 0, &b""[..]), (0, 1, b""), (2, 0, b"ab"), (2, 1, b"c")] {
+        term.c_cc[VMIN] = minimum;
+        term.c_cc[VTIME] = timeout;
+        tcsetattr(&slave, TCSAFLUSH, &term).unwrap();
+        let actual = tcgetattr(&slave).unwrap();
+        assert_eq!(actual.c_lflag & ICANON, 0);
+        assert_eq!(actual.c_cc[VQUIT], VDISABLE);
+        assert_eq!(actual.c_cc[VMIN], minimum);
+        assert_eq!(actual.c_cc[VTIME], timeout);
+        if !input.is_empty() {
+            assert_eq!(io::write(&master, input).unwrap(), input.len());
+        }
+        let mut buf = [0; 8];
+        let n = io::read(&slave, &mut buf).unwrap();
+        assert_eq!(&buf[..n], input);
+    }
+}
+
 fn check_speeds(term: &Termios, input: Speed, output: Speed) {
     assert_eq!(cfgetospeed(term), output);
     // Older qemu-user translates CBAUD but drops CIBAUD, leaving the
@@ -265,7 +294,7 @@ fn errors() {
 
 /// Give a fresh session a controlling terminal without changing the
 /// session of the test runner.
-#[cfg(all(feature = "alloc", not(target_os = "macos")))]
+#[cfg(feature = "alloc")]
 #[test]
 fn controlling_terminal() {
     use oscall::AsHandle;
@@ -273,12 +302,19 @@ fn controlling_terminal() {
 
     if std::env::var_os("OSCALL_TEST_CONTROLLING_TERMINAL").is_some() {
         let terminal = io::stdin().unwrap();
+        #[cfg(not(target_os = "macos"))]
         const TIOCSCTTY: core::ffi::c_ulong = 0x540e;
-        // SAFETY: the request takes an integer. Zero acquires a free terminal.
+        #[cfg(target_os = "macos")]
+        const TIOCSCTTY: core::ffi::c_ulong = 0x2000_7461;
+        // SAFETY: the request takes zero on Linux and no data on macOS.
         unsafe { io::unix::ioctl(terminal, TIOCSCTTY, core::ptr::null_mut()) }.unwrap();
         let id = process::id();
         let sid = tcgetsid(terminal).unwrap();
-        if sid == 0 && common::emulated() {
+        #[cfg(not(target_os = "macos"))]
+        let missing = sid == 0 && common::emulated();
+        #[cfg(target_os = "macos")]
+        let missing = false;
+        if missing {
             // Some qemu-user versions treat TIOCGSID as a write-only
             // ioctl and leave the result untouched.
             common::note("qemu-user did not copy the session ID back");
@@ -304,6 +340,7 @@ fn controlling_terminal() {
         .spawn();
     match child {
         Ok(mut child) => assert!(child.wait().unwrap().success()),
+        #[cfg(not(target_os = "macos"))]
         Err(error) if error.raw_os_error() == 8 && common::emulated() => {
             common::note("qemu-user cannot execute the test binary as a child");
         }
