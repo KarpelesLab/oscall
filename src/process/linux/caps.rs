@@ -411,8 +411,8 @@ pub fn capabilities() -> Result<Capabilities> {
 /// same call, and `libcap`'s `cap_set_proc` too; only `libpsx` (and Go's
 /// runtime) apply it to every thread of a process. A process that means
 /// to give up capabilities as a whole does it while it has a single
-/// thread, or in each of them; a child of [`spawn`](crate::process::Command::spawn)
-/// has one ([`ConfineExt::capabilities`](super::ConfineExt::capabilities)).
+/// thread, or in each of them; a child of `spawn`
+/// has one (`ConfineExt::capabilities`).
 ///
 /// The new permitted set must be within the old one, the effective set
 /// within the new permitted set, and the inheritable set within the old

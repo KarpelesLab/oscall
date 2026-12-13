@@ -270,7 +270,7 @@ impl FusedIterator for Vars<'_> {}
 /// Reads the arguments the process was started with into `buf`, and
 /// returns an iterator over them.
 ///
-/// The strings are bytes, as [`Command::args`](super::Command::args)
+/// The strings are bytes, as `Command::args`
 /// takes them: whatever the parent gave on Linux, macOS and WASI, and on
 /// Windows the arguments of the command line converted from UTF-16 (UTF-8,
 /// or WTF-8 for a line with a surrogate that has no pair).
@@ -340,7 +340,7 @@ pub fn args(buf: &mut [u8]) -> Result<Args<'_>> {
 /// sets a variable: the C library gives no way to do so that is safe with
 /// respect to its other users, and on Linux there is no environment to
 /// set without one. A child is given its environment by
-/// [`Command::env`](super::Command::env).
+/// `Command::env`.
 ///
 /// Fails with [`Unsupported`](ErrorKind::Unsupported) on WebAssembly
 /// without WASI.

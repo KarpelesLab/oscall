@@ -3431,7 +3431,7 @@ impl Ring {
     /// Makes the kernel add one to the counter of `eventfd`, an event
     /// descriptor (`eventfd(2)`), each time it posts completions: the
     /// descriptor is then readable, which is how a ring is waited for by
-    /// an [`event::Poller`](crate::event::Poller) or by `poll`.
+    /// an `event::Poller` or by `poll`.
     ///
     /// The ring keeps the event file, not the handle. A ring has one:
     /// [`ResourceBusy`](ErrorKind::ResourceBusy) if it has one already.

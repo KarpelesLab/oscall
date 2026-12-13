@@ -34,7 +34,7 @@
 //! every layer allows it (16 layers at most, `E2BIG` beyond). And like a
 //! filter it wants a thread that may not gain privileges
 //! ([`set_no_new_privileges`](super::set_no_new_privileges)), or
-//! `CAP_SYS_ADMIN`. [`ConfineExt::landlock`](super::ConfineExt::landlock)
+//! `CAP_SYS_ADMIN`. `ConfineExt::landlock`
 //! restricts a child alone, before its program starts, and
 //! [`RestrictFlags::ALL_THREADS`] (version 8) every thread of the process
 //! at once.
@@ -46,7 +46,7 @@
 //!
 //! A thread that may not open files for writing may not open the null
 //! device either: spawning a child with
-//! [`Stdio::Null`](crate::process::Stdio::Null) then fails, unless a rule
+//! `Stdio::Null` then fails, unless a rule
 //! allows `/dev/null`.
 //!
 //! # Versions
@@ -273,7 +273,7 @@ pub fn errata() -> Result<u32> {
 ///
 /// The handle is close-on-exec, and is what [`add_path_rule`],
 /// [`add_port_rule`], [`restrict_self`] and
-/// [`ConfineExt::landlock`](super::ConfineExt::landlock) take. It can be
+/// `ConfineExt::landlock` take. It can be
 /// kept, and used for several threads or children.
 ///
 /// # Errors

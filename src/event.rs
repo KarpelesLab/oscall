@@ -7,15 +7,15 @@
 //!   [`PollEntry`] and gets it back with the answers. Nothing is registered
 //!   and nothing is allocated; the cost of each call grows with the number
 //!   of sockets.
-//! - [`Poller`] (with the `alloc` feature) is the scalable one: sockets are
-//!   registered once, each with a token, and [`Poller::wait`] returns the
+//! - [`Poller`](self#the-poller) (with the `alloc` feature) scales to many
+//!   sockets. Register each once with a token. `Poller::wait` returns the
 //!   tokens of those that are ready, at a cost that does not depend on how
-//!   many are registered. A poller can also be [woken](Poller::wake) from
-//!   another thread, and the same wait reports the other things an event
+//!   many are registered. Another thread can call `Poller::wake`, and
+//!   the same wait reports the other things an event
 //!   loop sleeps on: [timers](self#timers), [signals, and child processes
 //!   that exit](self#signals-and-child-processes).
 //!
-//! | System | [`poll`] | [`Poller`] |
+//! | System | [`poll`] | `Poller` |
 //! |---|---|---|
 //! | Linux | `ppoll` | `epoll`, `eventfd`, `timerfd` |
 //! | macOS | `poll` | `kqueue` |
@@ -66,30 +66,34 @@
 //! |---|---|---|---|
 //! | data, or a connection to accept | `READABLE` | `READABLE` | `READABLE` |
 //! | room to send; connect succeeded | `WRITABLE` | `WRITABLE` | `WRITABLE` |
-//! | peer shut down its sending side (FIN) | `READABLE`, `READ_CLOSED` | [`poll`]: `READABLE`, `HANGUP`; [`Poller`]: `READABLE`, `READ_CLOSED` | [`poll`]: `HANGUP`, with `READABLE` at the system's discretion; [`Poller`]: `READABLE`, `READ_CLOSED` |
+//! | peer shut down its sending side (FIN) | `READABLE`, `READ_CLOSED` | [`poll`]: `READABLE`, `HANGUP`; `Poller`: `READABLE`, `READ_CLOSED` | [`poll`]: `HANGUP`, with `READABLE` at the system's discretion; `Poller`: `READABLE`, `READ_CLOSED` |
 //! | both directions closed, or reset by the peer | `READABLE`, `READ_CLOSED`, `HANGUP`, and `ERROR` for a reset | as above, and `HANGUP` (with `ERROR` for a reset) if writing was asked for | `HANGUP` |
-//! | non-blocking connect failed | `ERROR`, `HANGUP`, with `READABLE` and `WRITABLE` | `HANGUP` ([`poll`]), `WRITABLE`, `HANGUP`, `ERROR` ([`Poller`]) | `ERROR`, `HANGUP` |
+//! | non-blocking connect failed | `ERROR`, `HANGUP`, with `READABLE` and `WRITABLE` | `HANGUP` ([`poll`]), `WRITABLE`, `HANGUP`, `ERROR` (`Poller`) | `ERROR`, `HANGUP` |
 //!
 //! `ERROR`, `HANGUP` and `INVALID` are reported whatever the interest was,
-//! except on macOS, where the [`Poller`] only learns of them through the
+//! except on macOS, where the `Poller` only learns of them through the
 //! directions it was asked to watch. After a failed connect,
 //! [`net::take_error`](crate::net::take_error) has the reason.
 //!
 //! Windows before version 2004 (2020) does not report a failed connect to
-//! [`poll`] at all (a defect of `WSAPoll` since fixed); the [`Poller`] is
+//! [`poll`] at all (a defect of `WSAPoll` since fixed); the `Poller` is
 //! not affected.
 //!
 //! # The poller
 //!
-//! A [`Poller`] keeps the set of sockets in the system, so that a wait does
+#![cfg_attr(
+    feature = "alloc",
+    doc = "Use [`Poller`] to register sockets and [`Poller::wait`] to collect events.\n"
+)]
+//! A `Poller` keeps the set of sockets in the system, so that a wait does
 //! not have to describe it again. Each registration has a *token*, any
 //! number the caller likes (an index, a pointer), which is what events
-//! carry; an [`Interest`]; and a [`Mode`]:
+//! carry; an [`Interest`]; and a `Mode`:
 //!
-//! - [`Mode::LEVEL`]: the socket is reported by every wait for as long as
+//! - `Mode::LEVEL`: the socket is reported by every wait for as long as
 //!   it is ready, like [`poll`] does.
-//! - [`Mode::ONESHOT`]: the socket is reported once, and then not again
-//!   until [`Poller::modify`] re-arms it. This is the mode for several
+//! - `Mode::ONESHOT`: the socket is reported once, and then not again
+//!   until `Poller::modify` re-arms it. This is the mode for several
 //!   threads waiting on one poller: a socket is given to one of them only.
 //!
 //! ```no_run
@@ -157,21 +161,22 @@
 //!   on macOS, where each direction is a filter of its own with its own
 //!   event. (They are not merged: an event is the system's structure,
 //!   filled by the system, and finding the pairs would cost every wait a
-//!   search of its buffer. A [one-shot](Mode::ONESHOT) registration is the
+//!   search of its buffer. A one-shot registration is the
 //!   exception that is made: it reports once.) Accumulate the flags by
 //!   token.
 //!
 //! # Timers
 //!
-//! A poller has timers, each named by a token of its own:
-//! [`Poller::register_timer`] takes a [`Timer`], which says when it first
-//! expires (after a delay, or at a time of the monotonic clock) and whether
-//! it then expires again at an interval. [`Poller::wait`] reports an expiry
-//! as an event that [is a timer's](Event::is_timer), with that token, and
-//! with the [count of expirations](Event::expirations) when a periodic timer
-//! expired more than once since it was last reported.
-//! [`Poller::modify_timer`] gives a timer another schedule, whether or not
-//! it has expired; [`Poller::deregister_timer`] cancels it.
+//! Each timer has its own token. `Poller::register_timer` takes a `Timer`
+//! that specifies the first expiry, as a delay or a time on the monotonic
+//! clock, and optionally a repeat interval. `Poller::wait` reports the
+//! token and the number of expirations since the last report.
+//! `Poller::modify_timer` reschedules a timer even after it has expired.
+//! `Poller::deregister_timer` cancels it.
+#![cfg_attr(
+    feature = "alloc",
+    doc = "See [`Timer`], [`Event::is_timer`] and [`Event::expirations`]."
+)]
 //!
 //! ```no_run
 //! # #[cfg(feature = "alloc")]
@@ -209,16 +214,15 @@
 //!
 //! # Signals and child processes
 //!
-//! - [`Poller::register_signals`] takes a
+//! - `Poller::register_signals` takes a
 //!   [`process::Signals`](crate::process::Signals): an event with its token
 //!   comes each time a signal of the set (on Windows, a console control
 //!   event) is delivered, and tells to call
 //!   [`try_next`](crate::process::Signals::try_next) until it returns
 //!   `None`.
-//! - [`Poller::register_child`] takes a
-//!   [`process::Child`](crate::process::Child): one event with its token
-//!   comes when the child has exited, and
-//!   [`try_wait`](crate::process::Child::try_wait) then returns its status.
+//! - `Poller::register_child` takes a `process::Child`. One event with
+//!   its token comes when the child has exited. `Child::try_wait` then
+//!   returns its status.
 //!
 //! Both events have [`READABLE`](Readiness::READABLE) for their readiness,
 //! and both registrations follow the rules of the sockets: registered once
@@ -244,7 +248,7 @@
 //! system does the operation and tells when it is done, is not portable
 //! and is each system's own: `io::linux` (io_uring) and `io::windows`
 //! (overlapped I/O and completion ports). Pipes are event sources on
-//! Linux, macOS and WASI ([`unix`]) and cannot be on Windows: an anonymous
+//! Linux, macOS and WASI (`unix`) and cannot be on Windows: an anonymous
 //! pipe has no readiness to ask for, and no handle that is signaled when
 //! there is something to read. (`io::windows::pipe` makes a pipe whose
 //! reads and writes complete on a port instead.)
@@ -253,13 +257,13 @@
 //!
 //! WASI has `poll_oneoff`, and both layers work on the descriptors a
 //! program has (it cannot create a socket: see [`net`](crate::net)); the
-//! conditions are `READABLE`, `WRITABLE` and `HANGUP`. A [`Poller`] there
+//! conditions are `READABLE`, `WRITABLE` and `HANGUP`. A `Poller` there
 //! is a table of registrations given to `poll_oneoff` by each wait. Without
 //! WASI every function fails with
 //! [`Unsupported`](crate::ErrorKind::Unsupported). Timers work on WASI;
 //! signals and child processes do not exist, and cannot be registered: no
 //! [`Signals`](crate::process::Signals) and no
-//! [`Child`](crate::process::Child) can be made to begin with.
+//! `Child` can be made to begin with.
 //!
 //! What `poll_oneoff` answers is up to the host, and oscall reports it as
 //! it is: one call is one `poll_oneoff`. An entry watched for both
@@ -275,8 +279,8 @@
 //! - **wasmtime does not find a file readable with a zero timeout**: the
 //!   timeout is over before the background read is. With any other timeout,
 //!   or none, the file is reported. A loop that only ever polls with a zero
-//!   timeout can thus never see it; [`Poller::wait`] is affected alike, and
-//!   in particular the wait that returns a [wake-up](Poller::wake) (which
+//!   timeout can thus never see it; `Poller::wait` is affected alike, and
+//!   in particular the wait that returns a wake-up (which
 //!   collects what else is ready with a zero timeout) leaves such a
 //!   descriptor to the next wait.
 //! - **Node's WASI refuses to poll a regular file**
@@ -328,17 +332,17 @@ flags! {
         const WRITABLE = 2;
         /// An error is pending on the socket;
         /// [`take_error`](crate::net::take_error) returns it. For a pipe
-        /// (see [`unix`]): the reading end is closed.
+        /// (see `unix`): the reading end is closed.
         const ERROR = 4;
         /// The connection is gone: closed in both directions, reset, or
-        /// never established. For a pipe (see [`unix`]): the writing end is
+        /// never established. For a pipe (see `unix`): the writing end is
         /// closed.
         const HANGUP = 8;
         /// The peer has shut down its sending side: once the data already
         /// received is read, reading returns the end of the stream. Sending
         /// may still be possible.
         const READ_CLOSED = 16;
-        /// The entry given to [`poll`] is not an open socket. A [`Poller`]
+        /// The entry given to [`poll`] is not an open socket. A `Poller`
         /// never reports it: registering such a socket fails.
         const INVALID = 32;
     }
@@ -474,7 +478,7 @@ impl fmt::Debug for PollEntry<'_> {
 /// socket and counts it once.
 ///
 /// Only sockets can be polled portably: Windows has nothing of the kind for
-/// other handles. See [`unix`] for the systems that do.
+/// other handles. See `unix` for the systems that do.
 ///
 /// Fails with [`Unsupported`](ErrorKind::Unsupported) on WebAssembly without
 /// WASI.

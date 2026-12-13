@@ -102,8 +102,8 @@ pub struct Waited {
 /// of a process that adopts orphans
 /// ([`set_child_subreaper`](super::set_child_subreaper)): it reports
 /// children that stop and go on as well as those that end, and it can
-/// wait for any child at all. [`Child::wait`](crate::process::Child::wait)
-/// and [`pidfd_wait`](super::pidfd_wait) are for the end of one child.
+/// wait for any child at all. `Child::wait`
+/// and `pidfd_wait` are for the end of one child.
 ///
 /// `flags` must name a kind of event: [`WaitFlags::EXITED`],
 /// [`STOPPED`](WaitFlags::STOPPED) or
@@ -111,8 +111,8 @@ pub struct Waited {
 /// [`WaitFlags::NO_HANG`] when no child has anything to report.
 ///
 /// **A child whose end is reported here is collected**, and a
-/// [`Child`](crate::process::Child) for it then finds it gone, as with
-/// [`pidfd_wait`](super::pidfd_wait): wait for the end of a child one way
+/// `Child` for it then finds it gone, as with
+/// `pidfd_wait`: wait for the end of a child one way
 /// or the other. Leaving [`WaitFlags::EXITED`] out, or adding
 /// [`WaitFlags::NO_WAIT`], collects nothing.
 ///
@@ -273,7 +273,7 @@ pub fn write_memory_vectored(
 /// [`duplicate`](crate::io::duplicate) across processes.
 ///
 /// `pidfd` names the process ([`pidfd_open`](super::pidfd_open), a
-/// [`Child`](crate::process::Child)). The new handle is close-on-exec.
+/// `Child`). The new handle is close-on-exec.
 ///
 /// With [`seccomp::add_handle`](super::seccomp::add_handle), which goes
 /// the other way, this lets a supervisor work on the handles of the

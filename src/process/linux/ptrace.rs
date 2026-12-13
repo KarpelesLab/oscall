@@ -11,7 +11,7 @@
 //! # Becoming a tracer
 //!
 //! - Of a child, from its first instruction:
-//!   [`ConfineExt::trace_me`](super::ConfineExt::trace_me). The program
+//!   `ConfineExt::trace_me`. The program
 //!   stops as it starts, with `SIGTRAP` ([`Stop::Signal`]), and waits for
 //!   the caller.
 //! - Of a thread that runs: [`seize`], which does not stop it
@@ -591,8 +591,8 @@ pub struct SyscallInfo {
 /// `SIGTRAP` when it runs a program.
 ///
 /// This is for a child that will run a program, between `fork` and
-/// `execve`. [`ConfineExt::trace_me`](super::ConfineExt::trace_me) does it
-/// in the child of a [`Command`](crate::process::Command).
+/// `execve`. `ConfineExt::trace_me` does it
+/// in the child of a `Command`.
 ///
 /// # Errors
 ///

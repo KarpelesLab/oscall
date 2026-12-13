@@ -33,7 +33,7 @@
 //! - **A thread.** [`install`] filters the calling thread, and the threads
 //!   and processes it creates afterwards; the other threads of the process
 //!   are not touched, unless [`FilterFlags::ALL_THREADS`] is given.
-//!   [`ConfineExt::seccomp`](super::ConfineExt::seccomp) installs one in a
+//!   `ConfineExt::seccomp` installs one in a
 //!   child alone, just before its program starts.
 //! - **For good.** A filter cannot be removed, and survives `execve`.
 //!   Installing another adds to it: every filter runs, and the most
@@ -67,7 +67,7 @@
 //! An allow-list has to hold what the runtime of the program needs
 //! besides what the program asks for: a libc and `std` make calls of
 //! their own (memory, signals, thread exit, `futex`...), which vary with
-//! their version. For a child ([`ConfineExt::seccomp`](super::ConfineExt::seccomp))
+//! their version. For a child (`ConfineExt::seccomp`)
 //! it must allow `execve`, which is the call that starts the program.
 //! A deny-list (forbid a few calls, allow the rest) has none of these
 //! problems, and protects against what is listed only.
@@ -93,14 +93,14 @@
 //!   Unix-domain socket
 //!   ([`net::unix::send_with_handles`](crate::net::unix::send_with_handles)),
 //!   by calls the filter lets through.
-//! - [`ConfineExt::seccomp_listener`](super::ConfineExt::seccomp_listener)
+//! - `ConfineExt::seccomp_listener`
 //!   for a child, whose listener the caller gets from the
-//!   [`Child`](crate::process::Child):
-//!   [`ChildExt::take_seccomp_listener`](super::ChildExt::take_seccomp_listener).
+//!   `Child`:
+//!   `ChildExt::take_seccomp_listener`.
 //!
 //! The supervisor then loops: wait until the listener is readable (a
-//! [`Poller`](crate::event::Poller) takes it, through
-//! [`event::unix::register`](crate::event::unix::register)),
+//! `Poller` takes it, through
+//! `event::unix::register`),
 //! [`receive`] a [`Notification`], and [`respond`]. A filter has one
 //! listener at most, and a call that notifies when no listener is left
 //! open fails with `ENOSYS`.
@@ -463,8 +463,8 @@ pub fn install(program: &[Instruction], flags: FilterFlags) -> Result<()> {
 /// identifier, which would look like a handle.
 ///
 /// The handle is close-on-exec. It is readable when a notification is
-/// waiting, and can be given to a [`Poller`](crate::event::Poller) with
-/// [`event::unix::register`](crate::event::unix::register); it reports
+/// waiting, and can be given to a `Poller` with
+/// `event::unix::register`; it reports
 /// [`HANGUP`](crate::event::Readiness::HANGUP) once nothing is left that
 /// the filter applies to.
 ///

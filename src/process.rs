@@ -1,9 +1,12 @@
 //! Processes: the current one, and child processes.
 //!
 //! [`id`], [`parent_id`], [`exit`] and [`abort`] concern the current
-//! process, [`args`] and [`vars`] what it was started with. A [`Command`] describes a program to run and [`Command::spawn`]
-//! starts it as a [`Child`], which is waited for with [`Child::wait`] and
-//! gives an [`ExitStatus`]. [`Signals`] receives the requests to stop that
+//! process, [`args`] and [`vars`] what it was started with.
+#![cfg_attr(
+    feature = "alloc",
+    doc = "A [`Command`] describes a program. [`Command::spawn`] starts it as a [`Child`], and [`Child::wait`] returns its [`ExitStatus`]."
+)]
+//! [`Signals`] receives the requests to stop that
 //! the system or the user send the process: Unix signals, Windows console
 //! control events.
 //!
@@ -14,12 +17,12 @@
 //! - **The program** is a path, used as given. No search path is consulted,
 //!   on any platform, and no extension is added (`cmd.exe`, not `cmd`):
 //!   [`find_program`] does the search, in the directories it is given.
-//! - **The arguments** as byte strings, exactly (see [`Command::args`]).
+//! - **The arguments** as byte strings, exactly (see `Command::args`).
 //! - **The environment**: the caller's, or the list given to
-//!   [`Command::env`].
-//! - **A working directory**: the caller's, or [`Command::current_dir`].
+//!   `Command::env`.
+//! - **A working directory**: the caller's, or `Command::current_dir`.
 //! - **Three standard handles**, each one the caller's own, the null device
-//!   or a handle given by the caller ([`Stdio`]). **Nothing else**: no other
+//!   or a handle given by the caller (`Stdio`). **Nothing else**: no other
 //!   handle of the calling process reaches the child, not even one made
 //!   inheritable with [`set_inheritable`](crate::io::set_inheritable) or
 //!   opened by other code without close-on-exec.
@@ -52,7 +55,7 @@
 //! # Other processes
 //!
 //! [`resource_usage`] says what the process has consumed, and
-//! [`Child::resource_usage`] what a child did; `unix::limit` reads and
+//! `Child::resource_usage` what a child did; `unix::limit` reads and
 //! sets the limits of the process.
 //!
 //! Process descriptors are in `linux`.
@@ -78,7 +81,7 @@
 //! # WebAssembly
 //!
 //! There are no processes: [`id`] and [`parent_id`] are `0`,
-//! [`Command::spawn`] fails with [`ErrorKind::Unsupported`](crate::ErrorKind).
+//! `Command::spawn` fails with [`ErrorKind::Unsupported`](crate::ErrorKind).
 //! [`exit`], [`args`] and [`vars`] work on WASI; without WASI, [`exit`] and
 //! [`abort`] trap and the other two fail.
 
@@ -1211,7 +1214,7 @@ pub mod unix {
     /// [`exists`](super::exists)).
     ///
     /// An identifier only names a process for as long as the process
-    /// exists: prefer [`ChildExt::send_signal`] for a child.
+    /// exists: prefer `ChildExt::send_signal` for a child.
     ///
     /// # Errors
     ///
@@ -1702,7 +1705,7 @@ pub mod windows {
         }
 
         /// Puts a process in the job: `AssignProcessToJobObject`.
-        /// `process` is a handle to it, such as a [`Child`] lends.
+        /// `process` is a handle to it, such as a `Child` lends.
         ///
         /// A process that runs before it is assigned may by then have
         /// created others, which are not in the job: to leave no such

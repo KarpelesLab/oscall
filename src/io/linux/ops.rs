@@ -441,7 +441,7 @@ impl Sqe {
     /// completion has 0, or the error.
     ///
     /// The instance is one of the program's own: an
-    /// [`event::Poller`](crate::event::Poller) keeps its own and does not
+    /// `event::Poller` keeps its own and does not
     /// lend it.
     ///
     /// # Safety

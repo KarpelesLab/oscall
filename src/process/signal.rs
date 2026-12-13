@@ -168,9 +168,9 @@ pub(crate) enum Wake {
 /// # Waiting with other things
 ///
 /// On every system that has signals, a
-/// [`Poller`](crate::event::Poller) waits for a `Signals` along with
+/// `Poller` waits for a `Signals` along with
 /// sockets and timers:
-/// [`Poller::register_signals`](crate::event::Poller::register_signals).
+/// `Poller::register_signals`.
 /// Call `try_next` until it returns `None` each time the poller reports
 /// it.
 ///

@@ -38,7 +38,7 @@
 //!   [`ConnectionReset`](crate::ErrorKind::ConnectionReset) and never raises
 //!   a signal (`MSG_NOSIGNAL` on Linux, `SO_NOSIGPIPE` on macOS).
 //! - **No handle arrives unasked**: the handles a peer sends over a
-//!   Unix-domain socket are given to [`unix::recv_with_handles`] alone.
+//!   Unix-domain socket are given to `unix::recv_with_handles` alone.
 //!   Every other receive drops them (macOS would create them in the
 //!   process and leave them open, out of reach: oscall takes them there,
 //!   and closes them).
@@ -63,7 +63,7 @@
 //!
 //! # Not here
 //!
-//! - Ancillary data other than handles, which [`unix`] passes between
+//! - Ancillary data other than handles, which `unix` passes between
 //!   processes.
 //! - Readiness polling: see [`event`](crate::event), which builds on
 //!   [`set_nonblocking`], [`take_error`] and the raw socket.
@@ -406,7 +406,7 @@ enum UnixKind {
 /// at all (a socket that was never bound, or one of a pair).
 ///
 /// Linux has a third kind, names that are not in the filesystem: see
-/// [`linux::abstract_addr`].
+/// `linux::abstract_addr`.
 ///
 /// The system limits the length of the path: at most 107 bytes on Linux and
 /// Windows, 103 on macOS. A relative path is often the way to stay below it.
@@ -1817,7 +1817,7 @@ pub fn multicast_hops_v6<S: AsSocket + ?Sized>(socket: &S) -> Result<u32> {
 /// index from [`interfaces`].
 ///
 /// Linux and macOS can tell which interface a socket is bound to
-/// ([`unix::bound_interface`]); Windows cannot: reading `IP_UNICAST_IF`
+/// (`unix::bound_interface`); Windows cannot: reading `IP_UNICAST_IF`
 /// back does not give the index that was set.
 ///
 /// The socket must be an IPv4 or IPv6 one: another family fails with
@@ -2526,8 +2526,9 @@ pub mod windows {
     /// IPv4 datagrams it receives).
     ///
     /// That is control data, which only a receive that takes it sees:
-    /// [`Operation::recv_msg`](crate::io::windows::Operation::recv_msg)
-    /// and [`PacketInfo`](crate::io::windows::PacketInfo). The other
+    /// [`PinnedOperation::recv_msg`](crate::io::windows::PinnedOperation::recv_msg)
+    /// or `Operation::recv_msg` with `alloc`, and
+    /// [`PacketInfo`](crate::io::windows::PacketInfo). The other
     /// receives of `net` drop it.
     pub fn set_packet_info<S: AsSocket + ?Sized>(socket: &S, enabled: bool) -> Result<()> {
         sys::net::set_told(raw(socket), sys::net::Told::PacketInfo, enabled)

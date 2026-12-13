@@ -1,20 +1,24 @@
 //! What macOS alone has: POSIX asynchronous I/O, which is for files.
+#![cfg_attr(
+    feature = "alloc",
+    doc = "For allocated buffers, see [`Operation`], [`Batch`] and [`wait`]."
+)]
 //!
 //! `aio_read`, `aio_write` and `aio_fsync` hand an operation to the kernel,
 //! which runs it on a thread of its own while the caller goes on. It is a
 //! small thing next to io_uring (`io::linux`) and to completion ports
 //! (`io::windows`), and this module is all of it:
 //!
-//! - **An [`Operation`]** (with the `alloc` feature): the memory the kernel
+//! - **An `Operation`** (with the `alloc` feature): the memory the kernel
 //!   refers to while an operation runs — the control block and the buffer —
 //!   owned by one object, which starts a read, a write or a flush, tells
 //!   its outcome, cancels it and hands the buffer back.
-//! - **[`wait`]**: waiting until one of several operations is over, or a
+//! - **`wait`**: waiting until one of several operations is over, or a
 //!   timeout passes (`aio_suspend`).
-//! - **A [`Batch`]**: several reads and writes started with one call
+//! - **A `Batch`**: several reads and writes started with one call
 //!   (`lio_listio`).
 //! - **A notice by signal** (`Operation::set_notice`), which is what an
-//!   [`event::Poller`](crate::event::Poller) can wait for: see
+//!   `event::Poller` can wait for: see
 //!   [below](self#being-told-by-a-signal).
 //! - **[`limits`]**: how few operations the system takes.
 //! - **A [`Block`]**: the control block of an operation in memory the
@@ -76,7 +80,7 @@
 //!   waiting. Keep this for files, which do not wait.
 //! - **Nothing queues completions.** `kevent` refuses the filter made for
 //!   it (`EVFILT_AIO`: `ENOTSUP` on macOS 15, `EPERM` on macOS 26). The
-//!   program asks (`Operation::result`) or waits ([`wait`]), for the
+//!   program asks (`Operation::result`) or waits (`wait`), for the
 //!   operations it names. The only notice the kernel gives is a signal,
 //!   which says that *something* is over: see
 //!   [below](self#being-told-by-a-signal).
@@ -94,9 +98,9 @@
 //! # Being told by a signal
 //!
 //! An operation can have the kernel send a signal to the process when it
-//! is over (`Operation::set_notice`, and the notice of a [`Batch`]). With
+//! is over (`Operation::set_notice`, and the notice of a `Batch`). With
 //! the signals of [`process`](crate::process) that makes asynchronous I/O
-//! one more thing an [`event::Poller`](crate::event::Poller) waits for:
+//! one more thing an `event::Poller` waits for:
 //!
 //! ```no_run
 //! # #[cfg(feature = "alloc")]
@@ -163,10 +167,10 @@
 //!   and it is the signal made to say that I/O is possible. The kernel
 //!   refuses `SIGKILL` for a notice.
 //! - **The signal comes after the outcome is there**: when the program
-//!   was told, [`result`](Operation::result) of the operation that ended
+//!   was told, `result` of the operation that ended
 //!   was not `None`, each time it was tried.
 //! - **A wait is interrupted by it.** The signal is delivered to a thread
-//!   of the process, whichever the kernel picks; [`wait`] ends with
+//!   of the process, whichever the kernel picks; `wait` ends with
 //!   [`Interrupted`](crate::ErrorKind::Interrupted) in that thread, as do
 //!   the calls of other modules that say so.
 //! - **A batch is told of once**, when the last of its operations is over.
@@ -175,7 +179,7 @@
 //!
 //! The kernel knows an operation by the address of its control block, and
 //! writes what it reads to the buffer when the operation runs, wherever the
-//! program has gone by then. An [`Operation`] makes that sound without
+//! program has gone by then. An `Operation` makes that sound without
 //! `unsafe`:
 //!
 //! - it owns the control block and the buffer, on the heap: moving the

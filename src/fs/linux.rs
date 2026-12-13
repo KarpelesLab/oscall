@@ -77,13 +77,13 @@
 //!
 //! # A root for a child
 //!
-//! oscall has no option of [`Command`](crate::process::Command) for this:
+//! oscall has no option of `Command` for this:
 //! a root is built by a sequence of calls, which depends on what is being
 //! built and can fail half-way, and the child of a `spawn` can only make a
 //! fixed list of system calls before it runs its program. The pattern is a
 //! program that sets itself up, then runs what it contains: spawn a helper
 //! in new namespaces
-//! ([`CommandExt::namespaces`](crate::process::linux::CommandExt::namespaces)),
+//! (`CommandExt::namespaces`),
 //! which does, in order:
 //!
 //! 1. `set_propagation("/", Propagation::Private, true)`: nothing done

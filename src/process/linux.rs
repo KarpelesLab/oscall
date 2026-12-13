@@ -4,17 +4,21 @@
 //! cgroup, capabilities, of a thread and of a file, system call filters
 //! and their supervisors ([`seccomp`]), the identity of the caller, and a
 //! few process attributes (`prctl`).
+#![cfg_attr(
+    feature = "alloc",
+    doc = "For a child process, see [`CommandExt`], [`ConfineExt`] and [`ChildExt`]."
+)]
 //!
 //! # Namespaces
 //!
 //! A namespace is the view a process has of one kind of system resource:
 //! [`Namespaces`] names the kinds. A child is started in new ones with
-//! [`CommandExt::namespaces`]; [`unshare`] gives new ones to the caller,
+//! `CommandExt::namespaces`; [`unshare`] gives new ones to the caller,
 //! and [`setns`] moves it into those of another process.
 //!
 //! A **time namespace** has its own monotonic and boot-time clocks, each
 //! at a fixed distance from the system's: [`TimeOffsets`], which
-//! [`ConfineExt::time_offsets`] sets for a child and [`set_time_offsets`]
+//! `ConfineExt::time_offsets` sets for a child and [`set_time_offsets`]
 //! for the children to come of a thread that called [`unshare`]. They are
 //! set once, before the first process is in the namespace.
 //!
@@ -23,7 +27,7 @@
 //! has every capability *inside* it: a process asks for
 //! [`Namespaces::USER`] together with the others, and the kernel creates
 //! the user namespace first. In a new user namespace no identifier means
-//! anything until its maps are written ([`CommandExt::uid_map`],
+//! anything until its maps are written (`CommandExt::uid_map`,
 //! [`write_uid_map`]): the process is `nobody` (65534) to itself, and loses
 //! its capabilities when it runs a program.
 //!
@@ -55,20 +59,20 @@
 //! control group (cgroup v2): a directory under `/sys/fs/cgroup` whose
 //! files are the settings (`memory.max`, `pids.max`, `cpu.max`...) and
 //! which [`fs`](crate::fs) creates, reads and writes like any other.
-//! [`CommandExt::cgroup`] starts a child in one, so that not one
+//! `CommandExt::cgroup` starts a child in one, so that not one
 //! instruction of the program runs outside it. oscall has no more than
 //! that: no cgroup manager.
 //!
 //! # Process descriptors
 //!
 //! A pidfd names one process for as long as it is open, whatever becomes of
-//! its identifier: [`pidfd_open`], [`pidfd_send_signal`], [`pidfd_wait`].
-//! A [`Child`](super::Child) holds one and lends it
-//! ([`AsHandle`]). A pidfd is readable once its process has exited:
-//! [`event::unix::register`](crate::event::unix::register) takes it, with
-//! [`Interest::READABLE`](crate::event::Interest::READABLE), for any
-//! process (a [`Child`](super::Child) has
-//! [`Poller::register_child`](crate::event::Poller::register_child)).
+//! its identifier: [`pidfd_open`], [`pidfd_send_signal`], `pidfd_wait`.
+//! A `Child` lends its pidfd through [`AsHandle`]. A pidfd becomes
+//! readable when its process exits.
+#![cfg_attr(
+    feature = "alloc",
+    doc = "Use [`event::unix::register`](crate::event::unix::register) with [`Interest::READABLE`](crate::event::Interest::READABLE) for any process, or [`Poller::register_child`](crate::event::Poller::register_child) for a [`Child`](super::Child)."
+)]
 //!
 //! # What is needed of the kernel
 //!
@@ -87,8 +91,8 @@
 //! and [`drop_bounding`] for the limit of what a program it runs can get,
 //! [`ambient_set`] and [`raise_ambient`] for what passes to a program
 //! that is not root. A child gives them up before its program starts with
-//! [`ConfineExt::bounding_set`], [`ConfineExt::capabilities`] and
-//! [`ConfineExt::ambient_capabilities`].
+//! `ConfineExt::bounding_set`, `ConfineExt::capabilities` and
+//! `ConfineExt::ambient_capabilities`.
 //!
 //! A program file can carry capabilities too, which whoever runs it gets:
 //! [`FileCapabilities`], read and written with [`file_capabilities`] and
@@ -97,9 +101,9 @@
 //! # System call filters
 //!
 //! [`seccomp`] limits the system calls a thread, or a child
-//! ([`ConfineExt::seccomp`]), may make from then on. A filter can also
+//! (`ConfineExt::seccomp`), may make from then on. A filter can also
 //! hand calls to a supervisor that answers them
-//! ([`seccomp::install_listener`], [`ConfineExt::seccomp_listener`]).
+//! ([`seccomp::install_listener`], `ConfineExt::seccomp_listener`).
 //!
 //! # A thread, not the process
 //!
@@ -116,14 +120,14 @@
 //! # Giving up access without privilege
 //!
 //! [`landlock`] restricts what a thread, or a child
-//! ([`ConfineExt::landlock`]), may open, which ports it may use and which
+//! (`ConfineExt::landlock`), may open, which ports it may use and which
 //! processes it may signal, and needs no privilege to do it.
 //!
 //! # Tracing, and reaching into another process
 //!
 //! [`ptrace`] stops another thread at its system calls, its signals and
 //! the calls its filter hands over, and reads and changes its registers
-//! and memory; [`ConfineExt::trace_me`] starts a child that way. [`wait`]
+//! and memory; `ConfineExt::trace_me` starts a child that way. [`wait`]
 //! is the wait that reports such stops, and any other change of state of
 //! any child. [`read_memory`] and [`write_memory`] reach the memory of a
 //! process that is not stopped, and [`pidfd_getfd`] its handles.
@@ -173,7 +177,7 @@ crate::macros::flags! {
         const USER = 1 << 3;
         /// Process identifiers (`CLONE_NEWPID`). The first process of the
         /// new namespace is its process 1: see
-        /// [`CommandExt::namespaces`].
+        /// `CommandExt::namespaces`.
         const PID = 1 << 4;
         /// Network devices, addresses, routes, ports (`CLONE_NEWNET`): a
         /// new one has a loopback device, which is down, and nothing else.
@@ -198,7 +202,7 @@ crate::macros::flags! {
 ///
 /// - [`PID`](Namespaces::PID): the caller keeps its identifier and its
 ///   namespace. The next process it creates is process 1 of the new one
-///   (see [`CommandExt::namespaces`] for what that means), and when that
+///   (see `CommandExt::namespaces` for what that means), and when that
 ///   one has exited no other can be created: spawning then fails with
 ///   [`OutOfMemory`](crate::ErrorKind::OutOfMemory) (`ENOMEM`).
 /// - [`TIME`](Namespaces::TIME): likewise, the processes created
@@ -227,7 +231,7 @@ pub fn unshare(namespaces: Namespaces) -> Result<()> {
 ///   `mnt`, `ipc`, `user`, `pid`, `cgroup`, `time`), opened for reading
 ///   with [`fs`](crate::fs). `namespaces` is then the kind it must be, or
 ///   empty for any;
-/// - a pidfd ([`pidfd_open`], a [`Child`](super::Child)): the thread joins
+/// - a pidfd ([`pidfd_open`], a `Child`): the thread joins
 ///   the namespaces of that process, of all the kinds in `namespaces` or of
 ///   none (Linux 5.8).
 ///
@@ -284,7 +288,7 @@ pub struct IdMap {
 /// Writes the user map of the user namespace the process `pid` is in:
 /// `/proc/<pid>/uid_map`. `pid` may be the caller
 /// ([`id`](super::id)) after [`unshare`], or a child created in a new
-/// namespace; [`CommandExt::uid_map`] does it for a child before its
+/// namespace; `CommandExt::uid_map` does it for a child before its
 /// program starts.
 ///
 /// A map is written once, whole, and never changes. The writer must be in
@@ -405,7 +409,7 @@ pub struct TimeOffsets {
 /// the process `pid` will be in: `/proc/<pid>/timens_offsets`. That
 /// namespace is the one [`unshare`] with [`Namespaces::TIME`] made, which
 /// no process has entered yet; `pid` may also be a child that waits to
-/// run its program, which is how [`ConfineExt::time_offsets`] does it.
+/// run its program, which is how `ConfineExt::time_offsets` does it.
 ///
 /// **The offsets can only be written while the namespace is empty.** Once
 /// a process is in it (the first child created after the [`unshare`], or
@@ -453,7 +457,7 @@ pub fn set_time_offsets(offsets: &TimeOffsets) -> Result<()> {
 ///
 /// The handle is close-on-exec, becomes readable when the process exits
 /// (see the [module documentation](self#process-descriptors)), and is
-/// what [`pidfd_send_signal`], [`pidfd_wait`] and [`setns`] take.
+/// what [`pidfd_send_signal`], `pidfd_wait` and [`setns`] take.
 ///
 /// # Errors
 ///
@@ -568,7 +572,7 @@ pub fn pidfd_mount_namespace<H: AsHandle + ?Sized>(pidfd: &H) -> Result<crate::O
 /// inherit it; the other threads of the process are not affected.
 ///
 /// A process without privilege needs this before it may install a
-/// [`seccomp`] filter. [`CommandExt::no_new_privileges`] sets it for a
+/// [`seccomp`] filter. `CommandExt::no_new_privileges` sets it for a
 /// child alone.
 pub fn set_no_new_privileges() -> Result<()> {
     sys::process::contain::set_no_new_privileges()
