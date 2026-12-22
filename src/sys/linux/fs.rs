@@ -11,6 +11,7 @@ use crate::fs::{
     FileTimes, FileType, LockKind, Metadata, OpenOptions, RawDirEntry, Space, UnixMetadata,
 };
 use crate::path::with_cstr;
+use crate::sys::io::fcntl;
 use crate::sys::{errno, syscall};
 use crate::time::Timestamp;
 use crate::{AsHandle, BorrowedHandle, Error, ErrorKind, OwnedHandle, Result};
@@ -82,6 +83,31 @@ const LOCK_SH: usize = 1;
 const LOCK_EX: usize = 2;
 const LOCK_NB: usize = 4;
 const LOCK_UN: usize = 8;
+
+// <asm-generic/fcntl.h>, which every architecture here uses as it is.
+const F_OFD_SETLK: usize = 37;
+const F_OFD_SETLKW: usize = 38;
+const F_RDLCK: i16 = 0;
+const F_WRLCK: i16 = 1;
+const F_UNLCK: i16 = 2;
+
+/// `struct flock` on 64-bit architectures and `struct flock64` on 32-bit
+/// ones, which `fcntl64` takes: the same members, with 64-bit offsets.
+/// These are aligned as the architecture aligns them (to four bytes on
+/// x86, to eight elsewhere), which is how `repr(C)` lays an `i64` out.
+#[repr(C)]
+struct Flock {
+    kind: i16,
+    whence: i16,
+    start: i64,
+    len: i64,
+    pid: i32,
+}
+
+const _: () = {
+    assert!(core::mem::offset_of!(Flock, start) == if cfg!(target_arch = "x86") { 4 } else { 8 });
+    assert!(size_of::<Flock>() == if cfg!(target_arch = "x86") { 24 } else { 32 });
+};
 
 /// The longest path the kernel takes, with its NUL.
 const PATH_MAX: usize = 4096;
@@ -943,6 +969,46 @@ pub(crate) fn unlock(handle: BorrowedHandle<'_>) -> Result<()> {
     // SAFETY: no memory is involved.
     unsafe { syscall!(FLOCK, handle.as_raw(), LOCK_UN) }?;
     Ok(())
+}
+
+/// Sets or clears an open file description lock (Linux 3.15) on a range
+/// that `fs` checked: `kind` is `F_RDLCK`, `F_WRLCK` or `F_UNLCK`.
+fn ofd_lock(fd: i32, command: usize, kind: i16, offset: u64, length: u64) -> Result<()> {
+    let lock = Flock {
+        kind,
+        whence: 0, // SEEK_SET
+        start: offset as i64,
+        len: length as i64,
+        // Must be zero for these commands.
+        pid: 0,
+    };
+    // SAFETY: `lock` is the structure the command reads, `flock64` where
+    // the call is `fcntl64`.
+    unsafe { fcntl(fd, command, &raw const lock as usize) }?;
+    Ok(())
+}
+
+pub(crate) fn lock_range(
+    handle: BorrowedHandle<'_>,
+    offset: u64,
+    length: u64,
+    kind: LockKind,
+    wait: bool,
+) -> Result<bool> {
+    let command = if wait { F_OFD_SETLKW } else { F_OFD_SETLK };
+    let kind = match kind {
+        LockKind::Shared => F_RDLCK,
+        LockKind::Exclusive => F_WRLCK,
+    };
+    match ofd_lock(handle.as_raw(), command, kind, offset, length) {
+        Ok(()) => Ok(true),
+        Err(error) if !wait && error.raw_os_error() == errno::EAGAIN => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn unlock_range(handle: BorrowedHandle<'_>, offset: u64, length: u64) -> Result<()> {
+    ofd_lock(handle.as_raw(), F_OFD_SETLK, F_UNLCK, offset, length)
 }
 
 pub(crate) fn create_dir(path: &[u8], mode: u32) -> Result<()> {

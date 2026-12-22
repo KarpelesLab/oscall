@@ -580,6 +580,20 @@ pub(crate) fn unlock(_: BorrowedHandle<'_>) -> Result<()> {
     unsupported()
 }
 
+pub(crate) fn lock_range(
+    _: BorrowedHandle<'_>,
+    _: u64,
+    _: u64,
+    _: LockKind,
+    _: bool,
+) -> Result<bool> {
+    unsupported()
+}
+
+pub(crate) fn unlock_range(_: BorrowedHandle<'_>, _: u64, _: u64) -> Result<()> {
+    unsupported()
+}
+
 pub(crate) fn create_dir(path: &[u8], _mode: u32) -> Result<()> {
     resolve(path, create_dir_in)
 }

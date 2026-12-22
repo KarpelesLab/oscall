@@ -1058,6 +1058,38 @@ pub(crate) fn set_times(path: &[u8], times: &FileTimes) -> Result<()> {
 }
 
 pub(crate) fn lock(handle: BorrowedHandle<'_>, kind: LockKind, wait: bool) -> Result<bool> {
+    // The whole file: every byte from offset zero.
+    lock_bytes(handle, 0, u64::MAX, kind, wait)
+}
+
+pub(crate) fn unlock(handle: BorrowedHandle<'_>) -> Result<()> {
+    unlock_bytes(handle, 0, u64::MAX)
+}
+
+pub(crate) fn lock_range(
+    handle: BorrowedHandle<'_>,
+    offset: u64,
+    length: u64,
+    kind: LockKind,
+    wait: bool,
+) -> Result<bool> {
+    lock_bytes(handle, offset, length, kind, wait)
+}
+
+pub(crate) fn unlock_range(handle: BorrowedHandle<'_>, offset: u64, length: u64) -> Result<()> {
+    unlock_bytes(handle, offset, length)
+}
+
+/// `LockFileEx` on `length` bytes at `offset`, for the whole-file lock and
+/// for the lock of a range: `false` if the lock is held in a way that
+/// conflicts and `wait` is not set.
+fn lock_bytes(
+    handle: BorrowedHandle<'_>,
+    offset: u64,
+    length: u64,
+    kind: LockKind,
+    wait: bool,
+) -> Result<bool> {
     let mut flags = match kind {
         LockKind::Shared => 0,
         LockKind::Exclusive => LOCKFILE_EXCLUSIVE_LOCK,
@@ -1078,8 +1110,8 @@ pub(crate) fn lock(handle: BorrowedHandle<'_>, kind: LockKind, wait: bool) -> Re
     }
     // SAFETY: the event was just created.
     let event = unsafe { OwnedHandle::from_raw(event) };
-    // The whole file: every byte from offset zero.
-    let mut overlapped = Overlapped::at(0);
+    // The start of the range is in the structure, its length in the call.
+    let mut overlapped = Overlapped::at(offset);
     overlapped.internal = STATUS_PENDING as usize;
     overlapped.event = event.as_raw().map_addr(|addr| addr | 1);
     // SAFETY: `overlapped` is written until the request is complete, which
@@ -1089,8 +1121,8 @@ pub(crate) fn lock(handle: BorrowedHandle<'_>, kind: LockKind, wait: bool) -> Re
             handle.as_raw(),
             flags,
             0,
-            u32::MAX,
-            u32::MAX,
+            length as u32,
+            (length >> 32) as u32,
             &raw mut overlapped,
         )
     };
@@ -1120,13 +1152,24 @@ pub(crate) fn lock(handle: BorrowedHandle<'_>, kind: LockKind, wait: bool) -> Re
     }
 }
 
-pub(crate) fn unlock(handle: BorrowedHandle<'_>) -> Result<()> {
+/// `UnlockFile` on `length` bytes at `offset`, which must be a range that
+/// was locked: the system unlocks no other.
+fn unlock_bytes(handle: BorrowedHandle<'_>, offset: u64, length: u64) -> Result<()> {
     // Twice, like `std`: a handle may hold both an exclusive lock and a
-    // shared one, and each call releases one of them. Having none to
-    // release is not an error on the other systems.
+    // shared one on a range, and each call releases one of them. Having
+    // none to release is not an error on the other systems.
     for _ in 0..2 {
         // SAFETY: no memory is involved.
-        match cvt(unsafe { UnlockFile(handle.as_raw(), 0, 0, u32::MAX, u32::MAX) }) {
+        let unlocked = unsafe {
+            UnlockFile(
+                handle.as_raw(),
+                offset as u32,
+                (offset >> 32) as u32,
+                length as u32,
+                (length >> 32) as u32,
+            )
+        };
+        match cvt(unlocked) {
             Ok(()) => {}
             Err(error) if error.raw_os_error() == ERROR_NOT_LOCKED => break,
             Err(error) => return Err(error),

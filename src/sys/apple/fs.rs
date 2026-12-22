@@ -115,6 +115,26 @@ const LOCK_EX: c_int = 2;
 const LOCK_NB: c_int = 4;
 const LOCK_UN: c_int = 8;
 
+// <sys/fcntl.h>: the open file description locks, which the kernel has had
+// since macOS 10.12 and the header only declares since macOS 14.
+const F_OFD_SETLK: c_int = 90;
+const F_OFD_SETLKW: c_int = 91;
+const F_RDLCK: i16 = 1;
+const F_UNLCK: i16 = 2;
+const F_WRLCK: i16 = 3;
+
+/// `struct flock`.
+#[repr(C)]
+struct Flock {
+    start: i64,
+    len: i64,
+    pid: i32,
+    kind: i16,
+    whence: i16,
+}
+
+const _: () = assert!(size_of::<Flock>() == 24);
+
 /// `PATH_MAX`: the size of the buffer `realpath` writes to.
 const PATH_MAX: usize = 1024;
 
@@ -897,6 +917,44 @@ pub(crate) fn unlock(handle: BorrowedHandle<'_>) -> Result<()> {
     // SAFETY: no memory is involved.
     cvt(unsafe { flock(handle.as_raw(), LOCK_UN) })?;
     Ok(())
+}
+
+/// Sets or clears an open file description lock on a range that `fs`
+/// checked: `kind` is `F_RDLCK`, `F_WRLCK` or `F_UNLCK`.
+fn ofd_lock(fd: c_int, command: c_int, kind: i16, offset: u64, length: u64) -> Result<()> {
+    let lock = Flock {
+        start: offset as i64,
+        len: length as i64,
+        pid: 0,
+        kind,
+        whence: 0, // SEEK_SET
+    };
+    // SAFETY: `lock` is the structure the command reads.
+    cvt(unsafe { fcntl(fd, command, &raw const lock) })?;
+    Ok(())
+}
+
+pub(crate) fn lock_range(
+    handle: BorrowedHandle<'_>,
+    offset: u64,
+    length: u64,
+    kind: LockKind,
+    wait: bool,
+) -> Result<bool> {
+    let command = if wait { F_OFD_SETLKW } else { F_OFD_SETLK };
+    let kind = match kind {
+        LockKind::Shared => F_RDLCK,
+        LockKind::Exclusive => F_WRLCK,
+    };
+    match ofd_lock(handle.as_raw(), command, kind, offset, length) {
+        Ok(()) => Ok(true),
+        Err(error) if !wait && error.raw_os_error() == errno::EAGAIN => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn unlock_range(handle: BorrowedHandle<'_>, offset: u64, length: u64) -> Result<()> {
+    ofd_lock(handle.as_raw(), F_OFD_SETLK, F_UNLCK, offset, length)
 }
 
 pub(crate) fn create_dir(path: &[u8], mode: u32) -> Result<()> {

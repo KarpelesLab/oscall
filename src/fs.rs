@@ -1148,6 +1148,105 @@ pub fn unlock(handle: impl AsHandle) -> Result<()> {
     sys::fs::unlock(handle.as_handle())
 }
 
+/// Checks the range of a lock, the same on every platform: at least one
+/// byte, and an end that fits the signed 64-bit offset of a file.
+fn check_range(offset: u64, length: u64) -> Result<()> {
+    match offset.checked_add(length) {
+        Some(end) if length != 0 && end <= i64::MAX as u64 => Ok(()),
+        _ => Err(ErrorKind::InvalidInput.into()),
+    }
+}
+
+/// Locks the `length` bytes at `offset` of an open file, waiting for as
+/// long as other holders are in the way.
+///
+/// As [`lock`], for a part of the file: the lock belongs to the open file
+/// (to this handle and to its [duplicates](crate::io::duplicate)), it
+/// conflicts with the locks that other opens of the same file, in this
+/// process or in another, hold on any byte of the range, and it is released
+/// by [`unlock_range`] or when the last of those handles is closed. Locks
+/// on ranges that share no byte never meet. A [`LockKind::Shared`] lock
+/// wants a handle open for reading, a [`LockKind::Exclusive`] one a handle
+/// open for writing.
+///
+/// The range need not exist: bytes past the end of the file can be locked,
+/// and the lock holds as the file grows over them. `length` must not be
+/// zero and `offset + length` must not exceed `i64::MAX`, or the call fails
+/// with [`ErrorKind::InvalidInput`], before the system is asked (the
+/// systems disagree on both: an empty range is the rest of the file to
+/// Linux and macOS, and no byte at all to Windows). Everything from
+/// `offset` on, however the file grows, is `i64::MAX as u64 - offset`
+/// bytes.
+///
+/// `fcntl` with `F_OFD_SETLKW` on Linux and macOS (open file description
+/// locks, not the record locks of POSIX, which belong to the process and
+/// which closing any handle of the file releases), `LockFileEx` on Windows.
+/// They differ in what could not be hidden, and a portable program relies
+/// on what they share:
+///
+/// - On Linux and macOS the lock is advisory: it only stops other lockers,
+///   and reads and writes ignore it. On Windows it is mandatory: reading or
+///   writing the locked bytes through another handle fails with
+///   [`ErrorKind::ResourceBusy`] (writing only, under a shared lock, which
+///   stops the writes of its holder too).
+/// - On Linux and macOS, a range locked through a handle that holds locks
+///   on some of its bytes already replaces them there, converting their
+///   kind, and adjacent ranges of one kind become one. On Windows each
+///   lock is a thing of its own: a second lock is stacked on the first, or
+///   waits for it forever if they conflict. Unlock a range before locking
+///   any byte of it again through the same open file.
+/// - Linux and macOS unlock any range, splitting the locks it cuts through.
+///   Windows only unlocks a range that was locked, start and length alike:
+///   see [`unlock_range`].
+/// - On Linux these locks and the whole-file lock of [`lock`] do not see
+///   each other. On macOS and Windows they are the same locks, and [`lock`]
+///   is a lock on every byte: do not use both on one file.
+/// - On Windows the handle may be open for reading or writing, whatever
+///   the kind. Linux and macOS fail with [`ErrorKind::BadHandle`] when the
+///   handle lacks the access the kind wants.
+///
+/// WASI has no file locks: fails with [`ErrorKind::Unsupported`].
+#[inline]
+pub fn lock_range(handle: impl AsHandle, offset: u64, length: u64, kind: LockKind) -> Result<()> {
+    check_range(offset, length)?;
+    sys::fs::lock_range(handle.as_handle(), offset, length, kind, true).map(drop)
+}
+
+/// As [`lock_range`], without waiting: returns `false` when a byte of the
+/// range is locked by someone else in a way that conflicts, and `true`
+/// once the lock is taken.
+///
+/// `F_OFD_SETLK` on Linux and macOS, `LockFileEx` with
+/// `LOCKFILE_FAIL_IMMEDIATELY` on Windows.
+#[inline]
+pub fn try_lock_range(
+    handle: impl AsHandle,
+    offset: u64,
+    length: u64,
+    kind: LockKind,
+) -> Result<bool> {
+    check_range(offset, length)?;
+    sys::fs::lock_range(handle.as_handle(), offset, length, kind, false)
+}
+
+/// Releases the lock taken on a range of an open file with [`lock_range`]
+/// or [`try_lock_range`]. The range must be one that was locked, with the
+/// same `offset` and `length`; unlocking one that is not locked does
+/// nothing.
+///
+/// `fcntl` with `F_OFD_SETLK` and `F_UNLCK` on Linux and macOS,
+/// `UnlockFile` on Windows. Given any other range, Linux and macOS release
+/// what the handle holds of it (a part of a lock, several locks), and
+/// Windows releases nothing, without an error. The range is checked as
+/// [`lock_range`] checks it.
+///
+/// WASI has no file locks: fails with [`ErrorKind::Unsupported`].
+#[inline]
+pub fn unlock_range(handle: impl AsHandle, offset: u64, length: u64) -> Result<()> {
+    check_range(offset, length)?;
+    sys::fs::unlock_range(handle.as_handle(), offset, length)
+}
+
 /// Creates a directory. Its parent must exist; fails with
 /// [`ErrorKind::AlreadyExists`] if anything has that name already.
 ///
