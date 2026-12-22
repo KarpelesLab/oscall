@@ -942,6 +942,188 @@ fn locks() {
     );
 }
 
+// WASI has no file locks: see `unsupported`.
+#[cfg(not(target_os = "wasi"))]
+#[test]
+fn range_locks() {
+    const SHARED: LockKind = LockKind::Shared;
+    const EXCLUSIVE: LockKind = LockKind::Exclusive;
+    let (dir, _guard) = tmp("fs-range-locks");
+    let path = dir.join("file");
+    // One byte: most of what is locked below is past the end of the file.
+    std::fs::write(&path, b"x").unwrap();
+    // Two opens of the file: locks are between them, not between threads.
+    let a = fs::open(s(&path), &READ_WRITE).unwrap();
+    let b = fs::open(s(&path), &READ_WRITE).unwrap();
+
+    // An exclusive lock keeps everyone out of every byte of its range, and
+    // of those alone.
+    fs::lock_range(&a, 10, 10, EXCLUSIVE).unwrap();
+    assert!(!fs::try_lock_range(&b, 10, 10, EXCLUSIVE).unwrap());
+    assert!(!fs::try_lock_range(&b, 10, 10, SHARED).unwrap());
+    assert!(!fs::try_lock_range(&b, 5, 6, EXCLUSIVE).unwrap());
+    assert!(!fs::try_lock_range(&b, 19, 100, SHARED).unwrap());
+    assert!(!fs::try_lock_range(&b, 0, 1000, SHARED).unwrap());
+    assert!(!fs::try_lock_range(&b, 12, 1, SHARED).unwrap());
+    assert!(fs::try_lock_range(&b, 0, 10, EXCLUSIVE).unwrap());
+    assert!(fs::try_lock_range(&b, 20, 10, EXCLUSIVE).unwrap());
+    // And the holder is kept out of the ranges of the other.
+    assert!(!fs::try_lock_range(&a, 9, 1, SHARED).unwrap());
+    assert!(!fs::try_lock_range(&a, 29, 5, EXCLUSIVE).unwrap());
+    assert!(fs::try_lock_range(&a, 30, 5, EXCLUSIVE).unwrap());
+    fs::unlock_range(&a, 30, 5).unwrap();
+    fs::unlock_range(&b, 0, 10).unwrap();
+    fs::unlock_range(&b, 20, 10).unwrap();
+    // Unlocked, a range is free again, and the others are as they were.
+    assert!(fs::try_lock_range(&a, 0, 10, SHARED).unwrap());
+    fs::unlock_range(&a, 0, 10).unwrap();
+    assert!(!fs::try_lock_range(&b, 10, 10, SHARED).unwrap());
+    fs::unlock_range(&a, 10, 10).unwrap();
+    assert!(fs::try_lock_range(&b, 10, 10, EXCLUSIVE).unwrap());
+    assert!(!fs::try_lock_range(&a, 10, 10, SHARED).unwrap());
+    fs::unlock_range(&b, 10, 10).unwrap();
+
+    // Shared is shared, and keeps exclusive out.
+    let c = fs::open(s(&path), &READ).unwrap();
+    assert!(fs::try_lock_range(&a, 0, 8, SHARED).unwrap());
+    assert!(fs::try_lock_range(&b, 4, 8, SHARED).unwrap());
+    fs::lock_range(&c, 0, 12, SHARED).unwrap();
+    fs::unlock_range(&c, 0, 12).unwrap();
+    let d = fs::open(s(&path), &READ_WRITE).unwrap();
+    assert!(!fs::try_lock_range(&d, 0, 4, EXCLUSIVE).unwrap());
+    assert!(!fs::try_lock_range(&d, 4, 4, EXCLUSIVE).unwrap());
+    assert!(!fs::try_lock_range(&d, 8, 4, EXCLUSIVE).unwrap());
+    assert!(fs::try_lock_range(&d, 12, 4, EXCLUSIVE).unwrap());
+    fs::unlock_range(&d, 12, 4).unwrap();
+    fs::unlock_range(&a, 0, 8).unwrap();
+    assert!(fs::try_lock_range(&d, 0, 4, EXCLUSIVE).unwrap());
+    assert!(!fs::try_lock_range(&d, 4, 4, EXCLUSIVE).unwrap());
+    fs::unlock_range(&b, 4, 8).unwrap();
+    assert!(fs::try_lock_range(&d, 4, 4, EXCLUSIVE).unwrap());
+    assert!(!fs::try_lock_range(&c, 3, 2, SHARED).unwrap());
+
+    // Closing the handle releases its locks.
+    drop(d);
+    assert!(fs::try_lock_range(&c, 3, 2, SHARED).unwrap());
+    fs::unlock_range(&c, 3, 2).unwrap();
+    // Unlocking what is not locked is fine.
+    fs::unlock_range(&c, 3, 2).unwrap();
+    fs::unlock_range(&a, 1000, 1).unwrap();
+
+    // Offsets are 64 bits wide, both halves of them, and so are lengths.
+    const FAR: u64 = 5 << 40;
+    fs::lock_range(&a, FAR, 1 << 33, EXCLUSIVE).unwrap();
+    assert!(!fs::try_lock_range(&b, FAR + (1 << 33) - 1, 1, SHARED).unwrap());
+    assert!(!fs::try_lock_range(&b, FAR - 1, 2, SHARED).unwrap());
+    assert!(fs::try_lock_range(&b, FAR + (1 << 33), 1, EXCLUSIVE).unwrap());
+    assert!(fs::try_lock_range(&b, FAR - 1, 1, EXCLUSIVE).unwrap());
+    // What the low halves alone would name is free.
+    assert!(fs::try_lock_range(&b, 0, 1 << 33, EXCLUSIVE).unwrap());
+    fs::unlock_range(&b, 0, 1 << 33).unwrap();
+    fs::unlock_range(&b, FAR - 1, 1).unwrap();
+    fs::unlock_range(&b, FAR + (1 << 33), 1).unwrap();
+    fs::unlock_range(&a, FAR, 1 << 33).unwrap();
+    // The last byte there is, and everything from an offset on.
+    const END: u64 = i64::MAX as u64;
+    assert!(fs::try_lock_range(&a, END - 1, 1, EXCLUSIVE).unwrap());
+    assert!(!fs::try_lock_range(&b, 100, END - 100, SHARED).unwrap());
+    assert!(fs::try_lock_range(&b, 100, END - 101, SHARED).unwrap());
+    assert!(!fs::try_lock_range(&a, 1 << 50, 1, EXCLUSIVE).unwrap());
+    assert!(fs::try_lock_range(&a, 99, 1, EXCLUSIVE).unwrap());
+    fs::unlock_range(&a, 99, 1).unwrap();
+    fs::unlock_range(&a, END - 1, 1).unwrap();
+    fs::unlock_range(&b, 100, END - 101).unwrap();
+
+    // No byte, and bytes no offset reaches, are refused before the system
+    // is asked.
+    for (offset, length) in [
+        (0, 0),
+        (7, 0),
+        (0, END + 1),
+        (END, 1),
+        (1, END),
+        (u64::MAX, 2),
+    ] {
+        assert_eq!(
+            fs::lock_range(&a, offset, length, SHARED).unwrap_err(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            fs::try_lock_range(&a, offset, length, EXCLUSIVE).unwrap_err(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            fs::unlock_range(&a, offset, length).unwrap_err(),
+            ErrorKind::InvalidInput
+        );
+    }
+
+    // The lock belongs to the open file: a duplicate of the handle releases
+    // it, and holds it when the handle is closed.
+    let twin = io::duplicate(&a).unwrap();
+    fs::lock_range(&a, 0, 4, EXCLUSIVE).unwrap();
+    fs::unlock_range(&twin, 0, 4).unwrap();
+    assert!(fs::try_lock_range(&b, 0, 4, EXCLUSIVE).unwrap());
+    fs::unlock_range(&b, 0, 4).unwrap();
+    fs::lock_range(&a, 0, 4, EXCLUSIVE).unwrap();
+    drop(a);
+    assert!(!fs::try_lock_range(&b, 0, 4, SHARED).unwrap());
+    // Closing another open of the file takes nothing from this one, which
+    // the record locks of POSIX would not say.
+    drop(fs::open(s(&path), &READ).unwrap());
+    assert!(!fs::try_lock_range(&b, 0, 4, SHARED).unwrap());
+    drop(twin);
+    assert!(fs::try_lock_range(&b, 0, 4, SHARED).unwrap());
+    fs::unlock_range(&b, 0, 4).unwrap();
+    let a = fs::open(s(&path), &READ_WRITE).unwrap();
+
+    // The whole-file lock is another lock on Linux, and a lock on every
+    // byte on macOS and Windows.
+    fs::lock(&a, EXCLUSIVE).unwrap();
+    assert_eq!(
+        fs::try_lock_range(&b, 0, 4, SHARED).unwrap(),
+        cfg!(target_os = "linux")
+    );
+    if cfg!(target_os = "linux") {
+        fs::unlock_range(&b, 0, 4).unwrap();
+    }
+    fs::unlock(&a).unwrap();
+
+    // A blocking lock waits for the holder to let go, of the bytes it wants
+    // alone.
+    fs::lock_range(&a, 0, 10, EXCLUSIVE).unwrap();
+    fs::lock_range(&a, 20, 10, EXCLUSIVE).unwrap();
+    let released = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            fs::lock_range(&b, 10, 10, SHARED).unwrap();
+            fs::lock_range(&b, 5, 5, SHARED).unwrap();
+            let seen = released.load(std::sync::atomic::Ordering::SeqCst);
+            fs::unlock_range(&b, 5, 5).unwrap();
+            fs::unlock_range(&b, 10, 10).unwrap();
+            seen
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        released.store(true, std::sync::atomic::Ordering::SeqCst);
+        fs::unlock_range(&a, 0, 10).unwrap();
+        assert!(waiter.join().unwrap(), "the lock was taken while held");
+    });
+    fs::unlock_range(&a, 20, 10).unwrap();
+
+    assert_eq!(
+        fs::lock_range(invalid_handle(), 0, 1, SHARED).unwrap_err(),
+        ErrorKind::BadHandle
+    );
+    assert_eq!(
+        fs::try_lock_range(invalid_handle(), 0, 1, EXCLUSIVE).unwrap_err(),
+        ErrorKind::BadHandle
+    );
+    assert_eq!(
+        fs::unlock_range(invalid_handle(), 0, 1).unwrap_err(),
+        ErrorKind::BadHandle
+    );
+}
+
 #[test]
 fn directories() {
     let (dir, _guard) = tmp("fs-directories");
