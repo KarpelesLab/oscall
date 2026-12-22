@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.11](https://github.com/KarpelesLab/oscall/compare/v0.1.10...v0.1.11) - 2026-12-22
+
+### Other
+
+- the whole-file lock and range locks are apart on fullrust as on Linux
+- describe range locks, what the systems share of them and what is left out
+- range locks between opens, over duplicates and past the end of a file
+- lock, try to lock and unlock a range of bytes of an open file
+
 ## [0.1.10](https://github.com/KarpelesLab/oscall/compare/v0.1.9...v0.1.10) - 2026-12-13
 
 ### Other
