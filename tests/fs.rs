@@ -1079,12 +1079,11 @@ fn range_locks() {
 
     // The whole-file lock is another lock on Linux, and a lock on every
     // byte on macOS and Windows.
+    // fullrust is Linux by another name.
+    let apart = cfg!(any(target_os = "linux", target_os = "fullrust"));
     fs::lock(&a, EXCLUSIVE).unwrap();
-    assert_eq!(
-        fs::try_lock_range(&b, 0, 4, SHARED).unwrap(),
-        cfg!(target_os = "linux")
-    );
-    if cfg!(target_os = "linux") {
+    assert_eq!(fs::try_lock_range(&b, 0, 4, SHARED).unwrap(), apart);
+    if apart {
         fs::unlock_range(&b, 0, 4).unwrap();
     }
     fs::unlock(&a).unwrap();
