@@ -215,7 +215,7 @@ that run on every tested target.
 | `oscall` | `Error` (with its `errno` name), `ErrorKind`, `Result`; `OwnedHandle`, `BorrowedHandle`, `AsHandle`; `AsPath` |
 | `oscall::mem` | page size; anonymous and file mappings, anywhere, at a free address, near an address if the system will, or inside a placeholder (`MapOptions`); shared memory with a handle; protect, reserve/commit/decommit, advise, flush, lock; executable memory and the instruction cache; an owning `Mapping`, with atomic views of memory others write too |
 | `oscall::io` | read/write, positional and vectored I/O, seek, pipes (blocking or not), duplicate, standard handles, inheritance |
-| `oscall::fs` | open, metadata, permissions, times, locks, links, rename, copy, space, preallocation, directory listing, the same operations relative to a directory handle (`..` included), and an open confined beneath a directory (`open_beneath`: `openat2` with `RESOLVE_BENEATH` on Linux, a walk of the path elsewhere) |
+| `oscall::fs` | open, metadata, permissions, times, locks on a whole file and on ranges of its bytes, links, rename, copy, space, preallocation, directory listing, the same operations relative to a directory handle (`..` included), and an open confined beneath a directory (`open_beneath`: `openat2` with `RESOLVE_BENEATH` on Linux, a walk of the path elsewhere) |
 | `oscall::time` | wall clock, monotonic, boot-time and CPU clocks (through the vDSO on Linux), sleep |
 | `oscall::rand` | the system random generator |
 | `oscall::sync` | wait/wake on an address (futex, `os_sync_wait_on_address`, `WaitOnAddress`) |
@@ -727,6 +727,18 @@ was none of to test against.
   oscall would be one more thing to agree with them); and hardware
   breakpoints on RISC-V, whose kernel gives a tracer none. `raw::linux`
   makes those calls meanwhile.
+- **Who holds a lock, and more of locking.** `fs::lock_range` and its
+  kin are what the three systems share: a lock on a range of bytes that
+  belongs to the open file, taken, tried and released by the range it was
+  taken on. Left out: asking who is in the way (`F_OFD_GETLK` on Linux and
+  macOS names a range and a kind and no holder, an open file having none
+  to name; Windows has no such question); the record locks of POSIX
+  (`F_SETLK`), which belong to the process, and which closing any handle
+  of the file releases, whoever opened it; unlocking a part of a range,
+  and converting a lock in place, which Windows does not do; a wait with
+  a timeout, which macOS alone has (`F_OFD_SETLKWTIMEOUT`). A zero length
+  is refused rather than given one of its two meanings (the rest of the
+  file on Linux and macOS, no byte on Windows).
 - **Extended attributes as a portable thing.** Linux and macOS have them
   (`fs::unix`), with names that mean different things; Windows has
   alternate data streams, which are files within a file, opened and read

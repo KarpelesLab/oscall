@@ -114,6 +114,15 @@ numbers.
   and layout from the kernel sources (`/usr/src/linux/arch/*/include/uapi`,
   `/usr/src/linux/include/uapi`), not from memory.
 - The oldest kernel supported is 5.10.
+- **Locks on a range** (`fs::lock_range`) are open file description locks
+  (`F_OFD_SETLK`, `F_OFD_SETLKW`, Linux 3.15), made through `sys::io::fcntl`:
+  on a 32-bit architecture `fcntl` refuses those commands (`EINVAL`) and
+  `fcntl64` takes them with `struct flock64`, which is `struct flock` of
+  the 64-bit ones but for the alignment of its offsets (four bytes on
+  x86: 24 bytes in all, 32 elsewhere). One `repr(C)` structure is both,
+  and a constant assertion holds it to that. `l_pid` must be zero. The
+  kernel keeps these locks apart from those of `flock`, and looks for no
+  deadlock among them.
 - **`fs::open_beneath`** is `openat2` with `RESOLVE_BENEATH` (Linux 5.6),
   which every supported kernel has; a filter may still refuse it
   (Docker's answers `ENOSYS` to calls it does not know, others `EPERM`,
@@ -1109,6 +1118,19 @@ a `Result`.
   `mkfifoat` and `mknodat` (macOS 13, for `fs::unix::mkfifo_at` and
   `mknod_at`) are two: without them the call fails with `ENOSYS`, as no
   other way keeps the lookup under the directory.
+- **Locks on a range** (`fs::lock_range`) are open file description locks
+  here too: `fcntl` with `F_OFD_SETLK` (90) and `F_OFD_SETLKW` (91). The
+  kernel has had them since macOS 10.12 and `fcntl` of libSystem has
+  passed their argument as a pointer since 10.15 at least (it reads an
+  `int` for a command it does not know), but `<sys/fcntl.h>` kept them
+  under `PRIVATE` until the SDK of macOS 14 (XNU's `bsd/sys/fcntl.h`,
+  `bsd/kern/kern_descrip.c` and `libsyscall/wrappers/cancelable/fcntl-base.c`,
+  read at xnu-6153, xnu-7195 and later). The numbers are declared here, so
+  nothing is looked up. The kernel keeps one list of locks for a file:
+  those of `flock` are in it under the same owner, the open file, so that
+  `fs::lock` and `fs::lock_range` conflict between two opens and replace
+  each other on one (read in `bsd/kern/kern_lockf.c`; that they conflict
+  is tested).
 - Structure layouts are the same on x86_64 and aarch64, but verify each one
   against Apple's headers (the `libc` crate's `src/unix/bsd/apple` is a good
   transcription).
@@ -1356,6 +1378,13 @@ the same on every system, and the whole resolver of Linux.
   `WSAStartup` once per process.
 - `NTSTATUS` results are converted with `RtlNtStatusToDosError`
   (`sys::nt_error`).
+- **File locks** are `LockFileEx` for a range as for the whole file, which
+  is the range of `u64::MAX` bytes at offset zero (`lock_bytes` in
+  `sys/windows/fs.rs`), and `UnlockFile` on the very range that was
+  locked: any other is `ERROR_NOT_LOCKED`, which is taken for nothing to
+  unlock. A lock belongs to the file object and the process, hence to the
+  duplicates of a handle, and goes when the process closes its last
+  handle to that object (tested, as is unlocking through a duplicate).
 - **A handle may be open for overlapped operation** when oscall did not open
   it (a `std` file opened with `FILE_FLAG_OVERLAPPED`, the pipe of a child
   process, an inherited handle). On such a handle `ReadFile`, `WriteFile`,

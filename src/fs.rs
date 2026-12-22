@@ -1125,6 +1125,9 @@ pub enum LockKind {
 ///   converts the lock to the kind asked. On Windows a second lock is
 ///   stacked on the first, or waits for it forever if they conflict: unlock
 ///   before locking again.
+/// - On Linux this lock and those of [`lock_range`] do not see each other.
+///   On macOS and Windows it is a lock on every byte of the file, which
+///   conflicts with them: do not use both on one file.
 ///
 /// WASI has no file locks: fails with [`ErrorKind::Unsupported`].
 #[inline]
