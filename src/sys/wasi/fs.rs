@@ -6,6 +6,10 @@
 //! under a name, and a path is looked up in the one whose name is its
 //! longest prefix. This is what `wasi-libc` does, and so `std`.
 
+// No call of preview 1 watches a directory.
+#[path = "../unsupported/fs/watch.rs"]
+pub(crate) mod watch;
+
 use crate::fs::{
     FileTimes, FileType, LockKind, Metadata, OpenOptions, RawDirEntry, Space, UnixMetadata,
 };

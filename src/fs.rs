@@ -60,6 +60,14 @@
 //! parent was, and may fail with [`ErrorKind::NotFound`]. `..` at the
 //! root of a volume is the root itself, as `/..` is `/` elsewhere.
 //!
+//! # Watching a directory
+//!
+//! A [`Watcher`] is told what is created in a directory, removed from it,
+//! renamed and written to: inotify on Linux, a kqueue on macOS,
+//! `NtNotifyChangeDirectoryFile` on Windows. Where the system does not
+//! name the entry (macOS, and changes that were lost) the change is a
+//! [`ChangeKind::Rescan`]: list the directory again.
+//!
 //! # WebAssembly
 //!
 //! On WASI, a path is resolved against the directories the host preopened
@@ -74,6 +82,9 @@ use core::fmt;
 
 use crate::time::Timestamp;
 use crate::{AsHandle, AsPath, BorrowedHandle, ErrorKind, OwnedHandle, Result, sys};
+
+pub(crate) mod watch;
+pub use watch::{Change, ChangeKind, Changes, Watcher};
 
 /// How to open a file: see [`open`].
 ///

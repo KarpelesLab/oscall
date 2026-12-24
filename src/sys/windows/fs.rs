@@ -1,5 +1,7 @@
 //! `fs` on Windows.
 
+pub(crate) mod watch;
+
 use core::ffi::c_void;
 use core::ptr;
 

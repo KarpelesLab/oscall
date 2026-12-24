@@ -2,6 +2,7 @@
 
 pub(crate) mod mount;
 pub(crate) mod notify;
+pub(crate) mod watch;
 pub(crate) mod xattr;
 
 use core::ffi::CStr;

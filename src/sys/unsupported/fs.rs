@@ -1,5 +1,7 @@
 //! `fs` without a system: there are no files.
 
+pub(crate) mod watch;
+
 use crate::fs::{FileTimes, LockKind, Metadata, OpenOptions, RawDirEntry, Space};
 use crate::{AsHandle, BorrowedHandle, ErrorKind, OwnedHandle, Result};
 
