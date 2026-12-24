@@ -1384,8 +1384,9 @@ pub mod windows {
 /// file or a directory (kqueue's `EVFILT_VNODE` filter).
 ///
 /// A handle of the file or directory is registered with a token and the
-/// [`Vnode`] changes to tell of; [`Poller::wait`] then reports an event
-/// with the token when one of them happens, and [`vnode`] says which.
+/// [`Vnode`](macos::Vnode) changes to tell of; [`Poller::wait`] then
+/// reports an event with the token when one of them happens, and
+/// [`vnode`](macos::vnode) says which.
 ///
 /// ```no_run
 /// # fn main() -> oscall::Result<()> {
@@ -1393,10 +1394,14 @@ pub mod windows {
 /// use oscall::event::{Event, Poller};
 /// use oscall::fs::{self, OpenOptions, unix::OpenOptionsExt};
 ///
-/// let options = OpenOptions::new().read(true).directory(true).custom_flags(O_EVTONLY);
+/// let options = OpenOptions::new()
+///     .read(true)
+///     .directory(true)
+///     .custom_flags(O_EVTONLY);
 /// let dir = fs::open("/tmp", &options)?;
 /// let poller = Poller::new()?;
-/// macos::register_vnode(&poller, &dir, 1, Vnode::WRITE | Vnode::DELETE | Vnode::RENAME)?;
+/// let changes = Vnode::WRITE | Vnode::DELETE | Vnode::RENAME;
+/// macos::register_vnode(&poller, &dir, 1, changes)?;
 /// let mut events = [Event::EMPTY; 16];
 /// let count = poller.wait(&mut events, None)?;
 /// for event in &events[..count] {
@@ -1413,14 +1418,17 @@ pub mod windows {
 ///
 /// - **A registration is of the vnode**, the file the handle is open on,
 ///   and not of a path: it follows the file through renames
-///   ([`Vnode::RENAME`] says one happened, not to what name), and goes on
-///   after the file is deleted, for as long as the handle is open. A file
+///   ([`Vnode::RENAME`](macos::Vnode::RENAME) says one happened, not to
+///   what name), and goes on after the file is deleted, for as long as
+///   the handle is open. A file
 ///   that is replaced (written to another name, then renamed over this
 ///   one) is another vnode, and is not watched.
-/// - **No names are given.** For a directory, [`Vnode::WRITE`] says that
-///   an entry was created, removed or renamed in it, and [`Vnode::LINK`]
-///   that a subdirectory was (its count of links changed); what the entry
-///   is has to be found by listing the directory again.
+/// - **No names are given.** For a directory,
+///   [`Vnode::WRITE`](macos::Vnode::WRITE) says that an entry was
+///   created, removed or renamed in it, and
+///   [`Vnode::LINK`](macos::Vnode::LINK) that a subdirectory was (its
+///   count of links changed); what the entry is has to be found by
+///   listing the directory again.
 /// - **Nothing is recursive.** A directory is told of its own entries,
 ///   not of what happens inside them: writing to a file of the directory,
 ///   or changing its attributes, is no event of the directory. Each file
@@ -1429,15 +1437,18 @@ pub mod windows {
 ///   edge-triggered (`EV_CLEAR`): the system gathers what happened until a
 ///   wait reports it, as one event with the flags of everything since the
 ///   last report, and then starts afresh. Ten writes before a wait are one
-///   event with [`Vnode::WRITE`]; none is lost, and none is counted.
+///   event with [`Vnode::WRITE`](macos::Vnode::WRITE); none is lost, and
+///   none is counted.
 /// - **Who did it, and when, is not told**; the process's own changes are
 ///   told as well.
 ///
 /// A handle of any kind of file works, a regular file, a directory, a
 /// symbolic link opened as itself (macOS's `O_SYMLINK`, through
 /// [`custom_flags`](crate::fs::unix::OpenOptionsExt::custom_flags)); one
-/// that is not a file's (a socket, a pipe, a kqueue) is refused. A handle opened with [`O_EVTONLY`] is what macOS has for the
-/// purpose: it does not keep the volume of the file from being unmounted.
+/// that is not a file's (a socket, a pipe, a kqueue) is refused. A
+/// handle opened with [`O_EVTONLY`](macos::O_EVTONLY) is what macOS has
+/// for the purpose: it does not keep the volume of the file from being
+/// unmounted.
 /// A registration counts apart from those of `unix::register`: the same
 /// handle can have both.
 ///
