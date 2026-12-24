@@ -486,6 +486,16 @@ numbers.
     are built with `CONFIG_INOTIFY_USER`, `CONFIG_FANOTIFY` and
     `CONFIG_FANOTIFY_ACCESS_PERMISSIONS` (the mount events of 6.15 need
     the second as well).
+  - *`fs::Watcher`* (`src/fs/watch.rs`, the backends in
+    `src/sys/*/fs/watch.rs`): every backend writes the changes into the
+    caller's buffer in one form of `fs::watch` (a byte for the kind, two
+    for the length of the name, the name), which the portable iterator
+    reads. On Linux the inotify records are rewritten in place: a change
+    is at least 13 bytes shorter than its record (16 bytes of header, a
+    name padded with at least one NUL). The instance is non-blocking, and
+    a read waits with `ppoll` first, but with a zero timeout. `IN_IGNORED`,
+    which follows the end of the watch, is no change: a read can then be
+    empty before its timeout.
   - *`/proc/self/mountinfo` and `POLLPRI`*: the file records the event
     count of its namespace when opened, and a `poll` that finds it
     changed answers `POLLPRI | POLLERR` and records the new count: the
@@ -1131,6 +1141,15 @@ a `Result`.
   `fs::lock` and `fs::lock_range` conflict between two opens and replace
   each other on one (read in `bsd/kern/kern_lockf.c`; that they conflict
   is tested).
+- **`fs::Watcher`** (`sys/apple/fs/watch.rs`) is a kqueue of its own with
+  one `EVFILT_VNODE` filter, `EV_CLEAR`, on the directory opened with
+  `O_EVTONLY` (0x8000, which does not keep the volume from being
+  unmounted), for `NOTE_WRITE`, `NOTE_EXTEND`, `NOTE_LINK`, `NOTE_DELETE`,
+  `NOTE_RENAME` and `NOTE_REVOKE`. Its `struct kevent` and constants are
+  declared again there, apart from `sys/apple/event.rs`. Whatever the
+  filter says is one `Rescan`: a vnode event has no name, and says nothing
+  of what is written inside the entries. The kqueue is what the handle of
+  the watcher is, readable for `poll` when the filter has fired.
 - Structure layouts are the same on x86_64 and aarch64, but verify each one
   against Apple's headers (the `libc` crate's `src/unix/bsd/apple` is a good
   transcription).
@@ -1555,6 +1574,22 @@ the same on every system, and the whole resolver of Linux.
     buffer holds complete the watch with success and a count of 0
     (`STATUS_NOTIFY_ENUM_DIR`). A file, and an empty filter, are
     `ERROR_INVALID_PARAMETER`.
+  - *`fs::Watcher`* (`sys/windows/fs/watch.rs`) starts one watch for
+    each read, into the caller's buffer, waits for its event with the
+    timeout, cancels it (`CancelIoEx`) when the timeout passes first, and
+    waits again until the system is done: nothing is pending between
+    reads, and nothing allocates. The system notes changes from the first
+    watch of the handle on, in a buffer of that watch's size: the watcher
+    starts one of 4 KiB and cancels it when it is made, so that what
+    changes before the first read is kept for it. The names are UTF-16
+    and become WTF-8 in the same buffer: the system is given the last two
+    thirds (aligned as a `u32`), and the changes are written from the
+    start; a record is 12 bytes and two for each unit of its name, its
+    change 3 and at most three for each unit, so that what is written
+    never reaches the record after the one being read (unit-tested with
+    names that grow by half). That a cancelled first watch keeps the
+    changes noted, and what a removed directory does to a watch, are for
+    CI to show.
   - A completion port is not a target for a wait completion packet
     (`ERROR_INVALID_PARAMETER`): it cannot be an event source of the
     poller.

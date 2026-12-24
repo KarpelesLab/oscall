@@ -215,7 +215,7 @@ that run on every tested target.
 | `oscall` | `Error` (with its `errno` name), `ErrorKind`, `Result`; `OwnedHandle`, `BorrowedHandle`, `AsHandle`; `AsPath` |
 | `oscall::mem` | page size; anonymous and file mappings, anywhere, at a free address, near an address if the system will, or inside a placeholder (`MapOptions`); shared memory with a handle; protect, reserve/commit/decommit, advise, flush, lock; executable memory and the instruction cache; an owning `Mapping`, with atomic views of memory others write too |
 | `oscall::io` | read/write, positional and vectored I/O, seek, pipes (blocking or not), duplicate, standard handles, inheritance |
-| `oscall::fs` | open, metadata, permissions, times, locks on a whole file and on ranges of its bytes, links, rename, copy, space, preallocation, directory listing, the same operations relative to a directory handle (`..` included), and an open confined beneath a directory (`open_beneath`: `openat2` with `RESOLVE_BENEATH` on Linux, a walk of the path elsewhere) |
+| `oscall::fs` | open, metadata, permissions, times, locks on a whole file and on ranges of its bytes, links, rename, copy, space, preallocation, directory listing, the same operations relative to a directory handle (`..` included), an open confined beneath a directory (`open_beneath`: `openat2` with `RESOLVE_BENEATH` on Linux, a walk of the path elsewhere), and a watch of the entries of a directory (`Watcher`: inotify, a kqueue's `EVFILT_VNODE`, `NtNotifyChangeDirectoryFile`), by name or by a `Rescan` that says to list it again |
 | `oscall::time` | wall clock, monotonic, boot-time and CPU clocks (through the vDSO on Linux), sleep |
 | `oscall::rand` | the system random generator |
 | `oscall::sync` | wait/wake on an address (futex, `os_sync_wait_on_address`, `WaitOnAddress`) |
@@ -740,6 +740,39 @@ was none of to test against.
   a timeout, which macOS alone has (`F_OFD_SETLKWTIMEOUT`). A zero length
   is refused rather than given one of its two meanings (the rest of the
   file on Linux and macOS, no byte on Windows).
+- **More of watching a directory.** `fs::Watcher` is what the three
+  systems can all keep to: the entries of one directory, a change by the
+  entry's name where the system tells it, and a `Rescan` (list the
+  directory again) where it does not. Left out:
+  - *Names on macOS.* `EVFILT_VNODE` on a directory says that its entries
+    changed, not which, and nothing of what is written inside them. A
+    watcher could keep the listing and compare it with a new one at every
+    change, to make names up: that is a copy of the directory kept on the
+    heap (`alloc`, for what is not a choice of the program), a listing of
+    the whole directory behind every read, and names that are still not
+    what Linux and Windows say: a file replaced under the same name, or
+    created and removed between two reads, would not be told, and a rename
+    would be a removal and a creation. A program that wants this lists the
+    directory itself when it is told `Rescan`, which is also what it does
+    on Linux and Windows when changes are lost; FSEvents, which names
+    paths, is a framework (CoreServices) with a run loop or a dispatch
+    queue of its own, and changes reported late and in batches: the
+    `libdispatch` reasoning above.
+  - *A tree.* inotify watches one directory (a tree is a watch for each
+    directory, and those created between a look and a watch are missed);
+    Windows watches a tree in one call, and macOS's kqueue a descriptor at
+    a time. `io::windows::Operation::watch` has the subtree, and
+    `fs::linux::inotify` the watches.
+  - *Waiting for it with the others.* On Linux and macOS the handle is
+    readable when changes wait (`event::unix`); on Windows the watch is in
+    the read, which does not return before the system is done with the
+    caller's buffer, and nothing is pending between reads to wait for.
+    Keeping a watch in flight would need memory of the watcher's own that
+    does not move, which is a `Box` (`alloc`); a program that wants one on
+    a completion port has `io::windows::Operation::watch`.
+  - *Attributes, times, permissions*: `IN_ATTRIB` and
+    `FILE_NOTIFY_CHANGE_ATTRIBUTES` and `NOTE_ATTRIB` are not told of the
+    same things (the last of the directory alone), and are not asked for.
 - **Extended attributes as a portable thing.** Linux and macOS have them
   (`fs::unix`), with names that mean different things; Windows has
   alternate data streams, which are files within a file, opened and read
