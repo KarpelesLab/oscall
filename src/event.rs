@@ -242,6 +242,13 @@
 //! `windows::register` makes any waitable handle an event source there.
 //! WebAssembly has neither signals nor processes.
 //!
+//! # Files and directories
+//!
+//! On macOS a `Poller` is also told what happens to files and directories:
+//! see `macos` (kqueue's `EVFILT_VNODE`), which says what such events tell
+//! and what they do not. On Linux, `fs::linux::inotify` makes a handle
+//! that is registered as any other (`unix::register`).
+//!
 //! # Not here
 //!
 //! Out-of-band data is future work. Completion-based I/O, where the
@@ -665,8 +672,8 @@ impl Event {
     }
 
     /// What is true of the socket; empty for a wake-up and for a timer.
-    /// For signals and for a child process it
-    /// [is readable](Readiness::is_readable).
+    /// For signals, for a child process and for a file watched by
+    /// `macos::register_vnode` it [is readable](Readiness::is_readable).
     ///
     /// See the [module documentation](self#what-the-flags-mean-on-each-system)
     /// for the flags each system sets.
@@ -729,6 +736,14 @@ impl fmt::Debug for Event {
                 .field("timer", &self.expirations())
                 .finish()
         } else {
+            #[cfg(target_os = "macos")]
+            if self.0.vnode().is_some() {
+                return f
+                    .debug_struct("Event")
+                    .field("token", &self.token())
+                    .field("vnode", &macos::vnode(self))
+                    .finish();
+            }
             f.debug_struct("Event")
                 .field("token", &self.token())
                 .field("readiness", &self.readiness())
@@ -1362,5 +1377,234 @@ pub mod windows {
     /// registered.
     pub fn deregister<H: AsHandle + ?Sized>(poller: &Poller, handle: &H) -> Result<()> {
         poller.0.deregister_handle(handle.as_handle().as_raw())
+    }
+}
+
+/// What macOS alone has: being told, by a [`Poller`], what happens to a
+/// file or a directory (kqueue's `EVFILT_VNODE` filter).
+///
+/// A handle of the file or directory is registered with a token and the
+/// [`Vnode`] changes to tell of; [`Poller::wait`] then reports an event
+/// with the token when one of them happens, and [`vnode`] says which.
+///
+/// ```no_run
+/// # fn main() -> oscall::Result<()> {
+/// use oscall::event::macos::{self, O_EVTONLY, Vnode};
+/// use oscall::event::{Event, Poller};
+/// use oscall::fs::{self, OpenOptions, unix::OpenOptionsExt};
+///
+/// let options = OpenOptions::new().read(true).directory(true).custom_flags(O_EVTONLY);
+/// let dir = fs::open("/tmp", &options)?;
+/// let poller = Poller::new()?;
+/// macos::register_vnode(&poller, &dir, 1, Vnode::WRITE | Vnode::DELETE | Vnode::RENAME)?;
+/// let mut events = [Event::EMPTY; 16];
+/// let count = poller.wait(&mut events, None)?;
+/// for event in &events[..count] {
+///     if macos::vnode(event).contains(Vnode::WRITE) {
+///         // An entry was added, removed or renamed: list the directory.
+///     }
+/// }
+/// macos::deregister_vnode(&poller, &dir)?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// What the events tell, and what they do not:
+///
+/// - **A registration is of the vnode**, the file the handle is open on,
+///   and not of a path: it follows the file through renames
+///   ([`Vnode::RENAME`] says one happened, not to what name), and goes on
+///   after the file is deleted, for as long as the handle is open. A file
+///   that is replaced (written to another name, then renamed over this
+///   one) is another vnode, and is not watched.
+/// - **No names are given.** For a directory, [`Vnode::WRITE`] says that
+///   an entry was created, removed or renamed in it, and [`Vnode::LINK`]
+///   that a subdirectory was (its count of links changed); what the entry
+///   is has to be found by listing the directory again.
+/// - **Nothing is recursive.** A directory is told of its own entries,
+///   not of what happens inside them: writing to a file of the directory,
+///   or changing its attributes, is no event of the directory. Each file
+///   to follow needs a handle and a registration of its own.
+/// - **Changes are gathered, not queued.** The registration is
+///   edge-triggered (`EV_CLEAR`): the system gathers what happened until a
+///   wait reports it, as one event with the flags of everything since the
+///   last report, and then starts afresh. Ten writes before a wait are one
+///   event with [`Vnode::WRITE`]; none is lost, and none is counted.
+/// - **Who did it, and when, is not told**; the process's own changes are
+///   told as well.
+///
+/// A handle of any kind of file works, a regular file, a directory, a
+/// symbolic link opened as itself (macOS's `O_SYMLINK`, through
+/// [`custom_flags`](crate::fs::unix::OpenOptionsExt::custom_flags)); one
+/// that is not a file's (a socket, a pipe, a kqueue) is refused. A handle opened with [`O_EVTONLY`] is what macOS has for the
+/// purpose: it does not keep the volume of the file from being unmounted.
+/// A registration counts apart from those of `unix::register`: the same
+/// handle can have both.
+///
+/// The rules of the sockets hold: a handle is registered once
+/// ([`AlreadyExists`](ErrorKind::AlreadyExists)), modified and
+/// deregistered only if registered ([`NotFound`](ErrorKind::NotFound)),
+/// and **deregistered before it is closed**: the system drops the filter
+/// when the handle is closed, and the poller still counts the number as
+/// registered until it is deregistered.
+#[cfg(all(target_os = "macos", feature = "alloc"))]
+pub mod macos {
+    use super::*;
+    use crate::AsHandle;
+
+    /// The flag of [`open`](crate::fs::open) that opens a file for being
+    /// told of its changes only (`O_EVTONLY`, `<sys/fcntl.h>`), to give to
+    /// [`custom_flags`](crate::fs::unix::OpenOptionsExt::custom_flags)
+    /// with [`read`](crate::fs::OpenOptions::read) access.
+    ///
+    /// A handle opened so does not keep the volume of the file from being
+    /// unmounted or ejected: the registration is then told
+    /// [`Vnode::REVOKE`].
+    pub const O_EVTONLY: i32 = 0x8000;
+
+    flags! {
+        /// What happens to a file or a directory, as [`register_vnode`]
+        /// asks for it and [`vnode`] tells it: the `NOTE_*` bits of
+        /// `EVFILT_VNODE`, with the values of `<sys/event.h>`.
+        pub struct Vnode: u32 {
+            /// The file was deleted: a name of it was removed, by
+            /// `unlink`, `rmdir` or a rename over it (`NOTE_DELETE`). It
+            /// may have other names still, and is there for as long as a
+            /// handle is open.
+            const DELETE = 0x0000_0001;
+            /// What the file holds changed (`NOTE_WRITE`): for a file, a
+            /// write; for a directory, an entry created, removed or
+            /// renamed in it.
+            const WRITE = 0x0000_0002;
+            /// The file grew (`NOTE_EXTEND`).
+            const EXTEND = 0x0000_0004;
+            /// Its attributes changed: permissions, owners, times, flags or
+            /// extended attributes (`NOTE_ATTRIB`).
+            const ATTRIB = 0x0000_0008;
+            /// Its count of links changed (`NOTE_LINK`): a name of the file
+            /// added or removed; for a directory, a subdirectory created,
+            /// removed or moved in or out.
+            const LINK = 0x0000_0010;
+            /// The file was renamed (`NOTE_RENAME`), or moved to another
+            /// directory.
+            const RENAME = 0x0000_0020;
+            /// The file can no longer be reached through the handle
+            /// (`NOTE_REVOKE`): `revoke` was called on it, or its
+            /// filesystem was unmounted. [`vnode`] reports it whether it
+            /// was asked for or not, and the system has then removed the
+            /// filter: nothing more is told of the file.
+            const REVOKE = 0x0000_0040;
+            /// A lock taken by `flock` on the file was released
+            /// (`NOTE_FUNLOCK`), by an unlock or by the closing of the
+            /// handle that held it: the locks of
+            /// [`fs::lock`](crate::fs::lock) are. Those of ranges
+            /// ([`fs::lock_range`](crate::fs::lock_range), `fcntl`) are not
+            /// told.
+            const FUNLOCK = 0x0000_0100;
+        }
+    }
+
+    impl Vnode {
+        /// Every change: what a registration that wants to be told of
+        /// anything asks for.
+        pub const ALL: Self = Self(0x0000_017f);
+    }
+
+    fn check(token: usize, events: Vnode) -> Result<()> {
+        if token == WAKE_TOKEN || events.is_empty() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        Ok(())
+    }
+
+    /// Registers `handle`, open on a file or a directory: from now on
+    /// [`Poller::wait`] reports an event with `token` when one of `events`
+    /// happens to it, whose [`vnode`] tells which, and whose readiness
+    /// [is readable](Readiness::is_readable).
+    ///
+    /// What happened between two waits is one event (see the
+    /// [module documentation](self)). Only what happens after this call is
+    /// told. A thread that is waiting takes the registration into account
+    /// at once. The handle is not borrowed: **deregister it before closing
+    /// it**.
+    ///
+    /// `kevent(EVFILT_VNODE, EV_ADD | EV_CLEAR)`.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidInput`](ErrorKind::InvalidInput) for no event or the token
+    /// `usize::MAX`; [`AlreadyExists`](ErrorKind::AlreadyExists) if the
+    /// handle has a registration of this kind with this poller already
+    /// (use [`modify_vnode`]); [`InvalidInput`](ErrorKind::InvalidInput)
+    /// (`EINVAL`) for a handle that is not a file's, a socket or a pipe;
+    /// [`BadHandle`](ErrorKind::BadHandle) for one that is not open.
+    pub fn register_vnode<H: AsHandle + ?Sized>(
+        poller: &Poller,
+        handle: &H,
+        token: usize,
+        events: Vnode,
+    ) -> Result<()> {
+        check(token, events)?;
+        poller
+            .0
+            .register_vnode(handle.as_handle().as_raw(), token, events.bits(), false)
+    }
+
+    /// Replaces the token and the events of a registration of
+    /// [`register_vnode`]. (After a [`Vnode::REVOKE`] it adds the filter
+    /// again, which the system had removed.)
+    ///
+    /// What happened before the call and was not reported yet may be
+    /// reported after it.
+    ///
+    /// `kevent(EVFILT_VNODE, EV_ADD | EV_CLEAR)`, on the filter that
+    /// exists.
+    ///
+    /// # Errors
+    ///
+    /// [`NotFound`](ErrorKind::NotFound) if the handle has no such
+    /// registration with this poller; otherwise those of
+    /// [`register_vnode`], and the registration is then left as it was.
+    pub fn modify_vnode<H: AsHandle + ?Sized>(
+        poller: &Poller,
+        handle: &H,
+        token: usize,
+        events: Vnode,
+    ) -> Result<()> {
+        check(token, events)?;
+        poller
+            .0
+            .register_vnode(handle.as_handle().as_raw(), token, events.bits(), true)
+    }
+
+    /// Removes the registration of [`register_vnode`] of `handle`.
+    ///
+    /// No wait that starts after this call reports it. A wait that is
+    /// running in another thread may still do.
+    ///
+    /// `kevent(EVFILT_VNODE, EV_DELETE)`; a filter the system removed
+    /// already (the handle was closed, or the file revoked) is no failure.
+    ///
+    /// # Errors
+    ///
+    /// [`NotFound`](ErrorKind::NotFound) if the handle has no such
+    /// registration with this poller.
+    pub fn deregister_vnode<H: AsHandle + ?Sized>(poller: &Poller, handle: &H) -> Result<()> {
+        poller.0.deregister_vnode(handle.as_handle().as_raw())
+    }
+
+    /// What happened to the file of an event of a [`register_vnode`]
+    /// registration, since the last event of it: some of the events it
+    /// asked for, and [`Vnode::REVOKE`] if the file was revoked. Empty for
+    /// any other event (a socket's, a timer's, a wake-up), which is what
+    /// tells the two kinds apart when they share tokens.
+    ///
+    /// Reads the `fflags` of the `kevent`; no system call.
+    #[inline]
+    pub fn vnode(event: &Event) -> Vnode {
+        event
+            .0
+            .vnode()
+            .map_or(Vnode::empty(), |bits| Vnode(bits & Vnode::ALL.0))
     }
 }

@@ -1,4 +1,5 @@
-//! `event` on macOS: `poll`.
+//! `event` on macOS: `poll`, and the `kqueue` of the poller, with the
+//! `EVFILT_VNODE` filter of `event::macos`.
 //!
 //! Constants and layouts are those of `<sys/poll.h>`.
 
@@ -120,6 +121,7 @@ mod poller {
 
     const EVFILT_READ: i16 = -1;
     const EVFILT_WRITE: i16 = -2;
+    const EVFILT_VNODE: i16 = -4;
     const EVFILT_PROC: i16 = -5;
     const EVFILT_TIMER: i16 = -7;
     const EVFILT_USER: i16 = -10;
@@ -134,6 +136,9 @@ mod poller {
     const EV_EOF: u16 = 0x8000;
 
     const NOTE_TRIGGER: u32 = 0x0100_0000;
+    /// For `EVFILT_VNODE`: the vnode is gone (revoked, or its filesystem
+    /// unmounted).
+    const NOTE_REVOKE: u32 = 0x0000_0040;
     /// For `EVFILT_PROC`: the process exits.
     const NOTE_EXIT: u32 = 0x8000_0000;
     /// For `EVFILT_TIMER`: `data` is in nanoseconds; and the timer is not
@@ -246,13 +251,29 @@ mod poller {
             self.data as u64
         }
 
+        /// For an event of `EVFILT_VNODE`, the `NOTE_*` bits of what
+        /// happened since the last report, and `NOTE_REVOKE` when the
+        /// system says the vnode is gone (`EV_EOF`), which it does whether
+        /// `NOTE_REVOKE` was asked for or not; `None` for any other event.
+        pub(crate) fn vnode(&self) -> Option<u32> {
+            (self.filter == EVFILT_VNODE).then(|| {
+                let revoked = if self.flags & EV_EOF != 0 {
+                    NOTE_REVOKE
+                } else {
+                    0
+                };
+                self.fflags | revoked
+            })
+        }
+
         pub(crate) fn readiness(&self) -> Readiness {
             let eof = self.flags & EV_EOF != 0;
             let mut readiness = match self.filter {
                 // A child that exited: `fflags` has `NOTE_EXIT`, which is
                 // not a socket's error. Or (a user event) one that had
                 // exited before it was registered.
-                EVFILT_PROC | EVFILT_USER => return Readiness::READABLE,
+                // And something happened to a file (`event::macos`).
+                EVFILT_PROC | EVFILT_USER | EVFILT_VNODE => return Readiness::READABLE,
                 // The end of the stream is something to read.
                 EVFILT_READ if eof => Readiness::READABLE | Readiness::READ_CLOSED,
                 EVFILT_READ => Readiness::READABLE,
@@ -293,6 +314,9 @@ mod poller {
         /// The timers. The lock is held while the system's timer is armed
         /// for the earliest of them.
         timers: Lock<Timers>,
+        /// The descriptors that have an `EVFILT_VNODE` filter: counted
+        /// apart from `registered`, as a descriptor may have both kinds.
+        vnodes: Lock<BTreeMap<RawHandle, ()>>,
     }
 
     /// The flags of a filter for `mode`.
@@ -321,6 +345,7 @@ mod poller {
                 tracked: AtomicUsize::new(0),
                 children: Lock::new(BTreeMap::new()),
                 timers: Lock::new(Timers::new()),
+                vnodes: Lock::new(BTreeMap::new()),
             };
             // SAFETY: `kq` is open; the third argument is the `int` the
             // command takes.
@@ -577,6 +602,52 @@ mod poller {
                 return Err(ErrorKind::NotFound.into());
             }
             self.delete_child(pid);
+            Ok(())
+        }
+
+        /// Adds the `EVFILT_VNODE` filter of `fd` for the `NOTE_*` bits of
+        /// `fflags`, or, if `replace`, gives the one it has those bits and
+        /// `token`. Edge-triggered (`EV_CLEAR`): the system gathers the
+        /// bits until an event reports them, and then starts afresh.
+        /// Without `EV_CLEAR` the filter would stay active once it has
+        /// fired, and every wait would report it again.
+        pub(crate) fn register_vnode(
+            &self,
+            fd: RawHandle,
+            token: usize,
+            fflags: u32,
+            replace: bool,
+        ) -> Result<()> {
+            let mut vnodes = self.vnodes.lock();
+            if vnodes.contains_key(&fd) != replace {
+                return Err(if replace {
+                    ErrorKind::NotFound
+                } else {
+                    ErrorKind::AlreadyExists
+                }
+                .into());
+            }
+            let mut change = RawEvent::change(fd, EVFILT_VNODE, EV_ADD | EV_CLEAR, token);
+            change.fflags = fflags;
+            match self.apply(&[change])?[0] {
+                0 => {
+                    vnodes.insert(fd, ());
+                    Ok(())
+                }
+                // A modification that fails leaves the filter as it was.
+                code => Err(Error::from_raw_os_error(code)),
+            }
+        }
+
+        pub(crate) fn deregister_vnode(&self, fd: RawHandle) -> Result<()> {
+            let mut vnodes = self.vnodes.lock();
+            if vnodes.remove(&fd).is_none() {
+                return Err(ErrorKind::NotFound.into());
+            }
+            // A filter that is not there is no failure: the descriptor was
+            // closed and the system dropped it then, or the vnode was
+            // revoked and the system deleted it.
+            let _ = self.apply(&[RawEvent::change(fd, EVFILT_VNODE, EV_DELETE, 0)]);
             Ok(())
         }
 
