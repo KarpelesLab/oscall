@@ -316,8 +316,9 @@ numbers), `net::linux`,
 `net::windows` (Windows' own `SO_REUSEADDR`, and the control data a
 datagram is received with: packet information, also with the scope,
 type of service, ECN, the time to live or hop limit, ICMP errors),
-`event::unix` (polling any handle), `event::windows` (waiting
-for any waitable handle), `time::linux` (POSIX timers that signal the
+`event::unix` (polling any handle), `event::macos` (being told what
+happens to a file or a directory, kqueue's `EVFILT_VNODE`),
+`event::windows` (waiting for any waitable handle), `time::linux` (POSIX timers that signal the
 process or one of its threads), `thread::linux` (affinity, the nice value of a
 thread, and `spawn_raw`: a thread made with `clone` on a stack with a
 guard page, joined or detached, for code that needs no runtime; where the
