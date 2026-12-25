@@ -1633,8 +1633,11 @@ pub fn symlink_at<P: AsPath + ?Sized, Q: AsPath + ?Sized>(
 /// its length.
 ///
 /// The target is returned as the link stores it. On Windows it is WTF-8,
-/// a junction is read like a link, and the `\??\` prefix of an absolute
-/// target is removed, as `std` does.
+/// a junction is read like a link, and an absolute target, which is
+/// stored in the form of the object manager (`\??\`), is given as `std`
+/// gives it: `C:\dir` for a drive, `\\server\share` for a share
+/// (`\??\UNC\`), and a verbatim `\\?\` path for the rest, a volume
+/// (`\\?\Volume{...}\dir`) among them.
 ///
 /// # Errors
 ///

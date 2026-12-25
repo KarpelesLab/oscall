@@ -1346,13 +1346,50 @@ fn read_link_of(handle: BorrowedHandle<'_>, buf: &mut [u8]) -> Result<usize> {
     };
     let start = names + data[4] as usize / 2;
     let end = start + data[5] as usize / 2;
-    let mut target = data.get(start..end).ok_or(Error::from(ErrorKind::Other))?;
-    // An absolute target is in the form of the object manager: `\??\C:\dir`.
-    const NT_PREFIX: [u16; 4] = [b'\\' as u16, b'?' as u16, b'?' as u16, b'\\' as u16];
-    if !relative && let Some(rest) = target.strip_prefix(&NT_PREFIX) {
-        target = rest;
+    let target = data.get(start..end).ok_or(Error::from(ErrorKind::Other))?;
+    let (prefix, target) = if relative {
+        (&b""[..], target)
+    } else {
+        user_path(target)
+    };
+    let rest = buf
+        .get_mut(prefix.len()..)
+        .ok_or(ErrorKind::BufferTooSmall)?;
+    let len = to_wtf8(target, rest)?;
+    buf[..prefix.len()].copy_from_slice(prefix);
+    Ok(prefix.len() + len)
+}
+
+/// An absolute target as a program writes it, from the form of the object
+/// manager it is stored in, as `std` gives it: `\??\C:\dir` is `C:\dir`,
+/// `\??\UNC\server\share` is `\\server\share`, and any other `\??\`
+/// is the verbatim `\\?\` (a volume, `\\?\Volume{...}\dir`): never a
+/// path that reads as relative. What to put in front, and what follows.
+fn user_path(target: &[u16]) -> (&'static [u8], &[u16]) {
+    let wide = |c: u8| c as u16;
+    let starts = |path: &[u16], with: &[u8]| {
+        path.len() >= with.len() && path.iter().zip(with).all(|(&a, &b)| a == wide(b))
+    };
+    let Some(rest) = target.strip_prefix(&[wide(b'\\'), wide(b'?'), wide(b'?'), wide(b'\\')])
+    else {
+        return (b"", target);
+    };
+    if starts(rest, b"UNC\\") {
+        return (b"\\\\", &rest[4..]);
     }
-    to_wtf8(target, buf)
+    let drive = match rest {
+        [letter, colon, more @ ..] => {
+            u8::try_from(*letter).is_ok_and(|c| c.is_ascii_alphabetic())
+                && *colon == wide(b':')
+                && more.first().is_none_or(|&c| c == wide(b'\\'))
+        }
+        _ => false,
+    };
+    if drive {
+        (b"", rest)
+    } else {
+        (b"\\\\?\\", rest)
+    }
 }
 
 /// Runs one of the calls that write a path to a wide buffer and return its
@@ -2332,4 +2369,34 @@ pub(crate) fn symlink_at(target: &[u8], dir: BorrowedHandle<'_>, link: &[u8]) ->
         }
         result
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_paths() {
+        let mut buf = [0u8; 64];
+        for (stored, read) in [
+            (r"\??\C:\dir\file", r"C:\dir\file"),
+            (r"\??\C:", r"C:"),
+            (r"\??\UNC\server\share\x", r"\\server\share\x"),
+            (r"\??\Volume{1234}\x", r"\\?\Volume{1234}\x"),
+            (r"\??\C:dir", r"\\?\C:dir"),
+            (r"\??\GLOBALROOT\Device\x", r"\\?\GLOBALROOT\Device\x"),
+            (r"dir\file", r"dir\file"),
+        ] {
+            let mut wide = [0u16; 64];
+            let mut n = 0;
+            for unit in stored.encode_utf16() {
+                wide[n] = unit;
+                n += 1;
+            }
+            let (prefix, rest) = user_path(&wide[..n]);
+            buf[..prefix.len()].copy_from_slice(prefix);
+            let len = to_wtf8(rest, &mut buf[prefix.len()..]).unwrap();
+            assert_eq!(&buf[..prefix.len() + len], read.as_bytes(), "{stored}");
+        }
+    }
 }

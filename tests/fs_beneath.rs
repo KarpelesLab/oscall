@@ -224,6 +224,23 @@ fn cases(name: &str) {
             ErrorKind::FilesystemLoop,
         );
     }
+    // On Windows, absolute targets that name no drive: a share, and a
+    // volume. They are read back as written, and lead out.
+    if cfg!(windows) && link(&root, s(&absolute.join("file")), "absolute-drive") {
+        for (target, name) in [
+            (r"\\localhost\oscall-none\file", "share"),
+            (
+                r"\\?\Volume{00000000-0000-0000-0000-000000000000}\file",
+                "volume",
+            ),
+        ] {
+            assert!(link(&root, target, name));
+            let mut buf = [0u8; 256];
+            let len = fs::read_link_at(&root, name, &mut buf).unwrap();
+            assert_eq!(&buf[..len], target.as_bytes(), "{name}");
+            escapes(name);
+        }
+    }
     if !cfg!(windows) && link(&root, "/", "slash") {
         escapes("slash");
         escapes("slash/etc");
