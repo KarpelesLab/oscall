@@ -301,9 +301,13 @@ pub(crate) struct ChildSecurity {
 /// `execve` gave the child a table of its own before closing anything.
 ///
 /// It is created by a first process that exits at once, which the child
-/// waits for: the one that waits is then nobody's child (an orphan, which
-/// the `init` of its process namespace collects), and the program finds
-/// no child it did not create.
+/// waits for: the one that waits is then an orphan, and the program finds
+/// no child it did not create. An orphan goes to the nearest ancestor
+/// that adopts orphans (`PR_SET_CHILD_SUBREAPER`), which may be the
+/// parent that called `spawn`, and otherwise to the `init` of the process
+/// namespace (the child itself, when it is that `init`): the kernel then
+/// gives it `SIGCHLD` as its exit signal, and the one that adopted it is
+/// told when it exits and has it to collect. `seccomp_listener` says so.
 #[cfg(feature = "alloc")]
 pub(crate) struct Relay {
     /// The socket to the parent, in the child.
@@ -333,7 +337,8 @@ impl Relay {
         let relay = unsafe { &*arg.cast::<Self>() };
         let flags = super::spawn::CLONE_VM | super::spawn::CLONE_FILES;
         // SAFETY: the stack is this relay's own, and `second` makes
-        // system calls only. No exit signal: no one is to be told.
+        // system calls only. No exit signal: no one is to be told (until
+        // it is adopted, when the kernel gives it one: see `Relay`).
         let created = unsafe {
             super::spawn::clone_vfork(
                 flags,

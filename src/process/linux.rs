@@ -956,12 +956,15 @@ pub trait ConfineExt<'a>: sealed::Sealed {
     /// only exists once the filter is installed, when the child may no
     /// longer be trusted to make a call; it is sent by a process the
     /// child creates beforehand, which shares its handles, waits for the
-    /// program to start, sends, and exits. That process is an orphan: the
-    /// `init` of the process namespace collects it, as it does any other.
-    /// When the child is itself that `init`
-    /// ([`Namespaces::PID`]), or the caller adopts orphans
-    /// ([`set_child_subreaper`]), the process shows as a child that
-    /// exited, to be waited for like the orphans such a process expects.
+    /// program to start, sends, and exits. That process is an orphan, and
+    /// is adopted as any other: by the nearest ancestor that adopts
+    /// orphans ([`set_child_subreaper`]), which may be the caller itself
+    /// or one of its own ancestors, and otherwise by the `init` of the
+    /// process namespace, which is the child when the child is in a new
+    /// one ([`Namespaces::PID`]). Whoever adopts it is told when it exits
+    /// (`SIGCHLD`) and has it to wait for: a caller that adopts orphans
+    /// finds a child that exited which it did not create, and which
+    /// [`wait`] for [`WaitFor::Any`] returns.
     ///
     /// # Errors
     ///
