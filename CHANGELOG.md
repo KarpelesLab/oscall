@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.12](https://github.com/KarpelesLab/oscall/compare/v0.1.11...v0.1.12) - 2026-12-25
+
+### Other
+
+- NamedWatcher, a watch that names every change by keeping a listing
+- describe the directory watcher, what each system tells and what is left out
+- changes of a watched directory, by name or by a rescan
+- watch the entries of a directory on every system
+- resolve the links of the macOS extension's documentation
+- list event::macos among the extensions
+- files and directories watched by a poller on macOS
+- watch files and directories on macOS with kqueue's vnode filter
+
 ## [0.1.11](https://github.com/KarpelesLab/oscall/compare/v0.1.10...v0.1.11) - 2026-12-22
 
 ### Other
