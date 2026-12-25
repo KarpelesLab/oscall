@@ -2139,6 +2139,8 @@ pub mod unix {
     /// **No handle is ever leaked**: if the message carries more handles
     /// than there are slots, the others are closed and
     /// [`handles_truncated`](ReceivedHandles::handles_truncated) says so.
+    /// The pidfd of the sender that Linux adds to every message on a
+    /// socket with `SO_PASSPIDFD` is closed too.
     /// oscall always gives the system room for the control data of the
     /// largest message, whatever the number of slots, since macOS would
     /// otherwise leave the handles that did not fit open in the process,
@@ -2178,9 +2180,21 @@ pub mod unix {
             }
             // A message cut by the system says its full length.
             let end = message_len.min(message.len());
-            let is_rights = int_at(message, LEN) == sys::net::CMSG_SOL_SOCKET
-                && int_at(message, LEN + 4) == sys::net::SCM_RIGHTS;
-            if is_rights {
+            let is_socket = int_at(message, LEN) == sys::net::CMSG_SOL_SOCKET;
+            let kind = int_at(message, LEN + 4);
+            if is_socket && Some(kind) == sys::net::SCM_PIDFD {
+                // The pidfd of the sender, which Linux 6.5 creates when the
+                // socket has `SO_PASSPIDFD`: not a handle that was sent, so
+                // it is closed.
+                if let Some(fd) = message[HEADER..end].as_chunks::<4>().0.first() {
+                    let fd = i32::from_ne_bytes(*fd);
+                    if fd >= 0 {
+                        // SAFETY: the system just created this descriptor
+                        // for the process, and nothing else knows of it.
+                        drop(unsafe { crate::OwnedHandle::from_raw(fd) });
+                    }
+                }
+            } else if is_socket && kind == sys::net::SCM_RIGHTS {
                 for fd in message[HEADER..end].as_chunks::<4>().0 {
                     let fd = i32::from_ne_bytes(*fd);
                     if fd < 0 {

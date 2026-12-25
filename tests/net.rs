@@ -832,6 +832,56 @@ mod sockets {
         );
     }
 
+    /// How many pidfds the process has open. No other test of this file
+    /// makes one.
+    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+    fn open_pidfds() -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+            .filter(|target| target.to_string_lossy().contains("pidfd"))
+            .count()
+    }
+
+    /// The pidfd of the sender that Linux adds on a socket with
+    /// `SO_PASSPIDFD` is not left open.
+    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+    #[test]
+    fn unix_handles_pidfd() {
+        use oscall::net::unix;
+        use oscall::{AsHandle, OwnedHandle, io};
+
+        const SOL_SOCKET: i32 = 1;
+        const SO_PASSPIDFD: i32 = 76;
+        for ty in [Type::Stream, Type::Datagram] {
+            let (a, b) = unix::pair(ty).unwrap();
+            // SAFETY: the option takes an `int`.
+            let set =
+                unsafe { unix::setsockopt(&b, SOL_SOCKET, SO_PASSPIDFD, &1i32.to_ne_bytes()) };
+            if set.is_err() {
+                // Before Linux 6.5.
+                return;
+            }
+            let before = open_pidfds();
+            let (read, write) = io::pipe().unwrap();
+            let one = [IoSlice::new(b"!")];
+            for handles in [&[][..], &[write.as_handle()][..]] {
+                for _ in 0..4 {
+                    assert_eq!(unix::send_with_handles(&a, &one, handles, NONE).unwrap(), 1);
+                    let mut slots: [Option<OwnedHandle>; 2] = [None, None];
+                    let mut buf = [0u8; 4];
+                    let mut into = [IoSliceMut::new(&mut buf)];
+                    let got = unix::recv_with_handles(&b, &mut into, &mut slots, PLAIN).unwrap();
+                    assert_eq!((got.len, got.handles), (1, handles.len()));
+                    assert!(!got.handles_truncated);
+                }
+            }
+            assert_eq!(open_pidfds(), before, "a pidfd leaked ({ty:?})");
+            drop(write);
+            assert!(pipe_is_closed(&read));
+        }
+    }
+
     /// The effective user and group of this process, from the system.
     #[cfg(any(target_os = "linux", target_os = "fullrust"))]
     fn my_ids() -> (u32, u32) {

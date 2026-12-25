@@ -361,6 +361,10 @@ pub(crate) fn recv_vectored(
 pub(crate) const CMSG_LEN_BYTES: usize = size_of::<usize>();
 pub(crate) const CMSG_SOL_SOCKET: i32 = SOL_SOCKET;
 pub(crate) const SCM_RIGHTS: i32 = 1;
+/// The other control message of `SOL_SOCKET` that carries a descriptor the
+/// kernel created for the process: the pidfd of the sender, on a socket
+/// with `SO_PASSPIDFD` (Linux 6.5).
+pub(crate) const SCM_PIDFD: Option<i32> = Some(4);
 
 pub(crate) fn send_control(
     socket: RawSocket,

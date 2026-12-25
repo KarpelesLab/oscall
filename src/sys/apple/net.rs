@@ -514,6 +514,8 @@ fn close_rights(control: &[u8]) {
 pub(crate) const CMSG_LEN_BYTES: usize = 4;
 pub(crate) const CMSG_SOL_SOCKET: i32 = SOL_SOCKET;
 pub(crate) const SCM_RIGHTS: i32 = 1;
+/// No other control message carries a descriptor.
+pub(crate) const SCM_PIDFD: Option<i32> = None;
 
 pub(crate) fn send_control(
     socket: RawSocket,
