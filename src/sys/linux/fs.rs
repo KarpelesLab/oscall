@@ -185,8 +185,9 @@ fn options_flags(options: &OpenOptions) -> usize {
     let mut flags = O_BASE;
     if options.path_only {
         // The kernel ignores every other flag but these, the access mode
-        // included.
-        flags |= O_PATH;
+        // included; `openat2` refuses them (EINVAL), `O_LARGEFILE` of
+        // 32-bit targets too, which a handle of a path alone has no use for.
+        flags = O_CLOEXEC | O_PATH;
         if options.no_follow {
             flags |= O_NOFOLLOW;
         }
