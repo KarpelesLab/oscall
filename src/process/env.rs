@@ -277,7 +277,9 @@ impl FusedIterator for Vars<'_> {}
 ///
 /// If `buf` is too small the call fails with
 /// [`BufferTooSmall`](ErrorKind::BufferTooSmall): the arguments take their
-/// length, a byte each, and on WASI four more bytes each.
+/// length, a byte each, and on WASI four more bytes each, and up to three
+/// bytes more for all of them (where the host writes its pointers to the
+/// strings, which are aligned to four).
 ///
 /// Where they come from, since a library without a runtime was not handed
 /// them:
