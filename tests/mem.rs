@@ -1788,9 +1788,9 @@ fn linux_map_options() {
 
     // Huge pages are there when the administrator set some aside, of a
     // size that depends on the machine: 2 MiB on most. A system without
-    // any free has no memory for the mapping, one whose huge pages are of
-    // another size refuses the length, and a kernel built without them
-    // does not know the request.
+    // any free has no memory for the mapping, and a kernel built without
+    // them does not know the request. (One whose huge pages are larger
+    // makes the mapping larger, and refuses to unmap the length.)
     let huge = 2 << 20;
     // A page is taken when first touched, and the access faults when there
     // is none (what `no_reserve` lets the call succeed without): no atomic
@@ -1816,6 +1816,22 @@ fn linux_map_options() {
             ),
             "{err:?}"
         ),
+    }
+    // A length that is not of whole huge pages is rounded up when mapping,
+    // and refused when unmapping, which leaves the mapping: it is unmapped
+    // by the length of whole huge pages. Nothing touches it.
+    if let Ok(ptr) = options.huge_tlb(true).no_reserve(true).map_anonymous(page) {
+        // SAFETY: the mapping was just made, and only this test knows it.
+        let err = unsafe { mem::unmap(ptr, page) }.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err:?}");
+        let mut len = 2 * page;
+        // SAFETY: as above; the first length accepted is that of the
+        // mapping, its single huge page.
+        while unsafe { mem::unmap(ptr, len) }.is_err() {
+            assert!(len < 1 << 34, "the mapping is never unmapped");
+            len *= 2;
+        }
+        assert!(ptr.addr().is_multiple_of(len));
     }
 }
 

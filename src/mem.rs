@@ -1150,13 +1150,23 @@ pub mod linux {
         /// `/proc/meminfo`), which is not the transparent kind of
         /// [`huge_pages`].
         ///
-        /// For anonymous mappings and reservations. The length must be a
-        /// multiple of the size of a huge page, when mapping and when
-        /// [`unmap`](super::unmap)ping, or the call fails with
-        /// [`ErrorKind::InvalidInput`]; the address is a multiple of it.
+        /// For anonymous mappings and reservations. The address is a
+        /// multiple of the size of a huge page, and so is the mapping: the
+        /// kernel rounds the length up to whole huge pages. Unmapping
+        /// wants the length rounded up the same way, and
+        /// [`unmap`](super::unmap) of a length that is not a multiple of
+        /// the size fails with [`ErrorKind::InvalidInput`] and leaves the
+        /// mapping. The length should therefore be one: a
+        /// [`Mapping`](super::Mapping) unmaps the length it was made
+        /// with, and one made with a shorter length is never unmapped.
+        /// The size is not known to oscall (the kernel has no call that
+        /// tells it), and no length is refused for it.
+        ///
         /// The call fails with [`ErrorKind::OutOfMemory`] when no huge
         /// page is free, which is the case of a system that was not
-        /// configured to have any.
+        /// configured to have any. With [`no_reserve`](Self::no_reserve)
+        /// it does not, and the first access to a page that no huge page
+        /// is left for raises `SIGBUS`.
         fn huge_tlb(self, huge_tlb: bool) -> Self;
 
         /// Keeps the mapping out of the kernel's accounting of memory
