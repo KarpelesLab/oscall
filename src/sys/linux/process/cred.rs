@@ -595,8 +595,13 @@ impl ChildSecurity {
     /// As [`before_identity`](Self::before_identity); the memory the
     /// filter was borrowed from must still be there.
     pub(crate) unsafe fn before_exec(&self) -> Result<()> {
-        // First, while the child may still have the capability that
-        // stands in for "no new privileges"; nothing below is something
+        // First, before the sets below, which may give up the capability
+        // that stands in for "no new privileges" (`CAP_SYS_ADMIN`). The
+        // change of user and groups has been made already (`Setup::apply`,
+        // before this), and a child that left root has lost the
+        // capability from its effective set with it (`PR_SET_KEEPCAPS`
+        // keeps the permitted set only): such a child needs "no new
+        // privileges" for its ruleset. Nothing below is something
         // Landlock restricts.
         if self.landlock >= 0 {
             super::landlock::restrict_self_raw(self.landlock, 0)?;
