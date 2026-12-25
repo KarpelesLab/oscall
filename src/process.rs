@@ -666,8 +666,10 @@ impl<'a> Command<'a> {
     ///   stack of its own, sets itself up with raw system calls and calls
     ///   `execve`; the caller is suspended until then. Every descriptor
     ///   other than the three standard ones is closed in the child
-    ///   (`close_range`). The child is tracked by a pidfd. A child that
-    ///   is given another user or group (`unix::CommandExt`) is created
+    ///   (`close_range`, or one by one from the list of `/proc/self/fd`
+    ///   where a system call filter refuses it; `spawn` fails where
+    ///   neither can be done). The child is tracked by a pidfd. A child
+    ///   that is given another user or group (`unix::CommandExt`) is created
     ///   with a copy of the caller's memory instead, as `fork` does
     ///   (`clone(CLONE_VFORK)` without `CLONE_VM`: the caller is
     ///   suspended all the same): the kernel marks the memory of a

@@ -855,6 +855,16 @@ mod children {
                 let error = unix::session(process::id()).unwrap_err();
                 assert_eq!(error.raw_os_error(), ENOSYS, "{error:?}");
             }
+            "without_close_range" => helper_without_close_range(false),
+            "without_close_range_or_list" => helper_without_close_range(true),
+            mode if mode.starts_with("closed:") => {
+                let fd = &mode["closed:".len()..];
+                let path = format!("/proc/self/fd/{fd}");
+                assert!(
+                    std::fs::symlink_metadata(&path).is_err(),
+                    "descriptor {fd} was inherited"
+                );
+            }
             "threads" => helper_threads(),
             "strict" => helper_strict(),
             "allow" => helper_allow(),
@@ -1720,6 +1730,71 @@ mod children {
             .refused(|command| command.seccomp(&[], flags))
             .unwrap();
         assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+    }
+
+    /// Run under a filter that refuses `close_range`, and, if `list`, the
+    /// listing of a directory too: a handle made inheritable does not
+    /// reach the program all the same, or `spawn` fails.
+    fn helper_without_close_range(list: bool) {
+        // SAFETY: no memory is involved; the range is empty of handles.
+        let error = unsafe { syscall!(CLOSE_RANGE, u32::MAX, u32::MAX, 0) }.unwrap_err();
+        assert_eq!(error.raw_os_error(), i32::from(FIRST), "{error:?}");
+        let (read, _write) = io::pipe().unwrap();
+        // Far from what anything else opens.
+        let stray = io::unix::duplicate_min(&read, 500).unwrap();
+        io::set_inheritable(&stray, true).unwrap();
+        let fd = stray.as_raw();
+        let check = Helper::new(&format!("closed:{fd}"));
+        let result = check.run(Place::Here, |command| command).unwrap();
+        if list {
+            let error = result.unwrap_err();
+            assert_eq!(error.raw_os_error(), i32::from(FIRST), "{error:?}");
+        } else {
+            let status = result.unwrap();
+            assert!(status.success(), "{status}");
+        }
+    }
+
+    /// The handles of the caller do not reach the child where a filter
+    /// refuses `close_range`: they are closed from the list of
+    /// `/proc/self/fd`, and where that is refused too, the child is not
+    /// started.
+    #[test]
+    fn closed_without_close_range() {
+        let mut buf = [Instruction::default(); seccomp::len_for(1)];
+        let no_close_range =
+            seccomp::deny_list(&mut buf, &[nr::CLOSE_RANGE], Action::Errno(FIRST)).unwrap();
+        let result = Helper::new("without_close_range").run(Place::Here, |command| {
+            command
+                .no_new_privileges()
+                .seccomp(no_close_range, FilterFlags::empty())
+        });
+        let status = match result {
+            None => return,
+            Some(Ok(status)) => status,
+            Some(Err(error)) if no_seccomp(&error) => {
+                skip!("qemu-user has no seccomp: {error}");
+                return;
+            }
+            Some(Err(error)) => panic!("spawn: {error:?}"),
+        };
+        assert!(status.success(), "{status}");
+
+        let mut buf = [Instruction::default(); seccomp::len_for(2)];
+        let rules = [
+            (nr::CLOSE_RANGE, Action::Errno(FIRST)),
+            (nr::GETDENTS64, Action::Errno(SECOND)),
+        ];
+        let neither = seccomp::build(&mut buf, &rules, Action::Allow).unwrap();
+        let status = Helper::new("without_close_range_or_list")
+            .run(Place::Here, |command| {
+                command
+                    .no_new_privileges()
+                    .seccomp(neither, FilterFlags::empty())
+            })
+            .unwrap()
+            .unwrap();
+        assert!(status.success(), "{status}");
     }
 
     /// Filters are a thread's, unless every thread is asked for.

@@ -269,7 +269,6 @@ mod spawn {
     use crate::sys::{check, errno, mem, nr, syscall};
     use crate::{AsHandle, BorrowedHandle, Error, ErrorKind, OwnedHandle, Result};
 
-    #[cfg(not(feature = "std"))]
     const O_RDONLY: usize = 0;
     const O_RDWR: usize = 2;
     /// The same on every architecture.
@@ -647,10 +646,13 @@ mod spawn {
                 // catches those opened without close-on-exec by code that
                 // is not oscall's. The error pipe stays, and closes itself
                 // when the program starts, as does the socket the listener
-                // of a filter is sent through. (`close_range` is from
-                // Linux 5.9; an emulator may lack it, and the
-                // close-on-exec flags then do what they can.)
+                // of a filter is sent through.
                 // The ruleset of Landlock closes itself likewise.
+                // `close_range` is from Linux 5.9, an emulator may lack it,
+                // and a system call filter may refuse it (older container
+                // runtimes, systemd's `SystemCallFilter=`): the list of
+                // `/proc/self/fd` is then closed one by one, and a child
+                // that can do neither fails rather than let them through.
                 let [relay, ruleset] = exec.security.kept();
                 let mut kept = [exec.error, relay, ruleset];
                 // In ascending order; those that are not there (-1) come
@@ -665,13 +667,19 @@ mod spawn {
                     kept.swap(0, 1);
                 }
                 let mut first = 3;
+                let mut closed = Ok(0);
                 for keep in kept {
                     if keep > first {
-                        let _ = syscall!(CLOSE_RANGE, first, keep - 1, 0);
+                        closed = closed.and(syscall!(CLOSE_RANGE, first, keep - 1, 0));
                     }
                     first = first.max(keep + 1);
                 }
-                let _ = syscall!(CLOSE_RANGE, first, u32::MAX, 0);
+                closed = closed.and(syscall!(CLOSE_RANGE, first, u32::MAX, 0));
+                if let Err(error) = closed {
+                    // What `close_range` said is the reason; that of the
+                    // list would only say why there is no way around it.
+                    close_listed(&kept).map_err(|_| error)?;
+                }
 
                 // While the child has the privileges it started with.
                 exec.security.before_identity()?;
@@ -706,6 +714,79 @@ mod spawn {
             // `execve` does not return when it succeeds.
             Ok(_) => Error::from_raw_os_error(errno::EIO),
         }
+    }
+
+    /// Closes every descriptor from 3 on but those of `kept`, by the list
+    /// of `/proc/self/fd`: what the child does where `close_range` fails.
+    /// System calls only, on a buffer of this stack, and nothing that can
+    /// panic.
+    ///
+    /// The kernel lists the descriptors in the order of their numbers and
+    /// goes on from the number after the last it gave, so that closing
+    /// those already listed skips none.
+    ///
+    /// # Safety
+    ///
+    /// As for [`child`].
+    unsafe fn close_listed(kept: &[i32; 3]) -> Result<()> {
+        /// Where the name starts in a `struct linux_dirent64`.
+        const NAME: usize = 19;
+        let path = c"/proc/self/fd";
+        // SAFETY: the path is a C string.
+        let dir =
+            unsafe { syscall!(OPENAT, AT_FDCWD, path.as_ptr(), O_RDONLY | O_CLOEXEC, 0) }? as i32;
+        let mut buf = [0u8; 512];
+        let result = loop {
+            // SAFETY: `buf` is writable for its length.
+            let len = match unsafe { syscall!(GETDENTS64, dir, buf.as_mut_ptr(), buf.len()) } {
+                Ok(0) => break Ok(()),
+                Ok(len) => len.min(buf.len()),
+                Err(error) => break Err(error),
+            };
+            let mut pos = 0;
+            while pos < len {
+                let record = match buf.get(pos..len) {
+                    Some(record) if record.len() > NAME => record,
+                    _ => break,
+                };
+                let reclen = u16::from_ne_bytes([record[16], record[17]]) as usize;
+                let Some(name) = record.get(NAME..reclen) else {
+                    break;
+                };
+                pos += reclen;
+                // A number, or "." and "..".
+                let mut fd: i32 = 0;
+                let mut digits = 0;
+                for &byte in name {
+                    if byte == 0 {
+                        break;
+                    }
+                    let digit = byte.wrapping_sub(b'0');
+                    let next = fd
+                        .checked_mul(10)
+                        .and_then(|fd| fd.checked_add(digit.into()));
+                    match next {
+                        Some(next) if digit <= 9 => fd = next,
+                        _ => {
+                            digits = 0;
+                            break;
+                        }
+                    }
+                    digits += 1;
+                }
+                if digits > 0 && fd >= 3 && fd != dir && !kept.contains(&fd) {
+                    // SAFETY: the child's own copy of the descriptor.
+                    let _ = unsafe { syscall!(CLOSE, fd) };
+                }
+            }
+            // A record the kernel did not write whole.
+            if pos < len {
+                break Err(Error::from_raw_os_error(errno::EIO));
+            }
+        };
+        // SAFETY: as above.
+        let _ = unsafe { syscall!(CLOSE, dir) };
+        result
     }
 
     /// The calling process's environment for a child to inherit.
