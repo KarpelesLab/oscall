@@ -312,7 +312,15 @@ fn fanotify_unprivileged() {
         // What it told meanwhile stays in the queue.
         refused.unwrap();
         fanotify::flush(&group, Target::Filesystem).unwrap();
-        while fanotify::read(&group, &mut buf).is_ok() {}
+        // An event on its way when the mark went (another test's files)
+        // may come after: until the queue stays empty.
+        loop {
+            while fanotify::read(&group, &mut buf).is_ok() {}
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if fanotify::read(&group, &mut buf).is_err() {
+                break;
+            }
+        }
     } else {
         let error = refused.unwrap_err();
         assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error:?}");
