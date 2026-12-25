@@ -466,17 +466,35 @@ pub(crate) unsafe fn send_handle(socket: i32, fd: i32) -> Result<()> {
     unsafe { syscall!(SENDMSG, socket, &raw const msg, MSG_NOSIGNAL) }.map(drop)
 }
 
+/// What `recv_handle` receives into: one control message, with room for
+/// more descriptors than `send_handle` sends, so that a peer that sends
+/// more cannot have them installed out of sight. It has no padding: every
+/// byte of it is initialized.
+#[cfg(feature = "alloc")]
+#[repr(C)]
+struct ReceivedMessage {
+    len: usize,
+    level: i32,
+    kind: i32,
+    fds: [i32; 4],
+}
+
+#[cfg(feature = "alloc")]
+const _: () = assert!(size_of::<ReceivedMessage>() == size_of::<usize>() + 24);
+
 /// Receives what `send_handle` sent: the descriptor, or `None` if the
-/// other end was closed without sending one.
+/// other end was closed without sending one. Descriptors that came in any
+/// other form, two at once among them, are closed.
 #[cfg(feature = "alloc")]
 pub(crate) fn recv_handle(socket: i32) -> Result<Option<crate::OwnedHandle>> {
+    const FDS: usize = core::mem::offset_of!(ReceivedMessage, fds);
     let mut byte = 0u8;
     let mut iov = [(&raw mut byte).addr(), 1usize];
-    let mut control = HandleMessage {
+    let mut control = ReceivedMessage {
         len: 0,
         level: 0,
         kind: 0,
-        fd: -1,
+        fds: [-1; 4],
     };
     let mut msg = MsgHdr {
         name: core::ptr::null_mut(),
@@ -484,22 +502,38 @@ pub(crate) fn recv_handle(socket: i32) -> Result<Option<crate::OwnedHandle>> {
         iov: iov.as_mut_ptr().cast(),
         iov_len: 1,
         control: (&raw mut control).cast(),
-        control_len: size_of::<HandleMessage>(),
+        control_len: size_of::<ReceivedMessage>(),
         flags: 0,
     };
     // SAFETY: the kernel writes one byte of data and at most one control
     // message of the size given, to structures on this stack.
     let received = unsafe { syscall!(RECVMSG, socket, &raw mut msg, MSG_CMSG_CLOEXEC) }?;
-    let whole = msg.control_len >= HANDLE_MESSAGE_LEN
-        && control.len == HANDLE_MESSAGE_LEN
+    let mut fds: &[i32] = &[];
+    if msg.control_len >= FDS
+        && control.len >= FDS
         && control.level == SOL_SOCKET
         && control.kind == SCM_RIGHTS
-        && control.fd >= 0;
-    if received == 0 || !whole {
+    {
+        let len = control
+            .len
+            .min(msg.control_len)
+            .min(size_of::<ReceivedMessage>());
+        fds = &control.fds[..(len - FDS) / size_of::<i32>()];
+    }
+    let mut handle = None;
+    let mut count = 0;
+    for &fd in fds.iter().filter(|&&fd| fd >= 0) {
+        // SAFETY: the kernel has just created the descriptor for this
+        // process, and nothing else knows of it. Owning it at once is what
+        // closes it, unless it is the one returned.
+        let owned = unsafe { crate::OwnedHandle::from_raw(fd) };
+        count += 1;
+        handle.get_or_insert(owned);
+    }
+    if received == 0 || count != 1 {
         return Ok(None);
     }
-    // SAFETY: the kernel has just created the descriptor for this process.
-    Ok(Some(unsafe { crate::OwnedHandle::from_raw(control.fd) }))
+    Ok(handle)
 }
 
 /// `struct ucred`.
@@ -1042,4 +1076,70 @@ pub(crate) fn interface_addrs(f: &mut crate::net::AddrVisitor<'_>) -> Result<()>
             f(index, IpAddr::V6(Ipv6Addr::from(addr)), prefix);
         }
     })
+}
+
+#[cfg(all(test, feature = "alloc"))]
+mod tests {
+    use super::*;
+
+    /// Whether the pipe whose read end is `read` has no write end left.
+    fn pipe_is_closed(read: &crate::OwnedHandle) -> bool {
+        crate::io::set_nonblocking(read, true).unwrap();
+        let mut buf = [0; 1];
+        match crate::io::read(read, &mut buf) {
+            Ok(0) => true,
+            Err(err) if err == ErrorKind::WouldBlock => false,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Sends the descriptors `fds` in one control message, with a byte.
+    fn send_fds(socket: &crate::OwnedHandle, fds: &[i32]) {
+        #[repr(C)]
+        struct Message {
+            len: usize,
+            level: i32,
+            kind: i32,
+            fds: [i32; 2],
+        }
+        let mut message = Message {
+            len: core::mem::offset_of!(Message, fds) + size_of_val(fds),
+            level: SOL_SOCKET,
+            kind: SCM_RIGHTS,
+            fds: [-1; 2],
+        };
+        message.fds[..fds.len()].copy_from_slice(fds);
+        // SAFETY: `Message` is plain integers, with no padding.
+        let control =
+            unsafe { core::slice::from_raw_parts((&raw const message).cast::<u8>(), message.len) };
+        let data = [IoSlice::new(b"!")];
+        sendmsg(socket.as_raw(), &data, MSG_NOSIGNAL, None, control).unwrap();
+    }
+
+    #[test]
+    fn recv_handle_closes_extra_descriptors() {
+        let (ours, theirs) = handle_channel().unwrap();
+
+        // One descriptor: it is the one received.
+        let (read, write) = crate::io::pipe().unwrap();
+        send_fds(&theirs, &[write.as_raw()]);
+        drop(write);
+        let handle = recv_handle(ours.as_raw()).unwrap().unwrap();
+        assert!(!pipe_is_closed(&read));
+        drop(handle);
+        assert!(pipe_is_closed(&read));
+
+        // Two at once: neither is kept, and neither is left open.
+        let (read, write) = crate::io::pipe().unwrap();
+        let (other_read, other_write) = crate::io::pipe().unwrap();
+        send_fds(&theirs, &[write.as_raw(), other_write.as_raw()]);
+        drop((write, other_write));
+        assert!(recv_handle(ours.as_raw()).unwrap().is_none());
+        assert!(pipe_is_closed(&read));
+        assert!(pipe_is_closed(&other_read));
+
+        // The other end closed without sending one.
+        drop(theirs);
+        assert!(recv_handle(ours.as_raw()).unwrap().is_none());
+    }
 }
