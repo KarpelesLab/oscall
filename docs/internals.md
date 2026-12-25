@@ -1751,7 +1751,10 @@ the same on every system, and the whole resolver of Linux.
     names an `OVERLAPPED` of the group's, and a handle of the port the
     group duplicated, so that neither the number of the port nor the
     structure can be another's while a packet may still come; a group
-    that does not know its packet was taken leaks the structure. The
+    that ever asked for a notification leaks the structure (32 bytes),
+    since nothing tells a packet of the system's from one the program
+    posted with the same number: `Group::notified` says which packets
+    are the group's and frees nothing. The
     event of a queue leaked with requests in flight is leaked too, for
     the same reason, in `RegisteredSocket` as well. A request that does
     not notify is looked for every millisecond while one is in flight.

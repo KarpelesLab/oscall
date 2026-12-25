@@ -4023,6 +4023,13 @@ mod more {
         // completion.
         group.notify().unwrap();
         assert_empty(&port);
+        // A packet with the same number, which the program posted, is
+        // told apart from the system's by nothing: the group, which may
+        // still have the system's to come, keeps the structure it names
+        // when dropped.
+        port.post(77, id, 0).unwrap();
+        let posted = collect(&port, 1)[0];
+        assert!(group.notified(&posted));
         drop(group);
     }
 

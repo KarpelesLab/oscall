@@ -70,8 +70,12 @@
 //! - One thread at a time: everything that touches a queue takes
 //!   `&mut self`.
 //! - **The `OVERLAPPED` of the notifications to a port lives as long as
-//!   a packet that names it may be queued**: the group knows when the
-//!   program took it ([`Group::notified`]), and leaks it otherwise.
+//!   a packet that names it may be queued**: a group that ever asked for
+//!   a notification leaks it (32 bytes). Being told that the program took
+//!   the packet ([`Group::notified`]) is not enough, as any code that has
+//!   the port can queue one with the same number
+//!   ([`CompletionPort::post`](super::CompletionPort::post)) while the
+//!   system's is still to come.
 //!
 //! Dropped, a group starts what was deferred, closes its sockets, which
 //! ends their requests, and takes their completions before it frees
@@ -893,11 +897,12 @@ enum Notice {
     /// It sets an event of its own, which the group waits on.
     Event(ManuallyDrop<OwnedHandle>),
     /// It queues a packet to a port of the program's, with an
-    /// `OVERLAPPED` that lives until the packet was taken (`armed` false).
+    /// `OVERLAPPED` that lives as long as such a packet may be queued:
+    /// for good once a notification was asked for (`asked`).
     Port {
         port: ManuallyDrop<OwnedHandle>,
         overlapped: NonNull<Overlapped>,
-        armed: bool,
+        asked: bool,
     },
 }
 
@@ -1041,7 +1046,7 @@ impl Group {
         let notice = Notice::Port {
             port: ManuallyDrop::new(port),
             overlapped,
-            armed: false,
+            asked: false,
         };
         Ok(Self::with(rio, completions, capacity, notice))
     }
@@ -1853,8 +1858,8 @@ impl Group {
     pub fn notify(&mut self) -> Result<()> {
         // SAFETY: the completion queue is this object's.
         unsafe { self.rio.notify(self.completions) }?;
-        if let Notice::Port { armed, .. } = &mut self.notice {
-            *armed = true;
+        if let Notice::Port { asked, .. } = &mut self.notice {
+            *asked = true;
         }
         Ok(())
     }
@@ -1869,20 +1874,19 @@ impl Group {
         }
     }
 
-    /// Tells the group that the program took `completion` from the port,
-    /// which is its notification if [`notification_id`](Self::notification_id)
-    /// says so: then it returns `true`, and the `OVERLAPPED` of the
-    /// notification is free again. A group dropped while a notification
-    /// it asked for was not told of leaks that structure (32 bytes), as
-    /// the system may still name it.
+    /// Whether `completion`, taken from the port, is the notification
+    /// of the group: its [`id`](super::Completion::id) is
+    /// [`notification_id`](Self::notification_id).
+    ///
+    /// What this cannot tell is whether the system queued it: any code
+    /// that has the port can queue a packet with that number
+    /// ([`CompletionPort::post`](super::CompletionPort::post)). So it
+    /// frees nothing, and a group that ever asked for a notification
+    /// ([`notify`](Self::notify)) leaks the `OVERLAPPED` of its
+    /// notifications when dropped (32 bytes), as a packet of the system's
+    /// may still name it.
     pub fn notified(&mut self, completion: &super::Completion) -> bool {
-        if Some(completion.id()) != self.notification_id() {
-            return false;
-        }
-        if let Notice::Port { armed, .. } = &mut self.notice {
-            *armed = false;
-        }
-        true
+        Some(completion.id()) == self.notification_id()
     }
 }
 
@@ -1957,14 +1961,14 @@ impl Drop for Group {
             Notice::Port {
                 port,
                 overlapped,
-                armed,
+                asked,
             } => {
-                // SAFETY: the queue that named them is closed; a packet
-                // that may still be queued names the structure, which is
-                // then left to it.
+                // SAFETY: the queue that named them is closed; with a
+                // notification ever asked for, a packet that may still be
+                // queued names the structure, which is then left to it.
                 unsafe {
                     ManuallyDrop::drop(port);
-                    if !*armed {
+                    if !*asked {
                         drop(Box::from_raw(overlapped.as_ptr()));
                     }
                 }
