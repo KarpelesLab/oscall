@@ -164,8 +164,29 @@ fn cases(name: &str) {
     if link(&root, &native("sub/target"), "dangling") {
         drop(fs::open_beneath(&root, "dangling", &CREATE).unwrap());
         assert!(dir.join("sub").join("target").is_file());
-        // Never through a link, with `create_new`.
+        // Never through a link, with `create_new`: the link exists,
+        // whether or not what it points to does.
         fails("to-inner", &CREATE_NEW, ErrorKind::AlreadyExists);
+        assert!(link(&root, &native("sub/never"), "dangling-new"));
+        fails("dangling-new", &CREATE_NEW, ErrorKind::AlreadyExists);
+        assert!(!dir.join("sub").join("never").exists());
+    }
+
+    // A handle of a path alone is of what a link points to, unless the
+    // link is not to be followed.
+    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+    {
+        use oscall::fs::linux::OpenOptionsExt;
+        let path_only = OpenOptions::new().path_only(true);
+        for path in ["to-inner", "to-sub/inner", "to-sub"] {
+            let handle = fs::open_beneath(&root, path, &path_only).unwrap();
+            let meta = fs::handle_metadata(&handle).unwrap();
+            assert!(!meta.is_symlink(), "{path:?}");
+        }
+        let handle = fs::open_beneath(&root, "to-inner", &path_only.no_follow(true)).unwrap();
+        assert!(fs::handle_metadata(&handle).unwrap().is_symlink());
+        assert!(link(&root, "../outside", "path-up"));
+        fails("path-up", &path_only, ErrorKind::CrossesDevices);
     }
 
     // Links that lead out: relative ones that climb above, absolute ones

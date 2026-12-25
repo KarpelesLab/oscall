@@ -358,7 +358,9 @@ pub fn open_at<P: AsPath + ?Sized>(
 ///   Linux does ([`ErrorKind::FilesystemLoop`] after). The last component
 ///   is followed too, unless [`OpenOptions::no_follow`] says otherwise; a
 ///   file created through a link that points to nothing is created where
-///   it points, if that is under `dir`.
+///   it points, if that is under `dir`. With
+///   [`OpenOptions::create_new`] it is not followed: a link is an entry
+///   that exists ([`ErrorKind::AlreadyExists`]), as Linux has it.
 /// - The mount points under `dir` are crossed.
 ///
 /// This is the semantics of Linux's `RESOLVE_BENEATH`. Its sibling
@@ -438,6 +440,17 @@ mod beneath {
             || (cfg!(windows) && path.get(1) == Some(&b':'))
     }
 
+    /// Whether the handle is of a path alone, which only Linux opens.
+    fn path_only(options: &OpenOptions) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+        return options.path_only;
+        #[cfg(not(any(target_os = "linux", target_os = "fullrust")))]
+        {
+            let _ = options;
+            false
+        }
+    }
+
     fn escape() -> Error {
         ErrorKind::CrossesDevices.into()
     }
@@ -509,7 +522,10 @@ mod beneath {
             }
 
             let here = current.as_ref().map_or(root, |handle| handle.as_handle());
-            let follow = !last || !options.no_follow;
+            // A file created new is never created through a link: the link
+            // is there, and the open fails (`O_EXCL`, which `openat2` has
+            // the same way).
+            let follow = !last || !(options.no_follow || options.create_new);
             // On Windows a link opened as one can be changed by the
             // options (emptied, overwritten): it is looked for first.
             let link = if cfg!(windows) && last && follow {
@@ -526,6 +542,19 @@ mod beneath {
                         super::open_at(here, name, &DIRECTORY)
                     };
                     let error = match opened {
+                        // A handle of a path alone is opened on a link
+                        // itself, which `O_NOFOLLOW` does not refuse with
+                        // `O_PATH`: the link is read instead, when it is to
+                        // be followed.
+                        Ok(handle)
+                            if last
+                                && follow
+                                && path_only(options)
+                                && super::handle_metadata(&handle)?.file_type()
+                                    == super::FileType::Symlink =>
+                        {
+                            None
+                        }
                         Ok(handle) if last => return Ok(handle),
                         Ok(handle) => {
                             let room = names.get_mut(q..q + 1 + name.len()).ok_or_else(too_long)?;
@@ -535,16 +564,17 @@ mod beneath {
                             current = Some(handle);
                             continue;
                         }
-                        Err(error) => error,
+                        Err(error) => Some(error),
                     };
                     // Refused: because it is a link, or for a reason of its
                     // own, which is then the answer.
-                    if !follow {
-                        return Err(error);
-                    }
-                    match read_link_at(here, name, &mut target) {
-                        Ok(len) => len,
-                        Err(_) => return Err(error),
+                    match error {
+                        Some(error) if !follow => return Err(error),
+                        Some(error) => match read_link_at(here, name, &mut target) {
+                            Ok(len) => len,
+                            Err(_) => return Err(error),
+                        },
+                        None => read_link_at(here, name, &mut target)?,
                     }
                 }
             };
