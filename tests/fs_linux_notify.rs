@@ -148,6 +148,39 @@ fn inotify_watches() {
     assert_eq!(error.kind(), ErrorKind::AlreadyExists, "{error:?}");
 }
 
+/// What looks like an event but was not written by the kernel is not
+/// read: its descriptor would be closed by safe code. A pipe holds the
+/// bytes of an event that names a file the test has open, and an inotify
+/// handle is on the filesystem of anonymous inodes, as a group is.
+#[test]
+fn fanotify_read_only_groups() {
+    let file = std::fs::File::open(common::tmp_dir("fs_linux_fanotify_not")).unwrap();
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+    let mut event = [0u8; 24];
+    event[0..4].copy_from_slice(&24u32.to_ne_bytes());
+    event[4] = 3; // FANOTIFY_METADATA_VERSION
+    event[6..8].copy_from_slice(&24u16.to_ne_bytes());
+    event[8..16].copy_from_slice(&0x20u64.to_ne_bytes()); // FAN_OPEN
+    event[16..20].copy_from_slice(&fd.to_ne_bytes());
+    let (read, write) = oscall::io::pipe().unwrap();
+    assert_eq!(oscall::io::write(&write, &event).unwrap(), event.len());
+    let mut buf = [0u8; fanotify::MIN_BUFFER];
+    let error = fanotify::read(&read, &mut buf).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+    // Nothing was read, and the file is still open.
+    let mut rest = [0u8; 32];
+    assert_eq!(oscall::io::read(&read, &mut rest).unwrap(), event.len());
+    oscall::fs::handle_metadata(common::handle_of(&file)).unwrap();
+
+    match inotify::init(true) {
+        Ok(inotify) => {
+            let error = fanotify::read(&inotify, &mut buf).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+        }
+        Err(error) => common::note(&format!("skipped: the emulator has no inotify: {error}")),
+    }
+}
+
 /// A group of the kind any user may make, with marks of files and
 /// directories (Linux 5.13).
 #[test]

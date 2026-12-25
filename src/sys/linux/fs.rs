@@ -555,7 +555,7 @@ pub(crate) fn space(path: &[u8]) -> Result<Space> {
     })
 }
 
-pub(crate) fn handle_space(handle: BorrowedHandle<'_>) -> Result<Space> {
+fn handle_statfs(handle: BorrowedHandle<'_>) -> Result<Statfs> {
     let fd = handle.as_raw();
     let mut stat = Statfs::default();
     #[cfg(target_pointer_width = "64")]
@@ -564,7 +564,20 @@ pub(crate) fn handle_space(handle: BorrowedHandle<'_>) -> Result<Space> {
     #[cfg(target_pointer_width = "32")]
     // SAFETY: as above, with the size of the structure.
     unsafe { syscall!(FSTATFS64, fd, size_of::<Statfs>(), &raw mut stat) }?;
-    Ok(to_space(&stat))
+    Ok(stat)
+}
+
+pub(crate) fn handle_space(handle: BorrowedHandle<'_>) -> Result<Space> {
+    handle_statfs(handle).map(|stat| to_space(&stat))
+}
+
+/// The magic number of the filesystem `handle` is on: `f_type` of
+/// `fstatfs`.
+pub(crate) fn handle_fs_type(handle: BorrowedHandle<'_>) -> Result<u64> {
+    let kind = handle_statfs(handle)?.kind;
+    // `f_type` is a `long` on 64-bit targets: the magic numbers are 32
+    // bits, which it holds unsigned.
+    Ok(kind as u64)
 }
 
 pub(crate) fn copy(from: &[u8], to: &[u8]) -> Result<u64> {

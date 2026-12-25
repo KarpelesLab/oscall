@@ -767,9 +767,10 @@ fn raw_event(data: &[u8]) -> Option<Raw<'_>> {
 fn owned(fd: i32) -> Option<Result<OwnedHandle>> {
     match fd {
         NOFD => None,
-        // SAFETY: the kernel made the descriptor for this read, and it is
-        // owned once: the records of a read are given out once, and those
-        // that are not are closed.
+        // SAFETY: the kernel made the descriptor for this read, which
+        // `read` made of a group alone (`is_group`), and it is owned once:
+        // the records of a read are given out once, and those that are not
+        // are closed.
         0.. => Some(Ok(unsafe { OwnedHandle::from_raw(fd) })),
         // `FAN_EPIDFD` (-2) for a process whose handle could not be made;
         // the negated error number with `FAN_REPORT_FD_ERROR`.
@@ -858,6 +859,45 @@ impl Drop for Records<'_> {
     }
 }
 
+/// `ANON_INODE_FS_MAGIC`: the filesystem of anonymous inodes, which a
+/// group is on, with eventfd, signalfd, inotify and their kin.
+const ANON_INODE_FS_MAGIC: u64 = 0x0904_1934;
+
+/// Whether `handle` is a fanotify group, whose reads the kernel writes,
+/// and whose records' descriptors may therefore be owned.
+///
+/// `fanotify_mark` checks that its first argument is a group, `EINVAL`
+/// for any other handle, after the arguments it takes alone and before
+/// anything of the group's: a removal of `FAN_MODIFY` with no path and
+/// no directory then goes on to look for the object, which is no
+/// descriptor, `EBADF`. It changes no mark. A group of mount events
+/// (`FAN_REPORT_MNT`) refuses an inode mark as `EINVAL`, and is asked
+/// for a mark of a mount namespace instead, which kernels before 6.15
+/// refuse as `EINVAL` whatever the handle: they have no such group. So
+/// the sources of Linux 6.6 and 7.2 have it.
+///
+/// The filesystem is checked first, so that a filter of system calls
+/// that answers `EBADF` for `fanotify_mark` cannot make an ordinary file
+/// or a pipe pass: of what is on it, inotify and signalfd are the
+/// handles whose reads a program shapes, and they do not answer the
+/// call.
+fn is_group(handle: BorrowedHandle<'_>) -> bool {
+    if sys::fs::handle_fs_type(handle).ok() != Some(ANON_INODE_FS_MAGIC) {
+        return false;
+    }
+    let answers = |flags: u32, mask: u64| {
+        let result = sys::fs::notify::fanotify_mark(handle, flags, mask, None, None);
+        matches!(result, Err(error) if error.raw_os_error() == sys::errno::EBADF)
+    };
+    answers(
+        FAN_MARK_REMOVE | Target::Inode.bits(),
+        Events::MODIFY.bits(),
+    ) || answers(
+        FAN_MARK_REMOVE | Target::MountNamespace.bits(),
+        Events::MNT_ATTACH.bits(),
+    )
+}
+
 /// The least a [`read`] takes for a buffer, with room for any one event:
 /// `fanotify_event_metadata`, three records of a file handle of
 /// the longest and a name of the longest (a rename has as many), and one of the
@@ -874,16 +914,32 @@ pub const MIN_BUFFER: usize = METADATA_LEN + 3 * (20 + FileHandle::MAX + 256) + 
 /// are closed with it. Records that are not what the kernel is known to
 /// write fail the read, and their handles, if they had any, stay open.
 ///
+/// Since the numbers of those handles are read from what the handle
+/// gives, `group` is first checked to be a group, which nothing else
+/// that can be read is: on the filesystem of anonymous inodes
+/// (`fstatfs`), and taken by `fanotify_mark` as one (removing from a mark
+/// of no object, which the kernel refuses as `EBADF` for a group and as
+/// `EINVAL` for any other handle, before it looks for the object). Two
+/// more system calls a read.
+///
 /// # Errors
 ///
-/// Those of [`io::read`](crate::io::read):
+/// [`InvalidInput`](ErrorKind::InvalidInput) for a handle that is not a
+/// fanotify group (and for one where `fanotify_mark` is refused, by a
+/// filter of system calls or by an emulator that lacks it, as nothing then
+/// tells a group from bytes written to look like events);
+/// those of [`io::read`](crate::io::read):
 /// [`WouldBlock`](ErrorKind::WouldBlock) with nothing to read on a group
 /// that does not wait, and [`InvalidInput`](ErrorKind::InvalidInput) for a
 /// buffer too small for the next event ([`MIN_BUFFER`] never is);
 /// [`Other`](ErrorKind::Other) for records that are not what the kernel
 /// is known to write.
 pub fn read<'b, H: AsHandle + ?Sized>(group: &H, buf: &'b mut [u8]) -> Result<Records<'b>> {
-    let read = crate::io::read(group.as_handle(), buf)?;
+    let group = group.as_handle();
+    if !is_group(group) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let read = crate::io::read(group, buf)?;
     let data = buf.get(..read).ok_or(ErrorKind::Other)?;
     let mut rest = data;
     while !rest.is_empty() {
