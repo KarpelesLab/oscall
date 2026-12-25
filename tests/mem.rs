@@ -1828,7 +1828,10 @@ fn linux_map_options() {
         // SAFETY: as above; the first length accepted is that of the
         // mapping, its single huge page.
         while unsafe { mem::unmap(ptr, len) }.is_err() {
-            assert!(len < 1 << 34, "the mapping is never unmapped");
+            assert!(
+                len < usize::MAX / 2 && (len as u64) < 1 << 34,
+                "the mapping is never unmapped"
+            );
             len *= 2;
         }
         assert!(ptr.addr().is_multiple_of(len));
