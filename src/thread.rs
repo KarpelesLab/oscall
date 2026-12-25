@@ -305,7 +305,8 @@ pub mod linux {
     /// overflows ends the process with `SIGSEGV`. The thread shares
     /// everything with its creator, as any thread does (`CLONE_VM | CLONE_FS
     /// | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM`), and
-    /// starts with every signal blocked.
+    /// starts with every signal blocked. `f` may unblock signals; once it
+    /// returns, every signal is blocked again until the thread is gone.
     ///
     /// **No runtime knows this thread** (see [the module](crate::thread)).
     /// It has no thread-local storage of its own: the register that points

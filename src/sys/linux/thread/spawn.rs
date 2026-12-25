@@ -404,7 +404,9 @@ unsafe extern "C" fn clone_thread(
 ///
 /// # Safety
 ///
-/// The range is a mapping nothing but the calling thread uses.
+/// The range is a mapping nothing but the calling thread uses, and the
+/// calling thread blocks every signal: a handler would have its frame
+/// written where the stack was.
 unsafe fn exit_unmapping(base: *mut u8, len: usize) -> ! {
     // SAFETY: the caller's contract. Each block makes `munmap(base, len)`
     // and then `exit(0)` from registers alone, and does not return.
@@ -504,13 +506,24 @@ unsafe extern "C" fn start(control: *mut c_void) -> ! {
     // the thread has not left.
     if unsafe { &(*control).state }.swap(EXITING, Ordering::AcqRel) == DETACHED {
         // Nobody will join: the mapping is this thread's to remove.
-        // First the kernel is told to clear no word when the thread ends:
+        // First every signal is blocked again: `f` may have unblocked
+        // some, and a signal taken on the way back from `munmap` would
+        // have its frame written on a stack that is gone, or that is
+        // already another mapping. (musl blocks them there too.)
+        let all = u64::MAX;
+        // SAFETY: the kernel reads one signal set, of the size given, and
+        // writes none.
+        unsafe {
+            let _ = syscall!(RT_SIGPROCMASK, SIG_SETMASK, &raw const all, 0, SIGSET_SIZE);
+        }
+        // Then the kernel is told to clear no word when the thread ends:
         // the word is in the mapping, and between `munmap` and the end
         // of the thread another thread may have mapped something there,
         // into which the kernel would write a zero. (A C library does the
         // same before it unmaps the stack of a detached thread.)
         // SAFETY: `set_tid_address` only records an address, here none;
-        // the handle gave the mapping up when it detached.
+        // the handle gave the mapping up when it detached, and every
+        // signal is blocked.
         unsafe {
             let _ = syscall!(SET_TID_ADDRESS, 0);
             exit_unmapping(base, len)
