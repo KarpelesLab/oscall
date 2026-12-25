@@ -136,6 +136,10 @@ const AIO_CANCELED: c_int = 2;
 const O_SYNC: c_int = 0x80;
 const O_DSYNC: c_int = 0x40_0000;
 
+/// The longest timeout given to the kernel, as for a sleep: 136 years.
+/// A longer one is no timeout.
+const MAX_WAIT_SECS: u64 = u32::MAX as u64;
+
 /// `struct timespec`.
 #[repr(C)]
 struct Timespec {
@@ -292,10 +296,15 @@ pub(crate) unsafe fn cancel(fd: c_int, cb: *mut Aiocb) -> Result<bool> {
 /// whose outcome was not taken. (The kernel answers `EINVAL` when it knows
 /// none of them.)
 pub(crate) unsafe fn suspend(list: &[*const Aiocb], timeout: Option<Duration>) -> Result<bool> {
-    let timeout = timeout.map(|timeout| Timespec {
-        sec: i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX),
-        nsec: timeout.subsec_nanos().into(),
-    });
+    // The kernel counts the timeout in nanoseconds, a multiplication that
+    // wraps for a long one and could end the wait at once: beyond
+    // `MAX_WAIT_SECS` there is no timeout at all.
+    let timeout = timeout
+        .filter(|timeout| timeout.as_secs() <= MAX_WAIT_SECS)
+        .map(|timeout| Timespec {
+            sec: timeout.as_secs() as i64,
+            nsec: timeout.subsec_nanos().into(),
+        });
     let timeout = timeout
         .as_ref()
         .map_or(core::ptr::null(), |t| t as *const _);

@@ -1616,7 +1616,9 @@ mod operation {
     /// process comes first.
     ///
     /// `timeout` never ends early; `None` waits for as long as it takes,
-    /// zero only looks. A signal that is handled ends the wait with
+    /// zero only looks. A timeout longer than the system can count (136
+    /// years) is never cut short and reported as passed: it becomes no
+    /// timeout at all. A signal that is handled ends the wait with
     /// [`Interrupted`](ErrorKind::Interrupted).
     ///
     /// `aio_suspend`, once, unless an operation is over already.
