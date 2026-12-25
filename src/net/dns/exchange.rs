@@ -19,6 +19,11 @@ use crate::{Error, ErrorKind, Result};
 /// brings with the size EDNS says is welcome.
 pub(crate) const BUFFER: usize = 4096;
 
+/// How many datagrams that are not the answer one call reads before it
+/// gives the caller its turn back: whoever floods the socket keeps
+/// neither the caller nor the exchange past its deadline.
+const NOISE: usize = 64;
+
 pub(crate) fn now() -> Result<Duration> {
     Clock::Monotonic.now()
 }
@@ -403,6 +408,7 @@ impl Exchange {
     }
 
     fn step(&mut self, retired: &mut Retired) -> Result<bool> {
+        let mut noise = 0;
         loop {
             let now = now()?;
             match &mut self.state {
@@ -435,7 +441,17 @@ impl Exchange {
                         Ok(len) => {
                             self.buf.len = len;
                             match self.judge(false) {
-                                Verdict::Noise => {}
+                                // The deadline holds while datagrams
+                                // keep coming, as when none does.
+                                Verdict::Noise if now >= self.deadline => {
+                                    self.end_turn(retired);
+                                }
+                                Verdict::Noise => {
+                                    noise += 1;
+                                    if noise >= NOISE {
+                                        return Ok(false);
+                                    }
+                                }
                                 Verdict::Answer(header) => {
                                     self.set_state(State::Done(header), retired);
                                     return Ok(true);
@@ -570,6 +586,11 @@ impl Exchange {
                 }
                 _ => return Err(ErrorKind::Other.into()),
             }
+        } else if now >= self.deadline {
+            // A server that sends a little at a time, but never stops
+            // long enough for a read to wait, has the same time as one
+            // that sends nothing.
+            return Err(ErrorKind::TimedOut.into());
         }
         Ok(true)
     }
@@ -590,4 +611,71 @@ fn retry(error: Error) -> bool {
         error.kind(),
         ErrorKind::WouldBlock | ErrorKind::Interrupted | ErrorKind::TimedOut
     )
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+
+    extern crate std;
+    use std::net::UdpSocket;
+
+    /// A server on the loopback, the exchange that asks it, and the
+    /// address the query came from.
+    fn asked(timeout: Duration) -> (UdpSocket, Exchange, std::net::SocketAddr) {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let config = Config::new(&[server.local_addr().unwrap()])
+            .unwrap()
+            .with_timeout(timeout)
+            .with_attempts(1);
+        let name = Name::from_text(b"flood.test").unwrap();
+        let mut exchange = Exchange::new(&config, name, 1).unwrap();
+        let mut retired = Retired::default();
+        retired.begin(false);
+        assert_eq!(exchange.advance(&mut retired), Ok(false));
+        let mut query = [0u8; 512];
+        let (_, client) = server.recv_from(&mut query).unwrap();
+        (server, exchange, client)
+    }
+
+    /// Sends `count` datagrams that are not DNS, and waits for them to
+    /// be there.
+    fn flood(server: &UdpSocket, client: std::net::SocketAddr, count: usize) {
+        for _ in 0..count {
+            server.send_to(&[0xff; 5], client).unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    /// How many datagrams `socket` still has.
+    fn waiting<S: AsSocket + ?Sized>(socket: &S) -> usize {
+        let mut buf = [0u8; 16];
+        let mut count = 0;
+        while net::recv(socket, &mut buf, RecvFlags::empty()).is_ok() {
+            count += 1;
+        }
+        count
+    }
+
+    /// Datagrams that are not the answer are read a few at a time, and
+    /// none keeps the exchange past its deadline.
+    #[test]
+    fn noise_has_limits() {
+        let (server, mut exchange, client) = asked(Duration::from_secs(60));
+        flood(&server, client, NOISE + 10);
+        let mut retired = Retired::default();
+        retired.begin(true);
+        assert_eq!(exchange.advance(&mut retired), Ok(false));
+        assert_eq!(waiting(exchange.owned_socket().unwrap()), 10);
+
+        let (server, mut exchange, client) = asked(Duration::from_millis(200));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        flood(&server, client, 20);
+        let mut retired = Retired::default();
+        retired.begin(true);
+        let error = exchange.advance(&mut retired).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        // One was read: the deadline had passed.
+        assert_eq!(waiting(&retired.socket().unwrap()), 19);
+    }
 }
