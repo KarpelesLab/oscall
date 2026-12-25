@@ -84,6 +84,8 @@ use crate::time::Timestamp;
 use crate::{AsHandle, AsPath, BorrowedHandle, ErrorKind, OwnedHandle, Result, sys};
 
 pub(crate) mod watch;
+#[cfg(feature = "alloc")]
+pub use watch::NamedWatcher;
 pub use watch::{Change, ChangeKind, Changes, Watcher};
 
 /// How to open a file: see [`open`].

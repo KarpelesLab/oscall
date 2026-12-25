@@ -41,6 +41,14 @@ same result everywhere.
    function that fails elsewhere. WebAssembly is the one exception: it lacks
    whole subsystems (memory mapping, sockets, processes), and there the
    portable functions fail with `ErrorKind::Unsupported`.
+
+   A portable function does what the systems do, and no more: where one
+   system tells less than the others, it says so rather than making up
+   the rest behind the caller's back. Work oscall would do to give every
+   system the same answer (a copy of a listing kept and compared, a call
+   emulated) is a separate function or type, which says what it costs and
+   is chosen by the program: `fs::Watcher` tells what the system tells,
+   and `fs::NamedWatcher` keeps a listing to name what it does not.
 5. **Errors are the OS's own.** `Error` holds the raw code (`errno`, or
    `GetLastError`/`WSAGetLastError`/`NTSTATUS`) and maps it to a portable
    `ErrorKind` on request. Nothing is lost in translation and no thread-local
@@ -215,7 +223,7 @@ that run on every tested target.
 | `oscall` | `Error` (with its `errno` name), `ErrorKind`, `Result`; `OwnedHandle`, `BorrowedHandle`, `AsHandle`; `AsPath` |
 | `oscall::mem` | page size; anonymous and file mappings, anywhere, at a free address, near an address if the system will, or inside a placeholder (`MapOptions`); shared memory with a handle; protect, reserve/commit/decommit, advise, flush, lock; executable memory and the instruction cache; an owning `Mapping`, with atomic views of memory others write too |
 | `oscall::io` | read/write, positional and vectored I/O, seek, pipes (blocking or not), duplicate, standard handles, inheritance |
-| `oscall::fs` | open, metadata, permissions, times, locks on a whole file and on ranges of its bytes, links, rename, copy, space, preallocation, directory listing, the same operations relative to a directory handle (`..` included), an open confined beneath a directory (`open_beneath`: `openat2` with `RESOLVE_BENEATH` on Linux, a walk of the path elsewhere), and a watch of the entries of a directory (`Watcher`: inotify, a kqueue's `EVFILT_VNODE`, `NtNotifyChangeDirectoryFile`), by name or by a `Rescan` that says to list it again |
+| `oscall::fs` | open, metadata, permissions, times, locks on a whole file and on ranges of its bytes, links, rename, copy, space, preallocation, directory listing, the same operations relative to a directory handle (`..` included), an open confined beneath a directory (`open_beneath`: `openat2` with `RESOLVE_BENEATH` on Linux, a walk of the path elsewhere), and a watch of the entries of a directory (`Watcher`: inotify, a kqueue's `EVFILT_VNODE`, `NtNotifyChangeDirectoryFile`), by name or by a `Rescan` that says to list it again, or by name alone with `NamedWatcher` (`alloc`), which keeps a listing and tells the difference where the system tells a `Rescan` |
 | `oscall::time` | wall clock, monotonic, boot-time and CPU clocks (through the vDSO on Linux), sleep |
 | `oscall::rand` | the system random generator |
 | `oscall::sync` | wait/wake on an address (futex, `os_sync_wait_on_address`, `WaitOnAddress`) |
@@ -744,20 +752,19 @@ was none of to test against.
   systems can all keep to: the entries of one directory, a change by the
   entry's name where the system tells it, and a `Rescan` (list the
   directory again) where it does not. Left out:
-  - *Names on macOS.* `EVFILT_VNODE` on a directory says that its entries
-    changed, not which, and nothing of what is written inside them. A
-    watcher could keep the listing and compare it with a new one at every
-    change, to make names up: that is a copy of the directory kept on the
-    heap (`alloc`, for what is not a choice of the program), a listing of
-    the whole directory behind every read, and names that are still not
-    what Linux and Windows say: a file replaced under the same name, or
-    created and removed between two reads, would not be told, and a rename
-    would be a removal and a creation. A program that wants this lists the
-    directory itself when it is told `Rescan`, which is also what it does
-    on Linux and Windows when changes are lost; FSEvents, which names
-    paths, is a framework (CoreServices) with a run loop or a dispatch
-    queue of its own, and changes reported late and in batches: the
-    `libdispatch` reasoning above.
+  - *Names on macOS, from the system.* `EVFILT_VNODE` on a directory
+    says that its entries changed, not which, and nothing of what is
+    written inside them, so `Watcher` tells a `Rescan` there. The names
+    are made up by `fs::NamedWatcher`, chosen by the program, at the cost
+    `Watcher` does not have: a listing kept on the heap (`alloc`), a
+    listing of the whole directory behind every rescan, and names that are
+    still not what Linux and Windows say (a rename is a removal and a
+    creation; a file replaced under the same name is told only where the
+    listing has file identifiers; one created and removed between two
+    listings is not told). FSEvents, which names paths, is a framework
+    (CoreServices) with a run loop or a dispatch queue of its own, and
+    changes reported late and in batches: the `libdispatch` reasoning
+    above.
   - *A tree.* inotify watches one directory (a tree is a watch for each
     directory, and those created between a look and a watch are missed);
     Windows watches a tree in one call, and macOS's kqueue a descriptor at

@@ -496,6 +496,15 @@ numbers.
     a read waits with `ppoll` first, but with a zero timeout. `IN_IGNORED`,
     which follows the end of the watch, is no change: a read can then be
     empty before its timeout.
+  - *`fs::NamedWatcher`* (`src/fs/watch.rs`, every system): a `Watcher`,
+    a handle of the directory it lists through (`Dir::open_at(dir, ".")`,
+    so a renamed directory is still the one listed), the listing as a
+    `BTreeMap` of names to identifiers, and a queue of what is still to be
+    told. A read applies the named changes to the listing (an identifier
+    of zero, unknown, for a name told created) and queues them; a `Rescan`
+    among them lists the directory and queues the difference, an entry
+    whose identifier changed as removed then created. The queue goes out
+    into the caller's buffer in the same records as a `Watcher`'s.
   - *`/proc/self/mountinfo` and `POLLPRI`*: the file records the event
     count of its namespace when opened, and a `poll` that finds it
     changed answers `POLLPRI | POLLERR` and records the new count: the

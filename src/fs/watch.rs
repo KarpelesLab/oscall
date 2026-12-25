@@ -222,7 +222,8 @@ impl fmt::Debug for Changes<'_> {
 ///   Windows a `Rescan` says changes were lost, for want of room in what
 ///   the system keeps between reads. A program that lists the directory
 ///   when it is told `Rescan`, and applies the named changes otherwise,
-///   knows what the directory holds on all three.
+///   knows what the directory holds on all three: `NamedWatcher` does
+///   that, and tells names alone (with the `alloc` feature).
 /// - **What changes after [`new`](Self::new) is kept until it is read**, as
 ///   much of it as the system keeps: the queue of the inotify instance
 ///   (`/proc/sys/fs/inotify/max_queued_events`), the 4 KiB Windows notes
@@ -333,6 +334,197 @@ impl fmt::Debug for Watcher {
     }
 }
 
+/// A [`Watcher`] that names every change, on every system: it keeps a
+/// listing of the directory, and where the system tells only that the
+/// directory changed (a [`Rescan`](ChangeKind::Rescan): every change on
+/// macOS, lost changes on Linux and Windows) it lists the directory again
+/// and tells the difference, entry by entry.
+///
+/// This is work the system does not do, done by oscall, and it costs: the
+/// listing is kept on the heap, a name and an identifier per entry, and a
+/// rescan lists the whole directory and compares. [`Watcher`] tells what
+/// the system tells, and costs nothing of the kind.
+///
+/// What a difference tells is less than what the system names:
+///
+/// - An entry that is in the new listing and not in the last one is
+///   [`Created`](ChangeKind::Created), one that is gone is
+///   [`Removed`](ChangeKind::Removed): a rename is the two, in no
+///   particular order, and never [`RenamedFrom`](ChangeKind::RenamedFrom)
+///   or [`RenamedTo`](ChangeKind::RenamedTo).
+/// - An entry replaced by another file under the same name (one renamed
+///   over it) is `Removed` then `Created`, where the system tells the file
+///   identifier while listing ([`DirEntry::inode`](super::DirEntry::inode));
+///   otherwise it is not seen.
+/// - What happens between two listings and is undone is not seen: a file
+///   created and removed again.
+/// - [`Modified`](ChangeKind::Modified) is told as the system tells it, and
+///   never on macOS: nothing in a listing says that a file was written.
+///
+/// The changes the system names are told as it names them, and kept in the
+/// listing. A change that does not fit in the buffer of a
+/// [`read`](Self::read) is told by the next, which does not wait for it.
+///
+/// Needs the `alloc` feature.
+#[cfg(feature = "alloc")]
+pub struct NamedWatcher {
+    watcher: Watcher,
+    dir: crate::OwnedHandle,
+    /// The entries, by name, with their identifier (zero: not told).
+    entries: alloc::collections::BTreeMap<alloc::vec::Vec<u8>, u64>,
+    /// What is still to be told.
+    pending: alloc::collections::VecDeque<(ChangeKind, alloc::vec::Vec<u8>)>,
+}
+
+#[cfg(feature = "alloc")]
+impl NamedWatcher {
+    /// Starts watching the directory `path`, as [`Watcher::new`], then
+    /// lists it: what changes from then on is told by [`read`](Self::read).
+    ///
+    /// The directory is held open twice: by the watch, and by a handle of
+    /// its own that it is listed through, so that a listing is of the same
+    /// directory when it was renamed.
+    ///
+    /// # Errors
+    ///
+    /// As [`Watcher::new`], and what listing the directory fails with.
+    pub fn new<P: AsPath + ?Sized>(path: &P) -> Result<Self> {
+        const DIR: super::OpenOptions = super::OpenOptions::new().read(true).directory(true);
+        // The watch first: what changes while listing is told after.
+        let watcher = Watcher::new(path)?;
+        let dir = super::open(path, &DIR)?;
+        let mut this = Self {
+            watcher,
+            dir,
+            entries: alloc::collections::BTreeMap::new(),
+            pending: alloc::collections::VecDeque::new(),
+        };
+        this.entries = this.list()?;
+        Ok(this)
+    }
+
+    /// The watcher the changes come from, whose handle is readable when the
+    /// system has changes ([`Watcher`]'s handle).
+    #[inline]
+    pub fn watcher(&self) -> &Watcher {
+        &self.watcher
+    }
+
+    /// The names of the entries, as far as the changes told so far say:
+    /// those of the last listing, with the named changes applied.
+    pub fn entries(&self) -> impl Iterator<Item = &[u8]> {
+        self.entries.keys().map(alloc::vec::Vec::as_slice)
+    }
+
+    /// Reads the changes of the directory, as many as fit in `buf`, as
+    /// [`Watcher::read`]; never a [`Rescan`](ChangeKind::Rescan), which is
+    /// told as what the directory gained and lost. Changes still to be told
+    /// from an earlier read are told without waiting.
+    ///
+    /// As [`Watcher::read`], and on a rescan a listing of the directory
+    /// with [`Dir`](super::Dir) (`getdents64` on Linux, `getattrlistbulk`
+    /// on macOS, `NtQueryDirectoryFile` on Windows).
+    ///
+    /// # Errors
+    ///
+    /// As [`Watcher::read`], and what listing the directory fails with, as
+    /// when it was removed: the named changes read with the rescan are then
+    /// told by the next read, and the rescan is not done again.
+    pub fn read<'b>(
+        &mut self,
+        buf: &'b mut [u8],
+        timeout: Option<Duration>,
+    ) -> Result<Changes<'b>> {
+        if buf.len() < Watcher::MIN_BUFFER {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        if self.pending.is_empty() {
+            let mut rescan = false;
+            for change in self.watcher.read(buf, timeout)? {
+                let name = change.name().unwrap_or_default().to_vec();
+                match change.kind() {
+                    ChangeKind::Rescan => {
+                        rescan = true;
+                        continue;
+                    }
+                    ChangeKind::Created | ChangeKind::RenamedTo => {
+                        self.entries.insert(name.clone(), 0);
+                    }
+                    ChangeKind::Removed | ChangeKind::RenamedFrom => {
+                        self.entries.remove(&name);
+                    }
+                    _ => {}
+                }
+                self.pending.push_back((change.kind(), name));
+            }
+            if rescan {
+                self.rescan()?;
+            }
+        }
+        let mut len = 0;
+        while let Some((kind, name)) = self.pending.front() {
+            if !put_header(buf, len, *kind, name.len()) {
+                break;
+            }
+            buf[len + HEADER..len + HEADER + name.len()].copy_from_slice(name);
+            len += HEADER + name.len();
+            self.pending.pop_front();
+        }
+        Ok(Changes::of(&buf[..len]))
+    }
+
+    /// Lists the directory again and queues the difference.
+    fn rescan(&mut self) -> Result<()> {
+        let now = self.list()?;
+        let old = core::mem::take(&mut self.entries);
+        for (name, &inode) in &old {
+            match now.get(name) {
+                None => self.pending.push_back((ChangeKind::Removed, name.clone())),
+                Some(&new) if inode != 0 && new != 0 && new != inode => {
+                    self.pending.push_back((ChangeKind::Removed, name.clone()));
+                    self.pending.push_back((ChangeKind::Created, name.clone()));
+                }
+                Some(_) => {}
+            }
+        }
+        for name in now.keys() {
+            if !old.contains_key(name) {
+                self.pending.push_back((ChangeKind::Created, name.clone()));
+            }
+        }
+        self.entries = now;
+        Ok(())
+    }
+
+    fn list(&self) -> Result<alloc::collections::BTreeMap<alloc::vec::Vec<u8>, u64>> {
+        let mut entries = alloc::collections::BTreeMap::new();
+        let mut dir = super::Dir::open_at(&self.dir, ".")?;
+        while let Some(entry) = dir.next()? {
+            entries.insert(entry.name().to_vec(), entry.inode());
+        }
+        Ok(entries)
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl AsHandle for NamedWatcher {
+    #[inline]
+    fn as_handle(&self) -> BorrowedHandle<'_> {
+        self.watcher.as_handle()
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl fmt::Debug for NamedWatcher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NamedWatcher")
+            .field("watcher", &self.watcher)
+            .field("entries", &self.entries.len())
+            .field("pending", &self.pending.len())
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,5 +553,45 @@ mod tests {
         assert!(Changes::of(&[]).is_empty());
         // Cut short.
         assert_eq!(Changes::of(&buf[..4]).count(), 0);
+    }
+
+    /// The difference a rescan tells, on any system that has a watcher.
+    #[cfg(all(feature = "std", not(target_family = "wasm")))]
+    #[test]
+    fn rescan_tells_the_difference() {
+        use alloc::vec::Vec;
+        let dir = std::env::temp_dir().join(alloc::format!("oscall-rescan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        for name in ["gone", "kept", "replaced"] {
+            std::fs::write(dir.join(name), b"").unwrap();
+        }
+        let mut watcher = NamedWatcher::new(dir.to_str().unwrap()).unwrap();
+        std::fs::remove_file(dir.join("gone")).unwrap();
+        std::fs::write(dir.join("new"), b"").unwrap();
+        // Another file renamed over this one: another identifier.
+        std::fs::write(dir.join("other"), b"").unwrap();
+        std::fs::rename(dir.join("other"), dir.join("replaced")).unwrap();
+        watcher.pending.clear();
+        watcher.rescan().unwrap();
+        let told: Vec<_> = watcher.pending.drain(..).collect();
+        let has = |kind, name: &str| told.contains(&(kind, name.as_bytes().to_vec()));
+        assert!(has(ChangeKind::Removed, "gone"), "{told:?}");
+        assert!(has(ChangeKind::Created, "new"), "{told:?}");
+        assert!(!told.iter().any(|(_, name)| name == b"kept"), "{told:?}");
+        // Where listing tells the identifier: removed, then created.
+        if super::super::Dir::open(dir.to_str().unwrap())
+            .unwrap()
+            .next()
+            .unwrap()
+            .is_some_and(|entry| entry.inode() != 0)
+        {
+            assert!(has(ChangeKind::Removed, "replaced"), "{told:?}");
+            assert!(has(ChangeKind::Created, "replaced"), "{told:?}");
+        }
+        let entries: Vec<_> = watcher.entries().collect();
+        assert_eq!(entries, [&b"kept"[..], b"new", b"replaced"]);
+        drop(watcher);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

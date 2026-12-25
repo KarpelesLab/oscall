@@ -14,6 +14,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use oscall::ErrorKind;
+#[cfg(feature = "alloc")]
+use oscall::fs::NamedWatcher;
 use oscall::fs::{ChangeKind, Watcher};
 
 /// Whether the system names the entries that change.
@@ -292,4 +294,124 @@ fn polled() {
     let mut buf = vec![0; 8192];
     let told = read(&watcher, &mut buf, Some(Duration::ZERO));
     assert!(has(&told, ChangeKind::Created, "file"), "{told:?}");
+}
+
+#[cfg(feature = "alloc")]
+/// A `NamedWatcher` of a fresh directory that already holds `before`.
+fn named(name: &str, before: &[&str]) -> Option<(std::path::PathBuf, NamedWatcher)> {
+    let dir = common::tmp_dir(name);
+    for entry in before {
+        std::fs::write(dir.join(entry), b"").unwrap();
+    }
+    match NamedWatcher::new(s(&dir)) {
+        Ok(watcher) => Some((dir, watcher)),
+        Err(error) if cfg!(target_family = "wasm") => {
+            assert_eq!(error.kind(), ErrorKind::Unsupported);
+            None
+        }
+        Err(error) => panic!("{error}"),
+    }
+}
+
+#[cfg(feature = "alloc")]
+/// What a named watcher tells until `done` holds of it, never a `Rescan`.
+fn named_until(watcher: &mut NamedWatcher, done: impl Fn(&Told) -> bool) -> Told {
+    let start = Instant::now();
+    let mut buf = vec![0; Watcher::MIN_BUFFER];
+    let mut told = Told::new();
+    while !done(&told) {
+        let left = PATIENCE.saturating_sub(start.elapsed());
+        assert!(!left.is_zero(), "not told in time; told {told:?}");
+        for change in watcher.read(&mut buf, Some(left)).unwrap() {
+            assert_ne!(change.kind(), ChangeKind::Rescan);
+            assert!(change.name().is_some_and(|name| !name.is_empty()));
+            told.push((change.kind(), change.name().map(<[u8]>::to_vec)));
+        }
+    }
+    told
+}
+
+#[cfg(feature = "alloc")]
+fn named_has(told: &Told, kinds: &[ChangeKind], name: &str) -> bool {
+    told.iter()
+        .any(|(kind, told)| kinds.contains(kind) && told.as_deref() == Some(name.as_bytes()))
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn named_on_every_system() {
+    let Some((dir, mut watcher)) = named("fs_watch_named", &["old", "kept"]) else {
+        return;
+    };
+    let listed = |watcher: &NamedWatcher| -> BTreeSet<Vec<u8>> {
+        watcher.entries().map(<[u8]>::to_vec).collect()
+    };
+    assert_eq!(
+        listed(&watcher),
+        BTreeSet::from([b"old".to_vec(), b"kept".to_vec()])
+    );
+    assert!(watcher.read(&mut [0; 10], Some(Duration::ZERO)).is_err());
+
+    std::fs::write(dir.join("new"), b"x").unwrap();
+    std::fs::remove_file(dir.join("old")).unwrap();
+    std::fs::rename(dir.join("kept"), dir.join("moved")).unwrap();
+    const ADDED: &[ChangeKind] = &[ChangeKind::Created, ChangeKind::RenamedTo];
+    const GONE: &[ChangeKind] = &[ChangeKind::Removed, ChangeKind::RenamedFrom];
+    let told = named_until(&mut watcher, |told| {
+        named_has(told, ADDED, "new")
+            && named_has(told, GONE, "old")
+            && named_has(told, GONE, "kept")
+            && named_has(told, ADDED, "moved")
+    });
+    assert!(!named_has(&told, GONE, "new"), "{told:?}");
+    assert_eq!(
+        listed(&watcher),
+        BTreeSet::from([b"new".to_vec(), b"moved".to_vec()])
+    );
+    // Nothing more: a read that times out tells nothing.
+    let mut buf = vec![0; Watcher::MIN_BUFFER];
+    loop {
+        let changes = watcher.read(&mut buf, Some(Duration::from_millis(200)));
+        if changes.unwrap().is_empty() {
+            break;
+        }
+    }
+
+    // Many changes, through the smallest buffer: whatever the system lost
+    // or never named, what is told brings the listing to what is there.
+    for i in 0..300 {
+        std::fs::write(dir.join(format!("file-{i:03}")), b"").unwrap();
+    }
+    for i in (0..300).step_by(2) {
+        std::fs::remove_file(dir.join(format!("file-{i:03}"))).unwrap();
+    }
+    let expected: BTreeSet<Vec<u8>> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .into_string()
+                .unwrap()
+                .into_bytes()
+        })
+        .collect();
+    let known = listed(&watcher);
+    named_until(&mut watcher, |told| {
+        let mut now = known.clone();
+        for (kind, name) in told {
+            let name = name.clone().unwrap();
+            match kind {
+                ChangeKind::Created | ChangeKind::RenamedTo => {
+                    now.insert(name);
+                }
+                ChangeKind::Removed | ChangeKind::RenamedFrom => {
+                    now.remove(&name);
+                }
+                _ => {}
+            }
+        }
+        now == expected
+    });
+    assert_eq!(listed(&watcher), expected);
 }
