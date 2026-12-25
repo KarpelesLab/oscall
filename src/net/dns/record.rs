@@ -310,7 +310,8 @@ impl<'a> Record<'a> {
         self.rtype
     }
 
-    /// For how many seconds the record may be kept.
+    /// For how many seconds the record may be kept, as the server says:
+    /// a value with the top bit set means zero (RFC 2181, section 8).
     pub fn ttl(&self) -> u32 {
         self.ttl
     }

@@ -599,10 +599,18 @@ pub(crate) fn walk(
     Some((answer, target))
 }
 
+/// For how many seconds a record may be kept, by its time to live: one
+/// with the top bit set is zero (RFC 2181, section 8).
+#[cfg(feature = "alloc")]
+pub(crate) fn keep_for(ttl: u32) -> u32 {
+    if ttl > i32::MAX as u32 { 0 } else { ttl }
+}
+
 /// For how many seconds the answer of `msg`, that a name does not exist
 /// or has no record of a type, may be kept: the least of the time to live
 /// of the zone's `SOA`, in the authority section, and of its minimum (RFC
-/// 2308, section 5). `None` without a `SOA`: then it is not kept.
+/// 2308, section 5), either zero when its top bit is set. `None` without
+/// a `SOA`: then it is not kept.
 #[cfg(feature = "alloc")]
 pub(crate) fn negative_ttl(msg: &[u8], header: &Header) -> Option<u32> {
     section(msg, header, Section::Authority)
@@ -610,7 +618,7 @@ pub(crate) fn negative_ttl(msg: &[u8], header: &Header) -> Option<u32> {
         .filter(|record| record.rtype == TYPE_SOA && record.class == CLASS_IN)
         .find_map(
             |record| match Data::parse(msg, TYPE_SOA, record.data_at, record.data)? {
-                Data::Soa(_, _, numbers) => Some(record.ttl.min(numbers[4])),
+                Data::Soa(_, _, numbers) => Some(keep_for(record.ttl).min(keep_for(numbers[4]))),
                 _ => None,
             },
         )
@@ -807,6 +815,40 @@ pub(crate) mod tests {
         );
         // A query is not its own response.
         assert_eq!(parse_header(&buf[..len], 0xbeef, &host, TYPE_AAAA), None);
+    }
+
+    /// A time to live with the top bit set is zero (RFC 2181, section
+    /// 8), in a record and in the minimum of a `SOA`.
+    #[test]
+    #[cfg(feature = "alloc")]
+    fn times_to_live() {
+        assert_eq!(keep_for(0), 0);
+        assert_eq!(keep_for(300), 300);
+        assert_eq!(keep_for(0x7fff_ffff), 0x7fff_ffff);
+        assert_eq!(keep_for(0x8000_0000), 0);
+        assert_eq!(keep_for(u32::MAX), 0);
+
+        let host = name("missing.example.com");
+        let negative = |ttl: u32, minimum: u32| {
+            let mut soa = name("ns.example.com").as_bytes().to_vec();
+            soa.extend_from_slice(name("admin.example.com").as_bytes());
+            for value in [1, 3600, 600, 86400, minimum] {
+                soa.extend_from_slice(&value.to_be_bytes());
+            }
+            let mut msg = Builder::new(7, RESPONSE, &host, TYPE_A, 0)
+                .record(&name("example.com"), TYPE_SOA, &soa)
+                .counts([0, 1, 0])
+                .0;
+            let at = msg.len() - soa.len() - 6;
+            msg[at..at + 4].copy_from_slice(&ttl.to_be_bytes());
+            let mut header = parse_header(&msg, 7, &host, TYPE_A).unwrap();
+            check(&msg, &mut header).unwrap();
+            negative_ttl(&msg, &header)
+        };
+        assert_eq!(negative(300, 60), Some(60));
+        assert_eq!(negative(30, 60), Some(30));
+        assert_eq!(negative(300, 0x8000_0000), Some(0));
+        assert_eq!(negative(0xffff_ffff, 60), Some(0));
     }
 
     #[test]

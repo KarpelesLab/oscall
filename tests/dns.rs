@@ -659,6 +659,14 @@ mod client {
                 msg[ttl..ttl + 4].fill(0);
                 vec![msg]
             }
+            // Nor one whose time to live has the top bit set, which
+            // is zero (RFC 2181, section 8).
+            ("ttlhigh.test.", A) => {
+                let mut msg = response(query, question_len, OK, &[v4(8)]);
+                let ttl = msg.len() - 10;
+                msg[ttl..ttl + 4].copy_from_slice(&0x8000_0000u32.to_be_bytes());
+                vec![msg]
+            }
             // An answer the server says it validated.
             ("secure.test.", A) => reply(AUTHENTIC, &[v4(3)]),
             // `AAAA` answered late (see `late`).
@@ -1783,6 +1791,12 @@ mod client {
         // A time to live of zero.
         for _ in 0..2 {
             cache.query("ttl0.test", RecordType::A).unwrap();
+        }
+        assert_eq!(server.asked().len(), 2);
+        for _ in 0..2 {
+            let response = cache.query("ttlhigh.test", RecordType::A).unwrap();
+            // The record says what the server sent.
+            assert_eq!(response.answers().next().unwrap().ttl(), 0x8000_0000);
         }
         assert_eq!(server.asked().len(), 2);
 

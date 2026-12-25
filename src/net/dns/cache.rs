@@ -35,11 +35,12 @@ struct Entry {
 /// dropped. oscall itself keeps nothing between calls.
 ///
 /// An answer is kept for as long as its records say (the least time to
-/// live among them, and a day at most), and that a name does not exist or
-/// has no record of a type for as long as the zone's `SOA` says (RFC
-/// 2308), and not at all when the response has none. Errors (a server
-/// that does not answer, or fails) are not kept. When the cache is full,
-/// what has expired goes first, then what would expire soonest.
+/// live among them, and a day at most; one with the top bit set is zero,
+/// as RFC 2181 has it), and that a name does not exist or has no record
+/// of a type for as long as the zone's `SOA` says (RFC 2308), and not at
+/// all when the response has none. Errors (a server that does not
+/// answer, or fails) are not kept. When the cache is full, what has
+/// expired goes first, then what would expire soonest.
 ///
 /// Each name tried in the search list is kept separately, by its full
 /// name (without regard to the case of letters) and the type. An earlier
@@ -152,7 +153,10 @@ impl Cache {
             *slot = exchange.take_response()?;
             let header = *exchange.answer().ok_or(ErrorKind::Other)?;
             let ttl = match slot {
-                Some(response) => response.answer_section().map(|record| record.ttl()).min(),
+                Some(response) => response
+                    .answer_section()
+                    .map(|record| message::keep_for(record.ttl()))
+                    .min(),
                 None => message::negative_ttl(exchange.buf.as_slice(), &header),
             };
             let Some(ttl) = ttl.filter(|&ttl| ttl > 0) else {
