@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.13](https://github.com/KarpelesLab/oscall/compare/v0.1.12...v0.1.13) - 2026-12-25
+
+### Other
+
+- drain fanotify until it stays empty after the filesystem mark goes
+- the file closed under a send on Windows is the last one sent again
+- a handle of a path alone opens on 32-bit Linux with openat2 too
+- the length of a huge page fits a 32-bit usize
+- a WASI host may refuse a link not followed with create_new as a loop
+- :windows: an Impersonation whose RevertToSelf fails when dropped aborts the process
+- :windows: say that an accept's listener and a connect's socket stay the same until finished
+- :windows: a RIO group keeps the OVERLAPPED of its notifications once it asked for one
+- :windows: files are sent from duplicates of their handles, kept until the send is over
+- correct the comment on when a child applies its Landlock ruleset
+- say that write_memory is not for the calling process
+- say who adopts the process that relays a child's listener
+- kill and collect a discarded child by its pidfd
+- close the handles of a child where close_range is refused
+- read the mask of statx in mount_id whatever the order of bytes
+- read absolute link targets on Windows as std does, a share's and a volume's too
+- the walk of open_beneath creates nothing new through a link
+- read fanotify records only from a fanotify group
+- take a page size from the auxiliary vector only within the architectures'
+- say what huge_tlb does to a length that is not of whole huge pages
+- offer the atomic views only of mappings that cannot fault
+- block every signal before a detached raw thread unmaps its stack
+- count the alignment of WASI's pointers in the size of args' buffer
+- read the macOS environment under the lock of std
+- :macos: a wait longer than the kernel can count is no timeout
+- a time to live with the top bit set is zero in the cache
+- keep the deadline while noise or a slow stream keeps coming
+- the handle relay of spawn closes descriptors it does not take
+- recv_with_handles closes the pidfd of SO_PASSPIDFD
+
 ## [0.1.12](https://github.com/KarpelesLab/oscall/compare/v0.1.11...v0.1.12) - 2026-12-25
 
 ### Other
