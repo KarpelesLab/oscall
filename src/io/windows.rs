@@ -1353,7 +1353,11 @@ impl fmt::Debug for SecurityDescriptor {
 
 /// The calling thread acting as the client of a named pipe: see
 /// [`impersonate_pipe_client`]. Dropped, it makes the thread act as its
-/// process again (`RevertToSelf`).
+/// process again (`RevertToSelf`). **If the system fails to, the process
+/// is aborted** ([`process::abort`](crate::process::abort)): the thread
+/// would go on with the client's identity and rights, and Microsoft's
+/// documentation has the process end rather than go on. To be told of
+/// the failure instead, end it with [`revert`](Self::revert).
 ///
 /// It belongs to the thread, and can be neither sent to another nor
 /// shared with one. One is enough: the system keeps no stack of them, and
@@ -1367,8 +1371,9 @@ pub struct Impersonation {
 impl Impersonation {
     /// Makes the thread act as its process again, and says if the system
     /// failed to: then **the thread still acts as the client**, and
-    /// Microsoft's documentation has the process end rather than go on.
-    /// Dropping does the same and cannot say.
+    /// Microsoft's documentation has the process end rather than go on,
+    /// which is the caller's to do. Dropping does the same, and aborts
+    /// the process when it fails.
     ///
     /// `RevertToSelf`.
     pub fn revert(self) -> Result<()> {
@@ -1380,7 +1385,12 @@ impl Impersonation {
 
 impl Drop for Impersonation {
     fn drop(&mut self) {
-        let _ = sys::revert_to_self();
+        if sys::revert_to_self().is_err() {
+            // The thread still has the client's identity, and nothing to
+            // tell: going on would run the rest of the program as the
+            // client.
+            crate::process::abort();
+        }
     }
 }
 

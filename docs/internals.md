@@ -1694,7 +1694,12 @@ the same on every system, and the whole resolver of Linux.
     read it is `ERROR_CANNOT_IMPERSONATE` by the system's own message. A
     client of `pipe_client` asks for `SECURITY_IDENTIFICATION` unless its
     options allow impersonation, and a server acting as such a client
-    can open nothing (`ERROR_BAD_IMPERSONATION_LEVEL`).
+    can open nothing (`ERROR_BAD_IMPERSONATION_LEVEL`). An
+    `Impersonation` dropped whose `RevertToSelf` fails aborts the
+    process (`process::abort`, a fail-fast): the thread would go on as
+    the client, which Microsoft's documentation has the process end
+    rather than do, and a drop has no one to tell. `revert` returns the
+    error instead. The failure was never seen.
   - *Control messages built for a send* (`ControlBuilder`) are laid out
     as those received: the length is a `usize`, header and data aligned
     as a pointer. The type of service, the traffic class and the
