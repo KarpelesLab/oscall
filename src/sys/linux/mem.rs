@@ -107,9 +107,17 @@ pub(crate) fn allocation_granularity() -> usize {
 }
 
 /// The page size the kernel gave the process at startup, in the auxiliary
-/// vector.
+/// vector, if it is one of the architectures': what is sized by the page
+/// (the buffer `mincore` writes a byte per page into) must not trust a
+/// larger one, and the probe finds the size otherwise.
 fn auxv_page_size() -> Option<usize> {
-    crate::sys::auxv::get(crate::sys::auxv::AT_PAGESZ).filter(|size| size.is_power_of_two())
+    crate::sys::auxv::get(crate::sys::auxv::AT_PAGESZ).filter(|&size| valid_page_size(size))
+}
+
+/// Whether `size` can be the size of a page: a power of two that no
+/// architecture supported has fewer or more bytes than.
+fn valid_page_size(size: usize) -> bool {
+    size.is_power_of_two() && (MIN_PAGE_SIZE..=MAX_PAGE_SIZE).contains(&size)
 }
 
 /// The page size found by experiment, for when `/proc` is not there (a
@@ -551,5 +559,16 @@ mod tests {
         assert_eq!(page_size(), probed);
         // `/proc` is mounted wherever the tests run.
         assert_eq!(auxv_page_size(), Some(probed));
+    }
+
+    /// A value of `AT_PAGESZ` no architecture has is not taken.
+    #[test]
+    fn page_size_bounds() {
+        for size in [MIN_PAGE_SIZE, 1 << 14, MAX_PAGE_SIZE] {
+            assert!(valid_page_size(size), "{size}");
+        }
+        for size in [0, 1, 1 << 11, 3 << 12, MAX_PAGE_SIZE << 1, 1 << 30] {
+            assert!(!valid_page_size(size), "{size}");
+        }
     }
 }
