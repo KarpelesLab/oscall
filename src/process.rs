@@ -599,7 +599,11 @@ impl<'a> Command<'a> {
     /// process, which means:
     ///
     /// - on Windows and macOS, the environment as it is when `spawn` is
-    ///   called;
+    ///   called. On macOS with the `std` feature it is copied by
+    ///   `std::env::vars_os`, under the lock `std::env::set_var` takes;
+    ///   without `std` the system reads `environ` itself, with no lock, and
+    ///   no other thread may change the environment meanwhile (see
+    ///   [`vars`]);
     /// - on Linux, where the environment is kept by the language runtime
     ///   and not by the system: with the `std` feature, what
     ///   `std::env::vars_os` returns at the time of the call (changes made

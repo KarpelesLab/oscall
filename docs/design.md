@@ -23,7 +23,8 @@ same result everywhere.
    The `alloc` feature adds APIs such as `event::Poller` and `process::Command`.
    The default `std` feature enables `alloc`, standard type conversions and
    file handle interoperability. On Linux it also lets child processes
-   inherit the current environment instead of the one at startup.
+   inherit the current environment instead of the one at startup, and on
+   macOS it has the environment read under the lock of `std`.
 3. **Two layers.**
    - `sys`: the raw platform layer, one backend per system. The module is
      private, and what a direct call to the system needs is public as

@@ -335,7 +335,11 @@ pub fn args(buf: &mut [u8]) -> Result<Args<'_>> {
 /// So the result is the same everywhere for a program that does not
 /// change its own environment, which is also the only kind that may read
 /// it from several threads: on macOS, this reads the memory `setenv`
-/// writes, with no lock, exactly as `getenv` does. That is why
+/// writes. With the `std` feature it does so through
+/// `std::env::vars_os`, under the lock `std::env::set_var` takes, which
+/// keeps out changes made through `std` (and allocates the copy); without
+/// it, and against C code that calls `setenv` itself, there is no lock,
+/// exactly as for `getenv`. That is why
 /// `std::env::set_var` is `unsafe`, and why oscall has no function that
 /// sets a variable: the C library gives no way to do so that is safe with
 /// respect to its other users, and on Linux there is no environment to

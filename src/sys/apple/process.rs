@@ -360,6 +360,17 @@ mod spawn {
         gone: AtomicBool,
     }
 
+    /// The calling process's environment for a child to inherit, copied
+    /// by `std` under the lock `std::env::set_var` takes: `posix_spawn`
+    /// given `environ` itself would read it with none.
+    #[cfg(feature = "std")]
+    fn inherited_environment(env: &mut CStrings) -> Result<()> {
+        for (name, value) in std::env::vars_os() {
+            env.push(&[name.as_encoded_bytes(), b"=", value.as_encoded_bytes()])?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn spawn(command: &Command<'_>) -> Result<Child> {
         let mut paths = CStrings::new();
         match command.current_dir {
@@ -388,14 +399,21 @@ mod spawn {
             for var in vars.iter() {
                 envp.push(&[var])?;
             }
+        } else {
+            #[cfg(feature = "std")]
+            inherited_environment(&mut envp)?;
         }
         let paths = paths.pointers()?;
         let argv = argv.pointers()?;
+        #[cfg(feature = "std")]
+        let envp = envp.pointers()?.as_ptr();
+        #[cfg(not(feature = "std"))]
         let envp = match command.env {
             Some(_) => envp.pointers()?.as_ptr(),
             // SAFETY: the function returns the address of `environ`.
-            // Reading it races with a concurrent `setenv`, as it does for
-            // everything that reads the environment.
+            // `posix_spawn` reads the list and its strings with no lock:
+            // a concurrent `setenv` may free them under it, which is the
+            // contract of every function that changes the environment.
             None => unsafe { *_NSGetEnviron() },
         };
 

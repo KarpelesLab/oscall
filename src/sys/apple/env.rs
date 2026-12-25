@@ -49,6 +49,22 @@ pub(crate) fn args(buf: &mut [u8]) -> Result<usize> {
     }
 }
 
+/// With `std`, the environment is read through it: `std::env::vars_os`
+/// copies `environ` under the lock `std::env::set_var` takes, so that a
+/// change made through `std` in another thread is not read half-done.
+#[cfg(feature = "std")]
+pub(crate) fn vars(buf: &mut [u8]) -> Result<usize> {
+    let mut out = Writer::new(buf);
+    for (name, value) in std::env::vars_os() {
+        out.push(name.as_encoded_bytes())?;
+        out.push(b"=")?;
+        out.push(value.as_encoded_bytes())?;
+        out.end()?;
+    }
+    Ok(out.len())
+}
+
+#[cfg(not(feature = "std"))]
 pub(crate) fn vars(buf: &mut [u8]) -> Result<usize> {
     // SAFETY: the accessor returns the address of `environ`, a list a null
     // pointer ends. `setenv` and `putenv` change it, and nothing keeps
