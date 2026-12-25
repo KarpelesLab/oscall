@@ -195,6 +195,18 @@ pub fn read_memory(pid: u32, address: usize, buf: &mut [u8]) -> Result<usize> {
 /// [`read_memory`], for memory the other process itself may write: its
 /// code and its read-only data are refused (`EFAULT`), where
 /// [`ptrace::poke`](super::ptrace::poke) writes them.
+///
+/// **Not for the calling process.** Nothing keeps `pid` from naming the
+/// caller, or a thread of it, and the kernel then writes to the caller's
+/// own memory behind the compiler's back: over a value borrowed as `&T`,
+/// a stack, what an allocator keeps. That is outside what Rust
+/// guarantees, as writing to `/proc/self/mem` is, and the program answers
+/// for it. The number is not checked: each thread of the caller has a
+/// number of its own, and so has a process that shares its memory
+/// (created with `CLONE_VM`), which a comparison with
+/// [`process::id`](crate::process::id) would miss. The same holds of
+/// memory the caller shares with the other process (a shared mapping)
+/// and reaches through Rust references.
 pub fn write_memory(pid: u32, address: usize, data: &[u8]) -> Result<usize> {
     let local = [IoSlice::new(data)];
     let remote = [RemoteSlice {
@@ -248,6 +260,10 @@ pub fn read_memory_vectored(
 /// Writes several buffers to several ranges of the memory of the process
 /// `pid`, in one call: `process_vm_writev`. As [`read_memory_vectored`],
 /// the other way.
+///
+/// **Not for the calling process**, for the reasons of [`write_memory`]:
+/// writing to the caller's own memory this way is outside what Rust
+/// guarantees, and is not refused.
 pub fn write_memory_vectored(
     pid: u32,
     bufs: &[IoSlice<'_>],
