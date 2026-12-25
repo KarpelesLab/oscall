@@ -1348,6 +1348,10 @@ fn macos_jit() {
     // SAFETY: a whole mapping made above, not used afterwards.
     unsafe { mem::unmap(ptr, len) }.unwrap();
 
+    // Not writable for a thread that has it as code: no atomic view.
+    let owned = Mapping::anonymous_with(len, &options).unwrap();
+    assert!(owned.as_atomic_u8().is_none());
+
     // Only anonymous memory can be mapped so.
     let dir = common::tmp_dir("mem-macos-jit");
     let file = file_with(&dir.join("file"), &pattern(len));
@@ -1788,6 +1792,13 @@ fn linux_map_options() {
     // another size refuses the length, and a kernel built without them
     // does not know the request.
     let huge = 2 << 20;
+    // A page is taken when first touched, and the access faults when there
+    // is none (what `no_reserve` lets the call succeed without): no atomic
+    // view, which may not fault. Nothing touches it here.
+    match Mapping::anonymous_with(huge, &options.huge_tlb(true).no_reserve(true)) {
+        Ok(map) => assert!(map.as_atomic_u8().is_none()),
+        Err(err) => common::note(&format!("no huge pages mapped: {err}")),
+    }
     match options.huge_tlb(true).map_anonymous(huge) {
         Ok(ptr) => {
             assert!(ptr.addr().is_multiple_of(huge));
@@ -2051,6 +2062,29 @@ fn atomic_views() {
             }
             // macOS does not map /dev/zero.
             Err(error) => common::note(&format!("/dev/zero not mapped: {error}")),
+        }
+        // A block device ends, and may shrink (a loop device): no view.
+        // Which can be read depends on the machine and the user.
+        let block = [
+            "/dev/loop0",
+            "/dev/ram0",
+            "/dev/vda",
+            "/dev/sda",
+            "/dev/nvme0n1",
+            "/dev/disk0",
+        ]
+        .into_iter()
+        .find_map(|path| File::open(path).ok());
+        match block {
+            Some(device) => {
+                let handle = common::handle_of(&device);
+                // Private: the device is only open for reading.
+                match Mapping::file(&handle, 0, page, Protection::READ_WRITE, Sharing::Private) {
+                    Ok(mapped) => assert!(mapped.as_atomic_u8().is_none()),
+                    Err(error) => common::note(&format!("block device not mapped: {error}")),
+                }
+            }
+            None => common::note("no block device to read"),
         }
     }
 }

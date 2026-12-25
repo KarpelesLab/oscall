@@ -420,6 +420,24 @@ impl MapOptions {
         self
     }
 
+    /// Whether memory mapped with these options stays readable and
+    /// writable for as long as it is mapped, as the atomic views of a
+    /// [`Mapping`] want: readable and writable, and none of the options
+    /// that make an access fault where an ordinary page would not. The
+    /// huge pages of `MAP_HUGETLB` are taken when first touched, and the
+    /// access raises `SIGBUS` when none is left (`MAP_NORESERVE`, or pages
+    /// an administrator took away); a `MAP_JIT` mapping on Apple silicon
+    /// is not writable for a thread that has it as executable.
+    fn atomic(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+        let faulting = sys::mem::EXTRA_HUGE_TLB;
+        #[cfg(target_os = "macos")]
+        let faulting = sys::mem::EXTRA_JIT;
+        #[cfg(not(any(target_os = "linux", target_os = "fullrust", target_os = "macos")))]
+        let faulting = 0;
+        self.protection.contains(Protection::READ_WRITE) && self.extra & faulting == 0
+    }
+
     /// Refuses the placements no system would take the same way.
     fn check(&self, len: usize) -> Result<()> {
         let (addr, unit) = match self.place {
@@ -850,8 +868,9 @@ pub struct Mapping {
     ptr: NonNull<u8>,
     len: usize,
     /// Whether the atomic views are offered: made readable and writable by
-    /// this type, and not of a regular file, which can be truncated under
-    /// it.
+    /// this type with no option that makes an access fault (see
+    /// `MapOptions::atomic`), and not of a regular file, which can be
+    /// truncated under it, nor of a block device, which ends.
     atomic: bool,
 }
 
@@ -889,7 +908,7 @@ impl Mapping {
         protection: Protection,
         sharing: Sharing,
     ) -> Result<Self> {
-        let atomic = atomic_file(file, protection);
+        let atomic = protection.contains(Protection::READ_WRITE) && atomic_file(file);
         Self::with_atomic(
             map_file(file, offset, len, protection, sharing)?,
             len,
@@ -905,7 +924,7 @@ impl Mapping {
     /// Maps new zero-filled memory as `options` say: see
     /// [`MapOptions::map_anonymous`].
     pub fn anonymous_with(len: usize, options: &MapOptions) -> Result<Self> {
-        let atomic = options.protection.contains(Protection::READ_WRITE);
+        let atomic = options.atomic();
         Self::with_atomic(options.map_anonymous(len)?, len, atomic)
     }
 
@@ -917,7 +936,7 @@ impl Mapping {
         sharing: Sharing,
         options: &MapOptions,
     ) -> Result<Self> {
-        let atomic = atomic_file(file, options.protection);
+        let atomic = options.atomic() && atomic_file(file);
         Self::with_atomic(options.map_file(file, offset, len, sharing)?, len, atomic)
     }
 
@@ -1019,14 +1038,26 @@ impl Mapping {
     /// `None` unless the mapping was made by [`anonymous`](Self::anonymous),
     /// [`anonymous_with`](Self::anonymous_with), [`file`](Self::file) or
     /// [`file_with`](Self::file_with), readable and writable
-    /// ([`Protection::READ_WRITE`]), and not of a regular file: a regular
-    /// file can be truncated under its mapping by anyone who may write it,
-    /// and the pages past its new end then fault when touched. Memory of
-    /// [`create_shared`] is such a file on Linux and macOS, which another
-    /// holder of the handle may truncate. A device or the handle of a
-    /// kernel interface (a virtual processor of KVM, a ring of io_uring) is
-    /// fine. (The others are still read and written through
-    /// [`as_ptr`](Self::as_ptr), by whoever answers for their size.)
+    /// ([`Protection::READ_WRITE`]), with none of the options whose pages
+    /// can fault when touched, and not of a file that can end under the
+    /// mapping:
+    ///
+    /// - A regular file can be truncated under its mapping by anyone who
+    ///   may write it, and the pages past its new end then fault when
+    ///   touched. Memory of [`create_shared`] is such a file on Linux and
+    ///   macOS, which another holder of the handle may truncate.
+    /// - A block device has an end too, and some can shrink (a loop
+    ///   device whose file is cut): the pages past it fault the same way.
+    /// - The huge pages of `MAP_HUGETLB`
+    ///   (`linux::MapOptionsExt::huge_tlb`) are taken when first touched,
+    ///   and the access faults when none is left.
+    /// - A `MAP_JIT` mapping (`macos::MapOptionsExt::jit`) is not writable
+    ///   for a thread that has it as executable, on Apple silicon.
+    ///
+    /// A character device or the handle of a kernel interface (a virtual
+    /// processor of KVM, a ring of io_uring) is fine. (The others are
+    /// still read and written through [`as_ptr`](Self::as_ptr), by
+    /// whoever answers for their size.)
     ///
     /// Taking an access away from these pages ([`protect`], [`decommit`])
     /// while a view is alive is what the safety rules of those functions
@@ -1065,15 +1096,16 @@ impl Mapping {
     }
 }
 
-/// Whether a mapping of `file` with `protection` may be viewed as atomics:
-/// readable and writable, and not a regular file.
-fn atomic_file<H: AsHandle + ?Sized>(file: &H, protection: Protection) -> bool {
-    if !protection.contains(Protection::READ_WRITE) {
-        return false;
-    }
+/// Whether a mapping of `file` may be viewed as atomics, as far as the
+/// file goes: a character device, or the handle of a kernel interface (an
+/// anonymous inode, of no type), which do not end under a mapping as a
+/// regular file or a block device can.
+fn atomic_file<H: AsHandle + ?Sized>(file: &H) -> bool {
+    use crate::fs::FileType;
     // Asked before the mapping is made, not to leave it behind on failure.
     // A handle that cannot be asked (a section on Windows) is not offered.
-    crate::fs::handle_metadata(file.as_handle()).is_ok_and(|meta| !meta.is_file())
+    crate::fs::handle_metadata(file.as_handle())
+        .is_ok_and(|meta| matches!(meta.file_type(), FileType::CharDevice | FileType::Unknown))
 }
 
 impl Drop for Mapping {
