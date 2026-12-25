@@ -165,10 +165,21 @@ fn cases(name: &str) {
         drop(fs::open_beneath(&root, "dangling", &CREATE).unwrap());
         assert!(dir.join("sub").join("target").is_file());
         // Never through a link, with `create_new`: the link exists,
-        // whether or not what it points to does.
-        fails("to-inner", &CREATE_NEW, ErrorKind::AlreadyExists);
+        // whether or not what it points to does. A WASI host may answer
+        // for the link not followed instead (Node's: ELOOP).
+        let exists = |path: &str| {
+            let error = fs::open_beneath(&root, path, &CREATE_NEW)
+                .map(drop)
+                .unwrap_err();
+            let loops = cfg!(target_os = "wasi") && error == ErrorKind::FilesystemLoop;
+            assert!(
+                loops || error == ErrorKind::AlreadyExists,
+                "{path:?}: {error:?}"
+            );
+        };
+        exists("to-inner");
         assert!(link(&root, &native("sub/never"), "dangling-new"));
-        fails("dangling-new", &CREATE_NEW, ErrorKind::AlreadyExists);
+        exists("dangling-new");
         assert!(!dir.join("sub").join("never").exists());
     }
 
