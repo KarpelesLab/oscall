@@ -1614,7 +1614,21 @@ the same on every system, and the whole resolver of Linux.
   - `ConnectEx` is not exported: it is asked of the socket's provider
     (`SIO_GET_EXTENSION_FUNCTION_POINTER`), wants a bound socket, and like
     `AcceptEx` leaves a socket that is only like the others after
-    `SO_UPDATE_CONNECT_CONTEXT` or `SO_UPDATE_ACCEPT_CONTEXT`.
+    `SO_UPDATE_CONNECT_CONTEXT` or `SO_UPDATE_ACCEPT_CONTEXT`. Those are
+    set when the program takes the outcome, on the number of the socket
+    (connect) or with the number of the listener (accept) as the
+    operation was started on them, and the operation does not own
+    either: closed in between, the number may be another socket's. It is
+    documented and not prevented. Owning a duplicate was looked at:
+    `DuplicateHandle` of a socket is advised against by Microsoft's
+    documentation (Winsock may not recognize it, and its reference
+    counting is disturbed), and `SO_UPDATE_CONNECT_CONTEXT` set on a
+    duplicate is set on the descriptor Winsock knows as the duplicate,
+    which nothing documents to reach the one the program keeps (not
+    measured); `WSADuplicateSocketW` and `WSASocketW`
+    make a supported one, at two calls and a socket more for every
+    accept, which a server makes by the thousand, for what a program
+    that keeps its listener open never needs.
     `TransmitPackets` and `WSARecvMsg` are asked for the same way
     (`sys::net::extension`), at each call; `WSASendMsg` is exported.
   - *What the system is given besides the buffers stays in the

@@ -4584,6 +4584,9 @@ mod operation {
         ///
         /// On an error nothing was started and `socket` is closed.
         ///
+        /// `listener` stays open until the accepted socket is taken: see
+        /// [`take_accepted`](Self::take_accepted).
+        ///
         /// `AcceptEx`.
         pub fn accept(
             &mut self,
@@ -4617,6 +4620,9 @@ mod operation {
         /// is not: bind it to the unspecified address of its family and
         /// port 0 first. Otherwise this fails with
         /// [`InvalidInput`](ErrorKind::InvalidInput).
+        ///
+        /// `socket` stays open until the connect is finished: see
+        /// [`finish_connect`](Self::finish_connect).
         ///
         /// `ConnectEx`.
         pub fn connect(&mut self, socket: impl AsSocket, addr: &Address) -> Result<()> {
@@ -5008,9 +5014,15 @@ mod operation {
         /// If the accept failed, or was cancelled, this is its error and
         /// the socket is closed.
         ///
-        /// The listener must still be open: the system is told which one
-        /// the socket came from (`SO_UPDATE_ACCEPT_CONTEXT`), without
-        /// which it has no addresses.
+        /// **The listener must still be open, and be the same socket**:
+        /// the system is told which one the socket came from
+        /// (`SO_UPDATE_ACCEPT_CONTEXT`), without which it has no
+        /// addresses, and it is told by the number the listener had when
+        /// the accept was started, which the operation does not own.
+        /// Closed before this is called, that number may have been given
+        /// to another socket since, whose context the accepted one would
+        /// then be given (its addresses, its options), or to something
+        /// that is no socket, which fails.
         pub fn take_accepted(&mut self) -> Option<Result<(OwnedSocket, Address)>> {
             if self.kind() != Kind::Accept {
                 return None;
@@ -5039,8 +5051,13 @@ mod operation {
         ///
         /// `Ok` means the socket is connected, and from now on one like
         /// any other (`SO_UPDATE_CONNECT_CONTEXT`: until then it cannot be
-        /// shut down and has no peer address). The socket must still be
-        /// open.
+        /// shut down and has no peer address).
+        ///
+        /// **The socket must still be open, and be the same socket**: the
+        /// option is set on the number it had when the connect was
+        /// started, which the operation does not own. Closed before this
+        /// is called, that number may have been given to another socket
+        /// since, which the option would then be set on.
         pub fn finish_connect(&mut self) -> Option<Result<()>> {
             if self.kind() != Kind::Connect {
                 return None;

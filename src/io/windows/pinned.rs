@@ -572,6 +572,10 @@ impl<R> PinnedOperation<R> {
     /// outcome is 0. Call [`finish_connect`](Self::finish_connect)
     /// after completion to update the socket's connection context.
     ///
+    /// `socket` stays open, the same socket, until the connect is
+    /// finished: as `Operation::connect`, the update is made on the
+    /// number it had, which may name another socket once it is closed.
+    ///
     /// `ConnectEx`.
     pub fn connect(self: Pin<&mut Self>, socket: impl AsSocket, addr: &Address) -> Result<()> {
         let socket = socket.as_socket().as_raw();
@@ -804,6 +808,11 @@ impl PinnedOperation<AcceptRoom> {
     /// Starts accepting a connection on `listener` into `socket`.
     /// The operation owns the socket until [`take_accepted`](Self::take_accepted)
     /// hands it back, connected.
+    ///
+    /// `listener` stays open, the same socket, until the accepted one is
+    /// taken: as for `Operation::take_accepted`, the accepted socket is
+    /// given the context of whatever the number of the listener names
+    /// then.
     ///
     /// `AcceptEx`.
     pub fn accept(
