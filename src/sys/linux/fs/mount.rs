@@ -689,8 +689,10 @@ pub(crate) fn mount_id(dir: Option<BorrowedHandle<'_>>, path: &[u8], follow: boo
     })?;
     // A kernel older than these identifiers (6.8) leaves the bit out, and
     // writes the old kind of identifier, or nothing. `stx_mask` is the
-    // first 32 bits, on a little-endian machine the low half.
-    if stat[0] as u32 & STATX_MNT_ID_UNIQUE == 0 {
+    // first 32 bits, read in the order of the machine's bytes.
+    let first = stat[0].to_ne_bytes();
+    let stx_mask = u32::from_ne_bytes([first[0], first[1], first[2], first[3]]);
+    if stx_mask & STATX_MNT_ID_UNIQUE == 0 {
         return Err(ErrorKind::Unsupported.into());
     }
     Ok(stat[18])
