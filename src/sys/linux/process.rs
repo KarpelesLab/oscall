@@ -1226,12 +1226,7 @@ mod spawn {
                                 Err(error) => error,
                                 Ok(_) => Error::from_raw_os_error(errno::EIO),
                             });
-                            // SAFETY: no memory is involved. The child is
-                            // ours and was not waited for.
-                            unsafe {
-                                let _ = syscall!(KILL, pid, SIGKILL);
-                                let _ = syscall!(WAITID, P_PID, pid, 0, WEXITED, 0);
-                            }
+                            discard(pid, pidfd, true);
                         }
                     }
                 }
@@ -1240,9 +1235,7 @@ mod spawn {
                 Ok(n) if n == size_of::<i32>() => {
                     failure = Some(Error::from_raw_os_error(code));
                     // The child has exited, or is about to: collect it.
-                    // SAFETY: no memory is involved (no `siginfo` is asked
-                    // for).
-                    let _ = unsafe { syscall!(WAITID, P_PID, pid, 0, WEXITED, 0) };
+                    discard(pid, pidfd, false);
                 }
                 // The child was not let go, or (which the kernel gives no
                 // reason for) nothing tells what it does: it is not left
@@ -1252,12 +1245,7 @@ mod spawn {
                         Err(error) => error,
                         Ok(_) => Error::from_raw_os_error(errno::EIO),
                     });
-                    // SAFETY: no memory is involved. The child is ours and
-                    // was not waited for: the identifier is its own.
-                    unsafe {
-                        let _ = syscall!(KILL, pid, SIGKILL);
-                        let _ = syscall!(WAITID, P_PID, pid, 0, WEXITED, 0);
-                    }
+                    discard(pid, pidfd, true);
                 }
                 // Suspended until the child was done: as if it ran.
                 _ => {}
@@ -1292,8 +1280,9 @@ mod spawn {
         }
         let pidfd = match pidfd {
             Some(pidfd) => pidfd,
-            // The child is ours and has not been waited for: its
-            // identifier cannot have been reused.
+            // An emulator that does not know CLONE_PIDFD. Opened by the
+            // number, which may already name another process: see
+            // `discard`.
             // SAFETY: no memory is involved.
             None => match unsafe { syscall!(PIDFD_OPEN, pid, 0) } {
                 // SAFETY: the descriptor was just created (close-on-exec,
@@ -1301,11 +1290,7 @@ mod spawn {
                 Ok(fd) => unsafe { OwnedHandle::from_raw(fd as i32) },
                 Err(error) => {
                     // A child that cannot be tracked cannot be returned.
-                    // SAFETY: no memory is involved.
-                    unsafe {
-                        let _ = syscall!(KILL, pid, SIGKILL);
-                        let _ = syscall!(WAITID, P_PID, pid, 0, WEXITED, 0);
-                    }
+                    discard(pid, -1, true);
                     return Err(error);
                 }
             },
@@ -1315,6 +1300,51 @@ mod spawn {
             pidfd,
             listener,
         })
+    }
+
+    /// Kills a child that is not to be returned, if `kill`, and collects
+    /// it: by its pidfd when there is one (`pidfd` is not -1), which names
+    /// that process and no other; by its number otherwise.
+    ///
+    /// The number is the child's as long as no one has collected it. This
+    /// code has not, but the kernel does as soon as the child exits when
+    /// `SIGCHLD` is ignored (`process::unix::ignore_signal`) or has
+    /// `SA_NOCLDWAIT`, and another thread may, with a wait for any child
+    /// (`process::linux::wait` with `WaitFor::Any`): the number is then
+    /// free, and can be another process's by the time it is signalled.
+    /// Only a child without a pidfd is left to that race, under an
+    /// emulator that does not know `CLONE_PIDFD`, or where a system call
+    /// filter refuses `pidfd_send_signal`; and its collection on Linux 5.2
+    /// and 5.3, which have pidfds and no wait for one.
+    fn discard(pid: usize, pidfd: i32, kill: bool) {
+        if pidfd >= 0 {
+            let signalled = if kill {
+                contain::pidfd_send_signal(pidfd, SIGKILL as i32)
+            } else {
+                Ok(())
+            };
+            if !matches!(
+                signalled,
+                Err(error) if matches!(error.raw_os_error(), errno::ENOSYS | errno::EPERM)
+            ) {
+                // SAFETY: no memory is involved (no `siginfo` is asked
+                // for).
+                let waited = unsafe { syscall!(WAITID, P_PIDFD, pidfd, 0, WEXITED, 0) };
+                // `P_PIDFD` is from Linux 5.4, CLONE_PIDFD from 5.2.
+                if matches!(waited, Err(error) if error.raw_os_error() == errno::EINVAL) {
+                    // SAFETY: as above.
+                    let _ = unsafe { syscall!(WAITID, P_PID, pid, 0, WEXITED, 0) };
+                }
+                return;
+            }
+        }
+        // SAFETY: no memory is involved.
+        unsafe {
+            if kill {
+                let _ = syscall!(KILL, pid, SIGKILL);
+            }
+            let _ = syscall!(WAITID, P_PID, pid, 0, WEXITED, 0);
+        }
     }
 
     /// `fork`: `None` in the child.
@@ -1346,19 +1376,15 @@ mod spawn {
             // SAFETY: the descriptor was just created for us.
             unsafe { OwnedHandle::from_raw(pidfd) }
         } else {
-            // The child is ours and has not been waited for: its
-            // identifier cannot have been reused.
+            // Opened by the number, which may already name another
+            // process: see `discard`.
             // SAFETY: no memory is involved.
             match unsafe { syscall!(PIDFD_OPEN, pid, 0) } {
                 // SAFETY: the descriptor was just created.
                 Ok(fd) => unsafe { OwnedHandle::from_raw(fd as i32) },
                 Err(error) => {
                     // A child that cannot be tracked cannot be returned.
-                    // SAFETY: no memory is involved.
-                    unsafe {
-                        let _ = syscall!(KILL, pid, SIGKILL);
-                        let _ = syscall!(WAITID, P_PID, pid, 0, WEXITED, 0);
-                    }
+                    discard(pid, -1, true);
                     return Err(error);
                 }
             }

@@ -452,8 +452,12 @@ pub fn set_time_offsets(offsets: &TimeOffsets) -> Result<()> {
 /// The descriptor names that process even after it has exited and its
 /// identifier was given to another. That holds from the moment it is
 /// opened: `pid` itself is only safe to use while it cannot have been
-/// reused, which is the case of a child not yet waited for, and of the
-/// caller.
+/// reused, which is the case of the caller, and of a child that no one
+/// has waited for. The system waits for children itself, as they exit,
+/// when `SIGCHLD` is ignored
+/// ([`ignore_signal`](crate::process::unix::ignore_signal)), and another
+/// thread may, with [`wait`] for [`WaitFor::Any`]: then even a child's
+/// number may be another process's by the time it is opened.
 ///
 /// The handle is close-on-exec, becomes readable when the process exits
 /// (see the [module documentation](self#process-descriptors)), and is
