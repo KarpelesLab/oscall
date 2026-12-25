@@ -2624,8 +2624,8 @@ fn transmit_flags(flags: TransmitFlags, packets: bool, reuse: bool) -> Result<u3
 
 /// A part of a file to send on a socket: `len` bytes from `offset`, or
 /// with `None` everything from `offset` to the end. The handle is open
-/// for reading and stays open until the operation is complete: see
-/// `Operation::send_file`.
+/// for reading; the operation sends from a duplicate of it, which it
+/// keeps until it is over: see `Operation::send_file`.
 ///
 /// The offset is the system's only on a handle open for overlapped
 /// operation ([`open`]): on another, `TransmitFile` sends from the
@@ -2730,6 +2730,80 @@ impl<'a> KeptPacket<'a> {
     }
 }
 
+/// Puts in `slot`, which is empty, a duplicate of the handle of `file`,
+/// for a send that reads the file, and returns it. The system uses the
+/// handle it is given until the operation is complete, and the
+/// caller's borrow ends when the start returns: closed, its number could
+/// be given to another file, which the system would then send. The
+/// duplicate is the same open file (its position, its mode), and is
+/// closed by [`release_files`] once the operation is over.
+///
+/// `DuplicateHandle`.
+fn hold_file(
+    file: BorrowedHandle<'_>,
+    slot: &core::sync::atomic::AtomicPtr<core::ffi::c_void>,
+) -> Result<*mut core::ffi::c_void> {
+    let held = crate::sys::io::duplicate(file)?.into_raw();
+    slot.store(held, core::sync::atomic::Ordering::Release);
+    Ok(held)
+}
+
+/// Makes each element of a file of `elements` name a duplicate of the
+/// handle of its file ([`hold_file`]), kept in `slots`: one for each run
+/// of elements of the same file, so `slots` has at least as many as
+/// there are elements of files ([`file_elements`]).
+fn hold_packet_files(
+    elements: &mut [sys_net::PacketElement],
+    slots: &[core::sync::atomic::AtomicPtr<core::ffi::c_void>],
+) -> Result<()> {
+    let mut slots = slots.iter();
+    let mut last: Option<(*mut core::ffi::c_void, *mut core::ffi::c_void)> = None;
+    for element in elements
+        .iter_mut()
+        .filter(|element| element.flags & sys_net::TP_ELEMENT_FILE != 0)
+    {
+        if let Some((file, held)) = last
+            && file == element.file
+        {
+            element.file = held;
+            continue;
+        }
+        let slot = slots.next().ok_or(ErrorKind::InvalidInput)?;
+        // SAFETY: the number is that of the handle of a `FilePart`,
+        // borrowed for the call that starts the operation, which is the
+        // one going on.
+        let file = unsafe { BorrowedHandle::borrow_raw(element.file) };
+        let held = hold_file(file, slot)?;
+        last = Some((element.file, held));
+        element.file = held;
+    }
+    Ok(())
+}
+
+/// How many elements of `elements` are parts of files.
+#[cfg(feature = "alloc")]
+fn file_elements(elements: &[sys_net::PacketElement]) -> usize {
+    elements
+        .iter()
+        .filter(|element| element.flags & sys_net::TP_ELEMENT_FILE != 0)
+        .count()
+}
+
+/// Closes the duplicates `slots` hold ([`hold_file`]), and empties them:
+/// for an operation that is over, or that was not started. Each is taken
+/// from its slot by one caller alone, so that this may be called through
+/// `&self`, from several threads at once.
+fn release_files(slots: &[core::sync::atomic::AtomicPtr<core::ffi::c_void>]) {
+    for slot in slots {
+        let held = slot.swap(core::ptr::null_mut(), core::sync::atomic::Ordering::AcqRel);
+        if !held.is_null() {
+            // SAFETY: a duplicate `hold_file` made, which the slot owned,
+            // and which no operation in flight uses.
+            drop(unsafe { OwnedHandle::from_raw(held) });
+        }
+    }
+}
+
 /// A socket that a send of a file or of packets disconnected for reuse
 /// (`TF_REUSE_SOCKET`): see `Operation::send_file_and_reuse`.
 ///
@@ -2786,6 +2860,7 @@ mod operation {
     use core::fmt;
     use core::num::NonZeroU32;
     use core::ptr::{self, NonNull};
+    use core::sync::atomic::AtomicPtr;
     use core::time::Duration;
 
     use super::{
@@ -2885,6 +2960,11 @@ mod operation {
         file_buffers: sys_net::TransmitBuffers,
         /// The elements `TransmitPackets` sends.
         packets: Vec<sys_net::PacketElement>,
+        /// The duplicates of the handles of the files `TransmitFile` or
+        /// `TransmitPackets` reads, which the system is given: null once
+        /// closed, which is done as soon as the operation is known to be
+        /// over.
+        files: Vec<AtomicPtr<c_void>>,
         /// The message of `WSARecvMsg` or `WSASendMsg`, where the system
         /// writes the length of the address, of the control data and the
         /// flags when a receive completes.
@@ -2893,6 +2973,38 @@ mod operation {
         slices: Vec<RawIoSlice>,
         /// The control data of a message, aligned as the system wants it.
         control: Vec<usize>,
+    }
+
+    impl Inner {
+        /// The handle, the offset and the length `TransmitFile` is given
+        /// for `file`: a duplicate of its handle, which the operation
+        /// keeps ([`hold_file`](super::hold_file)), or nothing.
+        fn hold(&mut self, file: Option<FilePart<'_>>) -> Result<(*mut c_void, u64, u32)> {
+            let Some(part) = file else {
+                return Ok((ptr::null_mut(), 0, 0));
+            };
+            self.files
+                .try_reserve(1)
+                .map_err(|_| ErrorKind::OutOfMemory)?;
+            self.files.push(AtomicPtr::new(ptr::null_mut()));
+            let held = super::hold_file(part.file, &self.files[0])?;
+            Ok((held, part.offset, part.len.map_or(0, NonZeroU32::get)))
+        }
+
+        /// Makes `elements` those `TransmitPackets` is given, each file
+        /// named by a duplicate of its handle, which the operation keeps
+        /// ([`hold_packet_files`](super::hold_packet_files)).
+        fn hold_packets(&mut self, mut elements: Vec<sys_net::PacketElement>) -> Result<()> {
+            let files = super::file_elements(&elements);
+            self.files
+                .try_reserve_exact(files)
+                .map_err(|_| ErrorKind::OutOfMemory)?;
+            self.files
+                .extend((0..files).map(|_| AtomicPtr::new(ptr::null_mut())));
+            super::hold_packet_files(&mut elements, &self.files)?;
+            self.packets = elements;
+            Ok(())
+        }
     }
 
     /// The memory of one overlapped operation at a time, and the means to
@@ -2958,6 +3070,7 @@ mod operation {
                 records_kind: Records::Plain,
                 file_buffers: sys_net::TransmitBuffers::NONE,
                 packets: Vec::new(),
+                files: Vec::new(),
                 msg: sys_net::WsaMsg::EMPTY,
                 slices: Vec::new(),
                 control: Vec::new(),
@@ -3061,6 +3174,8 @@ mod operation {
                     (false, true)
                 }
             };
+            super::release_files(&inner.files);
+            inner.files.clear();
             inner.target = target;
             inner.overlapped.internal = STATUS_PENDING as usize;
             inner.overlapped.internal_high = 0;
@@ -3085,6 +3200,7 @@ mod operation {
                     Err(error) => {
                         (*inner).kind = Kind::Idle;
                         (*inner).fills = false;
+                        super::release_files(&(*inner).files);
                         Err(error)
                     }
                 }
@@ -4017,12 +4133,20 @@ mod operation {
         /// is the count of bytes sent. The system reads the file itself,
         /// through its cache: nothing passes through the program.
         ///
-        /// `file` is open for reading, overlapped or not, and **stays
-        /// open until the operation is complete**: closed as soon as
-        /// this had returned, the operation failed
-        /// ([`BadHandle`](ErrorKind::BadHandle)), and on x86_64 the
-        /// connection took no other file afterwards (measured). The
-        /// position of a handle that has one is not where the file is
+        /// `file` is open for reading, overlapped or not. The system is
+        /// given a **duplicate of its handle** (`DuplicateHandle`), which
+        /// the operation keeps until it is over: it closes it once it
+        /// knows the operation is complete ([`result`](Self::result),
+        /// and what calls it), when the next operation starts, or when it
+        /// is dropped. `file` may thus be closed as soon as this has
+        /// returned, and the send goes on: given the caller's handle,
+        /// the operation had failed
+        /// ([`BadHandle`](ErrorKind::BadHandle)) with it closed, and the
+        /// number of a handle closed is given to the next one opened,
+        /// which the system would have sent. The duplicate is the same
+        /// open file: until it is closed, the file is open as `file` had
+        /// it (its sharing, a deletion that waits for the last handle).
+        /// The position of a handle that has one is not where the file is
         /// read from, and the system moves it all the same, to the end
         /// of what was sent, on most machines and not on all (measured):
         /// it is not to be relied on once the handle was given to this.
@@ -4169,13 +4293,9 @@ mod operation {
             let reuse = reused.is_some();
             let inner = self.prepare(socket as *mut c_void, memory)?;
             inner.socket = reused;
-            let (handle, offset, len) = match file {
-                Some(part) => (
-                    part.file.as_raw(),
-                    part.offset,
-                    part.len.map_or(0, NonZeroU32::get),
-                ),
-                None => (ptr::null_mut(), 0, 0),
+            let (handle, offset, len) = match inner.hold(file) {
+                Ok(file) => file,
+                Err(error) => return self.transmitted(reuse, Err(error)),
             };
             inner.overlapped.offset = offset as u32;
             inner.overlapped.offset_high = (offset >> 32) as u32;
@@ -4190,7 +4310,8 @@ mod operation {
             });
             // SAFETY: the structure, the description of the buffers and
             // the buffers are owned by the allocation, which lives until
-            // the operation is complete, as does a socket to reuse.
+            // the operation is complete, as do a socket to reuse and the
+            // duplicate of the file.
             let started = unsafe {
                 sys_net::transmit_file(
                     socket,
@@ -4219,7 +4340,9 @@ mod operation {
         /// [`send_file_flags`](Self::send_file_flags) from memory the
         /// caller keeps: `head` and `tail` are what the system sends
         /// before and after the file. The outcome is the count of every
-        /// byte sent; there is nothing to take back.
+        /// byte sent; there is nothing to take back. The file is the
+        /// operation's to keep, as for `send_file_flags`: a duplicate of
+        /// its handle.
         ///
         /// `TransmitFile`.
         ///
@@ -4242,13 +4365,9 @@ mod operation {
             let head_len = u32::try_from(head.len()).map_err(|_| ErrorKind::InvalidInput)?;
             let tail_len = u32::try_from(tail.len()).map_err(|_| ErrorKind::InvalidInput)?;
             let inner = self.prepare(socket as *mut c_void, Memory::None)?;
-            let (handle, offset, len) = match file {
-                Some(part) => (
-                    part.file.as_raw(),
-                    part.offset,
-                    part.len.map_or(0, NonZeroU32::get),
-                ),
-                None => (ptr::null_mut(), 0, 0),
+            let (handle, offset, len) = match inner.hold(file) {
+                Ok(file) => file,
+                Err(error) => return self.started(Kind::Transfer, Err(error)),
             };
             inner.overlapped.offset = offset as u32;
             inner.overlapped.offset_high = (offset >> 32) as u32;
@@ -4259,10 +4378,10 @@ mod operation {
                 tail_len,
             };
             let buffers = (head_len != 0 || tail_len != 0).then_some(&raw const inner.file_buffers);
-            // SAFETY: the structure and the description of the buffers
-            // are owned by the allocation, which lives until the
-            // operation is complete; the memory is the caller's to keep
-            // until then.
+            // SAFETY: the structure, the description of the buffers and
+            // the duplicate of the file are owned by the allocation, which
+            // lives until the operation is complete; the memory is the
+            // caller's to keep until then.
             let started = unsafe {
                 sys_net::transmit_file(
                     socket,
@@ -4287,8 +4406,10 @@ mod operation {
         /// [`take_buffers`](Self::take_buffers) hands back the buffers of
         /// the elements of memory, in their order.
         ///
-        /// What `send_file` says of a file holds for each of them: it
-        /// **stays open until the operation is complete**.
+        /// What `send_file` says of a file holds for each of them: the
+        /// system is given a duplicate of its handle, which the operation
+        /// keeps until it is over (one for elements that follow each
+        /// other on the same handle).
         ///
         /// Fails with [`InvalidInput`](ErrorKind::InvalidInput) for more
         /// than `u32::MAX` elements, a buffer of more than `u32::MAX`
@@ -4374,11 +4495,14 @@ mod operation {
             let reuse = reused.is_some();
             let inner = self.prepare(socket as *mut c_void, Memory::Many(bufs))?;
             inner.socket = reused;
-            inner.packets = elements;
+            if let Err(error) = inner.hold_packets(elements) {
+                return self.transmitted(reuse, Err(error));
+            }
             let packets = inner.packets.as_ptr();
             // SAFETY: the structure, the elements and the buffers are
             // owned by the allocation, which lives until the operation is
-            // complete, as does a socket to reuse.
+            // complete, as do a socket to reuse and the duplicates of the
+            // files.
             let started = unsafe {
                 sys_net::transmit_packets(socket, packets, count, self.overlapped().cast(), flags)
             };
@@ -4388,7 +4512,9 @@ mod operation {
         /// [`send_packets_flags`](Self::send_packets_flags) from memory
         /// the caller keeps: the elements of memory of `packets` are sent
         /// from where they are. `packets` itself is copied, and may go as
-        /// soon as this returns; there are no buffers to take back.
+        /// soon as this returns; there are no buffers to take back. The
+        /// files are the operation's to keep, as for
+        /// `send_packets_flags`: duplicates of their handles.
         ///
         /// `TransmitPackets`.
         ///
@@ -4414,11 +4540,14 @@ mod operation {
                 elements.push(packet.element()?);
             }
             let inner = self.prepare(socket as *mut c_void, Memory::None)?;
-            inner.packets = elements;
+            if let Err(error) = inner.hold_packets(elements) {
+                return self.started(Kind::Transfer, Err(error));
+            }
             let packets = inner.packets.as_ptr();
-            // SAFETY: the structure and the elements are owned by the
-            // allocation, which lives until the operation is complete;
-            // the memory they name is the caller's to keep until then.
+            // SAFETY: the structure, the elements and the duplicates of
+            // the files are owned by the allocation, which lives until
+            // the operation is complete; the memory they name is the
+            // caller's to keep until then.
             let started = unsafe {
                 sys_net::transmit_packets(socket, packets, count, self.overlapped().cast(), flags)
             };
@@ -4769,9 +4898,11 @@ mod operation {
                 return None;
             }
             // SAFETY: the operation is complete: the system writes
-            // nothing any more.
-            let bytes =
-                unsafe { ptr::read_volatile(&raw const (*self.overlapped()).internal_high) };
+            // nothing any more, and uses the files no more.
+            let bytes = unsafe {
+                super::release_files(&(*self.0.as_ptr()).files);
+                ptr::read_volatile(&raw const (*self.overlapped()).internal_high)
+            };
             Some(outcome(status, bytes))
         }
 
@@ -4951,7 +5082,9 @@ mod operation {
             }
             // SAFETY: the allocation was made by `Box` in `new`, nothing
             // is in flight, and nothing else refers to it.
-            drop(unsafe { Box::from_raw(self.0.as_ptr()) });
+            let inner = unsafe { Box::from_raw(self.0.as_ptr()) };
+            super::release_files(&inner.files);
+            drop(inner);
         }
     }
 
@@ -5016,10 +5149,11 @@ mod operation {
 
         /// `len` bytes of the file of `file` from `offset`, or with
         /// `None` everything from `offset` to the end of the file
-        /// (`TP_ELEMENT_FILE`). The handle is open for reading and
-        /// stays open until the operation is complete: see
-        /// [`Operation::send_file`]. Open it for overlapped operation
-        /// ([`open`](super::open)), as for [`KeptPacket::file`].
+        /// (`TP_ELEMENT_FILE`). The handle is open for reading; the
+        /// operation sends from a duplicate of it, which it keeps until
+        /// it is over: see [`Operation::send_file`]. Open it for
+        /// overlapped operation ([`open`](super::open)), as for
+        /// [`KeptPacket::file`].
         pub fn file(file: crate::BorrowedHandle<'a>, offset: u64, len: Option<NonZeroU32>) -> Self {
             Self {
                 data: PacketData::File(FilePart::new(file, offset, len)),

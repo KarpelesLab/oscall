@@ -553,6 +553,44 @@ fn pinned_operations_with_room() {
     .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
     assert_eq!(transmit.result().unwrap().unwrap(), expected.len());
+    // The files are the operation's to keep, as duplicates of their
+    // handles: those given may be closed once it is started.
+    let open = || windows::open(path.to_str().unwrap(), &OpenOptions::new().read(true)).unwrap();
+    let closed = open();
+    connect
+        .as_mut()
+        .send_file(
+            &client,
+            Some(FilePart::new(
+                closed.as_handle(),
+                1000,
+                NonZeroU32::new(3000),
+            )),
+            TransmitFlags::empty(),
+        )
+        .unwrap();
+    drop(closed);
+    assert!(receive(3000) == content[1000..4000]);
+    assert_eq!(wait(&connect).unwrap(), 3000);
+    let closed = open();
+    {
+        let packets = [
+            KeptPacket::file(FilePart::new(closed.as_handle(), 0, NonZeroU32::new(10))),
+            KeptPacket::memory(&words[..6]),
+            KeptPacket::file(FilePart::new(closed.as_handle(), 4990, None)),
+        ];
+        // SAFETY: as above.
+        unsafe {
+            transmit
+                .as_mut()
+                .send_packets(&client, &packets, TransmitFlags::empty())
+        }
+        .unwrap();
+    }
+    drop(closed);
+    let expected = [&content[..10], &words[..6], &content[4990..]].concat();
+    assert!(receive(expected.len()) == expected);
+    assert_eq!(wait(&transmit).unwrap(), expected.len());
 
     // Datagrams with control data.
     let receiver = net::socket(Family::Ipv4, Type::Datagram, Protocol::Default).unwrap();
@@ -2161,26 +2199,46 @@ mod more {
         assert_eq!(done[0].key(), 6);
         assert_eq!(done[0].result().unwrap_err().kind(), ErrorKind::Canceled);
 
-        // The file is read through its handle for as long as the
-        // operation runs: closed under it, the operation fails, or was
-        // quick enough. Last, because of what it leaves of the
-        // connection: on x86_64 the next file sent on it failed with the
-        // code 22, having started; on aarch64 it did not.
+        // The operation sends from a duplicate of the handle, which it
+        // keeps: the file closed as soon as the send is started, and
+        // another opened (which may well be given the number of the one
+        // closed), what comes is the first file, whole.
+        let other = dir.join("other");
+        std::fs::write(&other, vec![0xeeu8; 300_000]).unwrap();
         let closed = fs::open(path, &OpenOptions::new().read(true)).unwrap();
         send.send_file(&client, &closed, 0, NonZeroU32::new(250_000))
             .unwrap();
         drop(closed);
+        let reopened = fs::open(other.to_str().unwrap(), &OpenOptions::new().read(true)).unwrap();
+        assert!(receive(250_000) == content[..250_000]);
         let outcome = send.wait(Some(LONG)).expect("it completes");
-        note!("a file whose handle is closed once the send is started: {outcome:?}");
-        match outcome {
-            Ok(count) => assert_eq!(count, 250_000),
-            Err(error) => assert_eq!(error.kind(), ErrorKind::BadHandle),
-        }
+        assert_eq!(outcome.unwrap(), 250_000);
         collect(&port, 1);
-        if let Ok(()) = send.send_file(&client, &file, 0, NonZeroU32::new(1000)) {
-            let after = send.wait(Some(LONG)).expect("it completes");
-            note!("and the next file sent on that connection: {after:?}");
-            collect(&port, 1);
+        drop(reopened);
+        // And the connection goes on.
+        send.send_file(&client, &file, 0, NonZeroU32::new(1000))
+            .unwrap();
+        assert!(receive(1000) == content[..1000]);
+        assert_eq!(send.wait(Some(LONG)).expect("it completes").unwrap(), 1000);
+        collect(&port, 1);
+        // The duplicate is closed once the operation is known to be over,
+        // the `Operation` still alive: the file can then be opened with
+        // nothing shared, which no other open handle allows.
+        let alone = dir.join("alone");
+        std::fs::write(&alone, b"0123456789").unwrap();
+        let held = fs::open(alone.to_str().unwrap(), &OpenOptions::new().read(true)).unwrap();
+        send.send_file(&client, &held, 0, None).unwrap();
+        drop(held);
+        assert!(receive(10) == b"0123456789");
+        assert_eq!(send.wait(Some(LONG)).expect("it completes").unwrap(), 10);
+        collect(&port, 1);
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&alone)
+                .unwrap();
         }
     }
 
@@ -2475,6 +2533,33 @@ mod more {
             send.take_buffers().unwrap(),
             [b"first ".to_vec(), b" then ".to_vec()]
         );
+
+        // The files of packets may be closed once the send is started:
+        // the operation sends from duplicates of their handles. Two
+        // files, their parts in turn.
+        let second_path = dir.join("second");
+        let second: Vec<u8> = (0..1000u32).map(|i| (i % 13) as u8 + 100).collect();
+        std::fs::write(&second_path, &second).unwrap();
+        let first = windows::open(path.to_str().unwrap(), &OpenOptions::new().read(true)).unwrap();
+        let other = windows::open(
+            second_path.to_str().unwrap(),
+            &OpenOptions::new().read(true),
+        )
+        .unwrap();
+        let packets = vec![
+            Packet::file(first.as_handle(), 0, NonZeroU32::new(100)),
+            Packet::file(first.as_handle(), 100, NonZeroU32::new(100)),
+            Packet::file(other.as_handle(), 0, None),
+            Packet::memory(b"|".to_vec()),
+            Packet::file(first.as_handle(), 19_000, None),
+        ];
+        send.send_packets(&client, packets).unwrap();
+        drop(first);
+        drop(other);
+        let expected = [&content[..200], &second[..], b"|", &content[19_000..]].concat();
+        assert!(receive(expected.len()) == expected);
+        assert_eq!(collect(&port, 1)[0].result().unwrap(), expected.len());
+        assert_eq!(send.take_buffers().unwrap(), [b"|".to_vec()]);
 
         // The same parts of a handle that is not open for overlapped
         // operation, whose position is elsewhere: what the system sends

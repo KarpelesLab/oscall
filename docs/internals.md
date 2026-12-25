@@ -1554,7 +1554,16 @@ the same on every system, and the whole resolver of Linux.
     waited for the bytes waited for ever), and on x86_64, 64 and 32 bits,
     the next `TransmitFile` on that connection was started and completed
     with the code 22 (`ERROR_BAD_COMMAND`), where on aarch64 it stayed
-    in flight like one on a connection nothing had failed on. A file
+    in flight like one on a connection nothing had failed on. Since the
+    number of a closed handle is given to the next one opened, the
+    system could as well have read another file, which the program had
+    not given it: the operations give it a duplicate of each file's
+    handle instead (`DuplicateHandle`), kept in the allocation of an
+    `Operation`, in a `PinnedOperation` and, for packets, in its
+    `TransmitRoom`, and closed when the operation is known to be over
+    (its outcome read, the next one started, or the operation dropped).
+    Elements of packets that follow each other on one handle share a
+    duplicate. A file
     handle open for
     overlapped operation is taken as well as one that is not. On a
     socket that is not connected it fails at the start (`WSAENOTCONN`),

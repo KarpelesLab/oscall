@@ -5,6 +5,7 @@ use core::fmt;
 use core::marker::PhantomPinned;
 use core::pin::Pin;
 use core::ptr;
+use core::sync::atomic::AtomicPtr;
 use core::time::Duration;
 
 use super::{
@@ -104,7 +105,10 @@ enum Kind {
 /// connecting, sending a file, watching) is safe. What is said of an
 /// `Operation` otherwise holds: the completion of the operation names it
 /// by [`id`](Self::id), it belongs to the thread that started it, and
-/// the handle should stay open until it is over.
+/// the handle should stay open until it is over. The files it sends are
+/// its own to keep: the system is given a duplicate of the handle of
+/// each, which the operation closes once it knows it is over, when the
+/// next operation starts, or when it is dropped.
 #[cfg_attr(
     feature = "alloc",
     doc = "\nSee also the heap-backed [`Operation`](super::Operation)."
@@ -136,6 +140,13 @@ pub struct PinnedOperation<R = ()> {
     connect_taken: bool,
     /// What finishing an accept or a connect failed with.
     finish_error: Option<Error>,
+    /// The duplicate of the handle of the file `TransmitFile` reads,
+    /// which the system is given: null once closed, which is done as
+    /// soon as the operation is known to be over.
+    file: AtomicPtr<c_void>,
+    /// Those of the files of `TransmitPackets`, in the room (pinned with
+    /// the rest), or empty.
+    files: *const [AtomicPtr<c_void>],
     room: R,
     _pinned: PhantomPinned,
 }
@@ -179,6 +190,8 @@ impl<R> PinnedOperation<R> {
             finished: false,
             connect_taken: false,
             finish_error: None,
+            file: AtomicPtr::new(ptr::null_mut()),
+            files: ptr::slice_from_raw_parts(ptr::null(), 0),
             room,
             _pinned: PhantomPinned,
         })
@@ -220,10 +233,21 @@ impl<R> PinnedOperation<R> {
         if status == STATUS_PENDING {
             return None;
         }
+        // The system uses the files no more.
+        self.release_files();
         // SAFETY: the operation is complete: the system writes nothing
         // any more.
         let bytes = unsafe { ptr::read_volatile(&raw const self.overlapped.internal_high) };
         Some(outcome(status, bytes))
+    }
+
+    /// Closes the duplicates of the handles of the files of an operation
+    /// that is over, or that was not started.
+    fn release_files(&self) {
+        super::release_files(core::slice::from_ref(&self.file));
+        // SAFETY: empty, or slots of the room, which is pinned with
+        // `self` and lives as long.
+        super::release_files(unsafe { &*self.files });
     }
 
     /// Waits until the operation is complete and returns its outcome, or
@@ -295,6 +319,8 @@ impl<R> PinnedOperation<R> {
         this.finished = false;
         this.connect_taken = false;
         this.finish_error = None;
+        this.release_files();
+        this.files = ptr::slice_from_raw_parts(ptr::null(), 0);
         this.target = target;
         this.overlapped.internal = STATUS_PENDING as usize;
         this.overlapped.internal_high = 0;
@@ -314,6 +340,7 @@ impl<R> PinnedOperation<R> {
             }
             Err(error) => {
                 self.socket = None;
+                self.release_files();
                 Err(error)
             }
         }
@@ -617,9 +644,12 @@ impl<R> PinnedOperation<R> {
 
     /// Starts sending a file on `socket`, a connected stream, with `flags`.
     /// With no `file` nothing is sent, which with
-    /// [`DISCONNECT`](TransmitFlags::DISCONNECT) is a disconnect.
+    /// [`DISCONNECT`](TransmitFlags::DISCONNECT) is a disconnect. The
+    /// system is given a duplicate of the handle of `file`, which the
+    /// operation keeps until it is over, as `Operation::send_file` does:
+    /// `file` may be closed once this has returned.
     ///
-    /// `TransmitFile`.
+    /// `TransmitFile` (and `DuplicateHandle`).
     pub fn send_file(
         self: Pin<&mut Self>,
         socket: impl AsSocket,
@@ -668,24 +698,27 @@ impl<R> PinnedOperation<R> {
         buffers: Option<*const sys_net::TransmitBuffers>,
         flags: u32,
     ) -> Result<()> {
-        let (handle, offset, len) = match file {
-            Some(part) => (
-                part.file.as_raw(),
-                part.offset,
-                part.len.map_or(0, core::num::NonZeroU32::get),
-            ),
-            None => (ptr::null_mut(), 0, 0),
-        };
-        self.overlapped.offset = offset as u32;
-        self.overlapped.offset_high = (offset >> 32) as u32;
         let kind = if self.socket.is_some() {
             Kind::Reuse
         } else {
             Kind::Transfer
         };
+        let (handle, offset, len) = match file {
+            Some(part) => match super::hold_file(part.file, &self.file) {
+                Ok(held) => (
+                    held,
+                    part.offset,
+                    part.len.map_or(0, core::num::NonZeroU32::get),
+                ),
+                Err(error) => return self.started(kind, Err(error)),
+            },
+            None => (ptr::null_mut(), 0, 0),
+        };
+        self.overlapped.offset = offset as u32;
+        self.overlapped.offset_high = (offset >> 32) as u32;
         // SAFETY: the structure is pinned and lives until the operation
-        // is complete, as does a socket to reuse; the rest is the
-        // caller's contract.
+        // is complete, as do a socket to reuse and the duplicate of the
+        // file; the rest is the caller's contract.
         let started = unsafe {
             sys_net::transmit_file(
                 socket,
@@ -728,6 +761,7 @@ impl<R> Drop for PinnedOperation<R> {
                 )
             };
         }
+        self.release_files();
     }
 }
 
@@ -823,10 +857,12 @@ impl PinnedOperation<AcceptRoom> {
 
 /// The room of a [`PinnedOperation`] that sends files with buffers before
 /// and after them, and packets: the description of the two buffers, and
-/// up to `N` elements.
+/// up to `N` elements, with the duplicates of the handles of their files.
 pub struct TransmitRoom<const N: usize> {
     buffers: sys_net::TransmitBuffers,
     elements: [sys_net::PacketElement; N],
+    /// The duplicates of the handles of the files of the elements.
+    files: [AtomicPtr<c_void>; N],
 }
 
 // SAFETY: what the pointers name is the caller's to keep while an
@@ -846,6 +882,7 @@ impl<const N: usize> TransmitRoom<N> {
                 place: sys_net::PacketPlace { offset: 0 },
                 file: ptr::null_mut(),
             }; N],
+            files: [const { AtomicPtr::new(ptr::null_mut()) }; N],
         }
     }
 }
@@ -971,10 +1008,16 @@ impl<const N: usize> PinnedOperation<TransmitRoom<N>> {
             Kind::Transfer
         };
         this.socket = reused;
+        let files: &[AtomicPtr<c_void>] = &this.room.files;
+        this.files = files;
+        if let Err(error) = super::hold_packet_files(&mut elements, files) {
+            return this.started(kind, Err(error));
+        }
         this.room.elements = elements;
-        // SAFETY: the structure and the elements are pinned and live until
-        // the operation is complete, as does a socket to reuse; the memory
-        // they name is the caller's to keep until then.
+        // SAFETY: the structure, the elements and the duplicates of the
+        // files are pinned and live until the operation is complete, as
+        // does a socket to reuse; the memory they name is the caller's to
+        // keep until then.
         let started = unsafe {
             sys_net::transmit_packets(
                 socket,
