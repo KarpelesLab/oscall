@@ -11,7 +11,7 @@
 #
 # On x86_64 the default targets are the x86_64 and i686 ones of musl and of
 # fullrust; on aarch64, aarch64 musl, and armv7 musl if the processor and
-# the kernel run 32-bit code (GitHub's arm64 runners do). A fullrust target
+# the kernel run 32-bit code (some of GitHub's arm64 runners do). A fullrust target
 # is built in its image ($FULLRUST_IMAGE), the others by the toolchain
 # installed, with rust-lld as the linker.
 #

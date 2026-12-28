@@ -100,16 +100,15 @@ jobs:
           # 32-bit x86 runs natively on x86_64.
           - { os: ubuntu-latest, target: i686-unknown-linux-musl }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
-          # 32-bit ARM twice. Under qemu-user, which is what most people
-          # who run such a program on another machine have; and natively
-          # on the arm64 runner, whose processor and kernel run 32-bit
-          # programs (measured: Neoverse-N2, CONFIG_COMPAT): there the
-          # system calls are the kernel's own, `clone3` included, which
-          # qemu-user does not have.
+          # 32-bit ARM under qemu-user, which is what most people who run
+          # such a program on another machine have. Not natively on the
+          # arm64 runner: only some of its machines run 32-bit programs
+          # (a Neoverse-N2 does, others answer `Exec format error`), so
+          # the job failed by the machine it was given. The kernel's own
+          # system calls for 32-bit ARM, `clone3` included, are those of
+          # the virtual machine below, and of the privileged container
+          # where the runner can.
           - { os: ubuntu-latest, target: armv7-unknown-linux-musleabihf, qemu: arm }
-          - os: ubuntu-24.04-arm
-            target: armv7-unknown-linux-musleabihf
-            name: armv7-unknown-linux-musleabihf, on an aarch64 kernel
           - { os: ubuntu-latest, target: riscv64gc-unknown-linux-musl, qemu: riscv64 }
     steps:
       - uses: actions/checkout@v7
