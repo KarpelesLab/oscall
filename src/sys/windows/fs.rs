@@ -1048,14 +1048,18 @@ pub(crate) fn io_priority_hint(handle: BorrowedHandle<'_>) -> Result<u32> {
 }
 
 pub(crate) fn set_io_priority_hint(handle: BorrowedHandle<'_>, hint: u32) -> Result<()> {
-    // SAFETY: the class reads a `FILE_IO_PRIORITY_HINT_INFO`, which is one
-    // 32-bit value, of the size given.
+    // Win32 declares one 32-bit value for this class and hands it to the
+    // system as it is, which refuses memory that is not aligned as its own
+    // structure is (`ERROR_NOACCESS`): that structure is what is given.
+    let info = FileIoPriorityHintInformation { hint };
+    // SAFETY: `info` is the structure the system reads for this class, of
+    // the size given and aligned as it wants it.
     cvt(unsafe {
         SetFileInformationByHandle(
             handle.as_raw(),
             FILE_IO_PRIORITY_HINT_INFO,
-            (&raw const hint).cast(),
-            size_of::<u32>() as u32,
+            (&raw const info).cast(),
+            size_of::<FileIoPriorityHintInformation>() as u32,
         )
     })
 }
