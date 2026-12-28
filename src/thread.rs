@@ -702,6 +702,44 @@ pub mod macos {
             .ok_or(ErrorKind::InvalidInput)?;
         sys::thread::set_io_policy(scope.raw(), raw)
     }
+
+    /// Tells whether the calling thread is in the background state
+    /// [`set_background`] puts a thread in: `getpriority` with
+    /// `PRIO_DARWIN_THREAD`.
+    ///
+    /// It is the state of the thread alone: that of its process
+    /// (`process::macos::background`) is another, and neither tells the
+    /// other. A thread of the [`Qos::Background`] class is not in it
+    /// either.
+    pub fn background() -> Result<bool> {
+        sys::thread::background()
+    }
+
+    /// Puts the calling thread in the background state, or takes it out
+    /// of it: `setpriority` with `PRIO_DARWIN_THREAD`, and
+    /// `PRIO_DARWIN_BG` or 0. No privilege is needed, and the system has
+    /// no form of it for another thread.
+    ///
+    /// A thread in the background state is scheduled at the lowest
+    /// priority, has its disk I/O throttled, and its network I/O
+    /// throttled on the sockets it opens from then on. The rest of the
+    /// process is not touched; `process::macos::set_background` does the
+    /// same to all of it.
+    ///
+    /// **It can remove the quality of service class of the thread.** The
+    /// system does not let a thread have both a class and this state: for
+    /// a thread that has a class ([`set_qos`], or the one it was created
+    /// with), either call, entering or leaving, takes the class away and
+    /// succeeds.
+    ///
+    /// # Errors
+    ///
+    /// [`PermissionDenied`](ErrorKind::PermissionDenied) for a thread of
+    /// a dispatch work queue, and for one whose scheduling policy or
+    /// priority was set through the `pthread` scheduling functions.
+    pub fn set_background(background: bool) -> Result<()> {
+        sys::thread::set_background(background)
+    }
 }
 
 /// What Windows alone offers for threads.

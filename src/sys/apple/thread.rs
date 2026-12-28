@@ -2,7 +2,7 @@
 
 use core::ffi::{c_char, c_int, c_void};
 
-use crate::sys::cvt;
+use crate::sys::{cvt, last_error, set_errno};
 use crate::{Error, ErrorKind, Result};
 
 /// `MAXTHREADNAMESIZE`: the size of a thread's name, with its NUL.
@@ -59,10 +59,16 @@ unsafe extern "C" {
     fn getiopolicy_np(iotype: c_int, scope: c_int) -> c_int;
     /// Returns 0, or -1 with `errno`.
     fn setiopolicy_np(iotype: c_int, scope: c_int, policy: c_int) -> c_int;
+    /// Returns the priority, which may be -1, or -1 with `errno`.
+    fn getpriority(which: c_int, who: u32) -> c_int;
+    /// Returns 0, or -1 with `errno`.
+    fn setpriority(which: c_int, who: u32, priority: c_int) -> c_int;
 }
 
 // sys/resource.h
 const IOPOL_TYPE_DISK: c_int = 0;
+const PRIO_DARWIN_THREAD: c_int = 3;
+const PRIO_DARWIN_BG: c_int = 0x1000;
 
 /// The `pthread` functions return the error number.
 fn check(code: c_int) -> Result<()> {
@@ -169,6 +175,36 @@ pub(crate) fn io_policy(scope: c_int) -> Result<c_int> {
 pub(crate) fn set_io_policy(scope: c_int, policy: c_int) -> Result<()> {
     // SAFETY: takes three integers.
     cvt(unsafe { setiopolicy_np(IOPOL_TYPE_DISK, scope, policy) }).map(drop)
+}
+
+/// Whether the calling thread is in the background state: `getpriority`
+/// answers 1 or 0 for `PRIO_DARWIN_THREAD`, and -1 with `errno`, cleared
+/// before the call, for an error.
+pub(crate) fn background() -> Result<bool> {
+    set_errno(0);
+    // SAFETY: no memory is involved; 0 is the calling thread, the one
+    // thread the system takes here.
+    let state = unsafe { getpriority(PRIO_DARWIN_THREAD, 0) };
+    if state == -1 {
+        let error = last_error();
+        if error.raw_os_error() != 0 {
+            return Err(error);
+        }
+    }
+    Ok(state != 0)
+}
+
+pub(crate) fn set_background(background: bool) -> Result<()> {
+    let priority = if background { PRIO_DARWIN_BG } else { 0 };
+    // SAFETY: no memory is involved; 0 is the calling thread.
+    let result = unsafe { setpriority(PRIO_DARWIN_THREAD, 0, priority) };
+    // The kernel answers -2, and no error, when it took a quality of
+    // service class away from the thread to do it: the state was set.
+    // The library's wrapper turns that into 0; either is a success here.
+    if result == -1 {
+        return Err(last_error());
+    }
+    Ok(())
 }
 
 pub(crate) fn id() -> u64 {

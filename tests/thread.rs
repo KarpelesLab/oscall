@@ -968,6 +968,39 @@ mod spawned {
         });
     }
 
+    /// The background state of a thread is its own: set, read back,
+    /// cleared, read back.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_background() {
+        super::on_new_thread(|| {
+            // A thread nothing was said about is not in it.
+            assert!(!system::background().unwrap());
+            system::set_background(true).unwrap();
+            assert!(system::background().unwrap());
+            // Entering it twice is entering it.
+            system::set_background(true).unwrap();
+            assert!(system::background().unwrap());
+            system::set_background(false).unwrap();
+            assert!(!system::background().unwrap());
+            system::set_background(false).unwrap();
+            assert!(!system::background().unwrap());
+        });
+        // The thread's was the thread's.
+        super::on_new_thread(|| assert!(!system::background().unwrap()));
+
+        // A thread with a quality of service class loses the class to
+        // the state, which is not an error.
+        super::on_new_thread(|| {
+            system::set_qos(system::Qos::Utility).unwrap();
+            assert!(!system::background().unwrap());
+            system::set_background(true).unwrap();
+            assert!(system::background().unwrap());
+            system::set_background(false).unwrap();
+            assert!(!system::background().unwrap());
+        });
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_qos() {
