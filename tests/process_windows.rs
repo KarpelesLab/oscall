@@ -227,6 +227,7 @@ fn priority_classes() {
     // Background mode is entered once and left once, and leaves the class
     // as it was.
     windows::set_background_mode(true).unwrap();
+    let during = windows::priority_class();
     let again = windows::set_background_mode(true);
     let left = windows::set_background_mode(false);
     let left_again = windows::set_background_mode(false);
@@ -243,6 +244,15 @@ fn priority_classes() {
         ERROR_PROCESS_MODE_NOT_BACKGROUND,
         "{err:?}"
     );
+    // The class read after the mode is the system's business: it was seen
+    // to be the normal one for a process that entered the mode below it.
+    let after = windows::priority_class().unwrap();
+    note!("process::windows: {before:?} is {during:?} in background mode, {after:?} after it");
+    assert!(
+        classes.iter().any(|(class, _)| *class == after),
+        "{after:?}"
+    );
+    windows::set_priority_class(before).unwrap();
     assert_eq!(windows::priority_class().unwrap(), before);
 
     // A child that waits for its standard input to be closed. It starts

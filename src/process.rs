@@ -2238,9 +2238,11 @@ pub mod windows {
     ///
     /// In background mode the system lowers the priorities it schedules
     /// the resources of the process and of its threads with, so that work
-    /// nobody waits for leaves the rest alone; leaving the mode puts back
-    /// what the process had when it entered it. [`priority_class`] does
-    /// not tell the mode.
+    /// nobody waits for leaves the rest alone; leaving the mode raises
+    /// them again. The priority class is not kept across the mode: a
+    /// process that entered it below the normal class was seen to read
+    /// the normal one after leaving, so set the class again if it
+    /// matters. [`priority_class`] does not tell the mode.
     ///
     /// # Errors
     ///
