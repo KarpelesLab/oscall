@@ -21,6 +21,10 @@ fn unsupported<T>() -> Result<T> {
     Err(ErrorKind::Unsupported.into())
 }
 
+pub(crate) fn physical_memory() -> Result<u64> {
+    unsupported()
+}
+
 pub(crate) fn map_anonymous(_len: usize, _options: &MapOptions) -> Result<*mut u8> {
     unsupported()
 }

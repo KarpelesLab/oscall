@@ -8,6 +8,10 @@
 //! version 1803, in `kernelbase.dll`: the two functions are looked up when
 //! first needed, so that a program still starts on the versions before.
 
+pub(crate) mod stats;
+
+pub(crate) use stats::physical_memory;
+
 use core::ffi::CStr;
 use core::ffi::c_void;
 use core::mem::MaybeUninit;

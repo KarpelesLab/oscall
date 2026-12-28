@@ -13,6 +13,10 @@
 //! - [`create_shared`] makes memory with a handle, that can be mapped more
 //!   than once, and by more than one process.
 //! - [`unmap`] releases a mapping.
+//! - [`physical_memory`] says how much memory the system has. What is free
+//!   and what the process uses is counted by each system in its own way,
+//!   and is in the extension modules (`system_memory`, `process_memory`,
+//!   `mem::macos::vm_statistics`).
 //! - [`MapOptions`] makes the same mappings with a say in where they go:
 //!   [at an address](MapOptions::at) that must be free,
 //!   [near one](MapOptions::hint) if the system will, or
@@ -149,6 +153,41 @@ pub fn page_size() -> usize {
 #[inline]
 pub fn allocation_granularity() -> usize {
     sys::mem::allocation_granularity()
+}
+
+/// The physical memory of the system, in bytes: what the system has to
+/// run programs in, whether it is in use or not.
+///
+/// It is what every system reports of itself in one call: `totalram` of
+/// `sysinfo` on Linux, the `hw.memsize` of `sysctl` on macOS, the
+/// `ullTotalPhys` of `GlobalMemoryStatusEx` on Windows. On Linux and on
+/// Windows that is the memory the kernel manages, a little less than what
+/// is installed (the firmware and the kernel keep some at boot); on macOS
+/// it is the memory of the machine. It is the machine's, or the virtual
+/// machine's: a container or a job that is limited to less is told the
+/// same.
+///
+/// This is the one figure the systems agree on. How much of the memory is
+/// free, how much a program may still get and how much it uses are
+/// counted differently by each, and are in the extension modules:
+/// `mem::linux::system_memory`, `mem::macos::vm_statistics` and
+/// `mem::windows::system_memory` for the system,
+/// `process_memory` in each for the calling process.
+///
+/// ```
+/// # fn main() -> oscall::Result<()> {
+/// # if cfg!(target_family = "wasm") { return Ok(()); }
+/// let total = oscall::mem::physical_memory()?;
+/// assert!(total > 0);
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Errors
+///
+/// [`ErrorKind::Unsupported`] on WebAssembly, whose host does not say.
+pub fn physical_memory() -> Result<u64> {
+    sys::mem::physical_memory()
 }
 
 flags! {
@@ -1133,8 +1172,10 @@ pub mod linux {
     use crate::{ErrorKind, Result, sys};
 
     mod maps;
+    mod stats;
 
     pub use maps::*;
+    pub use stats::*;
 
     /// The options of a mapping that only Linux has.
     pub trait MapOptionsExt: Sized {
@@ -1337,6 +1378,10 @@ pub mod macos {
     use super::{MapOptions, Protection};
     use crate::{Result, sys};
 
+    mod stats;
+
+    pub use stats::*;
+
     /// What the system knows of a mapping: see [`query`].
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     #[non_exhaustive]
@@ -1438,6 +1483,10 @@ pub mod macos {
 pub mod windows {
     use super::{MapOptions, Protection};
     use crate::{Result, sys};
+
+    mod stats;
+
+    pub use stats::*;
 
     mod sealed {
         pub trait Sealed {}

@@ -3,6 +3,10 @@
 //! The constants are those of `<sys/mman.h>`; none of these functions has a
 //! symbol variant on x86_64 or aarch64.
 
+pub(crate) mod stats;
+
+pub(crate) use stats::physical_memory;
+
 use core::ffi::{c_char, c_int, c_void};
 use core::mem::MaybeUninit;
 

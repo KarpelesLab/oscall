@@ -5,6 +5,9 @@
 //! supports uses unchanged.
 
 pub(crate) mod maps;
+pub(crate) mod stats;
+
+pub(crate) use stats::physical_memory;
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
