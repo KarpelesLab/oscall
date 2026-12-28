@@ -109,12 +109,25 @@ fn invalid_names_and_empty_lists() {
 
 #[test]
 fn calling_process() {
-    let _ = (
-        accounts::user_id(),
-        accounts::effective_user_id(),
-        accounts::group_id(),
-        accounts::effective_group_id(),
-    );
+    // What `id` says of a process created now, which has the identity of
+    // this one.
+    let ids = [
+        ("-ru", accounts::user_id()),
+        ("-u", accounts::effective_user_id()),
+        ("-rg", accounts::group_id()),
+        ("-g", accounts::effective_group_id()),
+    ];
+    for (option, id) in ids {
+        match std::process::Command::new("id").arg(option).output() {
+            Ok(output) if output.status.success() => {
+                let said = String::from_utf8_lossy(&output.stdout);
+                assert_eq!(said.trim(), id.to_string(), "id {option}");
+            }
+            other => common::note(&format!(
+                "skipped: no `id {option}` to compare with: {other:?}"
+            )),
+        }
+    }
     let count = accounts::groups(&mut []).unwrap();
     let mut ids = vec![0; count];
     assert_eq!(accounts::groups(&mut ids).unwrap(), count);
