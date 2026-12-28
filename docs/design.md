@@ -340,9 +340,12 @@ and the disk I/O policy of the thread or of the process on macOS; a
 priority, affinity, the background mode and the I/O priority of the thread
 on Windows, where `fs::windows` has the I/O priority hint of a file
 handle), `process::unix` (signals, groups and sessions,
-limits of the process and of a child, the user, groups and file creation
-mask of a child, `fork`), `process::unix::accounts` (user and group records,
-membership and local file cursors), `process::unix::signals` (thread masks,
+limits of the process and of a child, the nice value of a process, of a
+process group or of the processes of a user, the user, groups and file creation
+mask of a child, `fork`), `process::unix::accounts` (the user and the groups
+of the process, user and group records,
+membership and local file cursors), `process::macos` (the background state
+of a process), `process::unix::signals` (thread masks,
 pending signals, synchronous waits, timed waits on Linux and fullrust,
 delivery and handlers), `process::linux` (namespaces, the maps of a
 user namespace and the clock offsets of a time namespace, process
@@ -371,7 +374,8 @@ another process; the user and groups of the calling thread; `uname`),
 on memory, processor time and the number of processes, accounting,
 terminating a whole tree, also when the parent ends; the privileges of
 the process's access token: looking one up, whether it is held, enabling
-and disabling it).
+and disabling it; the priority class of the process and of one there is
+a handle to, and background mode).
 
 ## Left out, and why
 
@@ -677,10 +681,16 @@ was none of to test against.
   (`pthread_getattr_np`), and oscall calls neither. `mem::linux::query`
   on the address of a local variable gives the mapping the stack is in,
   which is not the stack when the kernel has merged it with a neighbour.
-- **A portable priority for a thread.** A nice value (Linux, per thread
-  there), a quality of service class (macOS) and a priority within a
-  priority class (Windows) are three scales with no meaning in common:
-  each is in its extension.
+- **A portable priority for a thread or a process.** A nice value (Linux,
+  per thread there), a quality of service class (macOS) and a priority
+  within a priority class (Windows) are three scales with no meaning in
+  common: each is in its extension. So are those of a process: a nice
+  value on Linux and macOS (`process::unix::nice`, which on Linux is
+  still one thread's, or that of every thread of a group or of a user),
+  a priority class on Windows (`process::windows::priority_class`), and
+  the two states for work nobody waits for, which throttle different
+  things (`process::macos::set_background`,
+  `process::windows::set_background_mode`).
 - **A portable I/O priority.** Linux has a class and a level per thread,
   which only some I/O schedulers look at (`ioprio_set`); macOS a policy
   per thread or per process, which says whose requests are delayed behind
