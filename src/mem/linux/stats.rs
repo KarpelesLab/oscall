@@ -1,5 +1,5 @@
-//! How much memory there is: the system's as `sysinfo` counts it, the
-//! process's as `/proc/self/statm` does.
+//! How much memory there is: the system's as `sysinfo` counts it and as
+//! `/proc/meminfo` does, the process's as `/proc/self/statm` does.
 
 use crate::{Result, sys};
 
@@ -44,7 +44,7 @@ pub struct SystemMemory {
 /// the memory the kernel can take back, which is most of what a program
 /// may still get on a system that has run for a while. The kernel's own
 /// estimate of that is `MemAvailable`, a line of `/proc/meminfo`, which
-/// this function does not read.
+/// this function does not read: [`meminfo`] does.
 ///
 /// ```
 /// # #[cfg(any(target_os = "linux", target_os = "fullrust"))] {
@@ -55,6 +55,71 @@ pub struct SystemMemory {
 /// ```
 pub fn system_memory() -> Result<SystemMemory> {
     sys::mem::stats::system_memory()
+}
+
+/// The memory of the system, in bytes: lines of `/proc/meminfo`. See
+/// [`meminfo`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct MemInfo {
+    /// The physical memory the kernel manages (`MemTotal`): the
+    /// [`total`](SystemMemory::total) of `sysinfo`.
+    pub total: u64,
+    /// The memory nothing uses (`MemFree`).
+    pub free: u64,
+    /// The kernel's estimate of what programs may still get without the
+    /// system swapping (`MemAvailable`): the free memory, and what of
+    /// the cache of files and of the kernel's own caches it can take
+    /// back, less what it keeps in reserve. `None` before Linux 3.14,
+    /// which has no such line.
+    pub available: Option<u64>,
+    /// The memory that holds blocks of block devices (`Buffers`).
+    pub buffers: u64,
+    /// The cache of the contents of files (`Cached`), `tmpfs` and shared
+    /// memory included, which cannot be dropped as the rest can; without
+    /// [`buffers`](Self::buffers) and without the pages that are also in
+    /// the swap space.
+    pub cached: u64,
+    /// The size of the swap space (`SwapTotal`).
+    pub swap_total: u64,
+    /// The swap space that is not in use (`SwapFree`).
+    pub swap_free: u64,
+}
+
+/// What `/proc/meminfo` says of the memory of the system: the file is
+/// opened, read and closed, and nothing is allocated.
+///
+/// It is another source than [`system_memory`], and not a cheaper one:
+/// text the kernel writes for the occasion, which is parsed here, where
+/// `sysinfo` is one system call that fills a structure. What it has
+/// that `sysinfo` lacks is [`available`](MemInfo::available), and the
+/// cache of files. The amounts are whole kibibytes, as the file counts
+/// them. The two are read at two instants, and only the totals are sure
+/// to agree.
+///
+/// `/proc` must be mounted. In a container the file may be one put
+/// there in its place (`lxcfs`), with the figures of the container's
+/// control group: what is read is then what the container is shown, not
+/// what the machine has.
+///
+/// # Errors
+///
+/// [`NotFound`](crate::ErrorKind::NotFound) where `/proc` is not
+/// mounted, and [`Other`](crate::ErrorKind::Other) for a file that
+/// lacks one of the lines above, `MemAvailable` aside, or where one of
+/// them is not a number of `kB`.
+///
+/// ```
+/// # #[cfg(any(target_os = "linux", target_os = "fullrust"))] {
+/// let memory = oscall::mem::linux::meminfo()?;
+/// if let Some(available) = memory.available {
+///     assert!(available <= memory.total);
+/// }
+/// # }
+/// # Ok::<(), oscall::Error>(())
+/// ```
+pub fn meminfo() -> Result<MemInfo> {
+    sys::mem::stats::meminfo()
 }
 
 /// The memory of the calling process, in bytes: what `/proc/self/statm`

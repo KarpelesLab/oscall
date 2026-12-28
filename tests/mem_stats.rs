@@ -102,6 +102,35 @@ mod linux {
     }
 
     #[test]
+    fn meminfo_is_the_file() {
+        let memory = linux::meminfo().unwrap();
+        assert!(format!("{memory:?}").starts_with("MemInfo"));
+        // The totals do not move: they are the lines of the file, and
+        // what `sysinfo` says.
+        assert_eq!(memory.total, meminfo("MemTotal"), "{memory:?}");
+        assert_eq!(memory.swap_total, meminfo("SwapTotal"), "{memory:?}");
+        assert!(memory.total > 0 && memory.total % 1024 == 0, "{memory:?}");
+        assert!(memory.free <= memory.total, "{memory:?}");
+        assert!(memory.buffers <= memory.total, "{memory:?}");
+        assert!(memory.cached <= memory.total, "{memory:?}");
+        assert!(memory.swap_free <= memory.swap_total, "{memory:?}");
+        // Every kernel since Linux 3.14 has the line, and the function
+        // has it when the file does.
+        let text = std::fs::read_to_string("/proc/meminfo").unwrap();
+        let listed = text.lines().any(|line| line.starts_with("MemAvailable:"));
+        assert_eq!(memory.available.is_some(), listed, "{memory:?}");
+        if let Some(available) = memory.available {
+            assert!(available > 0 && available <= memory.total, "{memory:?}");
+        }
+        if super::cut_short() {
+            return;
+        }
+        let system = linux::system_memory().unwrap();
+        assert_eq!(memory.total, system.total, "{memory:?} {system:?}");
+        assert_eq!(memory.swap_total, system.swap_total, "{memory:?}");
+    }
+
+    #[test]
     fn process_memory() {
         let page = mem::page_size() as u64;
         let before = linux::process_memory().unwrap();
