@@ -50,6 +50,188 @@ fn current_session_and_group() {
     }
 }
 
+/// The nice value of the caller, of its group and of its user, and that of
+/// a child, which is the only one the test changes: raising a value cannot
+/// be undone without privilege, and the tests share a process.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn nice_values() {
+    use oscall::ErrorKind;
+    use process::unix::{self, NiceTarget};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    const EACCES: i32 = 13;
+    let highest = if cfg!(target_os = "macos") { 20 } else { 19 };
+    let read = |target| unix::nice(target).unwrap();
+
+    let mine = read(NiceTarget::Process(0));
+    assert!((-20..=highest).contains(&mine), "{mine}");
+    assert_eq!(read(NiceTarget::Process(process::id())), mine);
+    // Of several processes, the lowest value: no more than the caller's,
+    // which is one of them.
+    assert!(read(NiceTarget::ProcessGroup(0)) <= mine);
+    let group = unix::current_process_group().unwrap();
+    assert!(read(NiceTarget::ProcessGroup(group)) <= mine);
+    assert!(read(NiceTarget::User(0)) <= mine);
+    // The user is the real one on Linux, the effective one on macOS; 0
+    // is not the superuser but the caller's.
+    let user = if cfg!(target_os = "macos") {
+        unix::accounts::effective_user_id()
+    } else {
+        unix::accounts::user_id()
+    };
+    if user != 0 {
+        assert!(read(NiceTarget::User(user)) <= mine);
+    }
+
+    // A child that waits for its standard input to be closed, in a group
+    // of its own. It starts with the value of the thread that made it.
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "read line; exit 0"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    assert_eq!(unix::process_group(pid).unwrap(), pid);
+    let (of_child, of_group) = (NiceTarget::Process(pid), NiceTarget::ProcessGroup(pid));
+    assert_eq!(read(of_child), mine);
+    assert_eq!(read(of_group), mine);
+
+    // Raising is always allowed, and is the child's alone.
+    let raised = (mine + 1).min(highest);
+    unix::set_nice(of_child, raised).unwrap();
+    assert_eq!(read(of_child), raised);
+    assert_eq!(read(of_group), raised);
+    assert_eq!(read(NiceTarget::Process(0)), mine);
+
+    // Lowering takes a privilege, or on Linux a limit that allows it.
+    if raised > mine {
+        match unix::set_nice(of_child, mine) {
+            Ok(()) => {
+                common::note("process::unix: this process may lower a nice value");
+                assert_eq!(read(of_child), mine);
+            }
+            Err(error) => {
+                assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error:?}");
+                assert_eq!(error.raw_os_error(), EACCES, "{error:?}");
+                assert_eq!(read(of_child), raised);
+            }
+        }
+    }
+
+    // A value past the end of the scale is the end of it; a group is set
+    // as a process is.
+    unix::set_nice(of_group, 1000).unwrap();
+    assert_eq!(read(of_child), highest);
+    assert_eq!(read(of_group), highest);
+    assert_eq!(read(NiceTarget::Process(0)), mine);
+
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+    // The child is gone, and its group with it.
+    for target in [of_child, of_group] {
+        let error = unix::nice(target).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NoSuchProcess, "{target:?}");
+        let error = unix::set_nice(target, highest).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NoSuchProcess, "{target:?}");
+    }
+
+    for invalid in [1 << 31, u32::MAX] {
+        for target in [
+            NiceTarget::Process(invalid),
+            NiceTarget::ProcessGroup(invalid),
+        ] {
+            assert_eq!(unix::nice(target).unwrap_err(), ErrorKind::InvalidInput);
+            assert_eq!(
+                unix::set_nice(target, 19).unwrap_err(),
+                ErrorKind::InvalidInput
+            );
+        }
+    }
+}
+
+/// On Linux a nice value is a thread's: what a thread sets for "the
+/// process" is its own, and the identifier of a process names its first
+/// thread.
+#[cfg(target_os = "linux")]
+#[test]
+fn nice_value_of_a_thread() {
+    use process::unix::{self, NiceTarget};
+
+    let mine = unix::nice(NiceTarget::Process(0)).unwrap();
+    if mine >= 19 {
+        common::note("skipped: the nice value cannot be raised any more");
+        return;
+    }
+    // The thread starts with the value of the one that made it, and ends
+    // with the one it set, which nothing else has.
+    let (start, own, by_id, as_thread) = std::thread::spawn(move || {
+        let start = unix::nice(NiceTarget::Process(0)).unwrap();
+        unix::set_nice(NiceTarget::Process(0), mine + 1).unwrap();
+        let id = oscall::thread::id() as u32;
+        (
+            start,
+            unix::nice(NiceTarget::Process(0)).unwrap(),
+            unix::nice(NiceTarget::Process(id)).unwrap(),
+            oscall::thread::linux::nice().unwrap(),
+        )
+    })
+    .join()
+    .unwrap();
+    assert_eq!(start, mine);
+    assert_eq!((own, by_id, as_thread), (mine + 1, mine + 1, mine + 1));
+    assert_eq!(unix::nice(NiceTarget::Process(0)).unwrap(), mine);
+    assert_eq!(
+        unix::nice(NiceTarget::Process(process::id())).unwrap(),
+        mine
+    );
+}
+
+/// The background state of macOS, entered and left by the test process
+/// itself, at once.
+#[cfg(target_os = "macos")]
+#[test]
+fn background_state() {
+    use oscall::ErrorKind;
+    use process::macos;
+    use process::unix::{self, NiceTarget};
+
+    let before = macos::background(0).unwrap();
+    let nice = unix::nice(NiceTarget::Process(0)).unwrap();
+    for state in [true, true, false, false, before] {
+        macos::set_background(0, state).unwrap();
+        assert_eq!(macos::background(0).unwrap(), state);
+        assert_eq!(macos::background(process::id()).unwrap(), state);
+        // The nice value is another matter.
+        assert_eq!(unix::nice(NiceTarget::Process(0)).unwrap(), nice);
+    }
+
+    // A process that is no more.
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", "exit 0"])
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    assert!(child.wait().unwrap().success());
+    let error = macos::set_background(pid, false).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NoSuchProcess, "{error:?}");
+    let error = macos::background(pid).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NoSuchProcess, "{error:?}");
+    for invalid in [1 << 31, u32::MAX] {
+        assert_eq!(
+            macos::background(invalid).unwrap_err(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            macos::set_background(invalid, false).unwrap_err(),
+            ErrorKind::InvalidInput
+        );
+    }
+}
+
 /// The arguments of this process, which are the test harness's: the same
 /// as `std` has.
 #[test]

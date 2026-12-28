@@ -226,6 +226,21 @@ pub(crate) fn set_limit(resource: Resource, limit: Limit) -> Result<()> {
     unsafe { syscall!(PRLIMIT64, 0, resource_number(resource), &raw const new, 0) }.map(drop)
 }
 
+/// `which` is `PRIO_PROCESS` (0), `PRIO_PGRP` (1) or `PRIO_USER` (2), from
+/// `include/uapi/linux/resource.h`.
+pub(crate) fn nice(which: u32, who: u32) -> Result<i32> {
+    // The system call answers 20 less the value, so that no answer is
+    // negative and none is taken for an error.
+    // SAFETY: getpriority takes two integers.
+    let raw = unsafe { syscall!(GETPRIORITY, which, who) }?;
+    Ok(20 - raw as i32)
+}
+
+pub(crate) fn set_nice(which: u32, who: u32, nice: i32) -> Result<()> {
+    // SAFETY: setpriority takes three integers.
+    unsafe { syscall!(SETPRIORITY, which, who, nice) }.map(drop)
+}
+
 pub(crate) fn process_group(pid: u32) -> Result<u32> {
     // SAFETY: no memory is involved.
     unsafe { syscall!(GETPGID, pid) }.map(|pgid| pgid as u32)

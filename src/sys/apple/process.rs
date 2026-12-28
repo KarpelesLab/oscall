@@ -9,7 +9,7 @@ use core::time::Duration;
 use crate::path::with_cstr;
 use crate::process::ResourceUsage;
 use crate::process::unix::{Limit, Resource};
-use crate::sys::{cvt, errno};
+use crate::sys::{cvt, errno, last_error, set_errno};
 use crate::{Error, ErrorKind, Result};
 
 const SIGKILL: c_int = 9;
@@ -26,6 +26,8 @@ unsafe extern "C" {
     fn getsid(pid: c_int) -> c_int;
     fn setpgid(pid: c_int, group: c_int) -> c_int;
     fn setsid() -> c_int;
+    fn getpriority(which: c_int, who: u32) -> c_int;
+    fn setpriority(which: c_int, who: u32, priority: c_int) -> c_int;
     #[link_name = "kill"]
     fn c_kill(pid: c_int, signal: c_int) -> c_int;
     fn faccessat(dir: c_int, path: *const c_char, mode: c_int, flags: c_int) -> c_int;
@@ -203,6 +205,46 @@ pub(crate) fn set_limit(resource: Resource, limit: Limit) -> Result<()> {
     let new = raw_limit(limit)?;
     // SAFETY: the system reads one `struct rlimit`.
     cvt(unsafe { setrlimit(resource_number(resource), &raw const new) }).map(drop)
+}
+
+/// `getpriority`, whose answer may be -1: the error is told by `errno`,
+/// cleared before the call.
+fn priority(which: c_int, who: u32) -> Result<c_int> {
+    set_errno(0);
+    // SAFETY: no memory is involved.
+    let value = unsafe { getpriority(which, who) };
+    if value == -1 {
+        let error = last_error();
+        if error.raw_os_error() != 0 {
+            return Err(error);
+        }
+    }
+    Ok(value)
+}
+
+/// `which` is `PRIO_PROCESS` (0), `PRIO_PGRP` (1) or `PRIO_USER` (2), from
+/// `<sys/resource.h>`.
+pub(crate) fn nice(which: u32, who: u32) -> Result<i32> {
+    priority(which as c_int, who)
+}
+
+pub(crate) fn set_nice(which: u32, who: u32, nice: i32) -> Result<()> {
+    // SAFETY: no memory is involved.
+    cvt(unsafe { setpriority(which as c_int, who, nice) }).map(drop)
+}
+
+// <sys/resource.h>
+const PRIO_DARWIN_PROCESS: c_int = 4;
+const PRIO_DARWIN_BG: c_int = 0x1000;
+
+pub(crate) fn background(pid: u32) -> Result<bool> {
+    priority(PRIO_DARWIN_PROCESS, pid).map(|state| state != 0)
+}
+
+pub(crate) fn set_background(pid: u32, background: bool) -> Result<()> {
+    let priority = if background { PRIO_DARWIN_BG } else { 0 };
+    // SAFETY: no memory is involved.
+    cvt(unsafe { setpriority(PRIO_DARWIN_PROCESS, pid, priority) }).map(drop)
 }
 
 pub(crate) fn process_group(pid: u32) -> Result<u32> {

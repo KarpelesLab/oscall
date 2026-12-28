@@ -10,7 +10,7 @@ use core::time::Duration;
 
 use crate::process::ResourceUsage;
 use crate::sys::{cvt, dll, last_error};
-use crate::{Error, OwnedHandle, Result};
+use crate::{BorrowedHandle, Error, OwnedHandle, Result};
 
 dll!("kernel32.dll" {
     fn GetCurrentProcessId() -> u32;
@@ -19,6 +19,8 @@ dll!("kernel32.dll" {
     fn TerminateProcess(process: *mut c_void, code: u32) -> i32;
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
     fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+    fn GetPriorityClass(process: *mut c_void) -> u32;
+    fn SetPriorityClass(process: *mut c_void, class: u32) -> i32;
 });
 
 const PROCESS_TERMINATE: u32 = 0x0001;
@@ -129,6 +131,27 @@ fn usage_of(process: *mut c_void) -> Result<ResourceUsage> {
 pub(crate) fn resource_usage() -> Result<ResourceUsage> {
     // SAFETY: the pseudo-handle of the current process is always valid.
     usage_of(unsafe { GetCurrentProcess() })
+}
+
+/// The priority class of `process`, or of the current process: the
+/// handle must allow `PROCESS_QUERY_LIMITED_INFORMATION`.
+pub(crate) fn priority_class(process: Option<BorrowedHandle<'_>>) -> Result<u32> {
+    // SAFETY: the pseudo-handle of the current process is always valid.
+    let process = process.map_or_else(|| unsafe { GetCurrentProcess() }, |p| p.as_raw());
+    // SAFETY: no memory is involved.
+    match unsafe { GetPriorityClass(process) } {
+        0 => Err(last_error()),
+        class => Ok(class),
+    }
+}
+
+/// Sets the priority class of `process`, or of the current process: the
+/// handle must allow `PROCESS_SET_INFORMATION`.
+pub(crate) fn set_priority_class(process: Option<BorrowedHandle<'_>>, class: u32) -> Result<()> {
+    // SAFETY: the pseudo-handle of the current process is always valid.
+    let process = process.map_or_else(|| unsafe { GetCurrentProcess() }, |p| p.as_raw());
+    // SAFETY: no memory is involved.
+    cvt(unsafe { SetPriorityClass(process, class) })
 }
 
 pub(crate) fn exit(code: i32) -> ! {

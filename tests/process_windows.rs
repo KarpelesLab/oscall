@@ -1,8 +1,8 @@
 //! Tests of what `oscall::process::windows` has of the access token of the
-//! process: privileges.
+//! process, privileges, and of its priority class.
 //!
-//! They change the token of the process they run in, which is why they have
-//! a file, and so a process, of their own.
+//! They change the token and the class of the process they run in, which
+//! is why they have a file, and so a process, of their own.
 #![cfg(windows)]
 
 mod common;
@@ -177,4 +177,125 @@ fn privileges() {
         disabling.unwrap_err().raw_os_error(),
         ERROR_NOT_ALL_ASSIGNED
     );
+}
+
+/// The priority class of the process, put back as it was, and that of a
+/// child, through its handle.
+#[test]
+fn priority_classes() {
+    use std::os::windows::io::AsRawHandle;
+    use std::process::{Command, Stdio};
+
+    use windows::PriorityClass;
+
+    const ERROR_PROCESS_MODE_ALREADY_BACKGROUND: i32 = 402;
+    const ERROR_PROCESS_MODE_NOT_BACKGROUND: i32 = 403;
+
+    // The numbers of `winbase.h`.
+    let classes = [
+        (PriorityClass::IDLE, 0x40),
+        (PriorityClass::BELOW_NORMAL, 0x4000),
+        (PriorityClass::NORMAL, 0x20),
+        (PriorityClass::ABOVE_NORMAL, 0x8000),
+        (PriorityClass::HIGH, 0x80),
+        (PriorityClass::REALTIME, 0x100),
+    ];
+    for (class, raw) in classes {
+        assert_eq!(class.as_raw(), raw);
+        assert_eq!(PriorityClass::from_raw(raw), class);
+    }
+
+    let before = windows::priority_class().unwrap();
+    note!("process::windows: the tests run in {before:?}");
+    assert!(
+        classes.iter().any(|(class, _)| *class == before),
+        "{before:?}"
+    );
+
+    // Any process sets any class but the highest for itself.
+    for class in [
+        PriorityClass::BELOW_NORMAL,
+        PriorityClass::IDLE,
+        PriorityClass::ABOVE_NORMAL,
+        PriorityClass::NORMAL,
+        before,
+    ] {
+        windows::set_priority_class(class).unwrap();
+        assert_eq!(windows::priority_class().unwrap(), class);
+    }
+
+    // Background mode is entered once and left once, and leaves the class
+    // as it was.
+    windows::set_background_mode(true).unwrap();
+    let again = windows::set_background_mode(true);
+    let left = windows::set_background_mode(false);
+    let left_again = windows::set_background_mode(false);
+    let err = again.unwrap_err();
+    assert_eq!(
+        err.raw_os_error(),
+        ERROR_PROCESS_MODE_ALREADY_BACKGROUND,
+        "{err:?}"
+    );
+    left.unwrap();
+    let err = left_again.unwrap_err();
+    assert_eq!(
+        err.raw_os_error(),
+        ERROR_PROCESS_MODE_NOT_BACKGROUND,
+        "{err:?}"
+    );
+    assert_eq!(windows::priority_class().unwrap(), before);
+
+    // A child that waits for its standard input to be closed. It starts
+    // in the class of its creator when that is one of the two lowest, and
+    // in the normal one otherwise.
+    let mut child = Command::new("findstr.exe")
+        .arg("x")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    // SAFETY: the handle stays open as long as `child` is, which outlives
+    // every use of the borrow.
+    let process = unsafe { oscall::BorrowedHandle::borrow_raw(child.as_raw_handle()) };
+    let inherited = if [PriorityClass::IDLE, PriorityClass::BELOW_NORMAL].contains(&before) {
+        before
+    } else {
+        PriorityClass::NORMAL
+    };
+    assert_eq!(windows::priority_class_of(process).unwrap(), inherited);
+    for class in [
+        PriorityClass::IDLE,
+        PriorityClass::BELOW_NORMAL,
+        PriorityClass::ABOVE_NORMAL,
+        PriorityClass::HIGH,
+        PriorityClass::NORMAL,
+    ] {
+        windows::set_priority_class_of(process, class).unwrap();
+        assert_eq!(windows::priority_class_of(process).unwrap(), class);
+        // The child's alone.
+        assert_eq!(windows::priority_class().unwrap(), before);
+    }
+    // The highest class takes a privilege, without which the system gives
+    // the one below and says nothing.
+    windows::set_priority_class_of(process, PriorityClass::REALTIME).unwrap();
+    let got = windows::priority_class_of(process).unwrap();
+    note!("process::windows: asked for REALTIME, the child is in {got:?}");
+    assert!(
+        [PriorityClass::HIGH, PriorityClass::REALTIME].contains(&got),
+        "{got:?}"
+    );
+    windows::set_priority_class_of(process, PriorityClass::NORMAL).unwrap();
+    assert_eq!(
+        windows::priority_class_of(process).unwrap(),
+        PriorityClass::NORMAL
+    );
+
+    drop(child.stdin.take());
+    child.wait().unwrap();
+
+    // A handle that is not one to a process has no class.
+    let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+    let file = common::handle_of(&file);
+    assert!(windows::priority_class_of(file).is_err());
+    assert!(windows::set_priority_class_of(file, PriorityClass::NORMAL).is_err());
 }

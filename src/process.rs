@@ -65,13 +65,36 @@
 //! `windows`.
 //!
 //! Use `unix::signals` for thread masks, synchronous waits and explicit
-//! handlers. Use `unix::accounts` for user and group database lookups.
+//! handlers.
+//!
+//! # The user of the process
+//!
+//! `unix::accounts` has the user and the groups the process runs as
+//! (`user_id`, `effective_user_id`, `group_id`, `effective_group_id`,
+//! `groups`: `getuid` and its kin), on Linux and macOS alike, and the
+//! lookups in the user and group databases. Setting them is in `linux`
+//! (`set_user_ids`, which as the kernel has it changes the calling
+//! thread); a child is given its own with `unix::CommandExt`. Windows has
+//! no user number: a user is a security identifier there,
+//! `io::windows::Sid::current_user`.
+//!
+//! # Scheduling priorities
+//!
+//! `unix::nice` and `unix::set_nice` read and set the nice value of a
+//! process, of a process group or of the processes of a user
+//! (`getpriority`, `setpriority`), which on Linux is kept for each thread.
+//! `windows::priority_class` and `windows::set_priority_class` do the
+//! priority class of the current process, and their `_of` forms that of
+//! a process there is a handle to. macOS and Windows also have a state for
+//! work nobody waits for: `macos::set_background`,
+//! `windows::set_background_mode`. What a thread can set for itself is in
+//! the extensions of [`thread`](crate::thread).
 //!
 //! # Not covered
 //!
-//! Scheduling priorities: a Unix `nice` value and a Windows priority class
-//! have no meaning in common. What a thread can set for itself is in the
-//! extensions of [`thread`](crate::thread).
+//! A portable scheduling priority: a Unix nice value and a Windows
+//! priority class are two scales with no meaning in common, and each is in
+//! its extension.
 //!
 //! Setting a variable of the environment: see [`vars`].
 //!
@@ -1029,7 +1052,7 @@ impl CStrings {
 }
 
 /// Unix [signal handling](unix::signals), [user and group records](unix::accounts),
-/// process groups, sessions, limits, child identity and `fork`.
+/// process groups, sessions, limits, nice values, child identity and `fork`.
 #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "macos"))]
 pub mod unix {
     pub mod accounts;
@@ -1300,6 +1323,110 @@ pub mod unix {
     /// with the `alloc` feature.
     pub fn create_session() -> Result<u32> {
         sys::process::create_session()
+    }
+
+    /// Whose nice value [`nice`] reads and [`set_nice`] sets: the `which`
+    /// and the `who` of `getpriority` and `setpriority`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    #[non_exhaustive]
+    pub enum NiceTarget {
+        /// The process with this identifier, or the caller with 0:
+        /// `PRIO_PROCESS`.
+        ///
+        /// **On Linux this is one thread, not a process.** The kernel
+        /// keeps a nice value for each thread, and takes the number for
+        /// the identifier of a thread: the identifier of a process names
+        /// its first thread, and 0 the calling thread. The other threads
+        /// of the process keep the value they had. macOS keeps one value
+        /// for the process.
+        Process(u32),
+        /// Every process of the process group with this identifier, or of
+        /// the caller's group with 0: `PRIO_PGRP`. On Linux, every thread
+        /// of each.
+        ProcessGroup(u32),
+        /// Every process of the user with this identifier, or of the
+        /// caller's user with 0: `PRIO_USER`. The user of a process is
+        /// here its real one on Linux and its effective one on macOS.
+        /// On Linux, every thread of each process.
+        ///
+        /// Since 0 is the caller's, the processes of user 0 can only be
+        /// named by one of them.
+        User(u32),
+    }
+
+    impl NiceTarget {
+        /// The `which` and the `who` of the system: `PRIO_PROCESS`,
+        /// `PRIO_PGRP` and `PRIO_USER` are 0, 1 and 2 on Linux and macOS.
+        fn raw(self) -> Result<(u32, u32)> {
+            let (which, who) = match self {
+                Self::Process(pid) => (0, pid),
+                Self::ProcessGroup(pgid) => (1, pgid),
+                Self::User(uid) => return Ok((2, uid)),
+            };
+            if who > i32::MAX as u32 {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            Ok((which, who))
+        }
+    }
+
+    /// The nice value of `target`: `getpriority`. It goes from -20, which
+    /// the scheduler favours most, to 19 on Linux and 20 on macOS, and a
+    /// process starts with that of the one that created it, 0 unless
+    /// something set it.
+    ///
+    /// When `target` is several processes, the value is the lowest that
+    /// any of them has.
+    ///
+    /// On Linux the value is a thread's (see [`NiceTarget::Process`]), and
+    /// `thread::linux::nice` reads that of the calling thread as well.
+    ///
+    /// ```no_run
+    /// use oscall::process::unix::{self, NiceTarget};
+    ///
+    /// // Leave the processor to the others, as `nice -n 10` would.
+    /// let mine = unix::nice(NiceTarget::Process(0))?;
+    /// unix::set_nice(NiceTarget::Process(0), mine.max(10))?;
+    /// # Ok::<(), oscall::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::NoSuchProcess`] when `target` names no process;
+    /// [`ErrorKind::InvalidInput`] for the identifier of a process or of a
+    /// group that does not fit in an `i32`.
+    pub fn nice(target: NiceTarget) -> Result<i32> {
+        let (which, who) = target.raw()?;
+        sys::process::nice(which, who)
+    }
+
+    /// Sets the nice value of `target`: `setpriority`. A value outside
+    /// the range the system has (see [`nice`]) is brought to the nearest
+    /// end of it.
+    ///
+    /// Any process may raise its value, and that of the other processes
+    /// of its user. Lowering one, back to what it was included, takes a
+    /// privilege: `CAP_SYS_NICE` on Linux, where `RLIMIT_NICE` also lets
+    /// a process without it go down to a floor; the superuser on macOS.
+    ///
+    /// The value is inherited: by the processes the target creates and,
+    /// on Linux, by the threads it creates. On Linux it is set for one
+    /// thread, or for every thread of a group or of a user (see
+    /// [`NiceTarget`]): a process that means to change as a whole does it
+    /// before it creates threads.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::NoSuchProcess`] when `target` names no process;
+    /// [`ErrorKind::PermissionDenied`] to lower a value without the
+    /// privilege (`EACCES`), or to set that of a process of another user
+    /// (`EPERM`); [`ErrorKind::InvalidInput`] for the identifier of a
+    /// process or of a group that does not fit in an `i32`. When `target`
+    /// is several processes and one of them is refused, the call fails,
+    /// and the others may have been set all the same.
+    pub fn set_nice(target: NiceTarget, nice: i32) -> Result<()> {
+        let (which, who) = target.raw()?;
+        sys::process::set_nice(which, who, nice)
     }
 
     /// What [`CommandExt`] sets besides the group and the session.
@@ -1627,8 +1754,50 @@ pub mod unix {
     }
 }
 
+/// The background state of a process, which is macOS's own.
+#[cfg(target_os = "macos")]
+pub mod macos {
+    use crate::{ErrorKind, Result, sys};
+
+    /// Tells whether the process `pid`, or the caller with 0, is in the
+    /// background state [`set_background`] puts a process in:
+    /// `getpriority` with `PRIO_DARWIN_PROCESS`.
+    ///
+    /// # Errors
+    ///
+    /// As [`set_background`].
+    pub fn background(pid: u32) -> Result<bool> {
+        if pid > i32::MAX as u32 {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        sys::process::background(pid)
+    }
+
+    /// Puts the process `pid`, or the caller with 0, in the background
+    /// state, or takes it out of it: `setpriority` with
+    /// `PRIO_DARWIN_PROCESS`, and `PRIO_DARWIN_BG` or 0.
+    ///
+    /// A process in the background state has its threads scheduled at the
+    /// lowest priority, its disk I/O throttled, and its network I/O
+    /// throttled on the sockets it opens from then on. Its nice value
+    /// (`process::unix::nice`) is another matter, and is not changed.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::NoSuchProcess`] when there is no such process;
+    /// [`ErrorKind::PermissionDenied`] for a process of another user;
+    /// [`ErrorKind::InvalidInput`] for an identifier that does not fit in
+    /// an `i32`.
+    pub fn set_background(pid: u32, background: bool) -> Result<()> {
+        if pid > i32::MAX as u32 {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        sys::process::set_background(pid, background)
+    }
+}
+
 /// What Windows adds: console control events, console process groups, the
-/// command line as one string, job objects.
+/// command line as one string, job objects, privileges, priority classes.
 #[cfg(windows)]
 pub mod windows {
     use core::time::Duration;
@@ -1974,6 +2143,120 @@ pub mod windows {
     /// `OpenProcessToken`, `AdjustTokenPrivileges`.
     pub fn set_privilege(privilege: Privilege, enabled: bool) -> Result<()> {
         sys::process::privilege::set(privilege.0, enabled)
+    }
+
+    /// The priority class of a process, which with the priority of each
+    /// of its threads within the class
+    /// ([`thread::windows::priority`](crate::thread::windows::priority))
+    /// gives the priority the scheduler runs the thread at. See
+    /// [`priority_class`] and [`set_priority_class`].
+    ///
+    /// A process is created in the class of its creator when that is
+    /// [`IDLE`](Self::IDLE) or [`BELOW_NORMAL`](Self::BELOW_NORMAL), and
+    /// in [`NORMAL`](Self::NORMAL) otherwise.
+    ///
+    /// The value is the system's number for the class, one of the
+    /// constants of this type.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct PriorityClass(u32);
+
+    impl PriorityClass {
+        /// Threads that run only when the system is idle, such as a
+        /// screen saver's: `IDLE_PRIORITY_CLASS`.
+        pub const IDLE: Self = Self(0x40);
+        /// Between [`IDLE`](Self::IDLE) and [`NORMAL`](Self::NORMAL):
+        /// `BELOW_NORMAL_PRIORITY_CLASS`.
+        pub const BELOW_NORMAL: Self = Self(0x4000);
+        /// What a process has when nothing asked otherwise:
+        /// `NORMAL_PRIORITY_CLASS`.
+        pub const NORMAL: Self = Self(0x20);
+        /// Between [`NORMAL`](Self::NORMAL) and [`HIGH`](Self::HIGH):
+        /// `ABOVE_NORMAL_PRIORITY_CLASS`.
+        pub const ABOVE_NORMAL: Self = Self(0x8000);
+        /// Work that must run at once: its threads preempt those of the
+        /// classes below, and one that computes for long leaves them
+        /// nothing. `HIGH_PRIORITY_CLASS`.
+        pub const HIGH: Self = Self(0x80);
+        /// The highest: its threads preempt those of every other
+        /// process, the system's own included, which is what handles the
+        /// mouse and flushes the disks. `REALTIME_PRIORITY_CLASS`.
+        ///
+        /// It takes the privilege to raise the base priority
+        /// (`SeIncreaseBasePriorityPrivilege`, an administrator's).
+        /// Without it, the process is put in [`HIGH`](Self::HIGH) and no
+        /// error is reported: read the class back.
+        pub const REALTIME: Self = Self(0x100);
+
+        /// The class with the system's number `class`.
+        #[inline]
+        pub const fn from_raw(class: u32) -> Self {
+            Self(class)
+        }
+
+        /// The system's number for the class.
+        #[inline]
+        pub const fn as_raw(self) -> u32 {
+            self.0
+        }
+    }
+
+    /// The priority class of the current process: `GetPriorityClass`.
+    pub fn priority_class() -> Result<PriorityClass> {
+        sys::process::priority_class(None).map(PriorityClass)
+    }
+
+    /// Sets the priority class of the current process, for every thread
+    /// of it: `SetPriorityClass`. Any process may set any class for
+    /// itself but [`PriorityClass::REALTIME`], which see.
+    ///
+    /// A job the process is in may hold its processes to one class
+    /// (`JOB_OBJECT_LIMIT_PRIORITY_CLASS`), which nothing then changes:
+    /// read the class back.
+    pub fn set_priority_class(class: PriorityClass) -> Result<()> {
+        sys::process::set_priority_class(None, class.0)
+    }
+
+    /// The priority class of the process `process` is a handle to, such
+    /// as a `Child` lends: `GetPriorityClass`. The handle must allow
+    /// `PROCESS_QUERY_LIMITED_INFORMATION`, as that of a child does.
+    pub fn priority_class_of<H: AsHandle>(process: H) -> Result<PriorityClass> {
+        sys::process::priority_class(Some(process.as_handle())).map(PriorityClass)
+    }
+
+    /// Sets the priority class of the process `process` is a handle to,
+    /// such as a `Child` lends: `SetPriorityClass`, as
+    /// [`set_priority_class`] does for the current process. The handle
+    /// must allow `PROCESS_SET_INFORMATION`, as that of a child does.
+    pub fn set_priority_class_of<H: AsHandle>(process: H, class: PriorityClass) -> Result<()> {
+        sys::process::set_priority_class(Some(process.as_handle()), class.0)
+    }
+
+    /// Puts the current process in background mode, or takes it out of
+    /// it: `SetPriorityClass` with `PROCESS_MODE_BACKGROUND_BEGIN` or
+    /// `PROCESS_MODE_BACKGROUND_END`. Only a process can do it, and only
+    /// for itself.
+    ///
+    /// In background mode the system lowers the priorities it schedules
+    /// the resources of the process and of its threads with, so that work
+    /// nobody waits for leaves the rest alone; leaving the mode puts back
+    /// what the process had when it entered it. [`priority_class`] does
+    /// not tell the mode.
+    ///
+    /// # Errors
+    ///
+    /// The code of `ERROR_PROCESS_MODE_ALREADY_BACKGROUND` (402) to enter
+    /// the mode a second time, and that of
+    /// `ERROR_PROCESS_MODE_NOT_BACKGROUND` (403) to leave it when the
+    /// process is not in it.
+    pub fn set_background_mode(background: bool) -> Result<()> {
+        const PROCESS_MODE_BACKGROUND_BEGIN: u32 = 0x0010_0000;
+        const PROCESS_MODE_BACKGROUND_END: u32 = 0x0020_0000;
+        let mode = if background {
+            PROCESS_MODE_BACKGROUND_BEGIN
+        } else {
+            PROCESS_MODE_BACKGROUND_END
+        };
+        sys::process::set_priority_class(None, mode)
     }
 
     /// More to set on a [`Command`] on Windows.
