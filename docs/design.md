@@ -222,7 +222,7 @@ that run on every tested target.
 | Module | Contents |
 |---|---|
 | `oscall` | `Error` (with its `errno` name), `ErrorKind`, `Result`; `OwnedHandle`, `BorrowedHandle`, `AsHandle`; `AsPath` |
-| `oscall::mem` | page size; anonymous and file mappings, anywhere, at a free address, near an address if the system will, or inside a placeholder (`MapOptions`); shared memory with a handle; protect, reserve/commit/decommit, advise, flush, lock; executable memory and the instruction cache; an owning `Mapping`, with atomic views of memory others write too |
+| `oscall::mem` | page size; anonymous and file mappings, anywhere, at a free address, near an address if the system will, or inside a placeholder (`MapOptions`); shared memory with a handle; protect, reserve/commit/decommit, advise, flush, lock; executable memory and the instruction cache; an owning `Mapping`, with atomic views of memory others write too; the physical memory of the system (`physical_memory`), the one figure of memory every system counts alike |
 | `oscall::io` | read/write, positional and vectored I/O, seek, pipes (blocking or not), duplicate, standard handles, inheritance |
 | `oscall::fs` | open, metadata, permissions, times, locks on a whole file and on ranges of its bytes, links, rename, copy, space, preallocation, directory listing, the same operations relative to a directory handle (`..` included), an open confined beneath a directory (`open_beneath`: `openat2` with `RESOLVE_BENEATH` on Linux, a walk of the path elsewhere), and a watch of the entries of a directory (`Watcher`: inotify, a kqueue's `EVFILT_VNODE`, `NtNotifyChangeDirectoryFile`), by name or by a `Rescan` that says to list it again, or by name alone with `NamedWatcher` (`alloc`), which keeps a listing and tells the difference where the system tells a `Rescan` |
 | `oscall::time` | wall clock, monotonic, boot-time and CPU clocks (through the vDSO on Linux), sleep |
@@ -237,8 +237,15 @@ that run on every tested target.
 What only one family of systems has is in extension modules named after it:
 `mem::linux` (remap, huge pages, populating, more advice, locking
 everything; what is mapped, as a list and at an address, and which pages
-are in memory), `mem::macos` (`MAP_JIT`, regions), `mem::windows` (regions,
-large pages),
+are in memory; the memory and swap of the system as `sysinfo` counts
+them, which has no "available", and that of the process from
+`/proc/self/statm`), `mem::macos` (`MAP_JIT`, regions; the pages of the
+system by use and its paging counters with `host_statistics64`, its swap
+space with `vm.swapusage`, and the footprint and resident memory of the
+process with `task_info`), `mem::windows` (regions, large pages; the
+memory of the system with `GlobalMemoryStatusEx` and `GetPerformanceInfo`,
+and the working set and committed memory of the process with
+`GetProcessMemoryInfo`),
 `mem::unix` (access patterns, mapping over whatever an address holds),
 `io::unix` (descriptor duplication and replacement, `ioctl`, also for the
 requests that make a descriptor, and the data and holes of sparse files),
