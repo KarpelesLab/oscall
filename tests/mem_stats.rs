@@ -145,10 +145,17 @@ mod linux {
         let map = super::touched();
         let after = linux::process_memory().unwrap();
         let half = super::TOUCHED as u64 / 2;
-        assert!(
-            after.virtual_size >= before.virtual_size + half,
-            "{before:?} {after:?}"
-        );
+        // Under qemu-user the file is the emulator's: it reserved the
+        // addresses of a 32-bit program at once, and a mapping of the
+        // program adds none.
+        if super::common::emulated() {
+            super::common::note("skipped: the virtual size is the emulator's");
+        } else {
+            assert!(
+                after.virtual_size >= before.virtual_size + half,
+                "{before:?} {after:?}"
+            );
+        }
         assert!(
             after.resident >= before.resident + half,
             "{before:?} {after:?}"
