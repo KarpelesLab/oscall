@@ -870,7 +870,10 @@ pub mod windows {
 
     /// The I/O priority of the calling thread (`NtQueryInformationThread`
     /// with `ThreadIoPriority`): [`IoPriority::Normal`] unless something
-    /// changed it, [`set_io_priority`] or [`set_background`].
+    /// changed it, [`set_io_priority`] or [`set_background`], or the
+    /// process was started with less: the threads of a process that a
+    /// service runs below the normal priority class were seen to read
+    /// [`IoPriority::Low`] from the start.
     ///
     /// Fails with [`ErrorKind::Other`](crate::ErrorKind::Other) for a
     /// priority this enumeration has no name for.

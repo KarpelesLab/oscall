@@ -863,17 +863,35 @@ mod spawned {
         const ERROR_THREAD_MODE_ALREADY_BACKGROUND: i32 = 400;
         const ERROR_THREAD_MODE_NOT_BACKGROUND: i32 = 401;
 
+        // Normal, or what the process was started with: a runner of jobs
+        // may start them lower.
         let before = system::io_priority().unwrap();
-        assert_eq!(before, IoPriority::Normal);
-        super::on_new_thread(|| {
-            assert_eq!(system::io_priority().unwrap(), IoPriority::Normal);
+        crate::common::note(&format!("thread::windows: the tests run at {before:?}"));
+        let rank = |priority| match priority {
+            IoPriority::VeryLow => 0,
+            IoPriority::Low => 1,
+            _ => 2,
+        };
+        super::on_new_thread(move || {
+            assert_eq!(system::io_priority().unwrap(), before);
+            let mut last = before;
             for priority in [IoPriority::Low, IoPriority::VeryLow, IoPriority::Normal] {
                 system::set_io_priority(priority).unwrap();
-                assert_eq!(system::io_priority().unwrap(), priority);
+                last = system::io_priority().unwrap();
+                if rank(priority) <= rank(before) {
+                    assert_eq!(last, priority);
+                } else {
+                    // Above what the process has: the thread's own, or
+                    // the lower of the two.
+                    crate::common::note(&format!(
+                        "thread::windows: {priority:?} set at {before:?} reads {last:?}"
+                    ));
+                    assert!(last == priority || last == before, "{last:?}");
+                }
             }
             // The memory manager's own is nobody else's.
             system::set_io_priority(IoPriority::Critical).unwrap_err();
-            assert_eq!(system::io_priority().unwrap(), IoPriority::Normal);
+            assert_eq!(system::io_priority().unwrap(), last);
 
             // The background mode lowers it, and puts it back.
             let error = system::set_background(false).unwrap_err();
@@ -883,7 +901,7 @@ mod spawned {
             let error = system::set_background(true).unwrap_err();
             assert_eq!(error.raw_os_error(), ERROR_THREAD_MODE_ALREADY_BACKGROUND);
             system::set_background(false).unwrap();
-            assert_eq!(system::io_priority().unwrap(), IoPriority::Normal);
+            assert_eq!(system::io_priority().unwrap(), last);
         });
         // Nothing of that reached this thread.
         assert_eq!(system::io_priority().unwrap(), before);
