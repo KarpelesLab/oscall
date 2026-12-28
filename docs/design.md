@@ -329,13 +329,17 @@ type of service, ECN, the time to live or hop limit, ICMP errors),
 happens to a file or a directory, kqueue's `EVFILT_VNODE`),
 `event::windows` (waiting for any waitable handle), `time::linux` (POSIX timers that signal the
 process or one of its threads), `thread::linux` (affinity, the nice value of a
-thread, and `spawn_raw`: a thread made with `clone` on a stack with a
+thread, its I/O priority, and that of a process group or of a user's
+threads, and `spawn_raw`: a thread made with `clone` on a stack with a
 guard page, joined or detached, for code that needs no runtime; where the
 stack is, for those threads and the first one),
 `thread::macos` and `thread::windows` (creating threads, from a closure or
 from a function and a number without allocating, with a name and a stack
 size, joined or detached; where the stack is; a quality of service class
-on macOS, a priority and affinity on Windows), `process::unix` (signals, groups and sessions,
+and the disk I/O policy of the thread or of the process on macOS; a
+priority, affinity, the background mode and the I/O priority of the thread
+on Windows, where `fs::windows` has the I/O priority hint of a file
+handle), `process::unix` (signals, groups and sessions,
 limits of the process and of a child, the user, groups and file creation
 mask of a child, `fork`), `process::unix::accounts` (user and group records,
 membership and local file cursors), `process::unix::signals` (thread masks,
@@ -677,6 +681,15 @@ was none of to test against.
   there), a quality of service class (macOS) and a priority within a
   priority class (Windows) are three scales with no meaning in common:
   each is in its extension.
+- **A portable I/O priority.** Linux has a class and a level per thread,
+  which only some I/O schedulers look at (`ioprio_set`); macOS a policy
+  per thread or per process, which says whose requests are delayed behind
+  whose (`setiopolicy_np`); Windows a hint per thread and per file handle,
+  and a background mode that lowers the memory priority with it. Neither
+  the scales nor what they are attached to match, and "low" would promise
+  something else on each: `thread::linux::set_io_priority`,
+  `thread::macos::set_io_policy`, `thread::windows::set_io_priority` and
+  `set_background`, `fs::windows::set_io_priority_hint`.
 - **Mapping over an arbitrary mapping, portably** (`MAP_FIXED` proper):
   Windows replaces nothing but a placeholder, and a mapping cannot be
   turned back into one. It is `mem::unix::MapOptionsExt::replace_at` on
