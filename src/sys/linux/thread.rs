@@ -1,5 +1,5 @@
-//! `thread` on Linux: `gettid`, `sched_yield`, the affinity calls and
-//! `prctl` for the name.
+//! `thread` on Linux: `gettid`, `sched_yield`, the affinity calls,
+//! `prctl` for the name, the nice value and the I/O priority.
 
 use crate::sys::syscall;
 use crate::{ErrorKind, Result};
@@ -33,6 +33,22 @@ pub(crate) fn nice() -> Result<i32> {
 pub(crate) fn set_nice(nice: i32) -> Result<()> {
     // SAFETY: setpriority takes three integers.
     unsafe { syscall!(SETPRIORITY, PRIO_PROCESS, 0, nice) }?;
+    Ok(())
+}
+
+/// `ioprio_get`: the value of a thread, or the highest of a process group
+/// or of a user's threads. `which` is an `IOPRIO_WHO_*`.
+pub(crate) fn io_priority(which: u32, who: u32) -> Result<u16> {
+    // SAFETY: ioprio_get takes two integers.
+    let raw = unsafe { syscall!(IOPRIO_GET, which, who) }?;
+    // The value is the 16 bits the kernel keeps.
+    u16::try_from(raw).map_err(|_| ErrorKind::Other.into())
+}
+
+/// `ioprio_set`, with the same `which` and `who`.
+pub(crate) fn set_io_priority(which: u32, who: u32, priority: u16) -> Result<()> {
+    // SAFETY: ioprio_set takes three integers.
+    unsafe { syscall!(IOPRIO_SET, which, who, priority) }?;
     Ok(())
 }
 

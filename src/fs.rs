@@ -1927,6 +1927,38 @@ pub mod windows {
         }
     }
 
+    pub use crate::thread::windows::IoPriority;
+
+    /// The I/O priority of the requests made through an open file
+    /// (`NtQueryInformationFile` with `FileIoPriorityHintInformation`;
+    /// Win32 sets it and has no function that reads it):
+    /// [`IoPriority::Normal`] unless [`set_io_priority_hint`] changed it.
+    ///
+    /// Fails with [`ErrorKind::Other`](crate::ErrorKind::Other) for a
+    /// priority the enumeration has no name for.
+    pub fn io_priority_hint(handle: impl crate::AsHandle) -> crate::Result<IoPriority> {
+        IoPriority::from_raw(crate::sys::fs::io_priority_hint(handle.as_handle())?)
+            .ok_or_else(|| crate::ErrorKind::Other.into())
+    }
+
+    /// Sets the I/O priority of the requests made through an open file
+    /// (`SetFileInformationByHandle` with `FileIoPriorityHintInfo`): very
+    /// low, low or normal.
+    ///
+    /// The hint belongs to this opening of the file, whichever thread
+    /// uses it, and not to the file: another opening of the same file has
+    /// its own. The priority of a thread is apart from it
+    /// ([`thread::windows::set_io_priority`](crate::thread::windows::set_io_priority)).
+    ///
+    /// Fails with [`InvalidInput`](crate::ErrorKind::InvalidInput) for a
+    /// priority above normal.
+    pub fn set_io_priority_hint(
+        handle: impl crate::AsHandle,
+        priority: IoPriority,
+    ) -> crate::Result<()> {
+        crate::sys::fs::set_io_priority_hint(handle.as_handle(), priority.raw())
+    }
+
     /// Windows-specific metadata.
     pub trait MetadataExt {
         /// The file attributes (`FILE_ATTRIBUTE_*`), as the system returned

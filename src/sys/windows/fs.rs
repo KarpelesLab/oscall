@@ -995,6 +995,71 @@ pub(crate) fn sync(handle: BorrowedHandle<'_>, _data_only: bool) -> Result<()> {
     cvt(unsafe { FlushFileBuffers(handle.as_raw()) })
 }
 
+dll!("ntdll.dll" {
+    fn NtQueryInformationFile(
+        handle: *mut c_void,
+        status: *mut IoStatusBlock,
+        info: *mut c_void,
+        len: u32,
+        class: i32,
+    ) -> i32;
+});
+
+/// `FileIoPriorityHintInfo` of `FILE_INFO_BY_HANDLE_CLASS`, which takes a
+/// `FILE_IO_PRIORITY_HINT_INFO`: one `PRIORITY_HINT`, an `int`.
+const FILE_IO_PRIORITY_HINT_INFO: i32 = 12;
+/// `FileIoPriorityHintInformation` of `FILE_INFORMATION_CLASS`.
+const FILE_IO_PRIORITY_HINT_INFORMATION: i32 = 43;
+
+/// `FILE_IO_PRIORITY_HINT_INFORMATION`: one `IO_PRIORITY_HINT`, in a
+/// structure the system declares aligned to 8 bytes, and so 8 bytes long,
+/// which is the length it asks for.
+#[repr(C, align(8))]
+struct FileIoPriorityHintInformation {
+    hint: u32,
+}
+
+/// The `IO_PRIORITY_HINT` of the requests made through a handle.
+pub(crate) fn io_priority_hint(handle: BorrowedHandle<'_>) -> Result<u32> {
+    // `GetFileInformationByHandleEx` does not read this class: Win32 only
+    // sets it.
+    let mut info = FileIoPriorityHintInformation { hint: 0 };
+    let mut status_block = IoStatusBlock {
+        status: 0,
+        information: 0,
+    };
+    // SAFETY: `info` is the structure of this class, of the size given and
+    // aligned as the system wants it; the block is written before the call
+    // returns, which is when the answer is there for this class, whatever
+    // the handle was opened for.
+    let status = unsafe {
+        NtQueryInformationFile(
+            handle.as_raw(),
+            &raw mut status_block,
+            (&raw mut info).cast(),
+            size_of::<FileIoPriorityHintInformation>() as u32,
+            FILE_IO_PRIORITY_HINT_INFORMATION,
+        )
+    };
+    if status < 0 {
+        return Err(nt_error(status));
+    }
+    Ok(info.hint)
+}
+
+pub(crate) fn set_io_priority_hint(handle: BorrowedHandle<'_>, hint: u32) -> Result<()> {
+    // SAFETY: the class reads a `FILE_IO_PRIORITY_HINT_INFO`, which is one
+    // 32-bit value, of the size given.
+    cvt(unsafe {
+        SetFileInformationByHandle(
+            handle.as_raw(),
+            FILE_IO_PRIORITY_HINT_INFO,
+            (&raw const hint).cast(),
+            size_of::<u32>() as u32,
+        )
+    })
+}
+
 pub(crate) fn set_handle_permissions(handle: BorrowedHandle<'_>, mode: u32) -> Result<()> {
     let mut info = FileBasicInfo::default();
     let size = size_of::<FileBasicInfo>() as u32;

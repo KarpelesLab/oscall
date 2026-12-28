@@ -289,6 +289,86 @@ fn linux_nice() {
     assert_eq!(thread::linux::nice().unwrap(), before);
 }
 
+/// The I/O priority is the thread's own, as the nice value is: one thread
+/// lowers its priority, and the others keep theirs.
+#[cfg(any(target_os = "linux", target_os = "fullrust"))]
+#[test]
+fn linux_io_priority() {
+    use thread::linux::{IoClass, IoPriority, IoPriorityOf, io_priority, set_io_priority};
+
+    // What the type makes of a class and a level, with no kernel.
+    let low = IoPriority::new(IoClass::BestEffort, 7).unwrap();
+    assert_eq!(low.raw(), (2 << 13) | 7);
+    assert_eq!((low.class(), low.level()), (Some(IoClass::BestEffort), 7));
+    assert_eq!(IoPriority::from_raw(low.raw()), low);
+    assert_eq!(IoPriority::new(IoClass::None, 0).unwrap(), IoPriority::NONE);
+    assert_eq!(IoPriority::new(IoClass::Idle, 0).unwrap(), IoPriority::IDLE);
+    assert_eq!(IoPriority::IDLE.class(), Some(IoClass::Idle));
+    assert_eq!(IoPriority::from_raw(5 << 13).class(), None);
+    for (class, level) in [(IoClass::BestEffort, 8), (IoClass::None, 1)] {
+        let error = IoPriority::new(class, level).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error}");
+    }
+
+    let me = IoPriorityOf::CALLING_THREAD;
+    let before = io_priority(me).unwrap();
+    assert!(before.class().is_some(), "{before:?}");
+    on_new_thread(|| {
+        // A new thread starts with the priority of the one that made it.
+        assert_eq!(io_priority(me).unwrap(), before);
+        // Lowering takes no privilege, within best-effort or to idle.
+        set_io_priority(me, low).unwrap();
+        assert_eq!(io_priority(me).unwrap(), low);
+        // The thread by its identifier is the same thread.
+        let by_id = IoPriorityOf::Thread(thread::id().try_into().unwrap());
+        assert_eq!(io_priority(by_id).unwrap(), low);
+        assert_eq!(on_new_thread(|| io_priority(me)).unwrap(), low);
+
+        set_io_priority(by_id, IoPriority::IDLE).unwrap();
+        let idle = io_priority(me).unwrap();
+        assert_eq!(idle.class(), Some(IoClass::Idle), "{idle:?}");
+
+        // Raising within best-effort takes none either.
+        let high = IoPriority::new(IoClass::BestEffort, 0).unwrap();
+        set_io_priority(me, high).unwrap();
+        assert_eq!(io_priority(me).unwrap(), high);
+
+        // Real-time takes a privilege.
+        let real_time = IoPriority::new(IoClass::RealTime, 4).unwrap();
+        match set_io_priority(me, real_time) {
+            Ok(()) => assert_eq!(io_priority(me).unwrap(), real_time),
+            Err(error) => {
+                assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error}");
+                assert_eq!(io_priority(me).unwrap(), high);
+            }
+        }
+
+        // A class that does not exist is the kernel's to refuse.
+        let error = set_io_priority(me, IoPriority::from_raw(7 << 13)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error}");
+
+        // And back to none.
+        set_io_priority(me, IoPriority::NONE).unwrap();
+        assert_eq!(io_priority(me).unwrap(), IoPriority::NONE);
+    });
+    // Nothing of that reached this thread.
+    assert_eq!(io_priority(me).unwrap(), before);
+
+    // The best of the process group and of the user, this thread among
+    // them: other tests run meanwhile, so that is all there is to say.
+    for of in [IoPriorityOf::ProcessGroup(0), IoPriorityOf::User(0)] {
+        let best = io_priority(of).unwrap();
+        assert!(best.class().is_some(), "{of:?}: {best:?}");
+    }
+
+    // No thread has an identifier this large.
+    let nobody = IoPriorityOf::Thread(i32::MAX as u32);
+    let error = io_priority(nobody).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NoSuchProcess, "{error}");
+    let error = set_io_priority(nobody, low).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NoSuchProcess, "{error}");
+}
+
 /// Threads made with `clone`. What they run keeps to the contract: `core`,
 /// atomics and oscall, and nothing of `std`, not even an assertion; they
 /// leave what they saw in statics for the test to check.
@@ -770,6 +850,122 @@ mod spawned {
             assert_eq!(system::priority().unwrap(), 0);
         });
         assert_eq!(system::priority().unwrap(), 0);
+    }
+
+    /// The I/O priority of a thread, alone and with the background mode,
+    /// and the hint of a file handle.
+    #[cfg(windows)]
+    #[test]
+    fn windows_io_priority() {
+        use oscall::fs;
+        use system::IoPriority;
+
+        const ERROR_THREAD_MODE_ALREADY_BACKGROUND: i32 = 400;
+        const ERROR_THREAD_MODE_NOT_BACKGROUND: i32 = 401;
+
+        let before = system::io_priority().unwrap();
+        assert_eq!(before, IoPriority::Normal);
+        super::on_new_thread(|| {
+            assert_eq!(system::io_priority().unwrap(), IoPriority::Normal);
+            for priority in [IoPriority::Low, IoPriority::VeryLow, IoPriority::Normal] {
+                system::set_io_priority(priority).unwrap();
+                assert_eq!(system::io_priority().unwrap(), priority);
+            }
+            // The memory manager's own is nobody else's.
+            system::set_io_priority(IoPriority::Critical).unwrap_err();
+            assert_eq!(system::io_priority().unwrap(), IoPriority::Normal);
+
+            // The background mode lowers it, and puts it back.
+            let error = system::set_background(false).unwrap_err();
+            assert_eq!(error.raw_os_error(), ERROR_THREAD_MODE_NOT_BACKGROUND);
+            system::set_background(true).unwrap();
+            assert_eq!(system::io_priority().unwrap(), IoPriority::VeryLow);
+            let error = system::set_background(true).unwrap_err();
+            assert_eq!(error.raw_os_error(), ERROR_THREAD_MODE_ALREADY_BACKGROUND);
+            system::set_background(false).unwrap();
+            assert_eq!(system::io_priority().unwrap(), IoPriority::Normal);
+        });
+        // Nothing of that reached this thread.
+        assert_eq!(system::io_priority().unwrap(), before);
+
+        // The hint of a handle is that handle's: another opening of the
+        // same file has its own.
+        let dir = crate::common::tmp_dir("thread_io_priority_hint");
+        let path = dir.join("file");
+        let path = path.to_str().unwrap();
+        let options = fs::OpenOptions::new().read(true).write(true).create(true);
+        let file = fs::open(path, &options).unwrap();
+        let other = fs::open(path, &fs::OpenOptions::new().read(true)).unwrap();
+        assert_eq!(
+            fs::windows::io_priority_hint(&file).unwrap(),
+            IoPriority::Normal
+        );
+        for priority in [IoPriority::VeryLow, IoPriority::Low, IoPriority::Normal] {
+            fs::windows::set_io_priority_hint(&file, priority).unwrap();
+            assert_eq!(fs::windows::io_priority_hint(&file).unwrap(), priority);
+            assert_eq!(
+                fs::windows::io_priority_hint(&other).unwrap(),
+                IoPriority::Normal
+            );
+        }
+        let error = fs::windows::set_io_priority_hint(&file, IoPriority::High).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error}");
+        drop((file, other));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The disk I/O policy of a thread is its own, and apart from that of
+    /// the process.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_io_policy() {
+        use system::{IoPolicy, IoPolicyScope, Qos, io_policy, set_io_policy};
+
+        let process = io_policy(IoPolicyScope::Process).unwrap();
+        // Setting what it has changes nothing for the other tests.
+        set_io_policy(IoPolicyScope::Process, process).unwrap();
+
+        super::on_new_thread(|| {
+            // A thread nothing was said about is not delayed.
+            let start = io_policy(IoPolicyScope::Thread).unwrap();
+            assert!(
+                matches!(start, IoPolicy::Default | IoPolicy::Important),
+                "{start:?}"
+            );
+            for policy in [
+                IoPolicy::Standard,
+                IoPolicy::Utility,
+                IoPolicy::Throttle,
+                IoPolicy::Passive,
+                IoPolicy::Important,
+            ] {
+                set_io_policy(IoPolicyScope::Thread, policy).unwrap();
+                assert_eq!(io_policy(IoPolicyScope::Thread).unwrap(), policy);
+            }
+            set_io_policy(IoPolicyScope::Thread, IoPolicy::Throttle).unwrap();
+            // None in particular is the important one.
+            set_io_policy(IoPolicyScope::Thread, IoPolicy::Default).unwrap();
+            let policy = io_policy(IoPolicyScope::Thread).unwrap();
+            assert!(
+                matches!(policy, IoPolicy::Default | IoPolicy::Important),
+                "{policy:?}"
+            );
+        });
+        // The thread's was the thread's.
+        assert_eq!(io_policy(IoPolicyScope::Process).unwrap(), process);
+
+        // A thread with a quality of service class has the policy of its
+        // class, and the system refuses it another.
+        super::on_new_thread(|| {
+            system::set_qos(Qos::Utility).unwrap();
+            match set_io_policy(IoPolicyScope::Thread, IoPolicy::Throttle) {
+                Ok(()) => assert_eq!(
+                    io_policy(IoPolicyScope::Thread).unwrap(),
+                    IoPolicy::Throttle
+                ),
+                Err(error) => assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error}"),
+            }
+        });
     }
 
     #[cfg(target_os = "macos")]

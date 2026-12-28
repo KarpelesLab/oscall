@@ -55,7 +55,14 @@ unsafe extern "C" {
     fn pthread_get_stacksize_np(thread: *mut c_void) -> usize;
     fn pthread_set_qos_class_self_np(class: core::ffi::c_uint, relative: c_int) -> c_int;
     fn qos_class_self() -> core::ffi::c_uint;
+    /// Returns the policy, or -1 with `errno`.
+    fn getiopolicy_np(iotype: c_int, scope: c_int) -> c_int;
+    /// Returns 0, or -1 with `errno`.
+    fn setiopolicy_np(iotype: c_int, scope: c_int, policy: c_int) -> c_int;
 }
+
+// sys/resource.h
+const IOPOL_TYPE_DISK: c_int = 0;
 
 /// The `pthread` functions return the error number.
 fn check(code: c_int) -> Result<()> {
@@ -151,6 +158,17 @@ pub(crate) fn qos() -> u32 {
 pub(crate) fn set_qos(class: u32) -> Result<()> {
     // SAFETY: takes two integers.
     check(unsafe { pthread_set_qos_class_self_np(class, 0) })
+}
+
+/// The disk I/O policy of an `IOPOL_SCOPE_*`.
+pub(crate) fn io_policy(scope: c_int) -> Result<c_int> {
+    // SAFETY: takes two integers.
+    cvt(unsafe { getiopolicy_np(IOPOL_TYPE_DISK, scope) })
+}
+
+pub(crate) fn set_io_policy(scope: c_int, policy: c_int) -> Result<()> {
+    // SAFETY: takes three integers.
+    cvt(unsafe { setiopolicy_np(IOPOL_TYPE_DISK, scope, policy) }).map(drop)
 }
 
 pub(crate) fn id() -> u64 {

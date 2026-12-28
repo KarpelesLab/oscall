@@ -6,7 +6,9 @@
 //! `windows`, each present on its own system only: processor affinity
 //! (Linux and Windows, in different shapes; macOS has none), how urgent a
 //! thread is (a nice value, a quality of service class, a priority: three
-//! scales with no meaning in common), where the stack of the thread is
+//! scales with no meaning in common), how its disk requests queue against
+//! the others (a class and a level, a policy, a hint and a background
+//! mode: no more in common), where the stack of the thread is
 //! (macOS and Windows; on Linux, which keeps no such record, the threads
 //! oscall made and the first one), and creating threads.
 //!
@@ -210,6 +212,189 @@ pub mod linux {
     /// [`PermissionDenied`](crate::ErrorKind::PermissionDenied).
     pub fn set_nice(nice: i32) -> Result<()> {
         sys::thread::set_nice(nice)
+    }
+
+    /// A class of I/O priority (`IOPRIO_CLASS_*`): how the I/O scheduler
+    /// of a disk weighs the requests of a thread against those of the
+    /// others.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    #[non_exhaustive]
+    pub enum IoClass {
+        /// No class was chosen (`IOPRIO_CLASS_NONE`): the kernel derives
+        /// one from how the thread is scheduled, real-time for a thread
+        /// of a real-time policy and best-effort otherwise, at the level
+        /// `(nice + 20) / 5`.
+        None,
+        /// Served before every other class, whatever else waits
+        /// (`IOPRIO_CLASS_RT`): it can starve the rest of the system.
+        RealTime,
+        /// The class of ordinary work (`IOPRIO_CLASS_BE`).
+        BestEffort,
+        /// Served only when nothing else wants the disk
+        /// (`IOPRIO_CLASS_IDLE`). It has no levels.
+        Idle,
+    }
+
+    /// An I/O priority: a class and, within the real-time and best-effort
+    /// classes, a level from 0, the highest, to 7.
+    ///
+    /// It is the 16-bit value of `ioprio_get` and `ioprio_set`, kept
+    /// whole: the class in its three high bits, the level in its three low
+    /// bits, and between them the hints newer kernels define
+    /// (`IOPRIO_HINT_*`, Linux 6.6), which a value read from the kernel
+    /// may carry and [`new`](Self::new) leaves at zero.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct IoPriority(u16);
+
+    // include/uapi/linux/ioprio.h
+    const IOPRIO_CLASS_SHIFT: u32 = 13;
+    const IOPRIO_CLASS_MASK: u16 = 7;
+    const IOPRIO_LEVEL_MASK: u16 = 7;
+    const IOPRIO_WHO_PROCESS: u32 = 1;
+    const IOPRIO_WHO_PGRP: u32 = 2;
+    const IOPRIO_WHO_USER: u32 = 3;
+
+    impl IoPriority {
+        /// No class and no level: what a thread has until one is set, and
+        /// what puts a thread back to it.
+        pub const NONE: Self = Self(0);
+
+        /// The idle class.
+        pub const IDLE: Self = Self(3 << IOPRIO_CLASS_SHIFT);
+
+        /// The priority of a class and a level (`IOPRIO_PRIO_VALUE`).
+        ///
+        /// Fails with [`InvalidInput`](crate::ErrorKind::InvalidInput) for
+        /// a level above 7, which would not be a level but a hint, and for
+        /// a level other than 0 with [`IoClass::None`], which the kernel
+        /// refuses. The idle class takes any level and ignores it.
+        pub fn new(class: IoClass, level: u8) -> Result<Self> {
+            let class = match class {
+                IoClass::None => 0,
+                IoClass::RealTime => 1,
+                IoClass::BestEffort => 2,
+                IoClass::Idle => 3,
+            };
+            if level > 7 || (class == 0 && level != 0) {
+                return Err(crate::ErrorKind::InvalidInput.into());
+            }
+            Ok(Self((class << IOPRIO_CLASS_SHIFT) | level as u16))
+        }
+
+        /// The priority of a value of the kernel's, as it is.
+        #[inline]
+        #[must_use]
+        pub const fn from_raw(raw: u16) -> Self {
+            Self(raw)
+        }
+
+        /// The value of the kernel's.
+        #[inline]
+        #[must_use]
+        pub const fn raw(self) -> u16 {
+            self.0
+        }
+
+        /// The class (`IOPRIO_PRIO_CLASS`), or `None` for one of the four
+        /// numbers that name no class yet.
+        #[must_use]
+        pub const fn class(self) -> Option<IoClass> {
+            match (self.0 >> IOPRIO_CLASS_SHIFT) & IOPRIO_CLASS_MASK {
+                0 => Some(IoClass::None),
+                1 => Some(IoClass::RealTime),
+                2 => Some(IoClass::BestEffort),
+                3 => Some(IoClass::Idle),
+                _ => None,
+            }
+        }
+
+        /// The level within the class (`IOPRIO_PRIO_LEVEL`): from 0, the
+        /// highest, to 7. It means nothing in the idle class.
+        #[inline]
+        #[must_use]
+        pub const fn level(self) -> u8 {
+            (self.0 & IOPRIO_LEVEL_MASK) as u8
+        }
+    }
+
+    /// Whose I/O priority is read or set: the `which` and `who` of
+    /// `ioprio_get` and `ioprio_set`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    #[non_exhaustive]
+    pub enum IoPriorityOf {
+        /// One thread, by its identifier ([`id`](crate::thread::id)); 0 is
+        /// the calling thread (`IOPRIO_WHO_PROCESS`). The name the kernel
+        /// gives it is misleading: the identifier of a process is that of
+        /// its first thread, and names that thread alone.
+        Thread(u32),
+        /// Every thread of every process of a process group; 0 is the
+        /// group of the caller (`IOPRIO_WHO_PGRP`).
+        ProcessGroup(u32),
+        /// Every thread whose real user is this one (`IOPRIO_WHO_USER`).
+        /// 0 is the caller's own user and not the superuser, whom this
+        /// cannot name from another account.
+        User(u32),
+    }
+
+    impl IoPriorityOf {
+        /// The calling thread.
+        pub const CALLING_THREAD: Self = Self::Thread(0);
+
+        const fn raw(self) -> (u32, u32) {
+            match self {
+                Self::Thread(id) => (IOPRIO_WHO_PROCESS, id),
+                Self::ProcessGroup(id) => (IOPRIO_WHO_PGRP, id),
+                Self::User(id) => (IOPRIO_WHO_USER, id),
+            }
+        }
+    }
+
+    /// Reads an I/O priority (`ioprio_get`).
+    ///
+    /// The kernel keeps the priority per thread, as it does the nice
+    /// value: there is none for a process as a whole. For a process group
+    /// or a user the answer is the highest priority among the threads
+    /// named, where a thread with no class counts as best-effort at level
+    /// 4 once there is more than one to compare.
+    ///
+    /// A thread that never had a priority set answers
+    /// [`IoPriority::NONE`], whatever the kernel derives for it (see
+    /// [`IoClass::None`]).
+    ///
+    /// # Errors
+    ///
+    /// [`NoSuchProcess`](crate::ErrorKind::NoSuchProcess) (`ESRCH`) if no
+    /// thread matches.
+    pub fn io_priority(of: IoPriorityOf) -> Result<IoPriority> {
+        let (which, who) = of.raw();
+        sys::thread::io_priority(which, who).map(IoPriority)
+    }
+
+    /// Sets an I/O priority (`ioprio_set`), of every thread `of` names.
+    ///
+    /// The priority is the thread's own, and a thread or a process it
+    /// creates afterwards starts with it; the threads that exist keep
+    /// theirs. It weighs on reads and on writes that go to the disk at
+    /// once (direct or synchronous); what the kernel writes back later
+    /// from the page cache is not always accounted to the thread that
+    /// wrote. Only some I/O schedulers look at it: BFQ and mq-deadline do,
+    /// `none` and Kyber do not.
+    ///
+    /// # Errors
+    ///
+    /// - [`PermissionDenied`](crate::ErrorKind::PermissionDenied) (`EPERM`)
+    ///   for [`IoClass::RealTime`] without `CAP_SYS_ADMIN` or, since Linux
+    ///   5.14, `CAP_SYS_NICE`; and for a thread of another user without
+    ///   `CAP_SYS_NICE`. The best-effort class and, since Linux 2.6.25,
+    ///   the idle class take no privilege.
+    /// - [`InvalidInput`](crate::ErrorKind::InvalidInput) (`EINVAL`) for a
+    ///   value the kernel does not accept: an unknown class, or
+    ///   [`IoClass::None`] with a level.
+    /// - [`NoSuchProcess`](crate::ErrorKind::NoSuchProcess) (`ESRCH`) if
+    ///   no thread matches.
+    pub fn set_io_priority(of: IoPriorityOf, priority: IoPriority) -> Result<()> {
+        let (which, who) = of.raw();
+        sys::thread::set_io_priority(which, who, priority.0)
     }
 
     /// The memory the calling thread's stack is in: from its lowest
@@ -425,6 +610,98 @@ pub mod macos {
             .ok_or(ErrorKind::InvalidInput)?;
         sys::thread::set_qos(raw)
     }
+    /// A disk I/O policy (`IOPOL_*`): how the system treats the disk
+    /// requests of a thread or of a process when others compete for the
+    /// same disk. A lower policy is not served more slowly on an idle
+    /// disk: its requests are delayed while requests of a higher policy
+    /// are, or have just been, in progress.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    #[non_exhaustive]
+    pub enum IoPolicy {
+        /// No policy in particular (`IOPOL_DEFAULT`), which the system
+        /// takes as [`Important`](Self::Important).
+        Default,
+        /// Never delayed (`IOPOL_IMPORTANT`): what a process and its
+        /// threads have unless told otherwise.
+        Important,
+        /// Ordinary work, which may be delayed a little behind important
+        /// requests (`IOPOL_STANDARD`).
+        Standard,
+        /// Work the user does not wait for, delayed behind the two above
+        /// (`IOPOL_UTILITY`).
+        Utility,
+        /// Background work, delayed behind everything else
+        /// (`IOPOL_THROTTLE`).
+        Throttle,
+        /// As important, and its requests delay nobody else's: for what
+        /// does I/O on behalf of others, a disk image or a filesystem in
+        /// user space (`IOPOL_PASSIVE`).
+        Passive,
+    }
+
+    // sys/resource.h
+    const POLICIES: [(IoPolicy, i32); 6] = [
+        (IoPolicy::Default, 0),
+        (IoPolicy::Important, 1),
+        (IoPolicy::Passive, 2),
+        (IoPolicy::Throttle, 3),
+        (IoPolicy::Utility, 4),
+        (IoPolicy::Standard, 5),
+    ];
+
+    /// What an I/O policy is that of (`IOPOL_SCOPE_*`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    #[non_exhaustive]
+    pub enum IoPolicyScope {
+        /// The calling process, and so each of its threads, next to the
+        /// thread's own policy (`IOPOL_SCOPE_PROCESS`).
+        Process,
+        /// The calling thread (`IOPOL_SCOPE_THREAD`).
+        Thread,
+    }
+
+    impl IoPolicyScope {
+        const fn raw(self) -> i32 {
+            match self {
+                Self::Process => 0,
+                Self::Thread => 1,
+            }
+        }
+    }
+
+    /// The disk I/O policy of the calling process or of the calling
+    /// thread (`getiopolicy_np` with `IOPOL_TYPE_DISK`).
+    ///
+    /// The two are kept apart: the policy of a thread is what was set for
+    /// the thread, and does not tell that of its process.
+    ///
+    /// Fails with [`ErrorKind::Other`] for a policy this enumeration has
+    /// no name for.
+    pub fn io_policy(scope: IoPolicyScope) -> Result<IoPolicy> {
+        let raw = sys::thread::io_policy(scope.raw())?;
+        POLICIES
+            .iter()
+            .find(|(_, value)| *value == raw)
+            .map(|(policy, _)| *policy)
+            .ok_or_else(|| ErrorKind::Other.into())
+    }
+
+    /// Sets the disk I/O policy of the calling process or of the calling
+    /// thread (`setiopolicy_np` with `IOPOL_TYPE_DISK`). No privilege is
+    /// needed, to lower it or to raise it.
+    ///
+    /// A quality of service class carries an I/O policy of its own, and
+    /// the system does not let a thread have both: for a thread that was
+    /// given a class ([`set_qos`]), the thread scope fails with
+    /// [`InvalidInput`](ErrorKind::InvalidInput).
+    pub fn set_io_policy(scope: IoPolicyScope, policy: IoPolicy) -> Result<()> {
+        let raw = POLICIES
+            .iter()
+            .find(|(candidate, _)| *candidate == policy)
+            .map(|(_, value)| *value)
+            .ok_or(ErrorKind::InvalidInput)?;
+        sys::thread::set_io_policy(scope.raw(), raw)
+    }
 }
 
 /// What Windows alone offers for threads.
@@ -482,5 +759,98 @@ pub mod windows {
     /// another value.
     pub fn set_priority(priority: i32) -> Result<()> {
         sys::thread::set_priority(priority)
+    }
+
+    /// Puts the calling thread in background mode
+    /// (`SetThreadPriority` with `THREAD_MODE_BACKGROUND_BEGIN`), or takes
+    /// it out of it (`THREAD_MODE_BACKGROUND_END`): for work that must not
+    /// get in the way of what the user does.
+    ///
+    /// In background mode the system lowers the priorities the thread is
+    /// given resources with: its I/O priority, which becomes
+    /// [`IoPriority::VeryLow`], and the priority of the memory it touches,
+    /// so that its pages are the first to leave when memory is short.
+    /// Leaving the mode puts back what the thread had when it entered.
+    ///
+    /// A thread can only do this to itself.
+    ///
+    /// # Errors
+    ///
+    /// The system counts nothing: entering the mode twice fails with
+    /// `ERROR_THREAD_MODE_ALREADY_BACKGROUND` (400), and leaving it when
+    /// not in it with `ERROR_THREAD_MODE_NOT_BACKGROUND` (401).
+    pub fn set_background(background: bool) -> Result<()> {
+        sys::thread::set_background(background)
+    }
+
+    /// An I/O priority (`IO_PRIORITY_HINT`): how the requests of a thread,
+    /// or those made through a file handle, queue against the others.
+    /// From the lowest to the highest.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[non_exhaustive]
+    pub enum IoPriority {
+        /// Background work (`IoPriorityVeryLow`): what a thread in
+        /// background mode has, and what the system's own indexing and
+        /// defragmenting use.
+        VeryLow,
+        /// Below normal (`IoPriorityLow`).
+        Low,
+        /// What everything has unless told otherwise (`IoPriorityNormal`).
+        Normal,
+        /// Above normal (`IoPriorityHigh`), which takes the privilege to
+        /// raise base priorities (`SeIncreaseBasePriorityPrivilege`).
+        High,
+        /// The memory manager's own (`IoPriorityCritical`), which no
+        /// program can ask for.
+        Critical,
+    }
+
+    impl IoPriority {
+        pub(crate) const fn from_raw(raw: u32) -> Option<Self> {
+            Some(match raw {
+                0 => Self::VeryLow,
+                1 => Self::Low,
+                2 => Self::Normal,
+                3 => Self::High,
+                4 => Self::Critical,
+                _ => return None,
+            })
+        }
+
+        pub(crate) const fn raw(self) -> u32 {
+            match self {
+                Self::VeryLow => 0,
+                Self::Low => 1,
+                Self::Normal => 2,
+                Self::High => 3,
+                Self::Critical => 4,
+            }
+        }
+    }
+
+    /// The I/O priority of the calling thread (`NtQueryInformationThread`
+    /// with `ThreadIoPriority`): [`IoPriority::Normal`] unless something
+    /// changed it, [`set_io_priority`] or [`set_background`].
+    ///
+    /// Fails with [`ErrorKind::Other`](crate::ErrorKind::Other) for a
+    /// priority this enumeration has no name for.
+    pub fn io_priority() -> Result<IoPriority> {
+        IoPriority::from_raw(sys::thread::io_priority()?)
+            .ok_or_else(|| crate::ErrorKind::Other.into())
+    }
+
+    /// Sets the I/O priority of the calling thread alone, leaving its
+    /// scheduling and memory priorities as they are
+    /// (`NtSetInformationThread` with `ThreadIoPriority`). Win32 has no
+    /// function for it: [`set_background`] is the one it offers, and it
+    /// lowers the three together.
+    ///
+    /// # Errors
+    ///
+    /// Any thread may choose among very low, low and normal.
+    /// [`IoPriority::High`] fails without the privilege it names, and
+    /// [`IoPriority::Critical`] always.
+    pub fn set_io_priority(priority: IoPriority) -> Result<()> {
+        sys::thread::set_io_priority(priority.raw())
     }
 }

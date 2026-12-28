@@ -2,7 +2,7 @@
 
 use core::ffi::{CStr, c_void};
 
-use crate::sys::{OTHER_ERROR, cvt, dll, last_error};
+use crate::sys::{OTHER_ERROR, cvt, dll, last_error, nt_error};
 use crate::{Error, ErrorKind, Result};
 
 /// oscall's own limit, in UTF-8 bytes: the system has none.
@@ -43,6 +43,29 @@ dll!("kernel32.dll" {
     fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32;
     fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize);
 });
+
+dll!("ntdll.dll" {
+    fn NtQueryInformationThread(
+        thread: *mut c_void,
+        class: u32,
+        info: *mut c_void,
+        len: u32,
+        returned: *mut u32,
+    ) -> i32;
+    fn NtSetInformationThread(
+        thread: *mut c_void,
+        class: u32,
+        info: *const c_void,
+        len: u32,
+    ) -> i32;
+});
+
+/// `ThreadIoPriority` of `THREADINFOCLASS`: a `ULONG` that holds an
+/// `IO_PRIORITY_HINT`.
+const THREAD_IO_PRIORITY: u32 = 22;
+
+const THREAD_MODE_BACKGROUND_BEGIN: i32 = 0x0001_0000;
+const THREAD_MODE_BACKGROUND_END: i32 = 0x0002_0000;
 
 const STACK_SIZE_PARAM_IS_A_RESERVATION: u32 = 0x0001_0000;
 const INFINITE: u32 = u32::MAX;
@@ -111,6 +134,55 @@ pub(crate) fn priority() -> Result<i32> {
 pub(crate) fn set_priority(priority: i32) -> Result<()> {
     // SAFETY: the pseudo-handle of the calling thread is always valid.
     cvt(unsafe { SetThreadPriority(GetCurrentThread(), priority) })
+}
+
+pub(crate) fn set_background(background: bool) -> Result<()> {
+    let mode = if background {
+        THREAD_MODE_BACKGROUND_BEGIN
+    } else {
+        THREAD_MODE_BACKGROUND_END
+    };
+    // SAFETY: the pseudo-handle of the calling thread is always valid, and
+    // is the one thread these two values are accepted for.
+    cvt(unsafe { SetThreadPriority(GetCurrentThread(), mode) })
+}
+
+/// The `IO_PRIORITY_HINT` of the calling thread.
+pub(crate) fn io_priority() -> Result<u32> {
+    let mut hint = 0u32;
+    // SAFETY: the pseudo-handle of the calling thread is always valid, and
+    // the class fills one `ULONG`, the size given; the length returned is
+    // not asked for.
+    let status = unsafe {
+        NtQueryInformationThread(
+            GetCurrentThread(),
+            THREAD_IO_PRIORITY,
+            (&raw mut hint).cast(),
+            size_of::<u32>() as u32,
+            core::ptr::null_mut(),
+        )
+    };
+    if status < 0 {
+        return Err(nt_error(status));
+    }
+    Ok(hint)
+}
+
+pub(crate) fn set_io_priority(hint: u32) -> Result<()> {
+    // SAFETY: the pseudo-handle of the calling thread is always valid, and
+    // the class reads one `ULONG`, the size given.
+    let status = unsafe {
+        NtSetInformationThread(
+            GetCurrentThread(),
+            THREAD_IO_PRIORITY,
+            (&raw const hint).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    if status < 0 {
+        return Err(nt_error(status));
+    }
+    Ok(())
 }
 
 type SetThreadDescription = unsafe extern "system" fn(thread: *mut c_void, name: *const u16) -> i32;
