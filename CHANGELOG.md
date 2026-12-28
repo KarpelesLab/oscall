@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.14](https://github.com/KarpelesLab/oscall/compare/v0.1.13...v0.1.14) - 2026-12-28
+
+### Other
+
+- the virtual size of the process moves with the threads of the other tests
+- :windows: the I/O priority hint is set from memory aligned as the system's structure
+- the I/O priority of a Windows thread starts at what its process was given
+- no 32-bit ARM tests natively on the arm64 runner, which only sometimes runs them
+- the priority class is not kept across the background mode of Windows
+- the important I/O policy of macOS reads as the default one
+- the virtual size in statm is the emulator's under qemu-user
+- the background state of a thread, /proc/meminfo, and what the README says of priorities and memory statistics
+- the memory of the system as /proc/meminfo counts it, with what is available, on Linux
+- the background state of the calling thread on macOS
+- the memory statistics of mem and of its extension modules
+- the physical memory of the system, and what each system says of its memory and of the process's
+- the priorities of a process are in its extensions
+- the user and group of the process are what id says
+- the nice value of a process on Linux and macOS, the priority class on Windows
+- why there is no portable I/O priority, and where each system's is
+- the I/O priority of a thread, as each system has it
+
 ## [0.1.13](https://github.com/KarpelesLab/oscall/compare/v0.1.12...v0.1.13) - 2026-12-25
 
 ### Other
