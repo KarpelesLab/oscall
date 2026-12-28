@@ -622,7 +622,9 @@ pub mod macos {
         /// takes as [`Important`](Self::Important).
         Default,
         /// Never delayed (`IOPOL_IMPORTANT`): what a process and its
-        /// threads have unless told otherwise.
+        /// threads have unless told otherwise. The system keeps no
+        /// difference from [`Default`](Self::Default): a thread or a
+        /// process set to this one reads `Default`.
         Important,
         /// Ordinary work, which may be delayed a little behind important
         /// requests (`IOPOL_STANDARD`).

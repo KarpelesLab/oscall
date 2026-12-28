@@ -940,7 +940,12 @@ mod spawned {
                 IoPolicy::Important,
             ] {
                 set_io_policy(IoPolicyScope::Thread, policy).unwrap();
-                assert_eq!(io_policy(IoPolicyScope::Thread).unwrap(), policy);
+                // The important one is none in particular, and reads so.
+                let read = match policy {
+                    IoPolicy::Important => IoPolicy::Default,
+                    policy => policy,
+                };
+                assert_eq!(io_policy(IoPolicyScope::Thread).unwrap(), read);
             }
             set_io_policy(IoPolicyScope::Thread, IoPolicy::Throttle).unwrap();
             // None in particular is the important one.
