@@ -38,17 +38,17 @@ in a browser): see the `rand` module.
 
 | Module | |
 |---|---|
-| `mem` | page size, anonymous and file mappings, protection, reservations |
+| `mem` | page size, anonymous and file mappings, protection, reservations; the physical memory of the system; per system, the memory statistics of the system and of the process |
 | `io` | read/write on any handle, positional and vectored, pipes, standard handles; per system, I/O that completes later: io_uring, with its multishot operations, provided buffers and zero-copy sends (`io::linux`), overlapped I/O and completion ports (`io::windows`), POSIX asynchronous I/O for files (`io::macos`) |
 | [`io::unix`](src/io.rs) | descriptor duplication and replacement, `ioctl`, sparse file extents |
 | [`io::unix::termios`](src/io/unix/termios.rs) | Linux, fullrust and macOS terminal attributes, raw and canonical modes, baud rates, flow control, queues, job control and window size |
 | [`io::unix::pty`](src/io/unix/pty.rs) | PTY pairs, slave lookup, packet mode, controlling terminals, `login_tty` and `forkpty` |
 | `fs` | files, metadata, directories, links, locks, copy, directory-relative operations |
 | `time`, `rand` | clocks, sleep, the system random generator |
-| `sync`, `thread` | wait/wake on an address; the current thread; creating threads, per system |
+| `sync`, `thread` | wait/wake on an address; the current thread; per system: creating threads, the priority of a thread (nice value, quality of service class, priority) and its I/O priority |
 | `net` | sockets: IPv4, IPv6, Unix-domain; options; interfaces; name resolution, with a DNS client of its own where the system has none |
 | `event` | `poll`, and a `Poller` over epoll, kqueue or an I/O completion port: sockets, timers, signals, child processes |
-| `process` | arguments and environment; spawning children, wait, kill, termination requests; per system: limits and identity of a child, `fork`, Linux namespaces, cgroups, capabilities and system call filters, Windows job objects |
+| `process` | arguments and environment; spawning children, wait, kill, termination requests; per system: the priority of a process (nice value, background state, priority class), limits and identity of a child, `fork`, Linux namespaces, cgroups, capabilities and system call filters, Windows job objects |
 | [`process::unix`](src/process.rs) | process groups, creating and querying sessions, resource limits and child setup |
 | [`process::unix::accounts`](src/process/unix/accounts.rs) | user and group lookups by name or ID, local file enumeration, current IDs and group membership |
 | [`process::unix::signals`](src/process/unix/signals.rs) | per-thread masks, pending signals, synchronous waits, thread-directed delivery and process-wide handlers |

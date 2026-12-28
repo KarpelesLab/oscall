@@ -238,7 +238,8 @@ What only one family of systems has is in extension modules named after it:
 `mem::linux` (remap, huge pages, populating, more advice, locking
 everything; what is mapped, as a list and at an address, and which pages
 are in memory; the memory and swap of the system as `sysinfo` counts
-them, which has no "available", and that of the process from
+them, which has no "available", and as `/proc/meminfo` does, which has
+it and is text to parse, and that of the process from
 `/proc/self/statm`), `mem::macos` (`MAP_JIT`, regions; the pages of the
 system by use and its paging counters with `host_statistics64`, its swap
 space with `vm.swapusage`, and the footprint and resident memory of the
@@ -342,8 +343,9 @@ guard page, joined or detached, for code that needs no runtime; where the
 stack is, for those threads and the first one),
 `thread::macos` and `thread::windows` (creating threads, from a closure or
 from a function and a number without allocating, with a name and a stack
-size, joined or detached; where the stack is; a quality of service class
-and the disk I/O policy of the thread or of the process on macOS; a
+size, joined or detached; where the stack is; a quality of service class,
+the background state of the thread and the disk I/O policy of the thread
+or of the process on macOS; a
 priority, affinity, the background mode and the I/O priority of the thread
 on Windows, where `fs::windows` has the I/O priority hint of a file
 handle), `process::unix` (signals, groups and sessions,
