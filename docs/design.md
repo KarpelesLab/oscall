@@ -228,7 +228,7 @@ that run on every tested target.
 | `oscall::time` | wall clock, monotonic, boot-time and CPU clocks (through the vDSO on Linux), sleep |
 | `oscall::rand` | the system random generator |
 | `oscall::sync` | wait/wake on an address (futex, `os_sync_wait_on_address`, `WaitOnAddress`) |
-| `oscall::thread` | the current thread: id, yield, parallelism, name; creating threads is per system, in the extensions |
+| `oscall::thread` | the current thread: id, yield, parallelism, name, disk I/O policy; creating threads is per system, in the extensions |
 | `oscall::net` | sockets (IPv4, IPv6, Unix-domain), addresses, options, vectored I/O, interfaces; name resolution by the system's resolver (`resolve`, `reverse`), and a DNS client of oscall's own (`net::dns`) |
 | `oscall::event` | stateless `poll`, and a `Poller` (epoll, kqueue, I/O completion port with AFD) that waits for sockets, timers (one-shot and periodic), signals, child processes that exit, and wake-ups from other threads |
 | `oscall::process` | ids, exit, scheduling priority by ID, the arguments and the environment the process was started with, spawning children, wait, kill, resource usage, termination requests (signals, console events); setting a child up and containing it is per system, in the extensions |
@@ -699,15 +699,12 @@ was none of to test against.
   Windows thread priorities within a process class remain in their
   thread extensions. Background modes can change I/O and memory priority
   as well, so changing a nice value never enters a background mode.
-- **A portable I/O priority.** Linux has a class and a level per thread,
-  which only some I/O schedulers look at (`ioprio_set`); macOS a policy
-  per thread or per process, which says whose requests are delayed behind
-  whose (`setiopolicy_np`); Windows a hint per thread and per file handle,
-  and a background mode that lowers the memory priority with it. Neither
-  the scales nor what they are attached to match, and "low" would promise
-  something else on each: `thread::linux::set_io_priority`,
-  `thread::macos::set_io_policy`, `thread::windows::set_io_priority` and
-  `set_background`, `fs::windows::set_io_priority_hint`.
+- **An exact I/O priority across systems.** `thread::setiopolicy_np`
+  maps disk policies to Linux I/O scheduling classes and levels, macOS
+  disk policies and Windows I/O priority hints. The portable scope is
+  the calling thread. Linux has no process-wide setting, and only macOS
+  offers passive I/O. The native extensions retain the full range of
+  levels and hints, including those of individual Windows file handles.
 - **Mapping over an arbitrary mapping, portably** (`MAP_FIXED` proper):
   Windows replaces nothing but a placeholder, and a mapping cannot be
   turned back into one. It is `mem::unix::MapOptionsExt::replace_at` on

@@ -3,6 +3,7 @@
 use core::ffi::{c_char, c_int, c_void};
 
 use crate::sys::{cvt, last_error, set_errno};
+use crate::thread::{IoPolicy, IoPolicyScope};
 use crate::{Error, ErrorKind, Result};
 
 /// `MAXTHREADNAMESIZE`: the size of a thread's name, with its NUL.
@@ -166,15 +167,41 @@ pub(crate) fn set_qos(class: u32) -> Result<()> {
     check(unsafe { pthread_set_qos_class_self_np(class, 0) })
 }
 
-/// The disk I/O policy of an `IOPOL_SCOPE_*`.
-pub(crate) fn io_policy(scope: c_int) -> Result<c_int> {
-    // SAFETY: takes two integers.
-    cvt(unsafe { getiopolicy_np(IOPOL_TYPE_DISK, scope) })
+// sys/resource.h
+const POLICIES: [(IoPolicy, c_int); 6] = [
+    (IoPolicy::Default, 0),
+    (IoPolicy::Important, 1),
+    (IoPolicy::Passive, 2),
+    (IoPolicy::Throttle, 3),
+    (IoPolicy::Utility, 4),
+    (IoPolicy::Standard, 5),
+];
+
+fn io_scope(scope: IoPolicyScope) -> c_int {
+    match scope {
+        IoPolicyScope::Process => 0,
+        IoPolicyScope::Thread => 1,
+    }
 }
 
-pub(crate) fn set_io_policy(scope: c_int, policy: c_int) -> Result<()> {
+pub(crate) fn io_policy(scope: IoPolicyScope) -> Result<IoPolicy> {
+    // SAFETY: takes two integers.
+    let raw = cvt(unsafe { getiopolicy_np(IOPOL_TYPE_DISK, io_scope(scope)) })?;
+    POLICIES
+        .iter()
+        .find(|(_, value)| *value == raw)
+        .map(|(policy, _)| *policy)
+        .ok_or_else(|| ErrorKind::Other.into())
+}
+
+pub(crate) fn set_io_policy(scope: IoPolicyScope, policy: IoPolicy) -> Result<()> {
+    let raw = POLICIES
+        .iter()
+        .find(|(candidate, _)| *candidate == policy)
+        .map(|(_, value)| *value)
+        .ok_or(ErrorKind::InvalidInput)?;
     // SAFETY: takes three integers.
-    cvt(unsafe { setiopolicy_np(IOPOL_TYPE_DISK, scope, policy) }).map(drop)
+    cvt(unsafe { setiopolicy_np(IOPOL_TYPE_DISK, io_scope(scope), raw) }).map(drop)
 }
 
 /// Whether the calling thread is in the background state: `getpriority`

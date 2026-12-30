@@ -2,6 +2,8 @@
 //! `prctl` for the name, the nice value and the I/O priority.
 
 use crate::sys::syscall;
+use crate::thread::linux::{self, IoClass, IoPriority, IoPriorityOf};
+use crate::thread::{IoPolicy, IoPolicyScope};
 use crate::{ErrorKind, Result};
 
 // include/uapi/linux/prctl.h
@@ -32,6 +34,39 @@ pub(crate) fn set_io_priority(which: u32, who: u32, priority: u16) -> Result<()>
     // SAFETY: ioprio_set takes three integers.
     unsafe { syscall!(IOPRIO_SET, which, who, priority) }?;
     Ok(())
+}
+
+pub(crate) fn io_policy(scope: IoPolicyScope) -> Result<IoPolicy> {
+    if scope == IoPolicyScope::Process {
+        return Err(ErrorKind::Unsupported.into());
+    }
+    let priority = linux::io_priority(IoPriorityOf::CALLING_THREAD)?;
+    Ok(match priority.class().ok_or(ErrorKind::Other)? {
+        IoClass::None => IoPolicy::Default,
+        IoClass::RealTime => IoPolicy::Important,
+        IoClass::BestEffort => match priority.level() {
+            0..=3 => IoPolicy::Important,
+            4 => IoPolicy::Standard,
+            _ => IoPolicy::Utility,
+        },
+        IoClass::Idle => IoPolicy::Throttle,
+    })
+}
+
+pub(crate) fn set_io_policy(scope: IoPolicyScope, policy: IoPolicy) -> Result<()> {
+    // IOPRIO_WHO_PROCESS names one thread, even when given a PID.
+    if scope == IoPolicyScope::Process {
+        return Err(ErrorKind::Unsupported.into());
+    }
+    let priority = match policy {
+        IoPolicy::Default => IoPriority::NONE,
+        IoPolicy::Important => IoPriority::new(IoClass::BestEffort, 0)?,
+        IoPolicy::Standard => IoPriority::new(IoClass::BestEffort, 4)?,
+        IoPolicy::Utility => IoPriority::new(IoClass::BestEffort, 7)?,
+        IoPolicy::Throttle => IoPriority::IDLE,
+        IoPolicy::Passive => return Err(ErrorKind::Unsupported.into()),
+    };
+    linux::set_io_priority(IoPriorityOf::CALLING_THREAD, priority)
 }
 
 pub(crate) fn id() -> u64 {

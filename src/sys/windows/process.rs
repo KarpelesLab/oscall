@@ -10,7 +10,7 @@ use core::time::Duration;
 
 use crate::process::ResourceUsage;
 use crate::process::windows::PriorityClass;
-use crate::sys::{cvt, dll, last_error};
+use crate::sys::{cvt, dll, last_error, nt_error};
 use crate::{AsHandle, BorrowedHandle, Error, ErrorKind, OwnedHandle, Result};
 
 dll!("kernel32.dll" {
@@ -41,7 +41,12 @@ dll!("ntdll.dll" {
         len: u32,
         returned: *mut u32,
     ) -> i32;
-    fn RtlNtStatusToDosError(status: i32) -> u32;
+    fn NtSetInformationProcess(
+        process: *mut c_void,
+        class: u32,
+        info: *const c_void,
+        len: u32,
+    ) -> i32;
 });
 
 /// `ProcessBasicInformation`, which fills a `PROCESS_BASIC_INFORMATION`:
@@ -113,9 +118,7 @@ fn usage_of(process: *mut c_void) -> Result<ResourceUsage> {
     };
     for status in statuses {
         if status < 0 {
-            // SAFETY: no memory is involved.
-            let code = unsafe { RtlNtStatusToDosError(status) };
-            return Err(Error::from_raw_os_error(code as i32));
+            return Err(nt_error(status));
         }
     }
     let time = |units: i64| {
@@ -132,6 +135,43 @@ fn usage_of(process: *mut c_void) -> Result<ResourceUsage> {
 pub(crate) fn resource_usage() -> Result<ResourceUsage> {
     // SAFETY: the pseudo-handle of the current process is always valid.
     usage_of(unsafe { GetCurrentProcess() })
+}
+
+/// `ProcessIoPriority` of `PROCESSINFOCLASS`, an `IO_PRIORITY_HINT`.
+const PROCESS_IO_PRIORITY: u32 = 33;
+
+pub(crate) fn io_priority() -> Result<u32> {
+    let mut hint = 0u32;
+    // SAFETY: the pseudo-handle is valid and the class fills one ULONG.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            GetCurrentProcess(),
+            PROCESS_IO_PRIORITY,
+            (&raw mut hint).cast(),
+            size_of::<u32>() as u32,
+            core::ptr::null_mut(),
+        )
+    };
+    if status < 0 {
+        return Err(nt_error(status));
+    }
+    Ok(hint)
+}
+
+pub(crate) fn set_io_priority(hint: u32) -> Result<()> {
+    // SAFETY: the pseudo-handle is valid and the class reads one ULONG.
+    let status = unsafe {
+        NtSetInformationProcess(
+            GetCurrentProcess(),
+            PROCESS_IO_PRIORITY,
+            (&raw const hint).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    if status < 0 {
+        return Err(nt_error(status));
+    }
+    Ok(())
 }
 
 /// The priority class of `process`, or of the current process: the

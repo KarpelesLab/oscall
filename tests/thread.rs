@@ -262,6 +262,97 @@ fn windows_affinity() {
     });
 }
 
+#[test]
+fn disk_io_policy() {
+    use thread::IoPolicyScope::{Process, Thread};
+    use thread::{IoPolicy, getiopolicy_np, setiopolicy_np};
+
+    if cfg!(target_family = "wasm") {
+        for scope in [Thread, Process] {
+            assert_eq!(getiopolicy_np(scope).unwrap_err(), ErrorKind::Unsupported);
+            assert_eq!(
+                setiopolicy_np(scope, IoPolicy::Throttle).unwrap_err(),
+                ErrorKind::Unsupported
+            );
+        }
+        return;
+    }
+
+    let before = getiopolicy_np(Thread).unwrap();
+    on_new_thread(|| {
+        setiopolicy_np(Thread, IoPolicy::Throttle).unwrap();
+        assert_eq!(getiopolicy_np(Thread).unwrap(), IoPolicy::Throttle);
+        #[cfg(windows)]
+        assert_eq!(
+            thread::windows::io_priority().unwrap(),
+            thread::windows::IoPriority::VeryLow
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            thread::macos::io_policy(Thread).unwrap(),
+            IoPolicy::Throttle
+        );
+        #[cfg(not(target_os = "macos"))]
+        {
+            let error = setiopolicy_np(Thread, IoPolicy::Passive).unwrap_err();
+            assert_eq!(error, ErrorKind::Unsupported);
+            assert_eq!(getiopolicy_np(Thread).unwrap(), IoPolicy::Throttle);
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+        {
+            use thread::linux::{IoClass, IoPriority, IoPriorityOf, io_priority};
+            let me = IoPriorityOf::CALLING_THREAD;
+            assert_eq!(io_priority(me).unwrap().class(), Some(IoClass::Idle));
+            // A process ID would change only the first thread.
+            assert_eq!(getiopolicy_np(Process).unwrap_err(), ErrorKind::Unsupported);
+            assert_eq!(
+                setiopolicy_np(Process, IoPolicy::Utility).unwrap_err(),
+                ErrorKind::Unsupported
+            );
+            for (policy, level) in [
+                (IoPolicy::Important, 0),
+                (IoPolicy::Standard, 4),
+                (IoPolicy::Utility, 7),
+            ] {
+                setiopolicy_np(Thread, policy).unwrap();
+                assert_eq!(
+                    io_priority(me).unwrap(),
+                    IoPriority::new(IoClass::BestEffort, level).unwrap()
+                );
+                assert_eq!(getiopolicy_np(Thread).unwrap(), policy);
+            }
+            setiopolicy_np(Thread, IoPolicy::Default).unwrap();
+            assert_eq!(io_priority(me).unwrap(), IoPriority::NONE);
+            assert_eq!(getiopolicy_np(Thread).unwrap(), IoPolicy::Default);
+        }
+    });
+    assert_eq!(getiopolicy_np(Thread).unwrap(), before);
+}
+
+// The process setting can affect other tests. Exercise it in a child.
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn process_disk_io_policy() {
+    use thread::{IoPolicy, IoPolicyScope::Process, getiopolicy_np, setiopolicy_np};
+
+    const KEY: &str = "OSCALL_TEST_PROCESS_IO_POLICY";
+    if std::env::var_os(KEY).is_none() {
+        let before = getiopolicy_np(Process).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "process_disk_io_policy"])
+            .env(KEY, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(getiopolicy_np(Process).unwrap(), before);
+        return;
+    }
+
+    setiopolicy_np(Process, IoPolicy::Throttle).unwrap();
+    assert_eq!(getiopolicy_np(Process).unwrap(), IoPolicy::Throttle);
+}
+
 /// The nice value is the thread's own: one thread raises its value, and
 /// the others keep theirs.
 #[cfg(any(target_os = "linux", target_os = "fullrust"))]

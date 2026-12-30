@@ -1,16 +1,10 @@
 //! The calling thread: its identity, its name, yielding the processor, and
 //! how many processors there are to share.
 //!
-//! Everything portable here acts on the thread that calls it. What the
-//! systems do differently is in the extension modules `linux`, `macos` and
-//! `windows`, each present on its own system only: processor affinity
-//! (Linux and Windows, in different shapes; macOS has none), how urgent a
-//! thread is (a nice value, a quality of service class, a priority: three
-//! scales with no meaning in common), how its disk requests queue against
-//! the others (a class and a level, a policy, a hint and a background
-//! mode: no more in common), where the stack of the thread is
-//! (macOS and Windows; on Linux, which keeps no such record, the threads
-//! oscall made and the first one), and creating threads.
+//! [`setiopolicy_np`] sets a disk I/O policy for the calling thread or,
+//! where supported, its process. The extension modules `linux`, `macos` and
+//! `windows` provide native controls for scheduling, processor affinity,
+//! I/O priority, stack bounds and thread creation.
 //!
 //! The processor time a thread has used is a clock:
 //! [`Clock::ThreadCpu`](crate::time::Clock::ThreadCpu).
@@ -154,6 +148,92 @@ pub fn name(buf: &mut [u8]) -> Result<&str> {
             unsafe { core::str::from_utf8_unchecked(valid) }
         }
     })
+}
+
+/// How disk requests compete with other work. These are scheduling
+/// hints. Their effect depends on the device and scheduler. See
+/// [`setiopolicy_np`] for the native settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum IoPolicy {
+    /// The system default. On Linux the scheduler derives a priority
+    /// from the thread's scheduling policy and nice value.
+    Default,
+    /// Urgent work. On macOS this is the default.
+    Important,
+    /// Ordinary work.
+    Standard,
+    /// Work the user is not waiting for.
+    Utility,
+    /// Background work at the lowest priority.
+    Throttle,
+    /// On macOS, important work that does not delay other requests,
+    /// such as the I/O of a filesystem in user space.
+    Passive,
+}
+
+/// Whose disk I/O policy to read or set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum IoPolicyScope {
+    /// The calling process (`IOPOL_SCOPE_PROCESS` on macOS). Windows
+    /// keeps a process priority as well. Linux has no such setting.
+    Process,
+    /// The calling thread (`IOPOL_SCOPE_THREAD` on macOS).
+    Thread,
+}
+
+/// Reads the disk I/O policy for `scope`. See [`setiopolicy_np`] for the
+/// mapping and the scopes each system supports.
+///
+/// On Linux (`ioprio_get`), all real-time levels read as
+/// [`Important`](IoPolicy::Important). Within the best-effort class,
+/// levels 0–3 read as `Important`, level 4 as [`Standard`](IoPolicy::Standard)
+/// and levels 5–7 as [`Utility`](IoPolicy::Utility). Use `linux::io_priority`
+/// to preserve the exact class, level and hints.
+///
+/// On macOS (`getiopolicy_np`), `Important` reads as `Default`. On Windows
+/// (`NtQueryInformationThread` or `NtQueryInformationProcess`), normal reads
+/// as `Default` and both high and critical read as `Important`.
+///
+/// An unknown native value gives [`ErrorKind::Other`]. An unavailable
+/// scope or WebAssembly gives [`ErrorKind::Unsupported`].
+pub fn getiopolicy_np(scope: IoPolicyScope) -> Result<IoPolicy> {
+    sys::thread::io_policy(scope)
+}
+
+/// Sets the disk I/O policy for `scope` without entering background mode.
+///
+/// | Policy | Linux (`ioprio_set`) | macOS (`setiopolicy_np`, `IOPOL_TYPE_DISK`) | Windows |
+/// |---|---|---|---|
+/// | Default | None | `IOPOL_DEFAULT` | Normal |
+/// | Important | Best-effort 0 | `IOPOL_IMPORTANT` | High |
+/// | Standard | Best-effort 4 | `IOPOL_STANDARD` | Normal |
+/// | Utility | Best-effort 7 | `IOPOL_UTILITY` | Low |
+/// | Throttle | Idle | `IOPOL_THROTTLE` | Very low |
+/// | Passive | Unsupported | `IOPOL_PASSIVE` | Unsupported |
+///
+/// Linux and fullrust have only a thread setting. New threads inherit it.
+/// Some I/O schedulers ignore it. On macOS the process and thread settings
+/// are separate. A thread with a quality of service class may get
+/// [`ErrorKind::InvalidInput`] when setting a policy of its own.
+///
+/// Windows uses `NtSetInformationThread` or `NtSetInformationProcess`.
+/// A process priority can limit its threads. High priority can require
+/// the privilege to raise base priorities.
+///
+/// Unsupported policies and scopes, and all calls on WebAssembly, give
+/// [`ErrorKind::Unsupported`]. For the policy reported by the system
+/// after a change, see [`getiopolicy_np`].
+///
+/// ```no_run
+/// use oscall::thread::{IoPolicy, IoPolicyScope, setiopolicy_np};
+///
+/// setiopolicy_np(IoPolicyScope::Thread, IoPolicy::Throttle)?;
+/// # Ok::<(), oscall::Error>(())
+/// ```
+pub fn setiopolicy_np(scope: IoPolicyScope, policy: IoPolicy) -> Result<()> {
+    sys::thread::set_io_policy(scope, policy)
 }
 
 /// What Linux alone offers for threads.
@@ -610,100 +690,10 @@ pub mod macos {
             .ok_or(ErrorKind::InvalidInput)?;
         sys::thread::set_qos(raw)
     }
-    /// A disk I/O policy (`IOPOL_*`): how the system treats the disk
-    /// requests of a thread or of a process when others compete for the
-    /// same disk. A lower policy is not served more slowly on an idle
-    /// disk: its requests are delayed while requests of a higher policy
-    /// are, or have just been, in progress.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    #[non_exhaustive]
-    pub enum IoPolicy {
-        /// No policy in particular (`IOPOL_DEFAULT`), which the system
-        /// takes as [`Important`](Self::Important).
-        Default,
-        /// Never delayed (`IOPOL_IMPORTANT`): what a process and its
-        /// threads have unless told otherwise. The system keeps no
-        /// difference from [`Default`](Self::Default): a thread or a
-        /// process set to this one reads `Default`.
-        Important,
-        /// Ordinary work, which may be delayed a little behind important
-        /// requests (`IOPOL_STANDARD`).
-        Standard,
-        /// Work the user does not wait for, delayed behind the two above
-        /// (`IOPOL_UTILITY`).
-        Utility,
-        /// Background work, delayed behind everything else
-        /// (`IOPOL_THROTTLE`).
-        Throttle,
-        /// As important, and its requests delay nobody else's: for what
-        /// does I/O on behalf of others, a disk image or a filesystem in
-        /// user space (`IOPOL_PASSIVE`).
-        Passive,
-    }
 
-    // sys/resource.h
-    const POLICIES: [(IoPolicy, i32); 6] = [
-        (IoPolicy::Default, 0),
-        (IoPolicy::Important, 1),
-        (IoPolicy::Passive, 2),
-        (IoPolicy::Throttle, 3),
-        (IoPolicy::Utility, 4),
-        (IoPolicy::Standard, 5),
-    ];
-
-    /// What an I/O policy is that of (`IOPOL_SCOPE_*`).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    #[non_exhaustive]
-    pub enum IoPolicyScope {
-        /// The calling process, and so each of its threads, next to the
-        /// thread's own policy (`IOPOL_SCOPE_PROCESS`).
-        Process,
-        /// The calling thread (`IOPOL_SCOPE_THREAD`).
-        Thread,
-    }
-
-    impl IoPolicyScope {
-        const fn raw(self) -> i32 {
-            match self {
-                Self::Process => 0,
-                Self::Thread => 1,
-            }
-        }
-    }
-
-    /// The disk I/O policy of the calling process or of the calling
-    /// thread (`getiopolicy_np` with `IOPOL_TYPE_DISK`).
-    ///
-    /// The two are kept apart: the policy of a thread is what was set for
-    /// the thread, and does not tell that of its process.
-    ///
-    /// Fails with [`ErrorKind::Other`] for a policy this enumeration has
-    /// no name for.
-    pub fn io_policy(scope: IoPolicyScope) -> Result<IoPolicy> {
-        let raw = sys::thread::io_policy(scope.raw())?;
-        POLICIES
-            .iter()
-            .find(|(_, value)| *value == raw)
-            .map(|(policy, _)| *policy)
-            .ok_or_else(|| ErrorKind::Other.into())
-    }
-
-    /// Sets the disk I/O policy of the calling process or of the calling
-    /// thread (`setiopolicy_np` with `IOPOL_TYPE_DISK`). No privilege is
-    /// needed, to lower it or to raise it.
-    ///
-    /// A quality of service class carries an I/O policy of its own, and
-    /// the system does not let a thread have both: for a thread that was
-    /// given a class ([`set_qos`]), the thread scope fails with
-    /// [`InvalidInput`](ErrorKind::InvalidInput).
-    pub fn set_io_policy(scope: IoPolicyScope, policy: IoPolicy) -> Result<()> {
-        let raw = POLICIES
-            .iter()
-            .find(|(candidate, _)| *candidate == policy)
-            .map(|(_, value)| *value)
-            .ok_or(ErrorKind::InvalidInput)?;
-        sys::thread::set_io_policy(scope.raw(), raw)
-    }
+    pub use super::{
+        IoPolicy, IoPolicyScope, getiopolicy_np as io_policy, setiopolicy_np as set_io_policy,
+    };
 
     /// Tells whether the calling thread is in the background state
     /// [`set_background`] puts a thread in: `getpriority` with

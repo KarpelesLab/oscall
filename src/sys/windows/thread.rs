@@ -3,6 +3,8 @@
 use core::ffi::{CStr, c_void};
 
 use crate::sys::{OTHER_ERROR, cvt, dll, last_error, nt_error};
+use crate::thread::windows::IoPriority;
+use crate::thread::{IoPolicy, IoPolicyScope};
 use crate::{Error, ErrorKind, Result};
 
 /// oscall's own limit, in UTF-8 bytes: the system has none.
@@ -183,6 +185,33 @@ pub(crate) fn set_io_priority(hint: u32) -> Result<()> {
         return Err(nt_error(status));
     }
     Ok(())
+}
+
+pub(crate) fn io_policy(scope: IoPolicyScope) -> Result<IoPolicy> {
+    let raw = match scope {
+        IoPolicyScope::Thread => io_priority()?,
+        IoPolicyScope::Process => crate::sys::process::io_priority()?,
+    };
+    Ok(match IoPriority::from_raw(raw).ok_or(ErrorKind::Other)? {
+        IoPriority::VeryLow => IoPolicy::Throttle,
+        IoPriority::Low => IoPolicy::Utility,
+        IoPriority::Normal => IoPolicy::Default,
+        IoPriority::High | IoPriority::Critical => IoPolicy::Important,
+    })
+}
+
+pub(crate) fn set_io_policy(scope: IoPolicyScope, policy: IoPolicy) -> Result<()> {
+    let hint = match policy {
+        IoPolicy::Default | IoPolicy::Standard => IoPriority::Normal,
+        IoPolicy::Important => IoPriority::High,
+        IoPolicy::Utility => IoPriority::Low,
+        IoPolicy::Throttle => IoPriority::VeryLow,
+        IoPolicy::Passive => return Err(ErrorKind::Unsupported.into()),
+    };
+    match scope {
+        IoPolicyScope::Thread => set_io_priority(hint.raw()),
+        IoPolicyScope::Process => crate::sys::process::set_io_priority(hint.raw()),
+    }
 }
 
 type SetThreadDescription = unsafe extern "system" fn(thread: *mut c_void, name: *const u16) -> i32;

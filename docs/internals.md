@@ -50,9 +50,10 @@ file exposes the same `pub(crate)` items, so `src/<module>.rs` contains no
   errors.
 - **Portable by default.** A function in a portable module does the same
   thing everywhere. What one system alone offers goes in an extension module
-  named after it (`oscall::mem::linux`), gated on that system. The only
-  portable function that may fail for lack of a platform feature is one on
-  WebAssembly, which fails with `ErrorKind::Unsupported`; say so in its doc.
+  named after it (`oscall::mem::linux`), gated on that system. WebAssembly
+  returns `ErrorKind::Unsupported` for operations it lacks. Document any
+  limits on individual arguments, such as process scope for disk I/O
+  policy, which Linux cannot set across all threads.
 - **Portable values.** Flags and enumerations exposed in the API have oscall's
   own values (`flags!`), translated by each backend. Never expose a system
   constant's value in a portable type.
