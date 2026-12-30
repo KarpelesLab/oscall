@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.15](https://github.com/KarpelesLab/oscall/compare/v0.1.14...v0.1.15) - 2026-12-30
+
+### Added
+
+- *(thread)* add portable disk I/O policies and Windows process I/O priority
+- *(process)* expose getpriority and setpriority by PID across platforms
+- *(sync)* add named Windows semaphores with timed waits and poller support
+
+### Fixed
+
+- *(windows)* size stack conversions by UTF-16 units for long Unicode names
+
+### Other
+
+- use is_multiple_of in the Linux memory statistics check for nightly Clippy
+- check alloc without std and fix Linux and macOS path arguments
+
 ## [0.1.14](https://github.com/KarpelesLab/oscall/compare/v0.1.13...v0.1.14) - 2026-12-28
 
 ### Other
