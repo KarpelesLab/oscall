@@ -74,7 +74,7 @@ mod operation {
     }
 
     fn open(path: &std::path::Path, options: &fs::OpenOptions) -> oscall::OwnedHandle {
-        fs::open(path, options).unwrap()
+        fs::open(path.as_os_str().as_encoded_bytes(), options).unwrap()
     }
 
     /// A FIFO open for reading and for writing, which is what holds an
@@ -86,7 +86,7 @@ mod operation {
     impl Fifo {
         fn new(name: &str) -> Self {
             let path = common::tmp_dir(name).join("fifo");
-            fs::unix::mkfifo(&path, 0o600).unwrap();
+            fs::unix::mkfifo(path.as_os_str().as_encoded_bytes(), 0o600).unwrap();
             Self::open(&path)
         }
 
@@ -1150,7 +1150,7 @@ mod operation {
     fn dropped_and_never_over() {
         let _serial = serial();
         let path = common::tmp_dir("io_macos_never_over").join("fifo");
-        fs::unix::mkfifo(&path, 0o600).unwrap();
+        fs::unix::mkfifo(path.as_os_str().as_encoded_bytes(), 0o600).unwrap();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "operation::helper", "--nocapture"])
             .env(HELPER, &path)

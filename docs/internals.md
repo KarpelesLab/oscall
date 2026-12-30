@@ -1884,8 +1884,10 @@ macro expanded in another crate cannot reach `sys`.
 
 ## Checking
 
-`scripts/check.sh` formats, lints every target with both feature sets, and
-runs the tests natively, as 32-bit x86, on WASI (under Node), and under
+`scripts/check.sh` checks formatting and lints with all features and
+with no default features. It also lints the tests with `alloc` alone
+on Linux, macOS, Windows and WASI. It runs the tests natively, as
+32-bit x86, on WASI (under Node), and under
 fullrust for its four targets (docker). `scripts/check.sh lint` and
 `scripts/check.sh test [cargo test args]` run one half.
 

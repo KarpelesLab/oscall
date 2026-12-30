@@ -87,6 +87,12 @@ lint() {
         echo "== clippy wasm32-unknown-unknown $features"
         cargo clippy -q --lib "$features" --target wasm32-unknown-unknown -- -D warnings
     done
+    # The alloc-only integration tests on one target per backend, as in CI.
+    for target in x86_64-unknown-linux-gnu aarch64-apple-darwin \
+            x86_64-pc-windows-msvc wasm32-wasip1; do
+        echo "== clippy $target alloc without std"
+        cargo clippy -q --all-targets --no-default-features --features alloc --target "$target" -- -D warnings
+    done
     # Links to platform modules and to APIs behind alloc must also work
     # in documentation built without them.
     for target in x86_64-unknown-linux-gnu aarch64-apple-darwin \

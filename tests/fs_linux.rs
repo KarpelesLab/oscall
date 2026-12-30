@@ -903,7 +903,8 @@ mod container {
         // of the filesystems at hand has an option that is one, `source`
         // included, and each says so.
         let fs = fsopen("tmpfs").unwrap();
-        let dir = fs::open(root, &OpenOptions::new().read(true).directory(true)).unwrap();
+        let root_bytes = root.as_os_str().as_encoded_bytes();
+        let dir = fs::open(root_bytes, &OpenOptions::new().read(true).directory(true)).unwrap();
         let new = path("new");
         let steps = [
             (
@@ -1043,7 +1044,7 @@ mod container {
             }
             Err(error) => panic!("mount_id: {error:?}"),
         };
-        let parent = mount_id(None, root, true).unwrap();
+        let parent = mount_id(None, root_bytes, true).unwrap();
         assert_ne!(id, parent);
         let mount = statmount(id, StatMountFields::ALL, &mut buf).unwrap();
         assert_eq!((mount.id, mount.parent_id), (id, parent), "{mount:?}");
@@ -1608,7 +1609,14 @@ mod container {
         assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
         let error = mounts::mount("none", &path("missing"), "tmpfs", settings, "").unwrap_err();
         assert_eq!(error.kind(), ErrorKind::NotFound, "{error:?}");
-        let error = mounts::mount("none", &outside, "tmpfs", settings, "").unwrap_err();
+        let error = mounts::mount(
+            "none",
+            outside.as_os_str().as_encoded_bytes(),
+            "tmpfs",
+            settings,
+            "",
+        )
+        .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::NotADirectory, "{error:?}");
         assert!(mount_info(&at("dev")).is_none());
 
