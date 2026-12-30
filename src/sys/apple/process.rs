@@ -222,6 +222,14 @@ fn priority(which: c_int, who: u32) -> Result<c_int> {
     Ok(value)
 }
 
+pub(crate) fn get_priority(pid: u32) -> Result<i32> {
+    nice(0, pid)
+}
+
+pub(crate) fn set_priority(pid: u32, value: i32) -> Result<()> {
+    set_nice(0, pid, value)
+}
+
 /// `which` is `PRIO_PROCESS` (0), `PRIO_PGRP` (1) or `PRIO_USER` (2), from
 /// `<sys/resource.h>`.
 pub(crate) fn nice(which: u32, who: u32) -> Result<i32> {

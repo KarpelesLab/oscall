@@ -199,7 +199,7 @@ pub mod linux {
     /// process: this is the calling thread's, which a thread it creates
     /// inherits.
     pub fn nice() -> Result<i32> {
-        sys::thread::nice()
+        crate::process::getpriority(0)
     }
 
     /// Sets the nice value of the calling thread
@@ -211,7 +211,7 @@ pub mod linux {
     /// (`RLIMIT_NICE`); otherwise the call fails with
     /// [`PermissionDenied`](crate::ErrorKind::PermissionDenied).
     pub fn set_nice(nice: i32) -> Result<()> {
-        sys::thread::set_nice(nice)
+        crate::process::setpriority(0, nice)
     }
 
     /// A class of I/O priority (`IOPRIO_CLASS_*`): how the I/O scheduler

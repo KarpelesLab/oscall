@@ -19,6 +19,14 @@ pub(crate) fn is_program(_path: &[u8]) -> bool {
     false
 }
 
+pub(crate) fn get_priority(_pid: u32) -> Result<i32> {
+    Err(ErrorKind::Unsupported.into())
+}
+
+pub(crate) fn set_priority(_pid: u32, _value: i32) -> Result<()> {
+    Err(ErrorKind::Unsupported.into())
+}
+
 pub(crate) fn exists(_pid: u32) -> Result<bool> {
     Err(ErrorKind::Unsupported.into())
 }

@@ -9,8 +9,9 @@ pub(crate) mod signal;
 use core::time::Duration;
 
 use crate::process::ResourceUsage;
+use crate::process::windows::PriorityClass;
 use crate::sys::{cvt, dll, last_error};
-use crate::{BorrowedHandle, Error, OwnedHandle, Result};
+use crate::{AsHandle, BorrowedHandle, Error, ErrorKind, OwnedHandle, Result};
 
 dll!("kernel32.dll" {
     fn GetCurrentProcessId() -> u32;
@@ -152,6 +153,47 @@ pub(crate) fn set_priority_class(process: Option<BorrowedHandle<'_>>, class: u32
     let process = process.map_or_else(|| unsafe { GetCurrentProcess() }, |p| p.as_raw());
     // SAFETY: no memory is involved.
     cvt(unsafe { SetPriorityClass(process, class) })
+}
+
+// In descending nice order. Each value is both the lower bound of its
+// class and what a query returns for the class.
+const PRIORITIES: [(i32, PriorityClass); 6] = [
+    (19, PriorityClass::IDLE),
+    (10, PriorityClass::BELOW_NORMAL),
+    (0, PriorityClass::NORMAL),
+    (-7, PriorityClass::ABOVE_NORMAL),
+    (-14, PriorityClass::HIGH),
+    (-20, PriorityClass::REALTIME),
+];
+
+fn priority_process(pid: u32, access: u32) -> Result<Option<OwnedHandle>> {
+    // None selects the current process pseudo-handle.
+    if pid == 0 {
+        Ok(None)
+    } else {
+        open(pid, access).map(Some)
+    }
+}
+
+pub(crate) fn get_priority(pid: u32) -> Result<i32> {
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    let process = priority_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    let class = priority_class(process.as_ref().map(AsHandle::as_handle))?;
+    PRIORITIES
+        .iter()
+        .find(|(_, candidate)| candidate.as_raw() == class)
+        .map(|&(nice, _)| nice)
+        .ok_or_else(|| ErrorKind::Other.into())
+}
+
+pub(crate) fn set_priority(pid: u32, value: i32) -> Result<()> {
+    const PROCESS_SET_INFORMATION: u32 = 0x0200;
+    let process = priority_process(pid, PROCESS_SET_INFORMATION)?;
+    let class = PRIORITIES
+        .iter()
+        .find(|&&(minimum, _)| value >= minimum)
+        .map_or(PriorityClass::REALTIME, |&(_, class)| class);
+    set_priority_class(process.as_ref().map(AsHandle::as_handle), class.as_raw())
 }
 
 pub(crate) fn exit(code: i32) -> ! {

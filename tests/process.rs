@@ -50,6 +50,32 @@ fn current_session_and_group() {
     }
 }
 
+#[test]
+fn scheduling_priority() {
+    use oscall::ErrorKind;
+    use process::{getpriority, setpriority};
+
+    if cfg!(target_family = "wasm") {
+        assert_eq!(getpriority(0).unwrap_err(), ErrorKind::Unsupported);
+        assert_eq!(setpriority(0, 10).unwrap_err(), ErrorKind::Unsupported);
+        return;
+    }
+
+    let mine = getpriority(0).unwrap();
+    assert!((-20..=20).contains(&mine));
+    assert_eq!(getpriority(process::id()).unwrap(), mine);
+    setpriority(0, mine).unwrap();
+    assert_eq!(getpriority(0).unwrap(), mine);
+
+    for invalid in [1 << 31, u32::MAX] {
+        assert_eq!(getpriority(invalid).unwrap_err(), ErrorKind::InvalidInput);
+        assert_eq!(
+            setpriority(invalid, 19).unwrap_err(),
+            ErrorKind::InvalidInput
+        );
+    }
+}
+
 /// The nice value of the caller, of its group and of its user, and that of
 /// a child, which is the only one the test changes: raising a value cannot
 /// be undone without privilege, and the tests share a process.
@@ -102,7 +128,8 @@ fn nice_values() {
 
     // Raising is always allowed, and is the child's alone.
     let raised = (mine + 1).min(highest);
-    unix::set_nice(of_child, raised).unwrap();
+    process::setpriority(pid, raised).unwrap();
+    assert_eq!(process::getpriority(pid).unwrap(), raised);
     assert_eq!(read(of_child), raised);
     assert_eq!(read(of_group), raised);
     assert_eq!(read(NiceTarget::Process(0)), mine);
@@ -125,6 +152,7 @@ fn nice_values() {
     // A value past the end of the scale is the end of it; a group is set
     // as a process is.
     unix::set_nice(of_group, 1000).unwrap();
+    assert_eq!(process::getpriority(pid).unwrap(), highest);
     assert_eq!(read(of_child), highest);
     assert_eq!(read(of_group), highest);
     assert_eq!(read(NiceTarget::Process(0)), mine);
@@ -132,6 +160,14 @@ fn nice_values() {
     drop(child.stdin.take());
     assert!(child.wait().unwrap().success());
     // The child is gone, and its group with it.
+    assert_eq!(
+        process::getpriority(pid).unwrap_err(),
+        ErrorKind::NoSuchProcess
+    );
+    assert_eq!(
+        process::setpriority(pid, 19).unwrap_err(),
+        ErrorKind::NoSuchProcess
+    );
     for target in [of_child, of_group] {
         let error = unix::nice(target).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::NoSuchProcess, "{target:?}");

@@ -231,7 +231,7 @@ that run on every tested target.
 | `oscall::thread` | the current thread: id, yield, parallelism, name; creating threads is per system, in the extensions |
 | `oscall::net` | sockets (IPv4, IPv6, Unix-domain), addresses, options, vectored I/O, interfaces; name resolution by the system's resolver (`resolve`, `reverse`), and a DNS client of oscall's own (`net::dns`) |
 | `oscall::event` | stateless `poll`, and a `Poller` (epoll, kqueue, I/O completion port with AFD) that waits for sockets, timers (one-shot and periodic), signals, child processes that exit, and wake-ups from other threads |
-| `oscall::process` | ids, exit, the arguments and the environment the process was started with, spawning children, wait, kill, resource usage, termination requests (signals, console events); setting a child up and containing it is per system, in the extensions |
+| `oscall::process` | ids, exit, scheduling priority by ID, the arguments and the environment the process was started with, spawning children, wait, kill, resource usage, termination requests (signals, console events); setting a child up and containing it is per system, in the extensions |
 | `oscall::raw` | the escape hatch, per system: `raw::linux` (`syscall0`..`syscall6`, `syscall!`, `check`, the system call numbers `nr`, `errno`), `raw::apple` (`errno`, `last_error`, `cvt`), `raw::windows` (`last_error`, `cvt`, `nt_error`, `with_wide`, `wide_to_wtf8`, `dll!`), `raw::wasi` (`errno`, `cvt`), and `raw::with_cstr` |
 
 What only one family of systems has is in extension modules named after it:
@@ -692,16 +692,13 @@ was none of to test against.
   (`pthread_getattr_np`), and oscall calls neither. `mem::linux::query`
   on the address of a local variable gives the mapping the stack is in,
   which is not the stack when the kernel has merged it with a neighbour.
-- **A portable priority for a thread or a process.** A nice value (Linux,
-  per thread there), a quality of service class (macOS) and a priority
-  within a priority class (Windows) are three scales with no meaning in
-  common: each is in its extension. So are those of a process: a nice
-  value on Linux and macOS (`process::unix::nice`, which on Linux is
-  still one thread's, or that of every thread of a group or of a user),
-  a priority class on Windows (`process::windows::priority_class`), and
-  the two states for work nobody waits for, which throttle different
-  things (`process::macos::set_background`,
-  `process::windows::set_background_mode`).
+- **A portable priority within a process.** `process::getpriority` and
+  `process::setpriority` use Unix nice values and libuv's mapping of
+  Windows process classes to six points on that scale. Linux applies
+  the value to a single thread. macOS quality of service classes and
+  Windows thread priorities within a process class remain in their
+  thread extensions. Background modes can change I/O and memory priority
+  as well, so changing a nice value never enters a background mode.
 - **A portable I/O priority.** Linux has a class and a level per thread,
   which only some I/O schedulers look at (`ioprio_set`); macOS a policy
   per thread or per process, which says whose requests are delayed behind

@@ -80,6 +80,9 @@
 //!
 //! # Scheduling priorities
 //!
+//! [`getpriority`] and [`setpriority`] use the nice scale on every system
+//! with processes. Windows priority classes cover ranges of nice values.
+//!
 //! `unix::nice` and `unix::set_nice` read and set the nice value of a
 //! process, of a process group or of the processes of a user
 //! (`getpriority`, `setpriority`), which on Linux is kept for each thread.
@@ -91,10 +94,6 @@
 //! the extensions of [`thread`](crate::thread).
 //!
 //! # Not covered
-//!
-//! A portable scheduling priority: a Unix nice value and a Windows
-//! priority class are two scales with no meaning in common, and each is in
-//! its extension.
 //!
 //! Setting a variable of the environment: see [`vars`].
 //!
@@ -306,6 +305,73 @@ pub fn find_program_vec<N: AsPath + ?Sized, S: AsPath + ?Sized>(
     let len = find_program(name, search_path, &mut buf)?;
     buf.truncate(len);
     Ok(buf)
+}
+
+/// Reads the scheduling priority of `pid` as a nice value. Lower values
+/// receive more CPU time under contention. Zero is the usual priority.
+///
+/// On Linux and macOS this is `getpriority(PRIO_PROCESS, pid)`. The range
+/// starts at -20 and ends at 19 on Linux and 20 on macOS. A value of -1
+/// can be a successful result. See `unix::nice` for groups and users.
+///
+/// **Passing 0 selects the caller.** Linux keeps a nice value per thread.
+/// There, 0 selects the calling thread, a process ID selects its first
+/// thread, and any thread ID selects that thread. On macOS and Windows
+/// the priority belongs to the whole process.
+///
+/// Windows uses `GetPriorityClass` with the same mapping as libuv.
+/// [`setpriority`] maps each range to a class, so the value read back
+/// may differ from the one set.
+///
+/// | Requested | Windows class | Read back |
+/// |---|---|---|
+/// | -20 to -15 | Real time | -20 |
+/// | -14 to -8 | High | -14 |
+/// | -7 to -1 | Above normal | -7 |
+/// | 0 to 9 | Normal | 0 |
+/// | 10 to 18 | Below normal | 10 |
+/// | 19 | Idle | 19 |
+///
+/// # Errors
+///
+/// [`ErrorKind::InvalidInput`] for an ID above `i32::MAX`. A missing
+/// process gives [`ErrorKind::NoSuchProcess`] on Unix and
+/// [`ErrorKind::InvalidInput`] on Windows. Windows requires permission
+/// to query the process. WebAssembly returns [`ErrorKind::Unsupported`].
+pub fn getpriority(pid: u32) -> Result<i32> {
+    sys::process::get_priority(priority_pid(pid)?)
+}
+
+/// Sets the nice value of `pid` on the scale of [`getpriority`]. Values
+/// beyond the ends of the scale are clamped to the nearest end.
+///
+/// On Linux and macOS this is `setpriority(PRIO_PROCESS, pid, nice)`.
+/// Raising the nice value gives other work precedence. Lowering it again
+/// can require privilege and fail with [`ErrorKind::PermissionDenied`].
+/// On Linux only the selected thread changes.
+///
+/// Windows uses `SetPriorityClass` and requires permission to set process
+/// information. **Values below -14 request real-time priority**, which can
+/// starve the system itself. Without the privilege to raise base priorities
+/// Windows may grant high priority instead. A job can also limit the class.
+/// Read it back with [`getpriority`] if the distinction matters.
+///
+/// The same ID and WebAssembly errors as [`getpriority`] apply.
+///
+/// ```no_run
+/// use oscall::process::{getpriority, setpriority};
+///
+/// // Yield CPU time to ordinary work without raising an already low priority.
+/// setpriority(0, getpriority(0)?.max(10))?;
+/// # Ok::<(), oscall::Error>(())
+/// ```
+pub fn setpriority(pid: u32, nice: i32) -> Result<()> {
+    sys::process::set_priority(priority_pid(pid)?, nice)
+}
+
+// Unlike kill and exists, these calls accept 0 as the caller.
+fn priority_pid(pid: u32) -> Result<u32> {
+    if pid == 0 { Ok(0) } else { checked_pid(pid) }
 }
 
 /// Whether `pid` is the identifier of a process.

@@ -224,8 +224,7 @@ fn priority_classes() {
         assert_eq!(windows::priority_class().unwrap(), class);
     }
 
-    // Background mode is entered once and left once, and leaves the class
-    // as it was.
+    // Background mode is entered once and left once.
     windows::set_background_mode(true).unwrap();
     let during = windows::priority_class();
     let again = windows::set_background_mode(true);
@@ -285,14 +284,38 @@ fn priority_classes() {
         // The child's alone.
         assert_eq!(windows::priority_class().unwrap(), before);
     }
+    // Each class spans a range on the portable nice scale. Check the
+    // boundaries against the native class of the same process by handle.
+    use oscall::process::{getpriority, setpriority};
+    for (values, expected, class) in [
+        (-14..=-8, -14, PriorityClass::HIGH),
+        (-7..=-1, -7, PriorityClass::ABOVE_NORMAL),
+        (0..=9, 0, PriorityClass::NORMAL),
+        (10..=18, 10, PriorityClass::BELOW_NORMAL),
+        (19..=20, 19, PriorityClass::IDLE),
+    ] {
+        for value in values {
+            setpriority(child.id(), value).unwrap();
+            assert_eq!(windows::priority_class_of(process).unwrap(), class);
+            assert_eq!(getpriority(child.id()).unwrap(), expected);
+        }
+    }
     // The highest class takes a privilege, without which the system gives
     // the one below and says nothing.
-    windows::set_priority_class_of(process, PriorityClass::REALTIME).unwrap();
+    setpriority(child.id(), -15).unwrap();
     let got = windows::priority_class_of(process).unwrap();
     note!("process::windows: asked for REALTIME, the child is in {got:?}");
     assert!(
         [PriorityClass::HIGH, PriorityClass::REALTIME].contains(&got),
         "{got:?}"
+    );
+    assert_eq!(
+        getpriority(child.id()).unwrap(),
+        if got == PriorityClass::REALTIME {
+            -20
+        } else {
+            -14
+        }
     );
     windows::set_priority_class_of(process, PriorityClass::NORMAL).unwrap();
     assert_eq!(

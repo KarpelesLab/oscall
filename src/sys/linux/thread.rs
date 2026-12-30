@@ -18,24 +18,6 @@ const MAX_CPUS: usize = 8192;
 
 pub(crate) mod spawn;
 
-// include/uapi/linux/resource.h
-const PRIO_PROCESS: usize = 0;
-
-pub(crate) fn nice() -> Result<i32> {
-    // The system call answers 20 less the value, so that no answer is
-    // negative. `PRIO_PROCESS` with 0 is the calling thread: the kernel
-    // keeps the value per thread, whatever POSIX says of processes.
-    // SAFETY: getpriority takes two integers.
-    let raw = unsafe { syscall!(GETPRIORITY, PRIO_PROCESS, 0) }?;
-    Ok(20 - raw as i32)
-}
-
-pub(crate) fn set_nice(nice: i32) -> Result<()> {
-    // SAFETY: setpriority takes three integers.
-    unsafe { syscall!(SETPRIORITY, PRIO_PROCESS, 0, nice) }?;
-    Ok(())
-}
-
 /// `ioprio_get`: the value of a thread, or the highest of a process group
 /// or of a user's threads. `which` is an `IOPRIO_WHO_*`.
 pub(crate) fn io_priority(which: u32, who: u32) -> Result<u16> {

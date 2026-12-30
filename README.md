@@ -48,7 +48,7 @@ in a browser): see the `rand` module.
 | `sync`, `thread` | wait/wake on an address, named semaphores on Windows, the current thread; per system: creating threads, the priority of a thread (nice value, quality of service class, priority) and its I/O priority |
 | `net` | sockets: IPv4, IPv6, Unix-domain; options; interfaces; name resolution, with a DNS client of its own where the system has none |
 | `event` | `poll`, and a `Poller` over epoll, kqueue or an I/O completion port: sockets, timers, signals, child processes |
-| `process` | arguments and environment; spawning children, wait, kill, termination requests; per system: the priority of a process (nice value, background state, priority class), limits and identity of a child, `fork`, Linux namespaces, cgroups, capabilities and system call filters, Windows job objects |
+| `process` | arguments and environment; spawning children, wait, kill, termination requests, scheduling priority (`getpriority`, `setpriority`); per system: background state and native priority class, limits and identity of a child, `fork`, Linux namespaces, cgroups, capabilities and system call filters, Windows job objects |
 | [`process::unix`](src/process.rs) | process groups, creating and querying sessions, resource limits and child setup |
 | [`process::unix::accounts`](src/process/unix/accounts.rs) | user and group lookups by name or ID, local file enumeration, current IDs and group membership |
 | [`process::unix::signals`](src/process/unix/signals.rs) | per-thread masks, pending signals, synchronous waits, thread-directed delivery and process-wide handlers |
