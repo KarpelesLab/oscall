@@ -335,7 +335,9 @@ datagram is received with: packet information, also with the scope,
 type of service, ECN, the time to live or hop limit, ICMP errors),
 `event::unix` (polling any handle), `event::macos` (being told what
 happens to a file or a directory, kqueue's `EVFILT_VNODE`),
-`event::windows` (waiting for any waitable handle), `time::linux` (POSIX timers that signal the
+`event::windows` (waiting for any waitable handle),
+`sync::windows` (named counting semaphores shared between processes),
+`time::linux` (POSIX timers that signal the
 process or one of its threads), `thread::linux` (affinity, the nice value of a
 thread, its I/O priority, and that of a process group or of a user's
 threads, and `spawn_raw`: a thread made with `clone` on a stack with a

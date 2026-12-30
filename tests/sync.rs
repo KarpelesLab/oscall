@@ -373,3 +373,113 @@ fn errno_is_left_alone() {
     assert_eq!(outcome, WaitOutcome::Woken);
     assert_eq!(std::io::Error::last_os_error().raw_os_error(), code);
 }
+
+#[cfg(windows)]
+mod windows {
+    use super::*;
+    use oscall::ErrorKind;
+    use oscall::sync::windows::Semaphore;
+
+    const TRY: Option<Duration> = Some(Duration::ZERO);
+
+    #[test]
+    fn semaphore_counts_and_lifetime() {
+        // More than 511 bytes, but well below MAX_PATH in UTF-16.
+        let name = format!(r"Local\oscall-{}-{}", std::process::id(), "界".repeat(180));
+        let name = name.as_str();
+        assert_eq!(Semaphore::open(name).unwrap_err(), ErrorKind::NotFound);
+        let (first, created) = Semaphore::create(name, 1, 3).unwrap();
+        assert!(created);
+        let (second, created) = Semaphore::create(name, 0, 1).unwrap();
+        assert!(!created);
+        let third = Semaphore::open(name).unwrap();
+        assert!(!oscall::io::is_inheritable(&first).unwrap());
+        assert!(!oscall::io::is_inheritable(&third).unwrap());
+
+        // Neither count was replaced by the second create.
+        assert_eq!(third.release(2).unwrap(), 1);
+        let error = second.release(1).unwrap_err();
+        assert_eq!(error.raw_os_error(), 298); // ERROR_TOO_MANY_POSTS
+        assert_eq!(error, ErrorKind::InvalidInput);
+        assert!(first.wait(TRY).unwrap());
+        assert!(second.wait(Some(Duration::MAX)).unwrap());
+        assert!(third.wait(None).unwrap());
+        assert!(!first.wait(TRY).unwrap());
+        drop((first, second));
+
+        let timeout = Duration::from_micros(2500);
+        let start = Instant::now();
+        assert!(!third.wait(Some(timeout)).unwrap());
+        assert!(start.elapsed() + Duration::from_micros(100) >= timeout);
+        assert_eq!(third.release(1).unwrap(), 0);
+        assert!(Semaphore::open(name).unwrap().wait(TRY).unwrap());
+        drop(third);
+        assert_eq!(Semaphore::open(name).unwrap_err(), ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn semaphore_bad_arguments() {
+        for bad in [&b""[..], b"before\0after", b"\xff"] {
+            assert_eq!(
+                Semaphore::create(bad, 0, 1).unwrap_err(),
+                ErrorKind::InvalidInput
+            );
+            assert_eq!(Semaphore::open(bad).unwrap_err(), ErrorKind::InvalidInput);
+        }
+        let name = format!(r"Local\oscall-bad-{}", std::process::id());
+        for (initial, maximum) in [(-1, 1), (2, 1), (0, 0), (0, -1)] {
+            let error = Semaphore::create(name.as_str(), initial, maximum).unwrap_err();
+            assert_eq!(error, ErrorKind::InvalidInput);
+        }
+        let (sem, _) = Semaphore::create(name.as_str(), 0, 1).unwrap();
+        for count in [0, -1] {
+            assert_eq!(sem.release(count).unwrap_err(), ErrorKind::InvalidInput);
+        }
+        assert!(!sem.wait(TRY).unwrap());
+    }
+
+    #[test]
+    fn semaphore_across_processes() {
+        const KEY: &str = "OSCALL_TEST_SEMAPHORE";
+        if let Ok(name) = std::env::var(KEY) {
+            let other = Semaphore::open(name.as_str()).unwrap();
+            assert_eq!(other.release(1).unwrap(), 0);
+            return;
+        }
+        let name = format!(r"Local\oscall-child-{}", std::process::id());
+        let (sem, created) = Semaphore::create(name.as_str(), 0, 1).unwrap();
+        assert!(created);
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "windows::semaphore_across_processes"])
+            .env(KEY, name)
+            .spawn()
+            .unwrap();
+        let acquired = sem.wait(Some(Duration::from_secs(30)));
+        assert!(child.wait().unwrap().success());
+        assert!(acquired.unwrap());
+        assert!(!sem.wait(TRY).unwrap());
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn semaphore_in_poller() {
+        use oscall::event::{Event, Poller, windows};
+
+        let name = format!(r"Local\oscall-poll-{}", std::process::id());
+        let (sem, _) = Semaphore::create(name.as_str(), 0, 1).unwrap();
+        let poller = Poller::new().unwrap();
+        windows::register(&poller, &sem, 7).unwrap();
+        sem.release(1).unwrap();
+        let mut events = [Event::EMPTY];
+        assert_eq!(
+            poller
+                .wait(&mut events, Some(Duration::from_secs(10)))
+                .unwrap(),
+            1
+        );
+        assert_eq!(events[0].token(), 7);
+        assert!(events[0].readiness().is_readable());
+        assert!(!sem.wait(TRY).unwrap());
+        windows::deregister(&poller, &sem).unwrap();
+    }
+}

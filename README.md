@@ -45,7 +45,7 @@ in a browser): see the `rand` module.
 | [`io::unix::pty`](src/io/unix/pty.rs) | PTY pairs, slave lookup, packet mode, controlling terminals, `login_tty` and `forkpty` |
 | `fs` | files, metadata, directories, links, locks, copy, directory-relative operations |
 | `time`, `rand` | clocks, sleep, the system random generator |
-| `sync`, `thread` | wait/wake on an address; the current thread; per system: creating threads, the priority of a thread (nice value, quality of service class, priority) and its I/O priority |
+| `sync`, `thread` | wait/wake on an address, named semaphores on Windows, the current thread; per system: creating threads, the priority of a thread (nice value, quality of service class, priority) and its I/O priority |
 | `net` | sockets: IPv4, IPv6, Unix-domain; options; interfaces; name resolution, with a DNS client of its own where the system has none |
 | `event` | `poll`, and a `Poller` over epoll, kqueue or an I/O completion port: sockets, timers, signals, child processes |
 | `process` | arguments and environment; spawning children, wait, kill, termination requests; per system: the priority of a process (nice value, background state, priority class), limits and identity of a child, `fork`, Linux namespaces, cgroups, capabilities and system call filters, Windows job objects |

@@ -15,6 +15,7 @@
 //!
 //! Waiters are found by address within the process: an atomic in memory
 //! shared with another process does not wake that process's waiters.
+//! On Windows, processes can share a named `windows::Semaphore`.
 //!
 //! On macOS the documented calls (`<os/os_sync_wait_on_address.h>`) need
 //! macOS 14.4: they are looked up in the running system the first time
@@ -133,4 +134,91 @@ pub fn wake_one(atomic: &AtomicU32) {
 /// Does nothing on WebAssembly, where there are no other threads.
 pub fn wake_all(atomic: &AtomicU32) {
     sys::sync::wake(atomic, true);
+}
+
+/// Named Windows kernel objects for synchronization between processes.
+#[cfg(windows)]
+pub mod windows {
+    use core::time::Duration;
+
+    use crate::sys::sync;
+    use crate::{AsHandle, AsPath, BorrowedHandle, OwnedHandle, Result};
+
+    /// A handle to a named counting semaphore. A successful [wait](Self::wait)
+    /// takes one permit. Any thread or process with a handle can
+    /// [release](Self::release) permits, even if it never took one.
+    ///
+    /// Names are case-sensitive and may begin with `Local\` or `Global\`.
+    /// They are passed to Windows as UTF-16, without file path processing.
+    /// An empty name or a NUL in the name gives [`InvalidInput`](crate::ErrorKind::InvalidInput).
+    ///
+    /// Handles are non-inheritable. Dropping a handle closes it without
+    /// releasing permits. The semaphore disappears with its last handle.
+    /// With `alloc`, `event::windows::register` can wait on this handle too.
+    ///
+    /// ```
+    /// # fn main() -> oscall::Result<()> {
+    /// use core::time::Duration;
+    /// use oscall::sync::windows::Semaphore;
+    ///
+    /// let name = format!(r"Local\oscall-{}", oscall::process::id());
+    /// let (gate, created) = Semaphore::create(name.as_str(), 0, 1)?;
+    /// assert!(created);
+    /// let peer = Semaphore::open(name.as_str())?;
+    /// assert!(!peer.wait(Some(Duration::ZERO))?);
+    /// assert_eq!(gate.release(1)?, 0);
+    /// assert!(peer.wait(None)?);
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[derive(Debug)]
+    pub struct Semaphore(OwnedHandle);
+
+    impl Semaphore {
+        /// Creates a semaphore with the default security descriptor or opens
+        /// the one already named `name` (`CreateSemaphoreW`).
+        ///
+        /// Returns the handle and `true` if newly created. If the name already
+        /// exists, Windows requests full access and leaves both counts alone.
+        /// Check the flag before relying on the initial or maximum count.
+        ///
+        /// `maximum` must be positive and `initial` in `0..=maximum`.
+        pub fn create<P: AsPath + ?Sized>(
+            name: &P,
+            initial: i32,
+            maximum: i32,
+        ) -> Result<(Self, bool)> {
+            let (handle, created) = sync::create_semaphore(name.as_path_bytes(), initial, maximum)?;
+            Ok((Self(handle), created))
+        }
+
+        /// Opens an existing semaphore for waiting and releasing
+        /// (`OpenSemaphoreW`). A missing name gives [`NotFound`](crate::ErrorKind::NotFound).
+        pub fn open<P: AsPath + ?Sized>(name: &P) -> Result<Self> {
+            sync::open_semaphore(name.as_path_bytes()).map(Self)
+        }
+
+        /// Takes one permit (`WaitForSingleObject`). Returns `true` on success
+        /// and `false` if the timeout passed without taking a permit.
+        ///
+        /// `None` waits indefinitely. `Some(Duration::ZERO)` tries once
+        /// without sleeping. Other timeouts use the monotonic clock.
+        pub fn wait(&self, timeout: Option<Duration>) -> Result<bool> {
+            sync::wait_semaphore(self.as_handle(), timeout)
+        }
+
+        /// Adds `count` permits and returns the count immediately before the
+        /// addition (`ReleaseSemaphore`). A nonpositive count or an addition
+        /// that would exceed the maximum fails with
+        /// [`InvalidInput`](crate::ErrorKind::InvalidInput) and adds nothing.
+        pub fn release(&self, count: i32) -> Result<i32> {
+            sync::release_semaphore(self.as_handle(), count)
+        }
+    }
+
+    impl AsHandle for Semaphore {
+        fn as_handle(&self) -> BorrowedHandle<'_> {
+            self.0.as_handle()
+        }
+    }
 }

@@ -135,6 +135,7 @@ pub(crate) const ERRORS: &[(i32, ErrorKind)] = {
         (10004, Interrupted),        // WSAEINTR
         (87, InvalidInput),          // ERROR_INVALID_PARAMETER
         (131, InvalidInput),         // ERROR_NEGATIVE_SEEK
+        (298, InvalidInput),         // ERROR_TOO_MANY_POSTS
         (10022, InvalidInput),       // WSAEINVAL
         (10014, InvalidInput),       // WSAEFAULT
         (1460, TimedOut),            // ERROR_TIMEOUT
