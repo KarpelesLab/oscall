@@ -23,7 +23,8 @@
 //! alone. This holds for every function of this module that takes a path,
 //! except [`set_current_dir`], as the current directory itself cannot be
 //! that long, and the target of [`symlink`], which is stored as given.
-//! Paths longer than 511 bytes need the `alloc` feature, on every system.
+//! Paths longer than 511 bytes (511 UTF-16 units on Windows) may need the
+//! `alloc` feature.
 //!
 //! # Working under a directory
 //!

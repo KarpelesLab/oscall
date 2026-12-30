@@ -114,7 +114,7 @@ mod std_impls {
     }
 }
 
-/// Paths up to this many bytes (or UTF-16 units) are converted on the stack.
+/// Stack capacity in bytes (on Windows, UTF-16 units), including the NUL.
 /// Longer ones need the `alloc` feature and fail with `InvalidFilename`
 /// without it.
 #[allow(dead_code)]
@@ -164,72 +164,71 @@ pub(crate) fn with_wide<R>(
     path: &[u8],
     f: impl FnOnce(&[u16]) -> crate::Result<R>,
 ) -> crate::Result<R> {
+    #[cfg(feature = "alloc")]
     use crate::ErrorKind;
 
-    // UTF-16 never has more units than WTF-8 has bytes.
-    if path.len() < STACK_LEN {
-        let mut buf = [0u16; STACK_LEN];
-        let len = wtf8_to_wide(path, &mut buf).ok_or(ErrorKind::InvalidInput)?;
-        return f(&buf[..=len]);
+    // A name can fit in the stack buffer even when its WTF-8 does not.
+    let mut buf = [0u16; STACK_LEN];
+    match wtf8_to_wide(path, &mut buf[..STACK_LEN - 1]) {
+        Ok(len) => f(&buf[..=len]),
+        #[cfg(feature = "alloc")]
+        Err(ErrorKind::InvalidFilename) => {
+            // UTF-16 never has more units than WTF-8 has bytes.
+            let mut buf = alloc::vec::Vec::new();
+            buf.try_reserve_exact(path.len() + 1)
+                .map_err(|_| ErrorKind::OutOfMemory)?;
+            buf.resize(path.len() + 1, 0u16);
+            let len = wtf8_to_wide(path, &mut buf[..path.len()])?;
+            f(&buf[..=len])
+        }
+        Err(error) => Err(error.into()),
     }
-    #[cfg(feature = "alloc")]
-    {
-        let mut buf = alloc::vec::Vec::new();
-        buf.try_reserve_exact(path.len() + 1)
-            .map_err(|_| ErrorKind::OutOfMemory)?;
-        buf.resize(path.len() + 1, 0u16);
-        let len = wtf8_to_wide(path, &mut buf).ok_or(ErrorKind::InvalidInput)?;
-        f(&buf[..=len])
-    }
-    #[cfg(not(feature = "alloc"))]
-    Err(ErrorKind::InvalidFilename.into())
 }
 
-/// Converts WTF-8 (UTF-8 that may also encode lone surrogates) to UTF-16,
-/// and returns the number of units written. `out` must be longer than
-/// `src`; the unit after the last one written is left untouched.
-///
-/// `None` if `src` is malformed or contains a NUL.
+/// Converts WTF-8 to UTF-16 without a terminating NUL. A short buffer
+/// gives `InvalidFilename` and malformed input or a NUL gives `InvalidInput`.
 #[cfg(any(windows, test))]
 #[allow(dead_code)]
-fn wtf8_to_wide(src: &[u8], out: &mut [u16]) -> Option<usize> {
+fn wtf8_to_wide(src: &[u8], out: &mut [u16]) -> Result<usize, crate::ErrorKind> {
+    use crate::ErrorKind::{InvalidFilename, InvalidInput};
+
     let mut len = 0;
     let mut i = 0;
     while i < src.len() {
         let b = src[i];
         let (extra, min, mut cp) = match b {
-            0 => return None,
+            0 => return Err(InvalidInput),
             0x01..=0x7f => (0, 0, b as u32),
             0xc2..=0xdf => (1, 0x80, (b & 0x1f) as u32),
             0xe0..=0xef => (2, 0x800, (b & 0x0f) as u32),
             0xf0..=0xf4 => (3, 0x1_0000, (b & 0x07) as u32),
-            _ => return None,
+            _ => return Err(InvalidInput),
         };
         for _ in 0..extra {
             i += 1;
-            let c = *src.get(i)?;
+            let c = *src.get(i).ok_or(InvalidInput)?;
             if c & 0xc0 != 0x80 {
-                return None;
+                return Err(InvalidInput);
             }
             cp = cp << 6 | (c & 0x3f) as u32;
         }
         i += 1;
         if cp < min || cp > 0x10_ffff {
-            return None;
+            return Err(InvalidInput);
         }
         if cp >= 0x1_0000 {
             let cp = cp - 0x1_0000;
-            out[len] = 0xd800 | (cp >> 10) as u16;
-            out[len + 1] = 0xdc00 | (cp & 0x3ff) as u16;
+            *out.get_mut(len).ok_or(InvalidFilename)? = 0xd800 | (cp >> 10) as u16;
+            *out.get_mut(len + 1).ok_or(InvalidFilename)? = 0xdc00 | (cp & 0x3ff) as u16;
             len += 2;
         } else {
             // Includes lone surrogates, which WTF-8 encodes like any other
             // three-byte code point.
-            out[len] = cp as u16;
+            *out.get_mut(len).ok_or(InvalidFilename)? = cp as u16;
             len += 1;
         }
     }
-    Some(len)
+    Ok(len)
 }
 
 /// Converts UTF-16 that may hold lone surrogates to WTF-8, and returns the
@@ -303,6 +302,28 @@ mod tests {
             assert_eq!(result, Ok(5000));
         } else {
             assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidFilename);
+        }
+    }
+
+    #[test]
+    fn wide_stack_limit() {
+        // 511 UTF-16 units, with a surrogate pair at the end.
+        let mut path = [b'x'; 513];
+        path[509..].copy_from_slice("🌍".as_bytes());
+        with_wide(&path, |wide| {
+            assert_eq!(&wide[509..], &[0xd83c, 0xdf0d, 0]);
+            Ok(())
+        })
+        .unwrap();
+
+        // One more unit would leave no room for the NUL.
+        let mut longer = [b'x'; 514];
+        longer[1..].copy_from_slice(&path);
+        let result = with_wide(&longer, |wide| Ok(wide.len()));
+        if cfg!(feature = "alloc") {
+            assert_eq!(result, Ok(513));
+        } else {
+            assert_eq!(result.unwrap_err(), ErrorKind::InvalidFilename);
         }
     }
 

@@ -225,7 +225,7 @@ pub fn abort() -> ! {
 /// [`ErrorKind::BufferTooSmall`] if a path to check does not fit in `buf`,
 /// and [`ErrorKind::InvalidInput`] if `name` or `search_path` contains a
 /// NUL. Without the `alloc` feature, a candidate longer than 511 bytes
-/// cannot be checked and is passed over.
+/// (511 UTF-16 units on Windows) cannot be checked and is passed over.
 ///
 /// On WebAssembly there are no programs to run: fails with
 /// [`ErrorKind::Unsupported`].

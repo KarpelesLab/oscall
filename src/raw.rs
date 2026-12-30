@@ -556,8 +556,8 @@ pub mod windows {
     ///
     /// The path is UTF-8, or WTF-8 for names that are not valid Unicode (see
     /// [`AsPath`](crate::AsPath)). It is converted on the stack when shorter
-    /// than 512 bytes, and on the heap otherwise, which needs the `alloc`
-    /// feature: without it a longer path fails with
+    /// than 512 UTF-16 units. Longer names need the `alloc` feature and
+    /// without it fail with
     /// [`ErrorKind::InvalidFilename`](crate::ErrorKind::InvalidFilename). A
     /// path that contains a NUL or is not WTF-8 fails with
     /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput).
