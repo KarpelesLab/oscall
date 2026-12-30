@@ -109,7 +109,10 @@ mod linux {
         // what `sysinfo` says.
         assert_eq!(memory.total, meminfo("MemTotal"), "{memory:?}");
         assert_eq!(memory.swap_total, meminfo("SwapTotal"), "{memory:?}");
-        assert!(memory.total > 0 && memory.total % 1024 == 0, "{memory:?}");
+        assert!(
+            memory.total > 0 && memory.total.is_multiple_of(1024),
+            "{memory:?}"
+        );
         assert!(memory.free <= memory.total, "{memory:?}");
         assert!(memory.buffers <= memory.total, "{memory:?}");
         assert!(memory.cached <= memory.total, "{memory:?}");
