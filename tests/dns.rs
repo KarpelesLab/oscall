@@ -702,26 +702,58 @@ mod client {
         threads: Vec<std::thread::JoinHandle<()>>,
     }
 
+    // A free TCP port can be taken or reserved for UDP, and vice versa.
+    // Let each protocol pick a port in turn. Keep rejected sockets open
+    // until we have a pair so the system cannot keep giving us the same port.
+    fn server_sockets(mut tcp: TcpListener) -> std::io::Result<(TcpListener, UdpSocket)> {
+        use std::io::ErrorKind::{AddrInUse, PermissionDenied};
+
+        // Bound the search to 50 ports, two per round.
+        let mut conflicts = Vec::new();
+        loop {
+            let round = conflicts.len() + 1;
+            let addr = tcp.local_addr()?;
+            match UdpSocket::bind(addr) {
+                Ok(udp) => return Ok((tcp, udp)),
+                Err(error) if matches!(error.kind(), AddrInUse | PermissionDenied) => {}
+                Err(error) => return Err(error),
+            }
+            let any = SocketAddr::new(addr.ip(), 0);
+            let udp = UdpSocket::bind(any)?;
+            match TcpListener::bind(udp.local_addr()?) {
+                Ok(tcp) => return Ok((tcp, udp)),
+                Err(error)
+                    if round < 25 && matches!(error.kind(), AddrInUse | PermissionDenied) =>
+                {
+                    conflicts.push((tcp, udp));
+                }
+                Err(error) => return Err(error),
+            }
+            tcp = TcpListener::bind(any)?;
+        }
+    }
+
+    #[test]
+    fn server_port_conflict() {
+        let (tcp, occupied) = server_sockets(TcpListener::bind("127.0.0.1:0").unwrap()).unwrap();
+        // The initial TCP listener's port is already in use for UDP.
+        let (listener, udp) = server_sockets(tcp).unwrap();
+        assert_ne!(udp.local_addr().unwrap(), occupied.local_addr().unwrap());
+        assert_eq!(listener.local_addr().unwrap(), udp.local_addr().unwrap());
+    }
+
     impl Server {
-        /// `None` where the machine has no such address (IPv6 in some
-        /// containers).
-        fn start(ip: IpAddr) -> Option<Self> {
-            // A port that is free for both: the system picks one for TCP,
-            // and UDP nearly always has it free too.
-            let (listener, udp) = (0..50).find_map(|_| {
-                let listener = TcpListener::bind(SocketAddr::new(ip, 0)).ok()?;
-                let udp = UdpSocket::bind(listener.local_addr().ok()?).ok()?;
-                Some((listener, udp))
-            })?;
-            let addr = listener.local_addr().unwrap();
+        fn start(ip: IpAddr) -> std::io::Result<Self> {
+            let (listener, udp) = server_sockets(TcpListener::bind(SocketAddr::new(ip, 0))?)?;
+            let addr = listener.local_addr()?;
             let log = Arc::new(Mutex::new((Vec::new(), Vec::new())));
             let stop = Arc::new(AtomicBool::new(false));
             // Not a receive with a timeout: Windows documents the state of
             // a socket as indeterminate after one that timed out, and a
             // datagram that arrived then was seen to be lost (one question
             // of two never reached this server, on the arm64 runner).
-            udp.set_nonblocking(true).unwrap();
-            listener.set_nonblocking(true).unwrap();
+            udp.set_nonblocking(true)?;
+            listener.set_nonblocking(true)?;
 
             let datagrams = {
                 let (log, stop) = (log.clone(), stop.clone());
@@ -781,7 +813,7 @@ mod client {
                     }
                 })
             };
-            Some(Self {
+            Ok(Self {
                 addr,
                 log,
                 stop,
@@ -1243,9 +1275,12 @@ mod client {
     /// A server reached over IPv6, where the machine has it.
     #[test]
     fn server_on_ipv6() {
-        let Some(server) = Server::start(IpAddr::V6(Ipv6Addr::LOCALHOST)) else {
-            eprintln!("no IPv6 loopback here: not tested");
-            return;
+        let server = match Server::start(IpAddr::V6(Ipv6Addr::LOCALHOST)) {
+            Ok(server) => server,
+            Err(error) => {
+                eprintln!("no IPv6 loopback here: {error}");
+                return;
+            }
         };
         let config = server.config();
         assert_eq!(
